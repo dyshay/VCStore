@@ -20,3 +20,6 @@
 /saves/
 /logs/
 *.log
+
+# Local configuration (vcs-core reads ./victory.toml; see victory.example.toml).
+/victory.toml
