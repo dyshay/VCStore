@@ -29,6 +29,14 @@ pub struct Config {
     /// before it lets the oldest CPU-path wait go as if met (counted in
     /// [`Counters::forced_waits`]).
     pub stall: Duration,
+    /// Whether a memory wait the graph can follow write by write becomes an
+    /// ordering edge from the label that meets it (or is met at build time)
+    /// instead of going the CPU path. Design part 2, 4.5 cuts this from
+    /// milestone A, so it is measured behind a switch:
+    /// `VCSTORE_LABEL_FENCE=1` turns it on; off by default. Off, every wait
+    /// goes the CPU path and [`Counters::waits_evaluable`] counts those the
+    /// graph could have followed (open question 3).
+    pub label_fence: bool,
 }
 
 impl Default for Config {
@@ -36,6 +44,7 @@ impl Default for Config {
         Self {
             workers: 4,
             stall: Duration::from_millis(500),
+            label_fence: std::env::var_os("VCSTORE_LABEL_FENCE").is_some_and(|v| v == "1"),
         }
     }
 }
@@ -48,6 +57,9 @@ pub struct Counters {
     pub labels: u32,
     /// Memory waits met by what was known when the graph was built.
     pub waits_met: u32,
+    /// Memory waits the graph could follow write by write (met, edge, or
+    /// CPU path only because `VCSTORE_LABEL_FENCE` is off).
+    pub waits_evaluable: u32,
     /// Memory waits that became an edge from a label of the graph.
     pub waits_edge: u32,
     /// Memory waits that went the CPU path.
@@ -174,6 +186,7 @@ impl<T: Translator, Q: Queues<Buffer = T::Buffer>, M: MemoryWaits> Runner<T, Q, 
                 mem: &*self.mem,
                 shadow: &self.shadow,
             },
+            self.config.label_fence,
         ));
         self.submissions = self.submissions.wrapping_add(frame_submissions(frame));
         counters.build_ns = started.elapsed().as_nanos() as u64;
@@ -486,11 +499,14 @@ fn count_nodes(graph: &Graph, c: &mut Counters) {
         match &node.kind {
             NodeKind::Segment { .. } => c.segments += 1,
             NodeKind::Label(_) => c.labels += 1,
-            NodeKind::WaitMemory { resolution, .. } => match resolution {
-                WaitResolution::Met { .. } => c.waits_met += 1,
-                WaitResolution::Edge(_) => c.waits_edge += 1,
-                WaitResolution::Cpu(_) => c.waits_cpu += 1,
-            },
+            NodeKind::WaitMemory { resolution, .. } => {
+                c.waits_evaluable += u32::from(resolution.evaluable());
+                match resolution {
+                    WaitResolution::Met { .. } => c.waits_met += 1,
+                    WaitResolution::Edge(_) => c.waits_edge += 1,
+                    WaitResolution::Cpu(_) => c.waits_cpu += 1,
+                }
+            }
             NodeKind::WaitFence { signal: None, .. } => c.fence_waits_outside += 1,
             _ => {}
         }

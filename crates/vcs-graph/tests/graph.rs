@@ -46,7 +46,7 @@ fn lists_are_cut_at_waits_and_labels_follow_their_segment() {
     ]);
     let mut f = Frame::new();
     f.execute(Queue::GRAPHICS, &[l]);
-    let g = Graph::build(&f, 7, &NothingKnown);
+    let g = Graph::build(&f, 7, &NothingKnown, true);
     let kinds: Vec<&str> = g
         .nodes()
         .iter()
@@ -80,7 +80,7 @@ fn a_list_named_twice_gives_two_sets_of_segments() {
     ]);
     let mut f = Frame::new();
     f.execute(Queue::GRAPHICS, &[l.clone(), l]);
-    let g = Graph::build(&f, 0, &NothingKnown);
+    let g = Graph::build(&f, 0, &NothingKnown, true);
     let ids: Vec<_> = g.segments().map(|(_, id)| (id.position, id.part)).collect();
     assert_eq!(ids, [(0, 0), (0, 1), (1, 0), (1, 1)]);
 }
@@ -105,7 +105,7 @@ fn a_wait_met_by_a_label_of_another_queue_becomes_an_edge() {
             label(WriteLabel::set(A, Width::W32, 2)),
         ])],
     );
-    let g = Graph::build(&f, 0, &Zero);
+    let g = Graph::build(&f, 0, &Zero, true);
     let WaitResolution::Edge(l) = resolution(&g)[0] else {
         panic!("{:?}", resolution(&g))
     };
@@ -143,7 +143,7 @@ fn bit_set_and_clear_are_followed_write_by_write() {
             rt(),
         ])],
     );
-    let g = Graph::build(&f, 0, &Zero);
+    let g = Graph::build(&f, 0, &Zero, true);
     let r = resolution(&g);
     let value_of = |w: WaitResolution| match w {
         WaitResolution::Edge(n) => g.node(n).write().map(|l| (l.op, l.value)),
@@ -204,7 +204,7 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &NothingKnown)),
+        resolution(&Graph::build(&f, 0, &NothingKnown, true)),
         [WaitResolution::Cpu(CpuReason::Unknown)]
     );
 
@@ -220,7 +220,7 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &Zero)),
+        resolution(&Graph::build(&f, 0, &Zero, true)),
         [WaitResolution::Cpu(CpuReason::Unordered)]
     );
 
@@ -235,7 +235,7 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &Zero)),
+        resolution(&Graph::build(&f, 0, &Zero, true)),
         [WaitResolution::Cpu(CpuReason::Opaque)]
     );
 
@@ -247,7 +247,7 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &Zero)),
+        resolution(&Graph::build(&f, 0, &Zero, true)),
         [WaitResolution::Cpu(CpuReason::Overlap)]
     );
 
@@ -259,7 +259,7 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &Zero)),
+        resolution(&Graph::build(&f, 0, &Zero, true)),
         [WaitResolution::Cpu(CpuReason::NotMet)]
     );
 }
@@ -276,7 +276,7 @@ fn a_write_after_the_wait_on_its_own_queue_cannot_meet_it() {
         ])],
     );
     assert_eq!(
-        resolution(&Graph::build(&f, 0, &Zero)),
+        resolution(&Graph::build(&f, 0, &Zero, true)),
         [WaitResolution::Cpu(CpuReason::NotMet)]
     );
 }
@@ -289,7 +289,7 @@ fn fence_waits_follow_the_first_signal_that_meets_them() {
     f.signal(Queue::GRAPHICS, f1, 1);
     f.signal(Queue::GRAPHICS, f1, 2);
     f.wait_fence(Queue::COPY, FenceId(9), 1);
-    let g = Graph::build(&f, 0, &NothingKnown);
+    let g = Graph::build(&f, 0, &NothingKnown, true);
     let fence_edges: Vec<_> = g
         .edges()
         .filter(|e| e.2 == EdgeKind::Fence)
@@ -313,6 +313,39 @@ fn a_fence_with_an_address_is_a_label_too() {
         ])],
     );
     f.signal_at(Queue::GRAPHICS, FenceId(1), 5, A);
-    let g = Graph::build(&f, 0, &Zero);
+    let g = Graph::build(&f, 0, &Zero, true);
     assert!(matches!(resolution(&g)[0], WaitResolution::Edge(_)));
+}
+
+#[test]
+fn with_label_fence_off_every_wait_goes_the_cpu_path_and_is_counted() {
+    let mut f = Frame::new();
+    f.execute(
+        Queue::COMPUTE,
+        &[list(vec![
+            wait(WaitMemory::new(A, Width::W32, Compare::Equal, 1)),
+            rt(),
+        ])],
+    );
+    f.execute(
+        Queue::COMPUTE,
+        &[list(vec![
+            wait(WaitMemory::new(A, Width::W32, Compare::Equal, 9)),
+            rt(),
+        ])],
+    );
+    f.execute(
+        Queue::GRAPHICS,
+        &[list(vec![rt(), label(WriteLabel::set(A, Width::W32, 1))])],
+    );
+    let g = Graph::build(&f, 0, &Zero, false);
+    assert_eq!(
+        resolution(&g),
+        [
+            WaitResolution::Cpu(CpuReason::Evaluable),
+            WaitResolution::Cpu(CpuReason::NotMet)
+        ]
+    );
+    assert!(g.edges().all(|e| e.2 == EdgeKind::Queue));
+    assert!(resolution(&g)[0].evaluable() && !resolution(&g)[1].evaluable());
 }

@@ -6,7 +6,7 @@ mod common;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use common::{check_card, check_order, label, list, runner, runner_with, wait, work};
+use common::{check_card, check_order, label, list, runner, runner_cpu, runner_with, wait, work};
 use vcs_graph::fake::{FakeBuffer, FakeTranslator, Op};
 use vcs_graph::{
     Barrier, Compare, Frame, NodeKind, Placement, Plane, Queue, Rect, ResourceId, Scaling, State,
@@ -368,7 +368,7 @@ fn segments_are_translated_on_several_workers() {
         delay: Duration::from_millis(15),
         ..FakeTranslator::default()
     };
-    let (mut r, _) = runner_with(translator, 1, 4, 500);
+    let (mut r, _) = runner_with(translator, 1, 4, 500, false);
     let lists: Vec<_> = (0..12)
         .map(|i| {
             list(vec![work(&[(
@@ -409,4 +409,33 @@ fn counters_add_up() {
     assert_eq!(c.host_waits, 1);
     assert_eq!(c.host_signals, 1);
     assert!(c.submit_busy_ns > 0);
+}
+
+#[test]
+fn by_default_the_label_wait_goes_the_cpu_path_and_counts_as_evaluable() {
+    for seed in 1..10 {
+        let (mut r, memory) = runner_cpu(seed, 2, 2_000);
+        r.declare(ResourceId(1), 1, State::COMMON);
+        r.queues_mut().declare(ResourceId(1), 1, State::COMMON);
+        let report = r.run_frame(&depth_then_lighting());
+        check_order(&report);
+        check_card(&r);
+        let c = report.counters;
+        assert_eq!(
+            (c.waits_cpu, c.waits_evaluable, c.waits_edge, c.forced_waits),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(memory.pending(), 0);
+        // Lighting went after the depth label was submitted.
+        let at = |pred: &dyn Fn(&NodeKind) -> bool| {
+            report
+                .order
+                .iter()
+                .position(|&n| pred(&report.graph.node(n).kind))
+                .unwrap()
+        };
+        let lit = at(&|k| matches!(k, NodeKind::Segment { id, .. } if id.part == 1));
+        let lab = at(&|k| matches!(k, NodeKind::Label(_)));
+        assert!(lab < lit);
+    }
 }

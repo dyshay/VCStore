@@ -30,8 +30,14 @@ pub fn list(commands: Vec<Command>) -> List {
     commands.into()
 }
 
+/// A runner with label->fence on (`VCSTORE_LABEL_FENCE=1`).
 pub fn runner(seed: u64, workers: usize, stall_ms: u64) -> (FakeRunner, Arc<FakeMemory>) {
-    runner_with(FakeTranslator::default(), seed, workers, stall_ms)
+    runner_with(FakeTranslator::default(), seed, workers, stall_ms, true)
+}
+
+/// A runner as by default: every memory wait goes the CPU path.
+pub fn runner_cpu(seed: u64, workers: usize, stall_ms: u64) -> (FakeRunner, Arc<FakeMemory>) {
+    runner_with(FakeTranslator::default(), seed, workers, stall_ms, false)
 }
 
 pub fn runner_with(
@@ -39,12 +45,14 @@ pub fn runner_with(
     seed: u64,
     workers: usize,
     stall_ms: u64,
+    label_fence: bool,
 ) -> (FakeRunner, Arc<FakeMemory>) {
     let memory = Arc::new(FakeMemory::default());
     let queues = FakeQueues::new(Arc::clone(&memory), seed);
     let config = Config {
         workers,
         stall: Duration::from_millis(stall_ms),
+        label_fence,
     };
     (
         Runner::new(Arc::new(translator), queues, Arc::clone(&memory), config),

@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{check_card, check_order, label, list, runner, wait, work};
+use common::{check_card, check_order, label, list, runner, runner_cpu, wait, work};
 use vcs_graph::{
     Command, Compare, FenceId, Frame, LabelOp, List, Placement, Plane, Queue, QueueKind, Rect,
     ResourceId, Scaling, State, Subresource, WaitMemory, Width, WriteLabel,
@@ -158,9 +158,13 @@ fn frame(rng: &mut Rng, fences: &mut [u64; 2]) -> Frame {
 fn submission_order_respects_every_edge_on_random_frames() {
     let mut forced = 0;
     let mut edges = 0;
+    let mut evaluable_off = 0;
     for case in 0..300u64 {
         let mut rng = Rng(case);
-        let (mut r, _) = runner(case + 1, 1 + (case % 3) as usize, 2);
+        // Both modes of `VCSTORE_LABEL_FENCE`, alternately.
+        let label_fence = case % 2 == 0;
+        let make = if label_fence { runner } else { runner_cpu };
+        let (mut r, _) = make(case + 1, 1 + (case % 3) as usize, 2);
         for res in 0..RESOURCES {
             r.declare(ResourceId(res), SUBS, State::COMMON);
             r.queues_mut().declare(ResourceId(res), SUBS, State::COMMON);
@@ -172,9 +176,21 @@ fn submission_order_respects_every_edge_on_random_frames() {
             check_order(&report);
             forced += report.counters.forced_waits;
             edges += report.counters.waits_edge;
+            if label_fence {
+                assert_eq!(
+                    report.counters.waits_evaluable,
+                    report.counters.waits_edge + report.counters.waits_met
+                );
+            } else {
+                assert_eq!(report.counters.waits_edge + report.counters.waits_met, 0);
+                evaluable_off += report.counters.waits_evaluable;
+            }
         }
         check_card(&r);
     }
     // The generator reaches both kinds of waits.
-    assert!(edges > 0 && forced > 0, "edges {edges}, forced {forced}");
+    assert!(
+        edges > 0 && forced > 0 && evaluable_off > 0,
+        "edges {edges}, forced {forced}, evaluable with the switch off {evaluable_off}"
+    );
 }

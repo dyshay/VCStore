@@ -74,6 +74,17 @@ pub enum CpuReason {
     Opaque,
     /// No write of the graph meets it.
     NotMet,
+    /// The graph could follow it (it would be `Met` or `Edge`), but
+    /// label->fence is off: counted for open question 3 of the design.
+    Evaluable,
+}
+
+impl WaitResolution {
+    /// Whether the graph could follow the wait write by write.
+    #[must_use]
+    pub const fn evaluable(self) -> bool {
+        !matches!(self, Self::Cpu(r) if !matches!(r, CpuReason::Evaluable))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -183,9 +194,16 @@ pub struct Graph {
 
 impl Graph {
     /// Builds the graph of `frame`. Submissions are numbered from
-    /// `first_submission`.
+    /// `first_submission`. With `label_fence` off, every memory wait goes
+    /// the CPU path; those the graph could follow are marked
+    /// [`CpuReason::Evaluable`].
     #[must_use]
-    pub fn build(frame: &Frame, first_submission: u32, known: &dyn KnownValues) -> Self {
+    pub fn build(
+        frame: &Frame,
+        first_submission: u32,
+        known: &dyn KnownValues,
+        label_fence: bool,
+    ) -> Self {
         let mut g = Self::default();
         let mut submission = first_submission;
         for call in &frame.calls {
@@ -236,7 +254,7 @@ impl Graph {
             }
         }
         g.resolve_fences();
-        g.resolve_waits(known);
+        g.resolve_waits(known, label_fence);
         g.final_values = g.compute_final_values(known);
         g
     }
@@ -400,14 +418,15 @@ impl Graph {
     /// that meets it when every write to its address that may come before
     /// it is known and in one order, and the value before the frame is
     /// known; otherwise it goes the CPU path (design part 2, 4.5).
-    fn resolve_waits(&mut self, known: &dyn KnownValues) {
+    fn resolve_waits(&mut self, known: &dyn KnownValues, label_fence: bool) {
         for w in 0..self.nodes.len() {
             let NodeKind::WaitMemory { wait, .. } = self.nodes[w].kind else {
                 continue;
             };
             let w = NodeId(w as u32);
             let resolution = match self.evaluate(w, &wait, known) {
-                Ok(r) => r,
+                Ok(r) if label_fence => r,
+                Ok(_) => WaitResolution::Cpu(CpuReason::Evaluable),
                 Err(reason) => WaitResolution::Cpu(reason),
             };
             if let WaitResolution::Edge(l) = resolution {
