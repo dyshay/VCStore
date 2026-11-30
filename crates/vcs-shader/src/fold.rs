@@ -59,21 +59,21 @@ pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
 }
 
 /// Whether console wave64 compute programs that a 32-lane host cannot run in
-/// another exact form are folded: only with `VICTORY_WAVE_FOLDED=1`. Off by
+/// another exact form are folded: only with `VCSTORE_WAVE_FOLDED=1`. Off by
 /// default: on many cards the folded programs cost so much card time that
 /// play fell to a few frames a second, and foliage flickered. Part of the
 /// translation: the shader cache keys on it.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_WAVE_FOLDED").is_some_and(|v| v == "1"))
 }
 
 /// Whether, with folding off, a program is still folded where its next form would
 /// be one that costs group barriers (deep skips, wave-wide branches), an approximate
-/// one, or none: yes unless `VICTORY_WAVE_FOLDED=0`.
+/// one, or none: yes unless `VCSTORE_WAVE_FOLDED=0`.
 pub fn last_resort() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_WAVE_FOLDED").is_none_or(|v| v != "0"))
 }
 
 /// Which console half a copy of a vector instruction runs for.

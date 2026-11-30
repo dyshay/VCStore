@@ -153,7 +153,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
+/// With the `diagnostics` feature, `VCSTORE_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
@@ -163,7 +163,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(std::env::var("VCSTORE_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -174,17 +174,17 @@ pub fn loop_limit() -> u32 {
 pub fn particle_knee() -> Option<f32> {
     static KNEE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *KNEE.get_or_init(|| {
-        std::env::var("VICTORY_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
+        std::env::var("VCSTORE_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
             .filter(|value| (0.0001..=1.0).contains(value))
     })
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
-/// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
+/// lane's (`lower.rs` `first_lane`); on unless `VCSTORE_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -201,7 +201,7 @@ thread_local! {
     static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
+/// `VCSTORE_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
 /// stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early
 /// depth-stencil test too (DXIL shader flag ForceEarlyDepthStencil). Without
 /// it the host tests after the program wherever the program writes to
@@ -221,7 +221,7 @@ pub fn early_depth() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -272,7 +272,7 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// reaches is undefined on the host, and NVIDIA's wait is for every
 /// thread: the group stands until Windows resets the card. (The console's
 /// barrier is the wave's, whatever lanes are live, and a wave that ended
-/// is not waited for.) `VICTORY_GROUP_SYNC`:
+/// is not waited for.) `VCSTORE_GROUP_SYNC`:
 /// - unset or `2`: every barrier waits, as before.
 /// - `1`: the title's `s_barrier` waits only in a block every lane runs,
 ///   in a program no lane can be cut out of at the iteration limit.
@@ -286,7 +286,7 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+    *MODE.get_or_init(|| match std::env::var("VCSTORE_GROUP_SYNC").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         _ => 2,
@@ -303,7 +303,7 @@ static HW_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 
 /// Tells the translator that the title's rays run on the host's ray-tracing
 /// hardware ([`hw_rt`]): `victory-gpu`'s `hwrt::requested` does, once, when
-/// ray tracing is on (`VICTORY_BVH_BUILDER=1`, the F1 menu's RAY TRACING) and
+/// ray tracing is on (`VCSTORE_BVH_BUILDER=1`, the F1 menu's RAY TRACING) and
 /// the card has DXR 1.1, before anything is translated.
 pub fn set_hw_rt(on: bool) {
     HW_RT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -330,10 +330,10 @@ pub fn hw_rt() -> bool {
 
 /// Whether the title's own structure builder runs (its structures are real
 /// in title memory and the software walk reads them): ray tracing on
-/// (`VICTORY_BVH_BUILDER=1`), and not on the host's ray-tracing hardware
+/// (`VCSTORE_BVH_BUILDER=1`), and not on the host's ray-tracing hardware
 /// ([`hw_rt`], where the title's `XboxBvhBuilder` is ours).
 pub fn title_builder() -> bool {
-    std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") && !hw_rt()
+    std::env::var_os("VCSTORE_BVH_BUILDER").is_some_and(|v| v == "1") && !hw_rt()
 }
 
 #[cfg(test)]
@@ -342,14 +342,14 @@ thread_local! {
     pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
+/// `VCSTORE_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
 /// loops are lifted as before): with [`hw_rt`], no traversal loop is lifted
 /// to `RayQuery`, so every ray takes the software walk's forced miss
 /// ([`bvh_miss`]), while the host keeps everything else of the hardware path
 /// (the HLE builder, bottom/top level builds and refits, the instances'
 /// remap, the index/vertex copies). It tells a device removal in the
 /// structure building from one in the lifted traversal. The loops are still
-/// found and counted (`lifted 0 of N`, reason `VICTORY_HW_RT_LIFT=0`). Part of
+/// found and counted (`lifted 0 of N`, reason `VCSTORE_HW_RT_LIFT=0`). Part of
 /// the translation: the shader cache keys on it when set to 0.
 pub fn hw_rt_lift() -> bool {
     #[cfg(test)]
@@ -357,7 +357,7 @@ pub fn hw_rt_lift() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| !std::env::var_os("VCSTORE_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -392,49 +392,49 @@ impl RayQueries {
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
+/// two fences (`VCSTORE_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether a load by address in a program that walks the title's structures
 /// takes the copy an earlier load of the same 64 KiB page found, without a
 /// look in the directory of its own (`lower.rs` `memory_near`;
-/// `VICTORY_MEMORY_NEAR=0`: every load looks). The same bytes are read
+/// `VCSTORE_MEMORY_NEAR=0`: every load looks). The same bytes are read
 /// either way: the switch is for measuring what the looks cost. Part of the
 /// translation: the shader cache keys on it.
 pub fn memory_near() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_MEMORY_NEAR").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
-/// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
+/// (`VCSTORE_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
 /// Whether ray-tracing node tests answer "no hit" and read nothing
-/// (opt-in via `VICTORY_BVH_NO_HIT=1`; off by default; never active with
-/// `VICTORY_BVH_BUILDER=1`).
+/// (opt-in via `VCSTORE_BVH_NO_HIT=1`; off by default; never active with
+/// `VCSTORE_BVH_BUILDER=1`).
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s does).
 pub fn bvh_no_hit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         bvh_no_hit_for(
-            std::env::var_os("VICTORY_BVH_NO_HIT").as_deref(),
+            std::env::var_os("VCSTORE_BVH_NO_HIT").as_deref(),
             title_builder().then(|| std::ffi::OsStr::new("1")),
         )
     })
 }
 
-/// Whether a ray's node test misses every node: `VICTORY_BVH_MISS=1`, and the
-/// title's structure builder off (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray
+/// Whether a ray's node test misses every node: `VCSTORE_BVH_MISS=1`, and the
+/// title's structure builder off (`VCSTORE_BVH_BUILDER=1`, the F1 menu's ray
 /// tracing: then the structures are real and the walk is the title's); and
 /// always with hardware ray tracing ([`hw_rt`]), whose loops left unlifted
 /// would otherwise walk console structures that are never written.
@@ -445,11 +445,11 @@ pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
 }
 
-/// The name of every `VICTORY_*` switch the translator's source reads (found
+/// The name of every `VCSTORE_*` switch the translator's source reads (found
 /// by `build.rs`; its tests' own among them). For whoever keys a cache on a
 /// translation, to notice a switch that is not in the key yet.
 pub fn switches() -> impl Iterator<Item = &'static str> {
-    env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
+    env!("VCSTORE_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
 }
 
 /// Pure decision for [`bvh_no_hit`], for testing.
@@ -464,7 +464,7 @@ pub(crate) fn bvh_no_hit_for(
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
-/// `VICTORY_SHADER_OPT`:
+/// `VCSTORE_SHADER_OPT`:
 /// - unset: every pass except `WIDE` (`447`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -485,7 +485,7 @@ pub fn shader_opt() -> u32 {
         return passes & bitcode::opt::ALL;
     }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VCSTORE_SHADER_OPT").ok().as_deref()))
 }
 
 #[cfg(test)]
@@ -512,7 +512,7 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
-/// `VICTORY_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
+/// `VCSTORE_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
 /// of them when it is unset, `0` none. Nothing on other hosts.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
@@ -525,7 +525,7 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
+        let value = std::env::var("VCSTORE_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
     })
 }
@@ -559,20 +559,20 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
-/// Every `VICTORY_*` switch the translator's sources name (`build.rs`,
+/// Every `VCSTORE_*` switch the translator's sources name (`build.rs`,
 /// comma-separated): for a cache's check that each one that changes a
 /// translation is in its key (`victory-gpu`'s shader cache).
-pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
+pub const SWITCHES: &str = env!("VCSTORE_SHADER_SWITCHES");
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
+/// `VCSTORE_*` switch it reads, the host facts the device hands it (widest
 /// wave, view heap limit) and the settings above. The shader cache keys on
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
+    out.extend_from_slice(env!("VCSTORE_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
@@ -593,7 +593,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
-/// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
+/// `VCSTORE_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -605,7 +605,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
-/// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `VCSTORE_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -687,7 +687,7 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
-    // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
+    // VCSTORE_WAVE_PAIR_NOT keeps the program out of the pair form)
     lower::pair::PROGRAM_KEY.set(program_key(container));
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
@@ -762,10 +762,10 @@ pub fn emit(
         && lower::host_max_wave() == 32
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
         && known_write_only_kernel(c.digest)
-        && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+        && std::env::var_os("VCSTORE_LDS_WRITE_ONLY_OK").is_none()
         && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
     {
-        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        if std::env::var_os("VCSTORE_WAVE_WHY").is_some() {
             eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
         }
         return Ok(shader);
@@ -800,7 +800,7 @@ fn emit_with_loop_retry(
     LOOPS_OFF.with(|off| off.set(false));
     match again {
         Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if std::env::var_os("VCSTORE_WAVE_WHY").is_some() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
             }
             Ok(shader)
@@ -832,7 +832,7 @@ fn emit_once(
     };
     // First the wave-wide form ([`widen`]), which the listed scene kernels already take: tried
     // only for a program that would be dropped, so none that translates changes.
-    let strict = if refused(&strict) && wide_fallback_on() && !lower::wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none() {
+    let strict = if refused(&strict) && wide_fallback_on() && !lower::wide_fallback_skipped() && std::env::var_os("VCSTORE_WAVE_WIDE").is_none() {
         let wide = with_wide_fallback(|| emit_strict(c, native, p, st, io, res));
         if wide.is_ok() { wide } else { strict }
     } else {
@@ -852,7 +852,7 @@ thread_local! {
     static WIDE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` (a translation) with the wave-wide form on, as `VICTORY_WAVE_WIDE=1` has it for
+/// Runs `f` (a translation) with the wave-wide form on, as `VCSTORE_WAVE_WIDE=1` has it for
 /// every program.
 fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
     let before = WIDE_FALLBACK.replace(true);
@@ -861,15 +861,15 @@ fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `VICTORY_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
+/// `VCSTORE_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
 /// host is dropped. On (the default), it is tried in the wave-wide form, as the listed scene
 /// kernels are: 77 of the 79 the title's set had refused translate so (the screen probes and
 /// their gather, the shadow and decal classification, the TAA and reflection resolves, the
-/// particles; 2026-11-28). Unlike `VICTORY_WAVE_WIDE=1`, the programs that translate without it
+/// particles; 2026-11-28). Unlike `VCSTORE_WAVE_WIDE=1`, the programs that translate without it
 /// are left as they are (that switch lost the card on two of those).
 fn wide_fallback_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
 }
 
 fn emit_strict(
@@ -897,7 +897,7 @@ fn emit_strict(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = std::env::var_os("VCSTORE_WAVE_WHY").is_some();
         if why {
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
@@ -923,13 +923,13 @@ fn emit_strict(
         };
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = std::env::var_os("VCSTORE_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
-        // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // `VCSTORE_WAVE_LOCAL=idiom` refuses those instead.
+        let strict = std::env::var_os("VCSTORE_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -990,12 +990,12 @@ fn emit_strict(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
+        // Off unless asked for (`VCSTORE_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_option = std::env::var_os("VCSTORE_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (two title programs,
@@ -1019,7 +1019,7 @@ fn emit_strict(
         let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
         // VIctory lowered one title program (a group of two console waves whose divergent LDS
         // is read and written in one region) with both halves of a wave taking that region,
-        // told by its digest under `VICTORY_DEFRAG`; that digest is not taken
+        // told by its digest under `VCSTORE_DEFRAG`; that digest is not taken
         // (docs/asset-policy.md).
         let defrag = false;
         // A single guest wave can iterate an active-lane loop until both host
@@ -1037,10 +1037,10 @@ fn emit_strict(
         // a title program and a title program
         // from falling back to `local waves (APPROXIMATE, any mask)`, which
         // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
-        // `VICTORY_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
+        // `VCSTORE_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
         // foliage flickered in the combined build only, 2026-11-28).
         let safe_single_wave = wide_option.is_none()
-            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
+            && std::env::var_os("VCSTORE_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
             && !lower::wide_fallback_skipped()
@@ -1052,7 +1052,7 @@ fn emit_strict(
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
-                // `VICTORY_WAVE_FOLDED=0` leaves this out.
+                // `VCSTORE_WAVE_FOLDED=0` leaves this out.
                 if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
                     let r = folded(c, native, why);
                     if why {
@@ -1069,8 +1069,8 @@ fn emit_strict(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                // (`VCSTORE_WAVE_DEEP_SKIPS=0` and `VCSTORE_WAVE_WIDE=0` turn the two off.)
+                let deep_on = std::env::var_os("VCSTORE_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1165,15 +1165,15 @@ fn emit_strict(
         // Last of all, for a program of several console waves to a group that no other form
         // takes: the wave-wide branches with the two host waves of each console wave meeting on
         // their own ([`lower::pair`]), which is what lets the group's other console waves take
-        // those branches another way. Only here (the digests above and `VICTORY_WAVE_WIDE=1`
+        // those branches another way. Only here (the digests above and `VCSTORE_WAVE_WIDE=1`
         // keep their place): every form that translated before comes out as it did, and a
-        // program reaches this one only when none does. `VICTORY_WAVE_PAIR=0` leaves it out,
-        // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
+        // program reaches this one only when none does. `VCSTORE_WAVE_PAIR=0` leaves it out,
+        // and so does `VCSTORE_WAVE_WIDE=0`, which turns the wave-wide forms off.
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep_on = std::env::var_os("VCSTORE_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
             let bases = [
                 deep.as_ref().map(|f| &f.0),
@@ -1197,7 +1197,7 @@ fn emit_strict(
         // Folding is off by default for what it costs in card time, but a program no
         // other form takes was left untranslated and its dispatches dropped (three
         // compute programs in v2026.11.29.02, and foliage flickered from an empty
-        // shader cache). Those few are folded after all; `VICTORY_WAVE_FOLDED=0`
+        // shader cache). Those few are folded after all; `VCSTORE_WAVE_FOLDED=0`
         // leaves them out.
         if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
             let r = folded(c, native, why);
@@ -1219,9 +1219,9 @@ fn emit_strict(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("VCSTORE_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
+            let again = widen(c, native, p, std::env::var_os("VCSTORE_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1258,7 +1258,7 @@ fn emit_strict(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WidenMode {
-    /// Any branch (explicit `VICTORY_WAVE_WIDE=1`, `scene_kernel`, or 32-lane `LANE_MASK`).
+    /// Any branch (explicit `VCSTORE_WAVE_WIDE=1`, `scene_kernel`, or 32-lane `LANE_MASK`).
     All,
     /// Single-wave64 group: only widen forward branches, and only when every
     /// natural loop enclosing a block in `needs` or `more` has strictly
@@ -1411,7 +1411,7 @@ fn safe_single_wave_widen(
 
 /// Whether a console wave64 compute program with container digest `digest` and `threads`
 /// threads to a group has its per-lane branches taken wave-wide ([`widen`]) when no other form
-/// translates it, with `VICTORY_WAVE_WIDE` unset. Off for every other program: that form puts
+/// translates it, with `VCSTORE_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
     // None yet. Not taken from VIctory: a list of one title's shader digests (docs/asset-policy.md).
@@ -1460,10 +1460,10 @@ fn widens_exec(native: &NativeProgram) -> bool {
     })
 }
 
-/// For finding which folded program does what: `VICTORY_WAVE_FOLDED_ONLY=<text>,<text>...`
+/// For finding which folded program does what: `VCSTORE_WAVE_FOLDED_ONLY=<text>,<text>...`
 /// folds only containers holding one of the texts (a program name, a title program...),
-/// `VICTORY_WAVE_FOLDED_SKIP=<text>,...` none that hold one. Unset, the skip list is
-/// [`UNFOLDED_BY_DEFAULT`]; set empty (`VICTORY_WAVE_FOLDED_SKIP=`), nothing is skipped.
+/// `VCSTORE_WAVE_FOLDED_SKIP=<text>,...` none that hold one. Unset, the skip list is
+/// [`UNFOLDED_BY_DEFAULT`]; set empty (`VCSTORE_WAVE_FOLDED_SKIP=`), nothing is skipped.
 ///
 /// The particle light atlas programs (`ptfx_CS_lightAtlas_Sprite` and `_Trail`, game
 /// the title's build) are clustered-lighting loops: the wave takes the min and max of its
@@ -1491,9 +1491,9 @@ fn fold_named(c: &Container) -> bool {
             c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
         })
     };
-    let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
+    let only = ONLY.get_or_init(|| texts("VCSTORE_WAVE_FOLDED_ONLY"));
     let skip = SKIP.get_or_init(|| {
-        texts("VICTORY_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
+        texts("VCSTORE_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
     });
     only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
 }
@@ -1511,8 +1511,8 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
             f.code.len()
         );
     }
-    // `VICTORY_FOLD_DUMP=<folder>` (with `VICTORY_WAVE_WHY`): the folded code as text
-    if why && let Some(dir) = std::env::var_os("VICTORY_FOLD_DUMP") {
+    // `VCSTORE_FOLD_DUMP=<folder>` (with `VCSTORE_WAVE_WHY`): the folded code as text
+    if why && let Some(dir) = std::env::var_os("VCSTORE_FOLD_DUMP") {
         let mut text = String::new();
         for i in crate::gfx10::decode(&f.code).unwrap_or_default() {
             let words: Vec<String> = i.words.iter().map(|w| format!("{w:08X}")).collect();
@@ -1743,7 +1743,7 @@ fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs || LOOPS_OFF.with(std::cell::Cell::get) {
         return false;
     }
-    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+    match std::env::var("VCSTORE_LOOPS_WAVE").ok().as_deref().map(str::trim) {
         Some("0") => false,
         Some("2") => true,
         _ => native.wave64 && lower::host_max_wave() == 32,
@@ -1794,7 +1794,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = std::env::var_os("VCSTORE_WAVE_WHY").is_some();
     match again {
         Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             if why {
@@ -2144,7 +2144,7 @@ mod tests {
     /// is installed.
     #[cfg(windows)]
     pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
-        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+        let dxc = match std::env::var_os("VCSTORE_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
         };
@@ -2152,7 +2152,7 @@ mod tests {
             return None;
         }
         let file = std::env::temp_dir().join(format!(
-            "victory-dump-{}-{:?}.dxil", std::process::id(), std::thread::current().id()
+            "vcstore-dump-{}-{:?}.dxil", std::process::id(), std::thread::current().id()
         ));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
@@ -2392,7 +2392,7 @@ mod tests {
 
     /// A pixel program whose console code tests depth before it declares
     /// D3D12's early depth-stencil test (ShaderFlags bit 3) with
-    /// `VICTORY_EARLY_DEPTH` on, and not with it off nor where the console
+    /// `VCSTORE_EARLY_DEPTH` on, and not with it off nor where the console
     /// tests after it; dxil.dll, where there is one, takes the declaration.
     #[test]
     fn the_consoles_early_depth_test_is_declared_with_the_switch() {
@@ -2474,7 +2474,7 @@ mod tests {
                 v.validate(&mut dxil.clone()).expect("DXIL validation for the early glass shader");
                 v.validate(&mut mask_dxil.clone()).expect("DXIL validation for the mask-export case");
             }
-            Err(error) if std::env::var_os("VICTORY_DXIL").is_some() => {
+            Err(error) if std::env::var_os("VCSTORE_DXIL").is_some() => {
                 panic!("explicitly requested DXIL validator failed to load: {error}");
             }
             Err(_) => {}
@@ -2987,8 +2987,8 @@ mod tests {
                 root_indexed_views: Vec::new(),
             })
         };
-        let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-        let vs = file("VICTORY_REF_VS", crate::HwStage::Vs)
+        let ps = file("VCSTORE_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
+        let vs = file("VCSTORE_REF_VS", crate::HwStage::Vs)
             .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
@@ -3898,10 +3898,10 @@ mod tests {
 
     /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
     /// the console's range-checked load reads, a call a dword or
-    /// (`VICTORY_SHADER_OPT` with 64) a call for every four: also where a
+    /// (`VCSTORE_SHADER_OPT` with 64) a call for every four: also where a
     /// call's four dwords lie across the view's end (the dwords out of it
     /// are 0, the others are read). On the software adapter only: run the
-    /// test once plain and once with `VICTORY_SHADER_OPT=127`.
+    /// test once plain and once with `VCSTORE_SHADER_OPT=127`.
     #[test]
     #[cfg(windows)]
     fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
@@ -4183,7 +4183,7 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// Renderer port 5 (`VCSTORE_PORT_CBV=1`): a table's constant buffer is
     /// read as raw bytes through the raw twin of its slot, at a constant and
     /// at a computed offset, and gives the dwords the constant buffer read
     /// gives without the switch; the slot itself (a constant buffer view, of
@@ -4335,7 +4335,7 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a root constant buffer becomes a
+    /// Renderer port 5 (`VCSTORE_PORT_CBV=1`): a root constant buffer becomes a
     /// root SRV read as raw bytes (`root_srvs` instead of `root_cbvs`), and
     /// gives the same dwords when dispatched as a root SRV on WARP.
     #[test]

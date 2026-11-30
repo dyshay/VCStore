@@ -1,13 +1,13 @@
 // Taken from VIctory (GPL-3.0), crates/victory-core/src/logging.rs at 3126bff1, adapted for VCStore.
 //! One tracing setup for every binary.
 //!
-//! Filter with `VICTORY_LOG` (falls back to `RUST_LOG`), e.g.
-//! `VICTORY_LOG=vcs_loader=trace,info`. Debug and trace output exist
+//! Filter with `VCSTORE_LOG` (falls back to `RUST_LOG`), e.g.
+//! `VCSTORE_LOG=vcs_loader=trace,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
 //! logs info and above whatever the filter asks for.
 //!
-//! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
-//! colours (`victory play` names one for each start).
+//! `VCSTORE_LOG_FILE=<path>`: every line is added to that file too, without
+//! colours (`vcstore play` names one for each start).
 //!
 //! Lines are written by a thread of their own: the thread that logs only
 //! hands its formatted line over. Written where they were logged, every line
@@ -17,7 +17,7 @@
 //! call, and the frames' statistics, some eighty lines every five seconds,
 //! were a hitch of 30-40 ms in every five-second window (RTX 5060 Laptop,
 //! Ryzen 7 H 260). A line that finds the queue full is dropped and counted,
-//! never waited for. `VICTORY_LOG_SYNC=1`: written where they are logged,
+//! never waited for. `VCSTORE_LOG_SYNC=1`: written where they are logged,
 //! as before.
 
 use std::io::Write;
@@ -118,7 +118,7 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
 }
 
 pub fn init(default_level: &str) {
-    let filter = std::env::var("VICTORY_LOG")
+    let filter = std::env::var("VCSTORE_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
@@ -135,20 +135,20 @@ pub fn init(default_level: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
-                    eprintln!("VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only");
+                    eprintln!("VCSTORE_LOG_FILE: no log file ({e}); this run logs to this window only");
                     return None;
                 }
             }
         }
     };
-    let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-    let sync = std::env::var_os("VICTORY_LOG_SYNC").is_some_and(|v| v == "1");
+    let file = std::env::var_os("VCSTORE_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
+    let sync = std::env::var_os("VCSTORE_LOG_SYNC").is_some_and(|v| v == "1");
     if !sync {
         let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
         let has_file = file.is_some();
         let writer_file = file;
         let started = std::thread::Builder::new()
-            .name("victory-log".to_owned())
+            .name("vcstore-log".to_owned())
             .spawn(move || write_lines(lines, writer_file))
             .is_ok();
         if started {
@@ -168,14 +168,14 @@ pub fn init(default_level: &str) {
         }
         // No thread for the lines: written where they are logged after all
         // (the file was handed to the thread that did not start).
-        let file = std::env::var_os("VICTORY_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
+        let file = std::env::var_os("VCSTORE_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
         init_sync(filter, file);
         return;
     }
     init_sync(filter, file);
 }
 
-/// Lines written where they are logged (`VICTORY_LOG_SYNC=1`), as before.
+/// Lines written where they are logged (`VCSTORE_LOG_SYNC=1`), as before.
 fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
     let file = file.map(|file| {
         tracing_subscriber::fmt::layer()

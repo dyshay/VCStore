@@ -2,8 +2,8 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
-//! See `victory.example.toml` at the repository root.
+//! file (`VCSTORE_CONFIG`, else `./vcstore.toml`), then the default.
+//! See `vcstore.example.toml` at the repository root.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ struct FilePaths {
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        Self::load_from(Path::new("victory.toml"), |k| std::env::var_os(k))
+        Self::load_from(Path::new("vcstore.toml"), |k| std::env::var_os(k))
     }
 
     fn load_from(
@@ -64,7 +64,7 @@ impl Config {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 anyhow::ensure!(
                     explicit.is_none(),
-                    "VICTORY_CONFIG points at {}, which does not exist",
+                    "VCSTORE_CONFIG points at {}, which does not exist",
                     path.display()
                 );
                 (None, FileConfig::default())
@@ -99,20 +99,20 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("VICTORY_TEST_TITLES") {
+        let test_titles = match env("VCSTORE_TEST_TITLES") {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
             _ => file.test_titles,
         };
-        let cache_dir = env_path("VICTORY_CACHE_DIR")
+        let cache_dir = env_path("VCSTORE_CACHE_DIR")
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("VICTORY_DATA_DIR")
+        let data_dir = env_path("VCSTORE_DATA_DIR")
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
         let directory = file.physical_pages_dir.filter(|p| !p.as_os_str().is_empty());
-        let physical_pages_dir = match env("VICTORY_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
+        let physical_pages_dir = match env("VCSTORE_FILE_BACKED_PAGES").filter(|v| !v.is_empty()) {
             Some(v) if v == "1" => Some(directory.unwrap_or_else(|| cache_dir.join("physical-pages"))),
             Some(_) => None,
             None => directory,
@@ -126,7 +126,7 @@ impl Config {
             );
         }
         Ok(Config {
-            game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("VCSTORE_GAME_DIR").or(file.game_dir),
             physical_pages_dir,
             cache_dir,
             data_dir,
@@ -138,8 +138,8 @@ impl Config {
     /// The game directory, or a helpful error if it is not configured.
     pub fn require_game_dir(&self) -> Result<&Path> {
         self.game_dir.as_deref().context(
-            "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
-             victory.toml (see victory.example.toml)",
+            "no game directory configured: set VCSTORE_GAME_DIR or [paths].game_dir in \
+             vcstore.toml (see vcstore.example.toml)",
         )
     }
 
@@ -165,9 +165,9 @@ impl Config {
 }
 
 /// The config file explicitly named by the environment, if any. An empty
-/// `VICTORY_CONFIG` means unset, like the other path variables.
+/// `VCSTORE_CONFIG` means unset, like the other path variables.
 fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    env("VICTORY_CONFIG")
+    env("VCSTORE_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -183,14 +183,14 @@ fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
 }
 
 /// The folder for everything of ours (settings, logs, caches, saves,
-/// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
-/// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
+/// downloads) when `VCSTORE_HOME` names one: for a full C: drive, e.g.
+/// `setx VCSTORE_HOME D:\vcstore`. Else `%LOCALAPPDATA%\vcstore`.
 pub fn home_override() -> Option<PathBuf> {
-    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os("VCSTORE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
-/// `VICTORY_HOME/<name>`.
+/// `%LOCALAPPDATA%/vcstore/<name>` (elsewhere the XDG or home cache), or
+/// `VCSTORE_HOME/<name>`.
 fn default_dir(name: &str) -> Result<PathBuf> {
     if let Some(home) = home_override() {
         return Ok(home.join(name));
@@ -199,8 +199,8 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+        .context("cannot determine a user directory; set VCSTORE_CACHE_DIR and VCSTORE_DATA_DIR")?;
+    Ok(base.join("vcstore").join(name))
 }
 
 #[cfg(test)]
@@ -210,8 +210,8 @@ mod tests {
 
     fn isolated_paths(dir: &Path) -> impl Fn(&str) -> Option<OsString> {
         move |key| match key {
-            "VICTORY_CACHE_DIR" => Some(dir.join("cache").into_os_string()),
-            "VICTORY_DATA_DIR" => Some(dir.join("data").into_os_string()),
+            "VCSTORE_CACHE_DIR" => Some(dir.join("cache").into_os_string()),
+            "VCSTORE_DATA_DIR" => Some(dir.join("data").into_os_string()),
             _ => None,
         }
     }
@@ -219,11 +219,11 @@ mod tests {
     #[test]
     fn default_config_path_cannot_be_a_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
+        let path = tmp.path().join("vcstore.toml");
         std::fs::create_dir(&path).unwrap();
 
         let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
-        assert!(error.contains("victory.toml"), "{error}");
+        assert!(error.contains("vcstore.toml"), "{error}");
         assert!(error.contains("not a regular file"), "{error}");
     }
 
@@ -232,9 +232,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("custom.toml");
         std::fs::create_dir(&path).unwrap();
-        let env = |k: &str| (k == "VICTORY_CONFIG").then(|| path.clone().into_os_string());
+        let env = |k: &str| (k == "VCSTORE_CONFIG").then(|| path.clone().into_os_string());
 
-        let error = Config::load_from(&tmp.path().join("victory.toml"), env)
+        let error = Config::load_from(&tmp.path().join("vcstore.toml"), env)
             .unwrap_err()
             .to_string();
         assert!(error.contains("custom.toml"), "{error}");
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn missing_default_config_is_optional() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
+        let path = tmp.path().join("vcstore.toml");
         let cfg = Config::load_from(&path, isolated_paths(tmp.path())).unwrap();
         assert!(cfg.source.is_none());
     }
@@ -253,13 +253,13 @@ mod tests {
     fn missing_explicit_config_does_not_fall_back_to_default() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("custom.toml");
-        let default = tmp.path().join("victory.toml");
+        let default = tmp.path().join("vcstore.toml");
         std::fs::write(&default, "[paths]\n").unwrap();
-        let env = |k: &str| (k == "VICTORY_CONFIG").then(|| path.clone().into_os_string());
+        let env = |k: &str| (k == "VCSTORE_CONFIG").then(|| path.clone().into_os_string());
 
         let error = Config::load_from(&default, env).unwrap_err().to_string();
         assert!(
-            error.contains("VICTORY_CONFIG") && error.contains("custom.toml"),
+            error.contains("VCSTORE_CONFIG") && error.contains("custom.toml"),
             "{error}"
         );
         assert!(error.contains("does not exist"), "{error}");
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn default_config_can_link_to_a_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
+        let path = tmp.path().join("vcstore.toml");
         std::fs::write(
             tmp.path().join("shared.toml"),
             "[paths]\ngame_dir = 'my-game'\n",
@@ -286,12 +286,12 @@ mod tests {
     #[test]
     fn dangling_default_config_link_is_not_treated_as_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("victory.toml");
+        let path = tmp.path().join("vcstore.toml");
         std::os::unix::fs::symlink("missing.toml", &path).unwrap();
 
         let error = Config::load_from(&path, |_| None).unwrap_err().to_string();
         assert!(
-            error.contains("resolving") && error.contains("victory.toml"),
+            error.contains("resolving") && error.contains("vcstore.toml"),
             "{error}"
         );
     }
@@ -301,7 +301,7 @@ mod tests {
         let resolve = |text: &str, switch: Option<&str>| {
             let file: FileConfig = toml::from_str(text).unwrap();
             Config::resolve(file.paths, None, |key| {
-                (key == "VICTORY_FILE_BACKED_PAGES")
+                (key == "VCSTORE_FILE_BACKED_PAGES")
                     .then(|| switch.map(OsString::from))
                     .flatten()
             })
@@ -349,7 +349,7 @@ mod tests {
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| (k == "VCSTORE_GAME_DIR").then(|| OsString::from("from-env"));
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
@@ -361,7 +361,7 @@ mod tests {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
+        let env = |k: &str| (k == "VCSTORE_GAME_DIR").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
@@ -372,7 +372,7 @@ mod tests {
             test_titles: vec!["from-file".into()],
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
+        let env = |k: &str| (k == "VCSTORE_TEST_TITLES").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
@@ -381,7 +381,7 @@ mod tests {
     fn test_titles_env_splits_paths() {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| (k == "VCSTORE_TEST_TITLES").then(|| value.clone());
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
@@ -391,9 +391,9 @@ mod tests {
 
     #[test]
     fn empty_config_env_is_ignored() {
-        let empty = |k: &str| (k == "VICTORY_CONFIG").then(OsString::new);
+        let empty = |k: &str| (k == "VCSTORE_CONFIG").then(OsString::new);
         assert_eq!(explicit_config_path(empty), None);
-        let set = |k: &str| (k == "VICTORY_CONFIG").then(|| OsString::from("custom.toml"));
+        let set = |k: &str| (k == "VCSTORE_CONFIG").then(|| OsString::from("custom.toml"));
         assert_eq!(
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn example_config_parses() {
-        let text = include_str!("../../../victory.example.toml");
+        let text = include_str!("../../../vcstore.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
     }

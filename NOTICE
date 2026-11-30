@@ -7,13 +7,16 @@ Code taken from VIctory
 =====================================================================
 
 The crates under crates/ (vcs-core, vcs-pe, vcs-loader, vcs-formats,
-vcs-shader), tests/fixtures/hle-probe, victory.example.toml, and the
+vcs-shader), tests/fixtures/hle-probe, vcstore.example.toml (VIctory's
+victory.example.toml), and the
 workspace settings in Cargo.toml, rust-toolchain.toml and rustfmt.toml are
 taken from VIctory (GPL-3.0-or-later), at commit
 3126bff1555b668f78034e4438c8354130f39493, and adapted for VCStore. Every
 such file names its origin on its first line.
 
 Crates were renamed victory-<name> -> vcs-<name>; module structure is kept.
+The program's names were changed too: VICTORY_* switches -> VCSTORE_*,
+%LOCALAPPDATA%\victory -> %LOCALAPPDATA%\vcstore, victory.toml -> vcstore.toml.
 Not taken (see docs/import-map.md): VIctory's GPL-2.0-only module
 console_insn*.rs, files holding data derived from one title (places,
 digests, shader hashes and names), and the BCPack binary tables.

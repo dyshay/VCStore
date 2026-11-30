@@ -61,11 +61,11 @@ const RAW: [&str; 5] = [
 
 const UNTRACKED_HIGH: &str = "an address with an untracked high half";
 
-/// With `VICTORY_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
+/// With `VCSTORE_RAW_HIGH=1` a compute address whose high half is not traced is also taken as
 /// it stands ([`MEMORY`]), so the program translates where it was refused.
 fn raw_high() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_HIGH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_RAW_HIGH").is_some_and(|v| v == "1"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

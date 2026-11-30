@@ -178,7 +178,7 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
     }
 }
 
-/// With `VICTORY_SAMPLED_MARKS=1` a sample through a slot picked from the
+/// With `VCSTORE_SAMPLED_MARKS=1` a sample through a slot picked from the
 /// heap marks the slot in our root UAV, and the shader still validates
 /// (`build`); without it there is no such view.
 #[test]
@@ -456,7 +456,7 @@ fn immediate_sampler_chosen_by_control_flow() {
     }
 }
 
-/// With `VICTORY_SAMPLED_MARKS=1`, repeated texture samples of the same heap
+/// With `VCSTORE_SAMPLED_MARKS=1`, repeated texture samples of the same heap
 /// slot along dominated IR paths emit only one mark, while distinct slots and
 /// non-dominated sibling branches each emit their own mark.
 #[test]

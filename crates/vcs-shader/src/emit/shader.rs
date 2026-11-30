@@ -66,7 +66,7 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
-/// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
+/// With `VCSTORE_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
 /// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
 /// dwords), set by every texture read or sample through a slot picked from
 /// the heap. The host reads from it which of the textures shaders pick by
@@ -297,7 +297,7 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// Renderer port 5 (`VCSTORE_PORT_CBV=1`; off by default): constant buffers are read as raw
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's
@@ -309,7 +309,7 @@ pub fn constants_raw() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("VCSTORE_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -1177,7 +1177,7 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("victory");
+        let ident = self.m.md_str("vcstore");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);

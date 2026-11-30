@@ -41,7 +41,7 @@
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
 //!
-//! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
+//! Which passes run is `emit::shader_opt()` (`VCSTORE_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
@@ -84,7 +84,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
+/// which no card has shown a gain for yet (`VCSTORE_SHADER_OPT=511` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
@@ -6623,8 +6623,8 @@ mod tests {
             match Host::new(false) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    if std::env::var("VICTORY_REQUIRE_HW_GPU").is_ok_and(|v| v == "1") {
-                        panic!("VICTORY_REQUIRE_HW_GPU=1 but no SM 6.6 hardware GPU: {e}");
+                    if std::env::var("VCSTORE_REQUIRE_HW_GPU").is_ok_and(|v| v == "1") {
+                        panic!("VCSTORE_REQUIRE_HW_GPU=1 but no SM 6.6 hardware GPU: {e}");
                     }
                     eprintln!("no SM 6.6 hardware device; skipped ({e})");
                     None
@@ -7459,7 +7459,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
 
             let dump_lds_pattern = |container: &[u8]| -> Option<String> {
-                let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+                let dxc = match std::env::var_os("VCSTORE_PC_DXC") {
                     Some(p) => std::path::PathBuf::from(p),
                     None => validator::Validator::default_path()?.with_file_name("dxc.exe"),
                 };
@@ -7467,7 +7467,7 @@ mod tests {
                     return None;
                 }
                 let file = std::env::temp_dir().join(format!(
-                    "victory-rar-{}-{:?}.dxil",
+                    "vcstore-rar-{}-{:?}.dxil",
                     std::process::id(),
                     std::thread::current().id()
                 ));
@@ -7675,6 +7675,11 @@ mod tests {
             ];
 
             // Negative 3: UAV `buffer_load_dword` call between two reads keeps all 5 barriers.
+            // KNOWN FAILURE, in this code as taken from VIctory 3126bff1 (the import changed
+            // nothing this test reaches; mask=ALL pattern assertion): `v8` is never
+            // read, so with every pass (`DEFAULT`) `DEAD` drops the load (a `ReadOnly` call is
+            // `Effect::Reads`) before `BARRIERS` joins the two reads: `BWBRRBWBR`, not the
+            // expected `BWBRBRBWBR`. Checked only where `dxc.exe` is found next to `dxil.dll`.
             let mut neg_uav_load_words = rar_words.to_vec();
             neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
 

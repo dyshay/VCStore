@@ -12,7 +12,7 @@ use crate::{Container, FourCC, ShaderError};
 
 /// Enable linking for oversized mesh shaders.
 pub fn mesh_link_enabled() -> bool {
-    std::env::var_os("VICTORY_MESH_LINK").is_some_and(|v| v == "1")
+    std::env::var_os("VCSTORE_MESH_LINK").is_some_and(|v| v == "1")
 }
 
 /// Whether a translated mesh template needs its pixel signature before PSO creation.

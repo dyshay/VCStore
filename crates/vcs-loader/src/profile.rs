@@ -1,7 +1,7 @@
 // Taken from VIctory (GPL-3.0), crates/victory-loader/src/profile.rs at 3126bff1, adapted for VCStore.
-//! Where the process's time goes: `VICTORY_PROFILE=<from>,<to>,<ms>,<file>`
+//! Where the process's time goes: `VCSTORE_PROFILE=<from>,<to>,<ms>,<file>`
 //! samples the stacks of the busiest threads every `<ms>` milliseconds
-//! between two times (seconds, as `VICTORY_STACKS`), and writes them counted
+//! between two times (seconds, as `VCSTORE_STACKS`), and writes them counted
 //! to `<file>` at the end (several of them, one after another, with `;`
 //! between). A thread that waits is sampled like one that
 //! runs: its top frame says which (`ntdll`'s system calls).
@@ -28,7 +28,7 @@ const BUSIEST: usize = 28;
 /// How often they are chosen anew.
 const CHOOSE: Duration = Duration::from_secs(1);
 
-/// What `VICTORY_PROFILE` says: from, to, every, the file.
+/// What `VCSTORE_PROFILE` says: from, to, every, the file.
 fn asked(list: &str) -> Option<(Duration, Duration, Duration, String)> {
     let mut parts = list.splitn(4, ',');
     let mut seconds = || parts.next()?.trim().parse::<f64>().ok();
@@ -59,10 +59,10 @@ fn cpu(thread: HANDLE) -> u64 {
     of(&t[2]) + of(&t[3])
 }
 
-/// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.
+/// Reads `VCSTORE_PROFILE` and, if set, starts the thread that samples.
 /// `phase` is asked at each round.
 pub fn profile_on_schedule(phase: fn() -> u32) {
-    let Ok(list) = std::env::var("VICTORY_PROFILE") else {
+    let Ok(list) = std::env::var("VCSTORE_PROFILE") else {
         return;
     };
     let start = Instant::now();
@@ -76,7 +76,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
 
 fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
-    eprintln!("VIctory: the profile begins");
+    eprintln!("VCStore: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -105,9 +105,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     }
     choose(&mut threads, &mut chosen);
     if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
-        eprintln!("VIctory: the profile was not written: {e}");
+        eprintln!("VCStore: the profile was not written: {e}");
     } else {
-        eprintln!("VIctory: the profile is in {file}");
+        eprintln!("VCStore: the profile is in {file}");
     }
 }
 

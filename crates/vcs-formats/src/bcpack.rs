@@ -3799,13 +3799,13 @@ mod tests {
     }
 
     /// Compares with reference outputs made outside the repository:
-    /// `VICTORY_BCPACK_TABLES` (the table file) and `VICTORY_BCPACK_CASES`, a
+    /// `VCSTORE_BCPACK_TABLES` (the table file) and `VCSTORE_BCPACK_CASES`, a
     /// directory of `<name>.bc<n>` packed chunks with `<name>.out` beside them.
     #[test]
     #[ignore = "needs the format tables and reference chunks"]
     fn reference_chunks() {
-        let tables = std::env::var_os("VICTORY_BCPACK_TABLES").expect("VICTORY_BCPACK_TABLES");
-        let cases = std::env::var_os("VICTORY_BCPACK_CASES").expect("VICTORY_BCPACK_CASES");
+        let tables = std::env::var_os("VCSTORE_BCPACK_TABLES").expect("VCSTORE_BCPACK_TABLES");
+        let cases = std::env::var_os("VCSTORE_BCPACK_CASES").expect("VCSTORE_BCPACK_CASES");
         let t = Tables::parse(&std::fs::read(tables).unwrap()).unwrap();
         let mut n = 0;
         for entry in std::fs::read_dir(cases).unwrap() {

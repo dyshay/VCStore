@@ -587,7 +587,7 @@ fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
 
 /// One `v_add_f16` whose exact result lies between two halves: 1 + 3/1024 (0x3C03) plus 2
 /// (0x4000) is 3 + 1.5 steps of that range, which the console rounds up to 0x4202. The
-/// host's `f32tof16` may give 0x4201 (toward zero); with `VICTORY_F16_NEAREST=1` the
+/// host's `f32tof16` may give 0x4201 (toward zero); with `VCSTORE_F16_NEAREST=1` the
 /// translation gives the console's whatever the host does.
 #[test]
 fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
@@ -1518,7 +1518,7 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
 /// ids are a bijection of the group. A 32-lane host need not give a host wave a 32-aligned run
 /// of flat ids (2-D groups are filled from 16 x 2 tiles on NVIDIA and RDNA), so the first flat
 /// id of a wave rounded down gave two waves the same ids (issue #1243); the waves now take
-/// their threads from a group counter. With `VICTORY_THREAD_TICKET=0` (the old rounding) the
+/// their threads from a group counter. With `VCSTORE_THREAD_TICKET=0` (the old rounding) the
 /// count of dwords written is printed, not checked: it depends on the card.
 #[test]
 fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
@@ -1541,9 +1541,9 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lower_with = |ticket: bool| {
         // SAFETY: tests that read this switch hold ONE_AT_A_TIME
-        unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
+        unsafe { std::env::set_var("VCSTORE_THREAD_TICKET", if ticket { "1" } else { "0" }) };
         let shader = lowered_on(&native, &p, &HashSet::new(), 32);
-        unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
+        unsafe { std::env::remove_var("VCSTORE_THREAD_TICKET") };
         shader.expect("lower")
     };
     let shader = lower_with(true);
@@ -1659,8 +1659,8 @@ fn run_wave32_lds_on_hardware(
     let host = match Host::new(false) {
         Ok(h) => h,
         Err(e) => {
-            if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_some() {
-                panic!("hardware SM 6.6 D3D12 device required (VICTORY_REQUIRE_HW_GPU=1): {e}");
+            if std::env::var_os("VCSTORE_REQUIRE_HW_GPU").is_some() {
+                panic!("hardware SM 6.6 D3D12 device required (VCSTORE_REQUIRE_HW_GPU=1): {e}");
             }
             eprintln!("no SM 6.6 hardware device; not run");
             return None;
@@ -1669,8 +1669,8 @@ fn run_wave32_lds_on_hardware(
     let (root, pso) = match host.compute_pipeline(&shader) {
         Ok(x) => x,
         Err(e)
-            if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_none()
-                && (std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1")
+            if std::env::var_os("VCSTORE_REQUIRE_HW_GPU").is_none()
+                && (std::env::var("VCSTORE_WARP").is_ok_and(|v| v == "1")
                     || e.contains("maximum wave lane count")) =>
         {
             eprintln!("{label}: device does not support WaveSize(32) ({e}); not run");
@@ -1963,7 +1963,7 @@ fn lds_shared_returning_atomic_stays_wave64() {
 
 /// Negative + opt-in hardware test for unproven dynamic write-only LDS in a divergent region:
 /// keeps `WaveSize(64)` by default, and lowers/executes as `WaveSize(32)` only when
-/// `VICTORY_LDS_WRITE_ONLY_OK=1` is enabled on a 32-lane host.
+/// `VCSTORE_LDS_WRITE_ONLY_OK=1` is enabled on a 32-lane host.
 #[test]
 fn lds_unresolved_dynamic_waw_stays_wave64_by_default_and_lowers_only_with_opt_in() {
     let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
@@ -2000,7 +2000,7 @@ fn lds_unresolved_dynamic_waw_stays_wave64_by_default_and_lowers_only_with_opt_i
 
     let native = native_lds64(&words, 1);
 
-    // 1. Default (`VICTORY_LDS_WRITE_ONLY_OK` off): MUST stay Wave64.
+    // 1. Default (`VCSTORE_LDS_WRITE_ONLY_OK` off): MUST stay Wave64.
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -2027,7 +2027,7 @@ fn lds_unresolved_dynamic_waw_stays_wave64_by_default_and_lowers_only_with_opt_i
         "unresolved dynamic write-only LDS must stay Wave64 by default"
     );
 
-    // 2. Opt-in (`VICTORY_LDS_WRITE_ONLY_OK=1`): lowers to Wave32 and runs on hardware D3D12.
+    // 2. Opt-in (`VCSTORE_LDS_WRITE_ONLY_OK=1`): lowers to Wave32 and runs on hardware D3D12.
     let out = super::lds::with_test_write_only_ok(true, || {
         run_wave32_lds_on_hardware("lds_unresolved_dynamic_waw_opt_in", &native, [64, 0], 64)
     });

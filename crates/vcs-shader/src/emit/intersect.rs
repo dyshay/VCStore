@@ -39,11 +39,11 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
-    /// The tests' way to translate as with `VICTORY_BVH_NO_HIT=1`
+    /// The tests' way to translate as with `VCSTORE_BVH_NO_HIT=1`
     /// ([`no_hit`]).
     pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// The tests' way to translate as with `VICTORY_BVH_MISS=1`
+    /// The tests' way to translate as with `VCSTORE_BVH_MISS=1`
     /// ([`bvh_miss`]).
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
@@ -68,18 +68,18 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
 /// (docs/asset-policy.md), so no program is one yet.
 ///
 /// TODO: tell shadow programs by what they do, or by a per-title profile kept outside the
-/// repository. `VICTORY_SHADOW_RAYS_LIT=1`: their rays miss too.
+/// repository. `VCSTORE_SHADOW_RAYS_LIT=1`: their rays miss too.
 pub(in crate::emit) fn occlusion_program(_container: &[u8]) -> bool {
     let _ = shadow_rays_lit();
     false
 }
 
-/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
+/// `VCSTORE_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
 /// while the structures are not built ([`occlusion_program`]). Part of the
 /// translation: the shader cache keys on it.
 fn shadow_rays_lit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
 }
 
 /// The pointer a box of a shadow program gives as its one child while the
@@ -95,8 +95,8 @@ const OCCLUDER: u32 = 8;
 const OCCLUDER_AT: f32 = 0.996;
 
 /// Whether a node test answers "no hit" and reads nothing
-/// (opt-in via `VICTORY_BVH_NO_HIT=1`; off by default; never active with
-/// `VICTORY_BVH_BUILDER=1`).
+/// (opt-in via `VCSTORE_BVH_NO_HIT=1`; off by default; never active with
+/// `VCSTORE_BVH_BUILDER=1`).
 ///
 /// With the structure builder off, ray-traced passes still run and walk
 /// unrehydrated packed memory. Answering no hit lets every ray leave on its
@@ -135,7 +135,7 @@ struct Ray {
     inverse: [V; 3],
 }
 
-/// `VICTORY_BVH_MISS=1`: the node test misses every node. While the title's
+/// `VCSTORE_BVH_MISS=1`: the node test misses every node. While the title's
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
 /// plants). Ported from rorodev6's victory-nvidia-megafork. Lowered as
@@ -152,16 +152,16 @@ pub(in crate::emit) fn bvh_miss() -> bool {
     // the console-format structures are never written, and a loop left
     // unlifted that walked them would read memory nobody filled (garbage
     // nodes, a walk that may not end: a device removal). So it always misses,
-    // whatever `VICTORY_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
-    // says so once if `VICTORY_BVH_MISS=0` was asked).
+    // whatever `VCSTORE_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
+    // says so once if `VCSTORE_BVH_MISS=0` was asked).
     if crate::emit::hw_rt() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Never while the title's own builder runs (VICTORY_BVH_BUILDER=1, the F1
+    // Never while the title's own builder runs (VCSTORE_BVH_BUILDER=1, the F1
     // menu's ray tracing, on a card without ray-tracing hardware): then the
     // structures are real.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") && !crate::emit::title_builder())
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_BVH_MISS").is_some_and(|v| v == "1") && !crate::emit::title_builder())
 }
 
 impl<'a> Lower<'a> {
@@ -436,7 +436,7 @@ impl<'a> Lower<'a> {
                 (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
             }
             NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
-                // (As it was: `VICTORY_MEMORY_NEAR=0`.)
+                // (As it was: `VCSTORE_MEMORY_NEAR=0`.)
                 let (low, high) = self.address_plus(low, high, 64);
                 let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
                 let second = NodeAt::Memory { handle, byte, low, high, mapped };

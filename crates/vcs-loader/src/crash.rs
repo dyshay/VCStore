@@ -55,7 +55,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             print(info);
             append_to_log(&format!(
-                "VIctory: panic on thread {:?}: {info}\n{}",
+                "VCStore: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
@@ -518,12 +518,12 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
 }
 
 #[cfg(feature = "diagnostics")]
-/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other
+/// `VCSTORE_STACKS_AT_KILL=1`: on the first such write, every other
 /// thread's stack, to name what the frame loop was stuck in.
 fn stacks_at_kill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_STACKS_AT_KILL").is_some_and(|v| v == "1"))
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -648,7 +648,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push('\n');
     };
     line(format!(
-        "VIctory: {what} {:#010x} at {}{detail}",
+        "VCStore: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
     ));

@@ -1006,7 +1006,7 @@ impl Layout {
 
     /// What a shader needs to detile one subresource exactly as
     /// [`Layout::detile`] does (`victory-gpu`'s card detiling,
-    /// `VICTORY_GPU_DETILE`): the same checks, and the numbers its address
+    /// `VCSTORE_GPU_DETILE`): the same checks, and the numbers its address
     /// arithmetic takes. The pattern tables it reads are
     /// [`Layout::pattern_tables`]. `None` where `detile` would fail, and for
     /// layouts whose offsets do not fit 32 bits (the shader's arithmetic).

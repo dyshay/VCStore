@@ -9,7 +9,7 @@ resource side; it writes new the memory model (`mem`), the submission graph
 
 | VCStore crate | From | Notes |
 |---|---|---|
-| `vcs-core` | `crates/victory-core` | root marker renamed `.vcstore-root`; `victory.example.toml` taken for its test |
+| `vcs-core` | `crates/victory-core` | root marker renamed `.vcstore-root`; `victory.example.toml` taken for its test, as `vcstore.example.toml` |
 | `vcs-pe` | `crates/victory-pe` | as is |
 | `vcs-loader` | `crates/victory-loader` | without the modules listed below; `console_insn` is a stub |
 | `vcs-formats` | `crates/victory-formats` | without the BCPack tables; `Tables::builtin` fails |
@@ -18,9 +18,11 @@ resource side; it writes new the memory model (`mem`), the submission graph
 
 Each file starts with `// Taken from VIctory (GPL-3.0), <path> at 3126bff1, adapted for
 VCStore.`; authors and third-party credits are in `NOTICE`. Crate names went from
-`victory-*` to `vcs-*`; modules keep their structure. The `VICTORY_*` switches and the
-`%LOCALAPPDATA%\victory` paths that `vcs-core` reads keep their names for now; renaming
-them to `VCSTORE_*` (rule 5) is a separate change.
+`victory-*` to `vcs-*`; modules keep their structure. The program's own names were
+renamed as well, with no fallback to the old ones: `VICTORY_*` switches are `VCSTORE_*`,
+the data folder is `%LOCALAPPDATA%\vcstore` (`VCSTORE_HOME`), the settings file is
+`vcstore.toml`. Comments that name VIctory, its crates (`victory-gpu`, `victory-hle`) or
+its forks say where code came from and keep those names.
 
 `victory-hle` is **not** taken yet: it depends on `victory-gpu` (see below).
 

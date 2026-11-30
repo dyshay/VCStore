@@ -10,7 +10,7 @@
 //!   passes `dxil.dll` and makes a compute pipeline on WARP with the root
 //!   signature the host builds for it.
 //! - Offline, by hand (`--ignored`): the title's ray-tracing programs of a
-//!   local `known-shaders.bin` (`VICTORY_KNOWN_SHADERS`, never in the
+//!   local `known-shaders.bin` (`VCSTORE_KNOWN_SHADERS`, never in the
 //!   repository), how many of their loops are lifted, and that every lifted
 //!   one validates. It prints counts and the programs' short hashes only.
 //!
@@ -41,7 +41,7 @@ impl Drop for HwRt {
 }
 
 /// With hardware ray tracing the title's structure builder is ours and never
-/// runs, whatever `VICTORY_BVH_BUILDER` (ray tracing on) says: a loop left
+/// runs, whatever `VCSTORE_BVH_BUILDER` (ray tracing on) says: a loop left
 /// unlifted must not walk what lies in the structures' memory.
 #[test]
 fn the_title_builder_never_runs_with_hardware_ray_tracing() {
@@ -98,7 +98,7 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_eq!(on, missed, "the program falls back to the software walk's miss form");
 }
 
-/// `VICTORY_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
+/// `VCSTORE_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
 /// no loop is lifted and the program is the software walk's forced-miss
 /// form, both node-test forms.
 #[test]
@@ -123,7 +123,7 @@ fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
     }
 }
 
-/// `TEST_MISS` set for the scope (as `VICTORY_BVH_MISS=1`).
+/// `TEST_MISS` set for the scope (as `VCSTORE_BVH_MISS=1`).
 struct Miss(bool);
 
 impl Miss {
@@ -140,7 +140,7 @@ impl Drop for Miss {
 
 /// With hardware ray tracing the title's builder never runs, so the console
 /// structures are never written: a loop left on the software walk misses
-/// every node even with `VICTORY_BVH_MISS=0` (here: `TEST_MISS` off, the
+/// every node even with `VCSTORE_BVH_MISS=0` (here: `TEST_MISS` off, the
 /// switch unset), or it would walk memory nobody filled (#3706: a device
 /// removal after about 100 s). Both node-test forms.
 #[test]
@@ -281,12 +281,12 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
 }
 
 /// `cargo test -p vcs-shader --features host rayquery_tests -- --ignored --nocapture`
-/// with `VICTORY_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
+/// with `VCSTORE_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
 #[test]
-#[ignore = "reads a local shader cache of the title (VICTORY_KNOWN_SHADERS)"]
+#[ignore = "reads a local shader cache of the title (VCSTORE_KNOWN_SHADERS)"]
 fn the_local_shader_cache_lifts_its_ray_queries() {
-    let Some(path) = std::env::var_os("VICTORY_KNOWN_SHADERS") else {
-        eprintln!("VICTORY_KNOWN_SHADERS not set: skipped");
+    let Some(path) = std::env::var_os("VCSTORE_KNOWN_SHADERS") else {
+        eprintln!("VCSTORE_KNOWN_SHADERS not set: skipped");
         return;
     };
     let bytes = std::fs::read(&path).expect("the shader cache");

@@ -1,15 +1,15 @@
 // Taken from VIctory (GPL-3.0), crates/victory-shader/src/emit/cost.rs at 3126bff1, adapted for VCStore.
 //! Switches of the rewrites that make translated shaders cheaper on any
-//! host (the `VICTORY_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
+//! host (the `VCSTORE_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
 //! that apply only on the console's own kind of hardware). Each rewrite is exact (the program stores the same bits
 //! with it as without) and on unless its switch is `0`; every switch is read
 //! by the translation, so each is part of [`super::translation_fingerprint`]
-//! (`build.rs` lists the `VICTORY_*` names in this crate's source).
+//! (`build.rs` lists the `VCSTORE_*` names in this crate's source).
 //!
 //! | Switch | Rewrite |
 //! |--------|---------|
-//! | `VICTORY_MINMAX_NONZERO` | the test for two zeros in a maximum or minimum is left out where one operand is a constant that is not zero |
-//! | `VICTORY_MED3_CLAMP` | the median of a value and two constants is a clamp |
+//! | `VCSTORE_MINMAX_NONZERO` | the test for two zeros in a maximum or minimum is left out where one operand is a constant that is not zero |
+//! | `VCSTORE_MED3_CLAMP` | the median of a value and two constants is a clamp |
 //!
 //! Rewrites that would leave out denormal flushes of values that cannot be
 //! denormals are not here: the float lowering does not flush denormals
@@ -30,8 +30,8 @@ pub(crate) const ALL: u32 = 3;
 
 /// The switches, by rewrite.
 const SWITCHES: [(Rewrite, &str); 2] = [
-    (Rewrite::MinMaxNonzero, "VICTORY_MINMAX_NONZERO"),
-    (Rewrite::Med3Clamp, "VICTORY_MED3_CLAMP"),
+    (Rewrite::MinMaxNonzero, "VCSTORE_MINMAX_NONZERO"),
+    (Rewrite::Med3Clamp, "VCSTORE_MED3_CLAMP"),
 ];
 
 /// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
@@ -72,13 +72,13 @@ pub(crate) fn with<R>(set: u32, f: impl FnOnce() -> R) -> R {
 mod tests {
     use super::*;
 
-    /// Each switch is among the `VICTORY_*` names `build.rs` finds, so its
+    /// Each switch is among the `VCSTORE_*` names `build.rs` finds, so its
     /// value joins the translation fingerprint and the shader cache's key.
     #[test]
     fn every_rewrite_has_a_switch_in_the_fingerprint() {
         for (r, name) in SWITCHES {
             assert!(
-                env!("VICTORY_SHADER_SWITCHES").split(',').any(|n| n == name),
+                env!("VCSTORE_SHADER_SWITCHES").split(',').any(|n| n == name),
                 "{r:?}: {name}"
             );
         }

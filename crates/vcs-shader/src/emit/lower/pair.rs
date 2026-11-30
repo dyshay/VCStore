@@ -26,21 +26,21 @@
 //! whose threads past the count leave before the counts are made.
 //!
 //! Which programs take the form at all: see `emit::widen` and the ladder in
-//! `emit_once`. `VICTORY_WAVE_PAIR=0` leaves the form out, and
-//! `VICTORY_WAVE_PAIR_NOT=<hash>,...` keeps the named programs out of it.
+//! `emit_once`. `VCSTORE_WAVE_PAIR=0` leaves the form out, and
+//! `VCSTORE_WAVE_PAIR_NOT=<hash>,...` keeps the named programs out of it.
 
 use super::*;
 use crate::emit::shader::{PAIR_MISS_ENTRIES, SLOT_PAIR_MISSES};
 
 /// Whether the console waves of a group meet through [`Lower::meet_pair`] at
-/// all: on unless `VICTORY_WAVE_PAIR=0`.
+/// all: on unless `VCSTORE_WAVE_PAIR=0`.
 pub(crate) fn pair_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_WAVE_PAIR.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIR").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_WAVE_PAIR").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -59,12 +59,12 @@ thread_local! {
 }
 
 /// Whether the program being translated may take the pair form: the switch on
-/// and the program not named by `VICTORY_WAVE_PAIR_NOT`.
+/// and the program not named by `VCSTORE_WAVE_PAIR_NOT`.
 pub(crate) fn pair_allowed() -> bool {
     pair_on() && !KEPT_OUT.get()
 }
 
-/// `VICTORY_WAVE_PAIR_NOT=<hash>,...`: the programs, by the 16 hex digits of
+/// `VCSTORE_WAVE_PAIR_NOT=<hash>,...`: the programs, by the 16 hex digits of
 /// their container's hash the layer's log names them by (or a prefix), that
 /// skip the pair form and are refused or translated otherwise, as without it.
 /// For a program whose halves still run out: both live, meeting a different
@@ -72,7 +72,7 @@ pub(crate) fn pair_allowed() -> bool {
 /// container being translated on this thread.
 pub(crate) fn keep_out(container: &[u8]) {
     static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| std::env::var("VICTORY_WAVE_PAIR_NOT").unwrap_or_default());
+    let list = LIST.get_or_init(|| std::env::var("VCSTORE_WAVE_PAIR_NOT").unwrap_or_default());
     KEPT_OUT.set(listed(list, container));
 }
 

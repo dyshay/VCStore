@@ -747,7 +747,7 @@ fn only_active_nodes_with_bounds_or_vertices_report_missing_pages() {
     }
 }
 
-/// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER`.
+/// Pure env policy check for `VCSTORE_BVH_NO_HIT` / `VCSTORE_BVH_BUILDER`.
 #[test]
 fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
     use std::ffi::OsStr;
@@ -771,7 +771,7 @@ fn no_program_is_a_shadow_ray_program_without_a_profile() {
     assert!(!occlusion_program(b"..any program.."));
 }
 
-/// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with zero
+/// With `VCSTORE_BVH_NO_HIT=1` a node test lowers and validates with zero
 /// `SLOT_MEMORY` loads and zero `SLOT_FAULTS` writes, and executes cleanly on
 /// D3D12 hardware and WARP without binding any memory directory.
 #[test]
@@ -875,7 +875,7 @@ fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
     assert!(ran_devices > 0, "no SM 6.6 device available");
 }
 
-/// With `VICTORY_BVH_MISS=1` (the launcher's default) a node test misses
+/// With `VCSTORE_BVH_MISS=1` (the launcher's default) a node test misses
 /// without a look in the directory of title memory: no `SLOT_MEMORY` load
 /// and no `SLOT_FAULTS` note, so the host maps and sends up no page for a
 /// node no branch reads.

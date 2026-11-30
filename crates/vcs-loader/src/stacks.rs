@@ -1,5 +1,5 @@
 // Taken from VIctory (GPL-3.0), crates/victory-loader/src/stacks.rs at 3126bff1, adapted for VCStore.
-//! Where every thread is: `VICTORY_STACKS=<seconds>[,<seconds>...]` prints
+//! Where every thread is: `VCSTORE_STACKS=<seconds>[,<seconds>...]` prints
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
@@ -31,10 +31,10 @@ thread_local! {
     static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
 }
 
-/// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
+/// Reads `VCSTORE_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
-    let Ok(list) = std::env::var("VICTORY_STACKS") else {
+    let Ok(list) = std::env::var("VCSTORE_STACKS") else {
         return;
     };
     let times = schedule(&list);
@@ -47,7 +47,7 @@ pub fn dump_stacks_on_schedule() {
     });
 }
 
-/// The times in a `VICTORY_STACKS` list (seconds, comma-separated), in
+/// The times in a `VCSTORE_STACKS` list (seconds, comma-separated), in
 /// order. Negative times are now; times no `Duration` holds (`inf`, `NaN`,
 /// `1e20`) are left out instead of panicking the dump thread.
 fn schedule(list: &str) -> Vec<std::time::Duration> {
@@ -112,7 +112,7 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
     let ids = other_threads();
-    eprintln!("VIctory: stacks of {} threads", ids.len());
+    eprintln!("VCStore: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {

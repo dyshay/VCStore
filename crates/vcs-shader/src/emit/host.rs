@@ -64,7 +64,7 @@ fn err(e: windows::core::Error) -> String {
 }
 
 /// The graphics card runs use: the first hardware adapter whose name holds
-/// `VICTORY_ADAPTER` (any case); else, of the cards with memory of their own
+/// `VCSTORE_ADAPTER` (any case); else, of the cards with memory of their own
 /// (2 GB or more), the first in Windows' order that a monitor is plugged into;
 /// else the hardware adapter with the most memory of its own. Windows' first
 /// adapter is often an integrated GPU (a monitor on the board's outputs, a
@@ -91,7 +91,7 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
             let monitor = adapter.EnumOutputs(0).is_ok();
             all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64, monitor));
         }
-        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+        pick_adapter(all, std::env::var("VCSTORE_ADAPTER").ok().as_deref())
     }
 }
 
@@ -188,14 +188,14 @@ mod adapter_tests {
 
 impl Host {
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
-    /// with `warp` (or `VICTORY_WARP=1`).
+    /// with `warp` (or `VCSTORE_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
-        let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let warp = warp || std::env::var("VCSTORE_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
+            // `VCSTORE_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            if std::env::var_os("VCSTORE_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
@@ -285,7 +285,7 @@ impl Host {
     #[cfg(test)]
     pub fn adapters() -> Vec<(String, Self)> {
         let mut out = Vec::new();
-        if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") {
+        if std::env::var("VCSTORE_WARP").is_ok_and(|v| v == "1") {
             if let Ok(h) = Self::new(true) {
                 out.push(("WARP".into(), h));
             }
@@ -482,7 +482,7 @@ impl Host {
     }
 
     /// The error with the debug layer's messages since the last call, if
-    /// the layer is on (`VICTORY_D3D12_DEBUG`).
+    /// the layer is on (`VCSTORE_D3D12_DEBUG`).
     fn explained(&self, e: windows::core::Error) -> String {
         let mut text = err(e);
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {

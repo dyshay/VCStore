@@ -93,7 +93,7 @@ struct AdapterHost {
 
 fn all_hosts() -> Vec<AdapterHost> {
     let mut out = Vec::new();
-    let warp_only = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let warp_only = std::env::var("VCSTORE_WARP").is_ok_and(|v| v == "1");
     // SAFETY: standard DXGI adapter enumeration and D3D12 feature queries.
     unsafe {
         let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {

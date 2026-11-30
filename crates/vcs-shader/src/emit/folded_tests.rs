@@ -567,7 +567,7 @@ fn thread_ids_are_the_consoles_in_two_dimensions_and_partial_groups() {
 /// thread stores its ids at its flat index. NVIDIA fills 2-D groups from 16 x 2 tiles, so a
 /// wave's first flat id rounded down to 32 is not its base (both waves started at 0 and
 /// wrote the same slots); the waves take their console threads from a group counter
-/// (`VICTORY_THREAD_TICKET`).
+/// (`VCSTORE_THREAD_TICKET`).
 #[test]
 fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once() {
     let mut c = Code::default();
@@ -1082,13 +1082,13 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
 
-/// Upstream's rule (5c262d7b, 05d1c564): folding is off unless `VICTORY_WAVE_FOLDED=1`,
+/// Upstream's rule (5c262d7b, 05d1c564): folding is off unless `VCSTORE_WAVE_FOLDED=1`,
 /// and the last-resort fold (a program no other form takes, or only an approximate or a
-/// barrier-costly one) is on unless `VICTORY_WAVE_FOLDED=0`. With the switch unset (as the
+/// barrier-costly one) is on unless `VCSTORE_WAVE_FOLDED=0`. With the switch unset (as the
 /// tests run), both hold at once.
 #[test]
 fn folding_is_off_by_default_and_the_last_resort_on() {
-    match std::env::var_os("VICTORY_WAVE_FOLDED") {
+    match std::env::var_os("VCSTORE_WAVE_FOLDED") {
         None => {
             assert!(!crate::fold::enabled(), "folding off by default");
             assert!(crate::fold::last_resort(), "the last-resort fold on by default");
@@ -1103,13 +1103,13 @@ fn folding_is_off_by_default_and_the_last_resort_on() {
 /// lane 40 through `v_readlane_b32`, and lane t ^ 32 through LDS without a barrier), through
 /// the whole translation (`super::emit`, its forms and its folds) on a host of 32-lane waves
 /// with the switches as they are by default: it is translated, and the result on the card is
-/// the console's. (With `VICTORY_WAVE_FOLDED=0` read by both folds, three of the title's
+/// the console's. (With `VCSTORE_WAVE_FOLDED=0` read by both folds, three of the title's
 /// compute programs were left untranslated on main2: <hash>, <hash>,
 /// <hash>.)
 #[test]
 fn a_wave64_only_program_translates_by_default() {
-    if std::env::var_os("VICTORY_WAVE_FOLDED").is_some() {
-        eprintln!("VICTORY_WAVE_FOLDED set; not the default");
+    if std::env::var_os("VCSTORE_WAVE_FOLDED").is_some() {
+        eprintln!("VCSTORE_WAVE_FOLDED set; not the default");
         return;
     }
     let mut c = Code::default();
@@ -1154,8 +1154,8 @@ fn a_wave64_only_program_translates_by_default() {
 /// EXEC on entry as every lane), has none of them (32 for `s0` = 0).
 #[test]
 fn a_mask_complement_counts_the_lanes_outside_the_group_by_default() {
-    if std::env::var_os("VICTORY_WAVE_FOLDED").is_some() {
-        eprintln!("VICTORY_WAVE_FOLDED set; not the default");
+    if std::env::var_os("VCSTORE_WAVE_FOLDED").is_some() {
+        eprintln!("VCSTORE_WAVE_FOLDED set; not the default");
         return;
     }
     let mut c = Code::default();
@@ -1278,7 +1278,7 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
         "approximate-only program within 255 host regs should still fold"
     );
 
-    // With folding on (`VICTORY_WAVE_FOLDED=1`) a program whose folded form exceeds 255
+    // With folding on (`VCSTORE_WAVE_FOLDED=1`) a program whose folded form exceeds 255
     // host regs is not folded ahead of local waves. With it off (the default), every
     // program is folded before the wave-wide forms, big ones too: those forms made
     // foliage flicker (v2026.11.29.03).

@@ -1,5 +1,5 @@
 // Taken from VIctory (GPL-3.0), crates/victory-core/src/lib.rs at 3126bff1, adapted for VCStore.
-//! Shared plumbing for every VIctory crate and tool.
+//! Shared plumbing for every VCStore crate and tool.
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write

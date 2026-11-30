@@ -19,7 +19,7 @@ tracing-subscriber.workspace = true
 tempfile.workspace = true
 
 [features]
-# Lets `VICTORY_LOG` enable debug and trace output.
+# Lets `VCSTORE_LOG` enable debug and trace output.
 diagnostics = []
 
 # Relaxed lints for code taken from VIctory, until it is tidied for the workspace's

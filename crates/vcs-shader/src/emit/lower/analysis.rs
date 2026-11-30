@@ -232,21 +232,21 @@ pub(in crate::emit) fn loop_branches(p: &Program, st: &Structured) -> HashSet<us
 }
 
 /// Whether accesses outside a program's own shared memory are done as the console does them
-/// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
+/// (reads give 0, writes are dropped; `VCSTORE_LDS_BOUNDS=0`: taken as inside, as before).
 pub(super) fn lds_bounds() -> bool {
-    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+    !std::env::var("VCSTORE_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
         && !lds_bounds_exempt()
 }
 
-/// Mesh programs take every LDS dword as inside with `VICTORY_LDS_MESH_FREE=1`. The console gives
+/// Mesh programs take every LDS dword as inside with `VCSTORE_LDS_MESH_FREE=1`. The console gives
 /// the group more than its header's size (the vertex and primitive rings come after it), so the
 /// outputs they pass through there read 0 under the bounds and peds stand in their bind pose.
 pub(super) fn lds_mesh_free() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_MESH_FREE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_LDS_MESH_FREE").is_some_and(|v| v == "1"))
 }
 
-/// Programs the bounds above are not applied to (`VICTORY_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]`,
+/// Programs the bounds above are not applied to (`VCSTORE_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]`,
 /// the BLAKE3 of the title's container as run logs name shaders, matched whole and not as a prefix:
 /// any other entry is ignored, with a warning; `all`: every program, for finding
 /// the ones missing below, at about half the frame rate; `0` or empty: none; unset: the face
@@ -321,11 +321,11 @@ fn current_program() -> String {
 const WIDE_SKIP_DEFAULT: [&str; 0] = [];
 
 /// Whether the program being translated ([`with_program`]) is one of
-/// `VICTORY_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
+/// `VCSTORE_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
 /// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none.
 pub(in crate::emit) fn wide_fallback_skipped() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
+    let list = LIST.get_or_init(|| match std::env::var("VCSTORE_WAVE_WIDE_FALLBACK_SKIP") {
         Err(_) => WIDE_SKIP_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
         Ok(v) => v
             .split([',', '+'])
@@ -342,7 +342,7 @@ pub(in crate::emit) fn wide_fallback_skipped() -> bool {
 /// The programs given the LDS last resort (`lds::with_last_resort`) when the analysis refuses
 /// them on a 32-lane host. By default only the ray-tracing structure builder's one refused
 /// program: its 53 stages run all or none, so without it ray tracing stays off. Brought back
-/// for every refused program (`VICTORY_LDS_LAST_RESORT=1`) they cost 3.6 fps and left garbage
+/// for every refused program (`VCSTORE_LDS_LAST_RESORT=1`) they cost 3.6 fps and left garbage
 /// in window reflections (play session 2026-11-28). A list of hashes picks others; `0`: none.
 /// None yet: VIctory listed one title's program hashes here, not taken (docs/asset-policy.md);
 /// such lists belong in a per-title profile kept outside the repository.
@@ -351,7 +351,7 @@ const LAST_RESORT_DEFAULT: [&str; 0] = [];
 pub(in crate::emit) fn last_resort_wanted() -> bool {
     // `None`: every refused program.
     static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_LAST_RESORT") {
+    let list = LIST.get_or_init(|| match std::env::var("VCSTORE_LDS_LAST_RESORT") {
         Err(_) => Some(LAST_RESORT_DEFAULT.iter().map(|h| (*h).to_owned()).collect()),
         Ok(v) if v.trim() == "1" => None,
         Ok(v) => Some(
@@ -377,11 +377,11 @@ pub(in crate::emit) fn last_resort_wanted() -> bool {
 fn lds_bounds_exempt() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
-        let value = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        let value = std::env::var("VCSTORE_LDS_BOUNDS_EXEMPT").ok();
         let (list, ignored) = exempt_list(value.as_deref());
         if !ignored.is_empty() {
             eprintln!(
-                "VICTORY_LDS_BOUNDS_EXEMPT: ignored {ignored:?} (each entry is a program's 16 hex \
+                "VCSTORE_LDS_BOUNDS_EXEMPT: ignored {ignored:?} (each entry is a program's 16 hex \
                  digits, `all` or `0`)"
             );
         }
@@ -390,7 +390,7 @@ fn lds_bounds_exempt() -> bool {
     PROGRAM.with_borrow(|p| exempt(list, p))
 }
 
-/// The programs `VICTORY_LDS_BOUNDS_EXEMPT` names (`None`: unset, the face programs), in lower
+/// The programs `VCSTORE_LDS_BOUNDS_EXEMPT` names (`None`: unset, the face programs), in lower
 /// case, and the entries left out. An entry is a whole program hash (16 hex digits), `all`, or
 /// `0` (none); anything else is left out, so a short value cannot exempt every program whose
 /// hash starts with it.
@@ -628,7 +628,7 @@ pub(super) fn lane_uniform(
     same
 }
 
-/// `VICTORY_UNIFORM_LOADS=1`: [`lane_uniform`] also takes what a buffer load reads from an
+/// `VCSTORE_UNIFORM_LOADS=1`: [`lane_uniform`] also takes what a buffer load reads from an
 /// address made of values every lane holds alike, so a `v_readfirstlane` of it needs no exchange
 /// of the two host waves (an LDS store and load between two group barriers). Only where every
 /// write of the program takes its descriptor from a known table slot, none the load's: two slots
@@ -636,7 +636,7 @@ pub(super) fn lane_uniform(
 /// until a game run has tried it.
 fn uniform_loads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_LOADS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_UNIFORM_LOADS").is_some_and(|v| v == "1"))
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -946,7 +946,7 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
 
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
-/// `VICTORY_GROUP_SYNC=0` ([`crate::emit::group_sync`]).
+/// `VCSTORE_GROUP_SYNC=0` ([`crate::emit::group_sync`]).
 pub(super) fn meeting_mode() -> u32 {
     if crate::emit::group_sync() == 0 { 8 } else { 1 | 8 }
 }
@@ -1203,9 +1203,9 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
 }
 
 /// Whether accumulator initialisations are also stored at the start of the program
-/// ([`lds_init_hoists`]); `VICTORY_LDS_INIT_HOIST=0` turns it off.
+/// ([`lds_init_hoists`]); `VCSTORE_LDS_INIT_HOIST=0` turns it off.
 pub(super) fn lds_init_hoist_on() -> bool {
-    std::env::var_os("VICTORY_LDS_INIT_HOIST").is_none_or(|v| v != "0")
+    std::env::var_os("VCSTORE_LDS_INIT_HOIST").is_none_or(|v| v != "0")
 }
 
 /// The value an LDS dword must start with for the atomic `name` to accumulate into it (`min`

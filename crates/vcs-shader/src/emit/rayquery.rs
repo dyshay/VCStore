@@ -43,10 +43,10 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
+/// Whether diagnostic lifting logs are enabled (`VCSTORE_HW_RT_WHY=1`).
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_HW_RT_WHY").is_some_and(|v| v != "0"))
 }
 
 /// Ray TMin operand.
@@ -811,11 +811,11 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         }
     }
 
-    // `VICTORY_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
+    // `VCSTORE_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
     // is lifted, so every one keeps the software walk, whose node test misses
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
-        plan.first_skip = Some("VICTORY_HW_RT_LIFT=0: no loop lifted".to_owned());
+        plan.first_skip = Some("VCSTORE_HW_RT_LIFT=0: no loop lifted".to_owned());
         return plan;
     }
 
@@ -4695,7 +4695,7 @@ fn classify_live_outs(
                 None => "unknown".to_owned(),
             },
         };
-        if std::env::var("VICTORY_HW_RT_WHY").ok().as_deref() == Some("2") {
+        if std::env::var("VCSTORE_HW_RT_WHY").ok().as_deref() == Some("2") {
             let mut udesc = Vec::new();
             if let Some(us) = ir.inst_uses.get(&v) {
                 for &(ub, ui) in us {
@@ -6425,7 +6425,7 @@ fn blas_base_has_unhandled_load(
                 }
                 if ui.name().starts_with("global_load_") {
                     if !handled_loads.contains(&u) {
-                        if std::env::var("VICTORY_HW_RT_WHY").ok().as_deref() == Some("2") {
+                        if std::env::var("VCSTORE_HW_RT_WHY").ok().as_deref() == Some("2") {
                             eprintln!(
                                 "  HWRT-WHY2 unhandled BLAS load at B{}:{} ({:#x}) {}",
                                 u.0, u.1, ui.machine.offset, ui.name()

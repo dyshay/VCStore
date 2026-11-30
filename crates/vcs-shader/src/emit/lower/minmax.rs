@@ -3,8 +3,8 @@
 //! `v_min_f32`, `v_max3_f32`, `v_min3_f32`, `v_med3_f32`): DXIL's
 //! `FMax`/`FMin` with -0 ordered below +0 and a NaN taking the median to the
 //! least. Two exact rewrites of `emit::cost` make them cheaper on any host
-//! where the operands say so (`VICTORY_MINMAX_NONZERO`,
-//! `VICTORY_MED3_CLAMP`). Moved here from `lower.rs`, which is near the
+//! where the operands say so (`VCSTORE_MINMAX_NONZERO`,
+//! `VCSTORE_MED3_CLAMP`). Moved here from `lower.rs`, which is near the
 //! policy's size cap.
 //!
 //! Denormals are read as the host does and none is flushed (`MODE` is not
@@ -22,7 +22,7 @@ impl Lower<'_> {
     ///
     /// Where one operand is a constant whose magnitude bits are not all zero,
     /// the two are never both zero, and the maximum is FMax's own
-    /// (`VICTORY_MINMAX_NONZERO`): the test for two zeros (made on the bits)
+    /// (`VCSTORE_MINMAX_NONZERO`): the test for two zeros (made on the bits)
     /// is false whatever the other operand is, so the select after it
     /// decides nothing. A denormal or NaN constant counts: its bits are not
     /// zero.
@@ -93,7 +93,7 @@ impl Lower<'_> {
 
     /// The median of one value `x` and two constants (the clamp of `x` to a
     /// range), when two of the three operands are constants that are normal
-    /// numbers or infinities (`VICTORY_MED3_CLAMP`); `None` otherwise. With
+    /// numbers or infinities (`VCSTORE_MED3_CLAMP`); `None` otherwise. With
     /// `lo` the lesser and `hi` the greater of the constants, the median of
     /// the three is `min(max(x, lo), hi)` for every `x` that is no NaN: the
     /// median is the middle one of three values in one order, and the host's
