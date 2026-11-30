@@ -77,6 +77,33 @@ These figures were measured on VIctory with an RTX 4090 and an i9-13900KF.
    (class G is evicted least recently used first), and the memory of the
    driver's compiler.
 
+## Measured: probe #2 (hot constants), RTX 4090, 2026-11-30
+
+`bench probe-inplace` ran on synthetic data, not the title. The load: 6,000
+dispatches per frame reading constants from a 128 MB region (12.5 MB read per
+frame), with 5 % of the slices rewritten by the CPU each frame.
+
+| Variant | Card ms/frame | CPU ms/frame | Opening |
+|---|---|---|---|
+| In place, section view (`OpenExistingHeapFromFileMapping`) | 1.14 | 1.19 | 46 ms, +128 MB working set |
+| In place, `OpenExistingHeapFromAddress1` | 1.15 | 1.18 | 45 ms |
+| In place, `VirtualAlloc` block | 1.00 | 1.18 | 16 ms |
+| Copy the changed slices to video memory each frame | 0.34 | 1.60 | 43 ms |
+| **GPU upload heap (CPU writes video memory through BAR)** | **0.29** | **1.13** | 40 ms |
+
+- **In place costs the card 3 to 4 times more** than reading from video
+  memory, so it is not the path for hot constants.
+- **The GPU upload heap is best.** The card reads its own memory, nothing is
+  copied or watched, and the CPU pays nothing more.
+- **Consequence for `mem`.** The "C→G hot" class should live in a GPU upload
+  heap, which the CPU writes directly. `mem` answers the title's allocations,
+  so it can place that class there.
+- **Caveat.** CPU reads of upload-heap memory are uncached and slow, so a hot
+  range that the title also reads must not go there. The census (step 1)
+  will tell how often that happens.
+- **Caveat.** CPU times were taken at low priority on the E-cores. Compare
+  them between variants only; the card times are exact.
+
 ## First weeks (before writing `mem`)
 
 1. **Census.** On an instrumented VIctory, record for each 64 KiB block over
