@@ -1,217 +1,242 @@
 # VCStore — design, part 2: shader, GPU, descriptors, bench
 
-Follows `2026-11-30-vcstore-design.md` (sections 1-2: decisions, crates,
-`mem`). Every figure below was measured on VIctory, by the file or commit
-named; "VIctory" is the GPL-3 tree VCStore takes its loader and HLE from.
+Follows `2026-11-30-vcstore-design.md` (decisions, crates, `mem`). Each
+figure names where it comes from: a VIctory file, line or commit, a run, or
+a profile kept outside the repository; figures from testers' profiles on an
+upstream issue say so **(R11)**. "VIctory" is the GPL-3 tree VCStore takes
+its loader, HLE, shader translator and resource side from **(D)**.
 
-## 3. `shader`
+Changed points are marked **(D)** for the user's decision of 2026-11-30 and
+**(R1)**-**(R12)** for the review corrections.
 
-### 3.1 Pipeline: RDNA2 words → IR → DXIL
+## 3. `shader` **(D)**
 
-Decode by table (tested against the public ISA encoding), then an SSA IR
-with **two kinds of value**: uniform (SGPRs, SCC, M0, EXEC, VCC) and
-per-lane (VGPRs). Every lane mask is a 64-bit uniform value. Then DXIL.
+### 3.1 What is taken, what is added
 
-| DXIL writer | For | Against |
-|---|---|---|
-| **Our own** (start from VIctory's `emit/bitcode.rs`, GPL-3) | No LLVM; writes LLVM 3.7 records and its own container hash, so `dxil.dll` is not needed at run time (`emit/validator.rs`) | We own every DXIL rule |
-| HLSL text through `dxcompiler` at run time | The compiler checks everything | Two compiles per shader; no control of wave operations; DXC's memory on top of the driver's |
-| A modern LLVM (`inkwell`, `llvm-sys`) | Mature IR | DXIL is frozen at LLVM 3.7 bitcode; a large native dependency |
+The translator is **taken from VIctory**, with its notices and origin named
+per file: decode, the IR and lowering (`structure.rs`, `emit/lower.rs`),
+exact wave32 and the wave64 paired and local forms, the bitcode writer
+(`emit/bitcode.rs`) and its container hash, so `dxil.dll` is not needed at
+run time (`emit/validator.rs`). It is not rewritten for milestone A.
 
-Decision: our own writer; **validation by `dxil.dll` (`IDxcValidator`) in
-tests only**. VIctory's clean-up passes over bitcode grew to 359 KB
-(`emit/bitcode/opt.rs`): VCStore cleans up on the IR and the writer stays
-dumb.
+VCStore adds three things over it:
 
-### 3.2 The scalar/vector model
+1. **One translation-key function**, used by preload and game, with a test
+   (3.4).
+2. **Invariants as tests**: lane masks are 64-bit values (VIctory
+   `c513eeac`: `s_bcnt1` of a complemented compare gave 32, not 64), and
+   dword and wider scalar and buffer accesses drop the two low address bits
+   as on the console (RDNA2 ISA, sections 7 and 8.1.7; VIctory `844200e9`).
+3. **DXIL validation in preload children too**, not only in tests: a child
+   that writes an invalid container reports it and the pipeline is not kept.
 
-VIctory turns lane masks into per-lane booleans and wave-wide tests into
-per-lane branches (`structure.rs`, `emit/lower.rs`, 665 KB). Three classes
-of bug came from that model:
+### 3.2 The scalar/vector model: an option after A **(R6)**
 
-- **Mask read as a number.** A mask rebuilt by a ballot has no bit for lanes
-  outside a partial group; on the console the SGPR pair keeps all 64 bits.
-  `s_bcnt1` of a complemented compare gave 32 instead of 64 (VIctory
-  `c513eeac`).
-- **Divergent paths race on NVIDIA.** Per-lane branches let NVIDIA run a
-  wave's two paths at different times: LDS exchanged between them raced, and
-  a group barrier inside a lane branch kept only its fence. Lights went dark
-  in the opening cutscene until such branches were taken wave-wide
-  (`docs/wave64-folded.md`).
-- **Thread ids.** NVIDIA fills 2-D groups from 16 x 2 tiles, so a wave's first
-  flat id is not its base: a 32 x 2 group wrote 32 of 64 words
-  (`VICTORY_THREAD_TICKET`).
+Draft 2 proposed the console's model (branches uniform, divergence in EXEC)
+instead of VIctory's per-lane lowering. Corrections:
 
-VCStore keeps the console's model: branches are scalar (uniform), divergence
-is EXEC. A vector write keeps the old value where its EXEC bit is clear;
-stores, atomics and LDS writes are guarded per lane. Host groups are
-one-dimensional and the prologue rebuilds the console's ids. This costs what
-the console pays (both sides of a divergent branch run), and the three bugs
-above cannot be written.
+- It holds **for compute only**. The pixel stage needs per-lane lowering
+  (helper lanes, derivatives), which is VIctory's.
+- Each scalar branch on a mask costs, in paired form, an exchange of halves
+  with a group barrier (`victory-shader/src/emit/lower.rs:5415`).
+- Draft 2's claim that "the three bugs cannot be written" under this model is
+  dropped. The bugs it named (mask read as a number, divergent paths racing
+  on NVIDIA, thread ids from 16 x 2 tiles) are covered by tests (3.1, item 2)
+  and by VIctory's fixes, which come with the translator.
 
-**Addresses follow the console.** Dword and wider scalar and buffer accesses
-drop the two low address bits on the console (RDNA2 ISA, sections 7 and
-8.1.7); NVIDIA does not, and VIctory read the wrong dword at offsets 4k+2
-(`844200e9`). The IR's memory operations carry the console's rule, so the
-lowering cannot forget it.
+It is reconsidered after milestone A, for compute programs, if the shader
+bench shows a gain.
 
-### 3.3 Wave64 on 32-lane NVIDIA, decided up front
+### 3.3 Wave64 on 32-lane NVIDIA
 
-The title runs most compute programs as wave64. D3D12 refuses `WaveSize(64)`
-on NVIDIA.
+D3D12 refuses `WaveSize(64)` on NVIDIA. For milestone A: **exact wave32
+where cross-lane code needs ≤ 32 lanes, else paired**, as taken. Folding is
+cut from A (VIctory: 2x ALU and registers, `197b0287`). Local waves are not
+used (ballots and counts over 32: `docs/wave64-folded.md`).
 
-| Form | Exact | Cost (VIctory) |
-|---|---|---|
-| Exact wave32, when cross-lane code needs ≤ 32 lanes | yes | none |
-| Local waves: each half is its own wave | **no**: ballots and counts over 32 | blocky character shadows (`docs/wave64-folded.md`) |
-| Folding: two console lanes per host lane | yes | 2x ALU and registers; one compute pair 52-79 ms of card time against ~18 ms on an RTX 3080 Ti; 21.5 → 25.3 fps on a 5070 with it off (`197b0287`) |
-| Paired: two host waves per console wave, halves exchanged through LDS at each cross-lane operation | yes | a group barrier per cross-lane operation; VIctory's plain wave64 lowering (`exchange_halves`), its default since `197b0287` |
-| Native wave64 | yes | AMD hosts only |
+**Paired assumes** that two host waves of a group are the two halves of one
+console wave **(R6)**. D3D12 does not guarantee how threads are packed into
+waves (NVIDIA fills 2-D groups from 16 x 2 tiles: `VICTORY_THREAD_TICKET`).
+So:
 
-Decision:
+- a **startup probe** dispatches a test group and checks the packing the
+  paired form needs;
+- its result is a host fact **in the translation key** (3.4);
+- if the probe fails, the run says so and stops paired programs from being
+  used, rather than drawing wrong.
 
-1. **The form is chosen per program at translation, from the IR**: the count
-   of cross-lane operations, LDS use, register pressure. Exact wave32 when it
-   applies, else paired, else folded. Never local waves.
-2. **The choice is a function of the program**, so it is part of the
-   translation, not a switch.
-3. `bench` times each wave64 program in each form on the card (per-pipeline
-   timestamps) and the thresholds are set from that table, not guessed.
-
-### 3.4 Translation key
+### 3.4 Translation key **(R7)**
 
 VIctory's key is the BLAKE3 of the translator's sources, 47 named switches,
-and about ten switches added by hand when set (`shader_cache.rs`). Two
-failures:
-
-- **Any edit to the translator voids every cached translation.**
-- **Preload and game computed different keys.** A launcher set fewer switches
-  than the preload filled in. The preload translated under one key and the
-  game under another. After a 47-minute preload the game found none of it
-  (hits = 0) and compiled 645 pipelines while playing, frames of 0.6-6.6 s
-  (`a5f5974b`, `3126bff1`).
+and about ten switches added by hand when set (`shader_cache.rs`). After a
+47-minute preload the game found none of it (hits = 0): a launcher set fewer
+switches than the preload filled in, and the game compiled 645 pipelines
+while playing, frames of 0.6-6.6 s (`a5f5974b`, `3126bff1`).
 
 VCStore:
 
-- **Key = hash(program bytes and metadata) + output version + host facts
-  (wave size, view-heap limit) + the switches declared `affects_output` in
-  one registry.** A golden test hashes the translations of a synthetic
-  corpus and fails until the output version is raised; an `xtask` check
-  fails if `shader` reads a switch missing from the registry.
-- **One function, `shader::translation_key(&Program, &Settings)`**, called by
-  preload, game and replay. `Settings` is built in one place, with no
+- **One function, `shader::translation_key(&Program, &Settings)`**, called
+  by preload, game and replay. `Settings` is built in one place, with no
   defaults filled in by a caller. A test builds it by the preload's path and
   by the game's for the same launcher and asserts equal keys.
+- **Key = hash(program bytes and metadata) + output version + host facts +
+  the switches declared `affects_output` in one registry.** An `xtask` check
+  fails if `shader` reads a switch missing from the registry.
+- **Host facts are probed once, at start, and written down.** VIctory probes
+  some lazily, on first use (`victory-gpu/src/shader_cache.rs:118-127`), so a
+  preload without a device would compute another key. Preload children read
+  the facts their parent probed with a device. Facts: wave size, view-heap
+  limit, the paired-packing probe (3.3), and any card-dependent shape
+  threshold the lowering uses.
+- **Output version.** A golden test over a synthetic corpus misses opcodes
+  the corpus does not hold. So, besides it: a **local corpus of the title's
+  programs**, kept in `%LOCALAPPDATA%\vcstore` (never in the repository),
+  re-translated and hashed before a commit that touches `shader`; and in
+  development builds the translator's source hash is part of the key.
 - The log prints the key's parts at start; `bench` fails a run whose preload
   and game keys differ.
 
-### 3.5 Pipeline cache sized for 12-32 GB PCs
+### 3.5 Pipeline cache sized for 12-32 GB PCs **(R4)**
 
-VIctory keeps one D3D12 pipeline library file (`pipeline/library.rs`).
-Read into memory it was 1,352 MB private; mapped whole it reached 4.78 GB on
-an RTX run, a save took seconds, and saves pushed the title's pages out on a
-32 GB PC. Replacing the file while mapped made pages read as zeros and lost
-the device (runs 72, 73, 82). The driver's compiler is a second budget: a
-dozen NVIDIA compiles at once ran out of memory and ended the process
+VIctory keeps one D3D12 pipeline library file (`pipeline/library.rs`). Read
+into memory it was 1,352 MB private; mapped whole it reached 4.78 GB on an
+RTX run, and saves pushed the title's pages out on a 32 GB PC. Replacing the
+file while mapped made pages read as zeros and lost the device (runs 72, 73,
+82). A dozen NVIDIA compiles at once ran out of memory and ended the process
 (`compilemem.rs`).
 
-| Rule | Why |
+| Rule | For milestone A |
 |---|---|
-| **Shards**: one library per 1/64 of the key space, capped (start: 128 MB) | A library loads whole; a shard is small |
-| Open only the shards the area's pipeline list names | Memory follows the scene, not the history |
-| **Append-only**: new pipelines go into a new shard; compaction offline, never in a run | No file is replaced while mapped |
-| Concurrent compiles bounded by a learned commit cost | VIctory's `compilemem.rs`, from the start |
-| Preload in child processes, a few dozen pipelines each | VIctory `warm.rs`: a compiler crash costs one pipeline |
+| **Never map the whole library**; never replace a file while mapped | kept |
+| Concurrent compiles bounded by a learned commit cost (`compilemem.rs`) | kept (taken) |
+| Preload in child processes, a few dozen pipelines each (`warm.rs`); DXIL validated there (3.1) | kept |
+| **Shards by cohort** (zone, or the moment pipelines first appear), with a key→shard index; open the shards the area needs. Not by hash: a hash spreads one scene over every shard | **cut from A** |
 
-### 3.6 Differential bench against console semantics
+### 3.6 Differential tests
 
-Two oracles, both in tests:
-
-1. **A CPU reference interpreter** of the RDNA2 subset the tests use (SALU,
-   VALU, EXEC/VCC, lane operations, LDS, buffer and scalar loads; 64 lanes;
-   the console's addressing). It runs machine words, not our IR, so it does
-   not share the lowering's mistakes. Tests compare it bit for bit with the
-   translated DXIL on the card (WARP refused `WaveSize(32)`, `c513eeac`).
-2. **The console compiler's output**, as VIctory's Xbox-DXC bench: one HLSL
-   source compiled for the console (then translated) and for PC, dispatched
-   on the same card. Its outputs are cached in `%LOCALAPPDATA%\vcstore` only.
-
-The interpreter needs nothing under NDA; the second oracle catches what we
-did not think to test.
+- The **taken translator brings VIctory's Xbox-DXC bench** (`emit/xdxc*.rs`)
+  as it is; its outputs stay in `%LOCALAPPDATA%\vcstore`. Building a second
+  oracle on top of it is cut from A.
+- A **CPU reference interpreter** of the RDNA2 subset (SALU, VALU, EXEC/VCC,
+  lane operations, LDS, buffer and scalar loads; 64 lanes; the console's
+  addressing) is **optional** now that the translator is taken: it is worth
+  writing only if the invariant tests (3.1) and the census of failing
+  programs show gaps.
 
 ## 4. `gpu-front` / `gpu-back`
 
 ### 4.1 Where VIctory's frame goes
 
 - The submitting thread is busy 35.2 ms of a 36.3 ms frame, and the card
-  waits for it 14.7 ms (RTX 4090, design part 1).
+  waits for it 14.7 ms (one sampling profile, RTX 4090, 2026-11-30, outside
+  the repository). Testers' profiles on upstream issue #2415 show the same
+  thread at about 63 % of the frame in CPU time **(R11)**.
 - That thread also *waits*: 6 ms of a 48 ms preparation for descriptor
   records on the 7900 XTX (`docs/findings.md`); its fork-join refresh costs
-  6.6 ms of critical path for 4.7 ms of work (sampling profile, RTX 4090,
-  2026-11-30), with "2 to 4 ms a frame of woken, not running yet"
-  (`unified-memory-audit.md`, item 7).
+  6.6 ms of critical path for 4.7 ms of work (same profile), with "2 to 4 ms
+  a frame of woken, not running yet" (`unified-memory-audit.md`, item 7).
 - The title makes 45,000-60,000 list calls a frame. Translated inside each
   call, they cost 160-190 ms of processor time, and recording took 55 of
   65 ms (`list/thin.rs`).
 - Before a submit line of its own, 58 ms of a 77-79 ms frame was spent inside
   the title's submit calls (`queue/behind.rs`).
 
-### 4.2 The work graph
+### 4.2 The work graph **(R1)**
 
-`gpu-front` builds it; nothing in it is D3D12.
+`gpu-front` builds it; nothing in it is D3D12. **The unit is a segment**:
+the part of a console list between two memory waits, not the list. VIctory
+cuts lists at their waits for the same reason (`victory-gpu/src/queue.rs:147-152`):
+the title's lists are chains of jobs, each behind a wait for a value
+another queue writes in the middle of its own chain. And one list can be
+named twice in a submission (`list.rs:627`), so a segment is identified by
+(submission, position), not by the list.
 
 | Node | Made from |
 |---|---|
-| **List** | One console command list, translated |
+| **Segment** | The words of one list between two waits, translated |
 | **Wait on memory** | A console wait for a value at an address (its compare, its value) |
-| **Label** | A GPU write of a value into title memory at the end of a list (fences, bottom-of-pipe writes) |
+| **Label** | A GPU write of a value into title memory (bottom-of-pipe writes, fences) |
 | **Queue signal / wait** | The title's fence calls |
-| **Present** | The title's present |
+| **Present** | The title's present (4.6) |
 
 Edges: queue order (the title's call order, per queue), a wait to the label
-or CPU write that meets it, and a present to the lists before it on its
-queue.
+or CPU write that meets it, and a present to the segments before it.
 
-### 4.3 Translation on workers
+### 4.3 Translation on workers, barriers at submit **(R2)**
 
-- A list call only appends its arguments to the list's word stream, as on the
-  console. VIctory proved it (`VICTORY_THIN`, 75 → 68 ms on the 7900 XTX).
-- Workers translate streams in chunks while the title still records, one list
-  per worker at a time.
-- **Barriers are resolved per list.** A worker records, per resource, the state
-  a list needs on entry and the state it leaves. The title's own barriers are
-  kept: leaving them out gained nothing to 0.1 ms (`findings.md`).
-- **At submit, a stitcher** compares each list's entry needs with the previous
-  exit states and inserts a small fix-up list only where they differ.
-- Descriptor tables are resolved on the workers too (section 5): two thirds of
-  outdoor list translation was descriptor tables (`unified-memory-audit.md`).
+- A list call only appends its arguments to the list's word stream, as on
+  the console (`VICTORY_THIN`, 75 → 68 ms on the 7900 XTX).
+- Workers translate streams in chunks while the title still records.
+- Descriptor tables are resolved on the workers too (section 5): two thirds
+  of outdoor list translation was descriptor tables
+  (`unified-memory-audit.md`).
+
+**Barriers.** Draft 2's "entry needs / exit states per list, compared at
+submit" is not enough:
+
+- **Host state is not the title's state.** The title's "before" state is
+  what the console had; the host resource may be in another state. VIctory
+  tracks its own "before" per whole resource and fixes the state with
+  `legal_state` (`list.rs:1056-1073`). Split barriers' first half is
+  ignored; buffers have no host resource of their own.
+- **Cross-queue order exists only at execution.** Compute waits for a value
+  graphics writes bottom-of-pipe (`list.rs:3283-3288`), so which segment
+  touches a shared resource first is known only once the graph's waits are
+  resolved, at submit, not while recording.
+
+So `gpu-back` specifies:
+
+1. A **total order per shared resource**: the order in which its segments
+   run, fixed at submit from the graph (waits and labels included).
+2. **The queue that carries a stitch list** is the queue of the segment that
+   needs the new state, placed after that segment's waits.
+3. **Sub-resource granularity**: state per sub-resource; a whole-resource
+   barrier only when all sub-resources agree.
+4. Workers record per segment the state each sub-resource needs on entry
+   and leaves on exit, in host terms.
+5. **Console barrier actions with no PC equivalent** (cache and metadata
+   actions) may need real passes, not barriers; each is listed and counted.
 
 ### 4.4 The submitting thread only orders
 
-It takes finished nodes in graph order, calls `ExecuteCommandLists`, signals
-and waits. No copies, hashing or write-watch queries, and no fork-join over
-helpers: that work moves to the workers (per list) or to `mem` (per range).
+It takes finished segments in graph order, calls `ExecuteCommandLists`,
+signals and waits. No copies, hashing or write-watch queries, and no
+fork-join over helpers: that work moves to the workers or to `mem`.
 
 ### 4.5 Memory waits and labels, with `mem`
 
-- A **label** is a G→C write the graph names. `mem` lands it after its fence,
-  only its bytes, to every view of the range. Each label lands at its own
-  fence, not after a batch.
-- A **wait met by a label** in the graph becomes a D3D12 fence wait: card
-  order, no CPU.
-- A **wait met by the CPU** (the title writes the value): `mem` tells
-  `gpu-back` when the watched range is written. A poll every millisecond, as
-  VIctory's line does, is the fallback (`queue/behind.rs`).
+- A **label** is a G→C write the graph names. `mem` lands it after its
+  fence, only its bytes, to every view of the range. Each label lands at its
+  own fence.
+- **Labels are not monotonic fences** **(R3)**. The title writes labels that
+  set or clear bits, and waits compare (equal, greater, masked). A wait met
+  by a label becomes a D3D12 fence wait **only when the graph can evaluate
+  the compare write by write** (it knows every write to that address before
+  the wait, in order). Otherwise the wait goes the CPU path below.
+  **label→fence is cut from milestone A**: every wait goes the CPU path in A.
+- A **wait met by the CPU**: `mem` tells `gpu-back` when the watched range is
+  written. **(R9)** VIctory's line is not a pure 1 ms poll: it sleeps until
+  woken by a call of ours, and only for values the CPU may write without a
+  call does it wake every millisecond (`queue/behind.rs:34-35, 300-306`).
+  To check: Windows' timer granularity (a 1 ms timeout may sleep up to the
+  default tick unless the period is raised). And guarding the page of a
+  fence costs one fault per write to it, so a range the CPU writes often is
+  watched by the timed wake, not by a guard.
 - A fence the title polls in memory is a label landed early.
 - A GPU write the graph cannot name turns its range into class S (part 1,
   safety rule).
 
-### 4.6 Presentation and pacing
+### 4.6 Presentation and pacing **(R10)**
 
+- The console paces by scheduled frame events and presents **several planes
+  with scaling**. The Present node therefore **composes** the planes into
+  the swap chain's back buffer (as VIctory's `compose.rs`) before presenting.
+- The HLE emulates the frame events, so it waits on our side: draft 2's "no
+  sleep of our own" was wrong. The rule is: the title's pacing (its frame
+  events, fences and present interval) is obeyed, and VCStore adds no wait
+  beyond what emulating them needs.
 - A flip-model swap chain with a waitable object, and at most two frames in
   flight.
-- The title's own pacing (its fences and present interval) is obeyed; we add
-  no sleep of our own.
 - Measured per window: present intervals, the count over 33.3 ms and over
   16.7 ms, refused presents (VIctory `host/pacing.rs`).
 
@@ -222,8 +247,8 @@ helpers: that work moves to the workers (per list) or to `mem` (per range).
 | Submitting thread busy / waiting, per frame | waiting < 1 ms |
 | Card idle behind the submitting thread | < 2 ms |
 | Worker time per list call | well under 3.5 µs, VIctory's in-call cost |
-| Fix-up lists per frame, and their barriers | counted |
-| Memory waits met by CPU write vs label | counted |
+| Segments per frame; stitch lists and their barriers | counted |
+| Memory waits met by CPU write, and their latency | counted |
 
 ## 5. `desc`
 
@@ -237,42 +262,54 @@ helpers: that work moves to the workers (per list) or to `mem` (per range).
 | Tables asked for in one frame | up to 16,000, while the frame before still holds its own |
 | 2^17 dynamic slots | ran out in the opening cutscene |
 | 2^18 dynamic slots | ran out as an area streamed in: 1,900 draws dropped in 5 s |
-| Slots held until 16 submissions later | 262,144 exhausted, draws dropped (`bug-journal.md`) |
+| Slots held until 16 submissions later | 262,144 exhausted, draws dropped (`descriptor/host.rs:3218-3231`) |
 | Slots looked at / mirrored per frame | 400,000 / 40,000, most of them empty (`findings.md`) |
 
-### 5.2 Layout of the host heap
+### 5.2 Layout of the host heap **(R8)**
 
 | Region | Holds |
 |---|---|
-| **Direct** `[0, T)` | Title slots that shaders index by a computed value, at their own index. T is the highest such slot seen (start: 720,896); measured by the census. |
+| **Direct** `[0, T)` | Title slots that shaders index by a computed value, at their own index |
 | **Ring** `[T, 1,000,000)` | Tables made per frame, three frames deep |
+
+**The ring is too small at T = 720,896**: it leaves 279,104 views, about
+93,000 per frame over three frames, while VIctory exhausted 262,144 (with
+the 16-submission leak, but the per-frame need is not known without it).
+Before the layout is fixed the census measures views per frame in tables
+and the highest computed-index slot. If they do not fit: two frames deep,
+or a direct region holding only the slots actually indexed by a computed
+value. Open question 1.
 
 ### 5.3 Rules
 
 - **Descriptors are class "Interpreted" in `mem`.** `mem` tells `desc` which
   64 KiB ranges of the title's heaps were written since the last submission.
   No scan of 400,000 slots.
-- **Content-hashed dedup.** One host view per distinct record content,
-  reference-counted.
-- **Tables by hash.** A table is keyed by the hash of its records. A table
-  made in the last three frames with the same hash is reused; otherwise it
-  goes into the ring.
+- **Content dedup saves creation only** **(R8)**. One host view per distinct
+  record saves `Create*View` calls, but the visible heap still needs one
+  slot per table entry, so it saves no heap space.
+- **The dedup key includes the resource's generation and usage** **(R8)**,
+  answering draft 2's open question 6: yes, the same bytes can need
+  different host views. A depth surface read as UAV uses its colour twin
+  (`list.rs:1091-1098`), and a reused address can point to another resource.
+- **Tables by hash.** A table made in the last three frames with the same
+  hash (records, generations and usage) is reused; otherwise it goes into
+  the ring.
 - **Lifetime by fence, not by list.** Ring space is freed when the fence of
-  the frame that used it passes, never when a list is reset. This is the
-  fix for the 16-submission leak.
-- **Eviction.** The dedup cache drops the least recently used views once it
-  passes its budget. A full ring stalls on the oldest frame's fence and
-  counts it; it never drops a draw.
+  the frame that used it passes, never when a list is reset (the fix for the
+  16-submission leak).
+- **A full ring stalls** on the oldest frame's fence and counts it; it never
+  drops a draw.
 - An index at or past the heap's end reads the null slot, as in VIctory.
 
-### 5.4 Indirect arguments
+### 5.4 Indirect arguments **(R8)**
 
-- Bounded on the card by a small compute pass before the indirect call, with
-  no read-back (this changes part 1, which checked them on the CPU).
-- A dispatch over 65,535 groups in one dimension is split, not cut. VIctory
-  cut it, and the picture showed blocky patches (`findings.md`).
-- An out-of-range record is zeroed alone. In VIctory one oversized record
-  zeroed every draw after it (`VICTORY_INDIRECT_REST`, `bug-journal.md`).
+- **Checked on the CPU at submission**, as in part 1. Bounding them on the
+  card with a compute pass is cut from milestone A.
+- A dispatch over 65,535 groups in one dimension is split, not cut (VIctory
+  cut it, and the picture showed blocky patches: `findings.md`).
+- An out-of-range record is zeroed alone (in VIctory one oversized record
+  zeroed every draw after it: `VICTORY_INDIRECT_REST`, `bug-journal.md`).
 
 ## 6. `bench`
 
@@ -283,46 +320,56 @@ helpers: that work moves to the workers (per list) or to `mem` (per range).
 | **In-run A/B** | `VCSTORE_AB=<seconds>,<switch>...`: switches change at a present; all combinations cycle in one run; the first second of each phase is dropped | `ab.rs` |
 | **Unattended runs** | Start, load a kept save, run N minutes, stop; run folder in `%LOCALAPPDATA%\vcstore\runs` with settings, log, frame times | `soak.ps1` |
 | **Probes** | Synthetic loads on the card (probe #2 is the first) | new |
-| **Census** | Per 64 KiB block: writers, readers, aliases, class changes | new (part 1, step 1) |
-| **"Always copy" oracle** | `mem` copies everything both ways; reference picture and memory | new |
+| **Census** | Per 64 KiB block: writers, readers, aliases, class changes; views per frame in tables | new |
+| **"Always copy" oracle** | `mem` copies everything both ways; reference picture and memory | new (milestone A's first `mem`) |
+| **Trace replay** | `mem` classes replayed on a recorded trace against the oracle (part 1, step 3) | new |
 | **Picture compare** | Frames at fixed presents against the oracle's: per-tile error, threshold | new |
-| **Profiles** | Timeline spans per thread, card timestamps per list | `timeline.rs`, `cardmeter.rs` |
-| **Shader bench** | Interpreter and console-compiler differentials (3.6); per-program wave64 form timings (3.3) | `xdxc*.rs` |
+| **Profiles** | Timeline spans per thread, card timestamps per segment | `timeline.rs`, `cardmeter.rs` |
+| **Shader bench** | Xbox-DXC differential, taken with the translator | `xdxc*.rs` |
 
 All outputs stay outside the repository.
 
-### 6.2 Milestone A, in order
+### 6.2 Milestone A, in order **(R12)**
 
-The loader and HLE are taken from VIctory, so the title can start from week 1.
+Taking the loader, HLE, translator and resource side means the title can
+reach its menu early, on a naive `mem`. That first build is also the
+"always copy" oracle every later step is checked against.
 
-| Week | Build | Checkpoint |
+| Weeks | Build | Checkpoint |
 |---|---|---|
-| 1 | Census on an instrumented VIctory; import `loader` and `hle` with their notices | Class table for 10 min of open world; the title reaches its first D3D12 call in VCStore |
-| 2 | `shader`: decoder, IR, bitcode writer, CPU interpreter | 50 interpreter-vs-card tests pass (wave32) |
-| 3 | `shader`: scalar model, wave64 forms, translation key, sharded cache | Wave64 tests bit-exact; the preload-equals-game key test passes |
-| 4 | `gpu-front`, `gpu-back`: graph, workers, stitched barriers, present | Synthetic lists run on WARP and on the 4090 |
-| 5 | `desc`; `mem` in "always copy" mode only | Title menu drawn; oracle pictures recorded |
-| 6 | `mem`: G, C→G hot in a GPU upload heap, G→C labels | Picture compare against the oracle passes; watched bytes per frame logged |
-| 7 | `mem`: C→G cold, S, budgets | A 16 GB PC profile runs without running out of commit |
+| 1-2 | Take `loader`, `hle`, `shader`, `res` from VIctory into VCStore crates, notices and origin per file. `mem` in "always copy" mode; a plain in-order submission (one host list per segment, every wait on the CPU). The single `translation_key` function and its preload-equals-game test. Census on an instrumented VIctory, in parallel | Builds; title menu drawn; oracle pictures and a trace recorded; class table for 10 min of open world |
+| 3-4 | `mem` classes one by one over the trace replay and the census: G; C→G hot by copy per submission; G→C labels after their fence; C→G cold; S | Each class passes the replay and picture compare against the oracle; watched bytes per frame logged |
+| 5-6 | `gpu-front` / `gpu-back`: segment graph, thin list calls, workers, barriers stitched at submit (4.3), submitting thread only orders, present composes planes | Same pictures as weeks 1-2; submitting thread busy / waiting logged |
+| 7 | `desc`: direct region and ring sized by the census, tables by hash, lifetime by fence | No draw dropped in 10 minutes; ring stalls counted |
 | 8 | Open world; fixes | **Milestone A**: 10 minutes, no crash, recognisable picture, frame time read |
 
-Each week's closing commit names its run folder or test log.
+**Cut from A**: the folded wave64 form (exact wave32 and paired only, as
+taken); cache sharding; content dedup; indirect bounds on the card; a second
+shader oracle; the 16 GB PC profile; label→fence.
+
+**Kept in A**: thin segments; workers; the single key function; the CPU
+interpreter only if the invariant tests show a gap (3.6).
+
+Each closing commit names its run folder or test log.
 
 ## Open questions
 
-1. **Direct region size.** Does the title write view slots past about 720,000
-   that shaders index by a computed value? If it does, the direct region and
-   the ring no longer fit in 1,000,000 views together.
-2. **Wave64 thresholds.** Where does paired stop beating folded? Only the
-   per-program timings on the 4090 and a 32-lane mid-range card can tell.
-3. **Scalar control flow on NVIDIA.** Predicated programs are longer. Does the
-   driver compile them well? The time per compile and the card time are
-   measured on the shader bench before week 3 ends.
-4. **Shard size.** 128 MB is a guess. Is load time better with fewer, larger
-   shards? This is measured with 2,300 pipelines, the count VIctory loaded in
-   its opening cutscene.
-5. **Memory waits met by the CPU.** How often does that happen, and how far
-   is the 1 ms poll from the console's latency?
-6. **Dedup key.** Do two descriptor records with the same bytes ever need
-   different host views (by the resource's state)? If yes, the key must
-   include it.
+1. **Ring size** **(R8)**. Views per frame in tables and the highest slot
+   indexed by a computed value, from the census: do direct + three frames
+   fit in 1,000,000 views?
+2. **Paired packing** **(R6)**. Does the startup probe pass on the 4090 and
+   on a 32-lane mid-range card for every group shape the title uses?
+3. **Labels as fences** **(R3)**. Which share of the title's waits can the
+   graph evaluate write by write? This decides whether label→fence is worth
+   building after A.
+4. **CPU-met waits** **(R9)**. How often, and with what latency against the
+   console once the timer period is known?
+5. **Upload heap** **(R5)**. Which hot ranges does the census prove
+   unaliased and never CPU-read; do UAV writes into upload-heap resources
+   work and run fast; how large is the gain over the copy (0.05 ms card in
+   probe #2)?
+6. **Barrier actions without a PC equivalent** **(R2)**. Which does the
+   title use, and how many real passes do they cost per frame?
+7. **Cache cohorts** **(R4)**. After A: what cohort (zone or first
+   appearance) keeps load time and memory low, measured with the 2,300
+   pipelines VIctory loaded in its opening cutscene?
