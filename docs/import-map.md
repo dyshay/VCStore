@@ -45,7 +45,7 @@ its forks say where code came from and keep those names.
 
 - VIctory's asset-policy check (`xtask/src/policy.rs`), ported as a script and run over the
   tree with no exceptions: 0 violations. No hex or base64 run over 200 characters; no
-  `game_scarlett`; `.exe` only in `dxc.exe`; "generated from" only in the Mesa opcode table.
+  the title's executable name; `.exe` only in `dxc.exe`; "generated from" only in the Mesa opcode table.
 - Build: `cargo build -p <crate> --locked` for the five crates. `Cargo.lock` is VIctory's,
   trimmed by `cargo update --workspace` (no external version changed).
 - Tests: `vcs-core` 24, `vcs-pe` 36, `vcs-loader` 52 + 4 integration, `vcs-formats` 84
