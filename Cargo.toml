@@ -22,6 +22,8 @@ vcs-shader = { path = "crates/vcs-shader" }
 vcs-formats = { path = "crates/vcs-formats" }
 vcs-mem = { path = "crates/vcs-mem" }
 vcs-graph = { path = "crates/vcs-graph" }
+vcs-pipeline = { path = "crates/vcs-pipeline" }
+vcs-res = { path = "crates/vcs-res" }
 
 # External crates (same versions as VIctory's tree, so the two share a lock)
 anyhow = "1.0.104"

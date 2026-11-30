@@ -272,3 +272,66 @@ program hashes, shader names or image offsets, no GPL-2.0-only code, no binary f
 | `titlewrite/decode.rs` | 697 | 27 | x86 store decoding for titlewrite |
 | `upload.rs` | 551 | 22 | allocate_upload memory shared by CPU and shaders: `mem` |
 | `watch.rs` | 8,120 | 346 | write watching of title memory: replaced by `mem`'s classes |
+
+## Step 2: the resource side (`vcs-res`, `vcs-pipeline`)
+
+Branch `res-1`. Taken from `crates/victory-gpu` at the same commit, with the same rules
+(origin line per file, `VCSTORE_*`, `vcstore` program names, authors in `NOTICE`).
+
+| VCStore file | From | Notes |
+|---|---|---|
+| `vcs-pipeline` (crate) | `crates/victory-pipeline` | content-addressed cache the shader cache stores into; as is |
+| `vcs-res/src/pipeline.rs`, `pipeline/*.rs` | same | pipeline states, host pipelines, workers, library, book, refusals, static sampler order |
+| `root.rs`, `signature.rs`, `sampler.rs` | same | root signatures, command signatures, samplers |
+| `shader_cache.rs`, `pairmiss.rs`, `hlsl.rs`, `compilemem.rs`, `memguard.rs` | same | translation glue; the key is rewritten (below) |
+| `gpudetile.rs`, `compose.rs` | same | detiling on the card; presented planes composed |
+| `object.rs`, `console.rs`, `switch.rs`, `build.rs` | same | `build.rs` keeps only the translator fingerprint |
+| `host.rs` | `host.rs` (SPLIT) | device-side helpers only: view rings, capabilities, debug messages, barriers, names, trail, clocks |
+| `format.rs` | `resource.rs` (SPLIT) | interface ids, element sizes, host formats for console ones |
+| `tables.rs` | `draw.rs` (SPLIT) | the descriptor-table plan of a translation |
+| `readback.rs` | `screenshot.rs` | texture read back, for tests and captures |
+| `seam.rs`, `profile.rs`, `roles.rs`, `ab.rs` | new | below |
+
+**Seams** (`seam.rs`): every call into a REPLACE module goes through one small trait,
+installed by the new core; each says what VIctory did and what VCStore needs, and has a
+default (what a run without that part does). `Submission` (lists we record and run:
+VIctory's `HostList`, `execute`, `settle`), `Descriptors` (view-heap limit probe:
+`descriptor/host.rs`), `FrameClock` (`frame.rs`), `RayTracing` (`hwrt.rs`), `HostMemory`
+(`residency.rs`, `shadow.rs`/`texture.rs` byte counts, reading title memory), `Cores`
+(`cores.rs`), `Bench` (`ab.rs`, `timeline.rs`, `copystat.rs`, `capture.rs`,
+`indirect::early`), `ConsoleDevice` (`device.rs`, `fence.rs`, `dxgi.rs`). Fake for tests:
+`seam::fake::OwnQueue` (a queue of its own, each run waited for). The device itself is
+handed over with `host::install`.
+
+**Translation key** (design part 2, 3.4): `shader_cache::translation_key(program,
+&Settings)` is the only key function; `Settings::gather(env, HostFacts)` the only way to
+build settings. It keys every switch the translator reads (its build script's registry)
+except those listed as changing no output (`NOT_OUTPUT`, VIctory's list), plus VIctory's
+hand-kept list, by presence and value (so `=0` and unset are two keys: a translation more,
+never a wrong hit); the derived settings; and the host facts
+(`HostFacts`: wave, view limit, raw views, RDNA forms, hardware ray tracing), probed once
+and written down for preload children (`to_line`/`parse`). Test:
+`preload_and_game_compute_the_same_translation_key`.
+
+**Title data left out** (now read from the per-title profile, `profile.rs`, outside the
+repository; empty without one):
+
+| In VIctory | What | Profile role |
+|---|---|---|
+| `pipeline/make.rs` `scene_input` | six program hashes and the head blend-shape map hash | `hashes.scene-input` |
+| `draw.rs` `BAKE_PIXEL_SHADERS` (used by `make.rs`) | seven pixel program hashes | `hashes.scene-input` |
+| `pipeline/make.rs` `WATER_LIGHT` | two program hashes | `hashes.wave32-left-out` |
+| `pipeline/make.rs` `long_compute`, `left_out` | three program names | `names.long-compute`, `rt-resolve`, `rt-activate` |
+| `pipeline/make.rs` `dead_rt_kind` | ray-tracing pass names | `names.rt-skin`, `rt-hair`, `rt-probe-trace`, `rt-vbuffer`, `rt-gather-copy` |
+| `ambient.rs` `role` (not taken) | four program names | `names.ambient-*` |
+| `mirror.rs` `part` (not taken) | two program names | `names.mirror-*` |
+| comments in `make.rs`, `library.rs` | the title's name and build, program names and hashes, run and issue names of other forks | rewritten |
+
+`pipeline/known.rs` and `pipeline/samplers.rs` hold no title data: they write the title's
+pipelines and samplers to the cache folder at run time (outside the repository).
+
+Tests dropped: those that needed modules not taken (`draw::State`, `descriptor`, title
+resources, `fence`, `dxgi`, VIctory's WARP harness): `depth_bounds_pipeline_loads_and_filters_draws`,
+`shared_root_signatures_load_from_library_and_execute_across_pso_switches`,
+`every_object_answers_for_iunknown`, `shadow_lift_preserves_highlights_and_opaque_ui_on_warp`.
+Tests that need a device run on WARP with `VCSTORE_TEST_DEVICE=warp` and skip otherwise.
