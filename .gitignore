@@ -1,0 +1,22 @@
+/target/
+**/*.rs.bk
+
+# Game material and run output never belong here (docs/asset-policy.md).
+*.xvc
+*.xex
+*.exe
+*.dll
+*.pdb
+*.bin
+*.pak
+*.rpf
+*.sav
+*.dxil
+*.dxbc
+*.dmp
+/runs/
+/frames/
+/captures/
+/saves/
+/logs/
+*.log
