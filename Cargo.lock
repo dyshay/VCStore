@@ -525,6 +525,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcs-mem"
+version = "0.1.0"
+
+[[package]]
 name = "vcs-pe"
 version = "0.1.0"
 dependencies = [
