@@ -18,7 +18,7 @@ use vcs_hle::seam::gpu::{DeviceHooks, GpuSide};
 use vcs_res::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType};
-use crate::{fence, frame, heap, list, queue, resource};
+use crate::{fence, frame, heap, list, query, queue, resource};
 
 /// The device's interface ids: `ID3D12Device`, then `ID3D12Device1` to `11` (the
 /// Windows SDK's ids, which the console's share).
@@ -260,7 +260,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 42] = [
+        let ours: [(usize, *const ()); 43] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -285,6 +285,7 @@ fn table() -> &'static Table<160> {
             (0xe8, resource::create_placed as *const ()),
             (0x120, fence::create as *const ()),
             (0x128, removed_reason as *const ()),
+            (0x138, query::create as *const ()),
             (0x148, create_signature as *const ()),
             (0x180, queue::create_x as *const ()),
             (0x1c8, deserialize_graphics as *const ()),
@@ -458,6 +459,7 @@ mod tests {
             (0xd8, resource::create_committed as *const (), "CreateCommittedResource"),
             (0xe8, resource::create_placed as *const (), "CreatePlacedResource"),
             (0x120, fence::create as *const (), "CreateFence"),
+            (0x138, query::create as *const (), "CreateQueryHeap"),
             (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
             (0x248, list::create_x as *const (), "CreateCommandListX"),
             (0x280, frame::wait as *const (), "WaitFrameEventX"),

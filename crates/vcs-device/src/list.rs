@@ -390,6 +390,25 @@ extern "system" fn fill64(this: This, dst: u64, bytes: u64, value: u64, flags: u
     }
 }
 
+/// `BeginQuery(heap, type, index)`: nothing for the host yet ([`crate::query`]).
+extern "system" fn begin_query(_: This, heap: This, kind: u32, index: u32) {
+    crate::query::begin_or_end(heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`: nothing for the host yet ([`crate::query`]).
+extern "system" fn end_query(_: This, heap: This, kind: u32, index: u32) {
+    crate::query::begin_or_end(heap, kind, index);
+}
+
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: the results as the
+/// list's own writes into the buffer ([`crate::query::resolve`]).
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
+    let to = (!buffer.is_null()).then(|| resource::address(buffer));
+    for call in crate::query::resolve(heap, kind, first, count, to, offset) {
+        put(this, &call);
+    }
+}
+
 extern "system" fn topology(this: This, t: u32) {
     put(this, &Call::SetTopology(t));
 }
@@ -821,6 +840,9 @@ const fn list_table() -> [*const (); 160] {
     f[0xc0 / 8] = stencil_ref as *const ();
     f[0xc8 / 8] = set_pipeline as *const ();
     f[0xd0 / 8] = barrier as *const ();
+    f[0xe0 / 8] = begin_query as *const ();
+    f[0xe8 / 8] = end_query as *const ();
+    f[0xf0 / 8] = resolve_queries as *const ();
     f[0x108 / 8] = compute_root_signature as *const ();
     f[0x110 / 8] = graphics_root_signature as *const ();
     f[0x118 / 8] = compute_table as *const ();
@@ -877,6 +899,9 @@ const fn dma_table() -> [*const (); 160] {
     f[0x58 / 8] = copy_buffer_region as *const ();
     f[0x68 / 8] = copy_resource as *const ();
     f[0x78 / 8] = barrier as *const ();
+    f[0x80 / 8] = begin_query as *const ();
+    f[0x88 / 8] = end_query as *const ();
+    f[0x90 / 8] = resolve_queries as *const ();
     // Markers and events.
     f[0x98 / 8] = object::ignore as *const ();
     f[0xa0 / 8] = object::ignore as *const ();
@@ -1001,6 +1026,41 @@ mod tests {
         // Version 6, by the console's id.
         let six = guid(0xc382_7890, 0x4024, 0x474c, [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74]);
         assert!(LIST_IIDS.contains(&six));
+    }
+
+    /// Query calls sit at the console's places in both tables; a resolve writes its
+    /// results into the buffer at its address plus the offset, as the list's own calls.
+    #[test]
+    fn resolves_write_into_the_buffer_from_either_table() {
+        let desc = crate::query::QueryHeapDesc { kind: 1, count: 4, nodes: 1 };
+        let mut h = std::ptr::null();
+        assert_eq!(crate::query::create(std::ptr::null(), &desc, &crate::query::QUERY_HEAP_IIDS[0], &mut h), S_OK);
+        let props = resource::HeapProperties { kind: 3, ..Default::default() };
+        let d = resource::ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: 64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let mut b = std::ptr::null();
+        assert_eq!(resource::create_committed(std::ptr::null(), &props, 0, &d, 0, std::ptr::null(), &resource::RESOURCE_IIDS[0], &mut b), S_OK);
+        let at = resource::address(b);
+        for (kind, begin, resolve) in [(0, 0xe0, 0xf0), (3, 0x80, 0x90)] {
+            let l = new_list(kind);
+            call::<extern "system" fn(This, This, u32, u32)>(l, begin + 8)(l, h, 2, 1);
+            call::<extern "system" fn(This, This, u32, u32, u32, This, u64)>(l, resolve)(l, h, 2, 1, 2, b, 8);
+            let calls = calls_of(l);
+            assert_eq!(calls.len(), 2, "end records nothing; two results");
+            assert!(matches!(calls[0], Call::WriteBottom { addr, wide: true, flags: stream::WRITE_GPU_TIMESTAMP, .. } if addr == at + 8));
+            assert!(matches!(calls[1], Call::WriteBottom { addr, .. } if addr == at + 16));
+        }
     }
 
     /// Copy lists are DMA lists: their copy and 64-bit write sit at the DMA table's places.
