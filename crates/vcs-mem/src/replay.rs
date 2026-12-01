@@ -42,8 +42,11 @@ pub trait Harness: Mem {
     }
     /// Every mapped range, in address order, with the digest of what the title would read
     /// there, found **without changing anything** (no fault taken, nothing landed), so a
-    /// comparison at a sync point does not hide what a lazy `mem` would have done.
-    /// By default, nothing (the check is skipped).
+    /// comparison at a sync point does not hide what a lazy `mem` would have done. Bytes a
+    /// GPU write in flight covers read as zero: a title read of them races the card (the
+    /// oracle shows the bytes landed before; a `mem` that left them on the card shows the
+    /// card's, which the write in flight is changing). By default, nothing (the check is
+    /// skipped).
     fn peek_all(&mut self) -> Vec<(Span, u64)> {
         Vec::new()
     }
@@ -94,7 +97,13 @@ impl Harness for FakeAlwaysCopy {
 
     fn peek_all(&mut self) -> Vec<(Span, u64)> {
         let pages = &self.title().pages;
-        digests_of_space(self.space(), |phys, out| pages.read(phys, out))
+        digests_of_space(self.space(), |phys, out| {
+            pages.read(phys, out);
+            for part in self.in_flight_parts(phys) {
+                let at = (part.start - phys.span.start) as usize;
+                out[at..at + part.len() as usize].fill(0);
+            }
+        })
     }
 }
 
@@ -296,11 +305,10 @@ where
                     report.compared += 1;
                     let (a, b) = (test.peek_all(), oracle.peek_all());
                     if a != b {
-                        let at = a
-                            .iter()
-                            .zip(&b)
-                            .find(|(x, y)| x != y)
-                            .map_or_else(|| "the mapped ranges".to_owned(), |(x, _)| format!("{:?}", x.0));
+                        let at = a.iter().zip(&b).find(|(x, y)| x != y).map_or_else(
+                            || "the mapped ranges".to_owned(),
+                            |(x, _)| format!("{:?}", x.0),
+                        );
                         found.push(format!(
                             "after retiring {}, the title would read other bytes at {at}",
                             f.0

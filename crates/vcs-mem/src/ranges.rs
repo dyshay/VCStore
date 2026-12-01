@@ -252,9 +252,7 @@ mod tests {
             },
             Seen::Protected { cpu_writable: true },
             Seen::CpuWrote { streak: 1 },
-            Seen::CpuWrote {
-                streak: HOT_STREAK,
-            },
+            Seen::CpuWrote { streak: HOT_STREAK },
             Seen::CpuRead,
             Seen::GpuWrote {
                 named: true,
@@ -340,12 +338,7 @@ mod tests {
         r.observe(b, Seen::CpuWrote { streak: 1 });
         r.observe(b, Seen::CpuWrote { streak: 2 });
         assert_eq!(r.class_at(b), Some(Class::S));
-        r.observe(
-            b,
-            Seen::CpuWrote {
-                streak: HOT_STREAK,
-            },
-        );
+        r.observe(b, Seen::CpuWrote { streak: HOT_STREAK });
         assert_eq!(r.class_at(b), Some(Class::HotCtoG));
         // Hot stays hot while written, and goes cold when quiet.
         assert_eq!(r.observe(b, Seen::CpuWrote { streak: 9 }), 0);

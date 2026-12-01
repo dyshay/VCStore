@@ -226,7 +226,10 @@ fn kernel_fills_into_cold_blocks_open_them_and_count_as_writes() {
     sc.push(Event::CpuRead(a));
     let (_, m, _) = run(&sc, QUIET, false);
     let ms = m.stats();
-    assert_eq!(ms.kernel_refused, 0, "announced kernel writes found no guard");
+    assert_eq!(
+        ms.kernel_refused, 0,
+        "announced kernel writes found no guard"
+    );
     assert_eq!(ms.faults, 0, "the kernel takes no fault");
     assert!(ms.reopened == 0 && ms.kernel_writes == 3, "{ms:?}");
     // Kernel writes into cold blocks reclassified them.
@@ -249,7 +252,10 @@ fn private_textures_go_cold_by_write_watch_and_stop_being_asked() {
         sc.use_(&[tex], &[]);
     }
     // A late update, then quiet again.
-    sc.push(Event::CpuWrite(s(tex.start + 5 * P, tex.start + 5 * P + 0x40)));
+    sc.push(Event::CpuWrite(s(
+        tex.start + 5 * P,
+        tex.start + 5 * P + 0x40,
+    )));
     for _ in 0..50 {
         sc.use_(&[tex], &[]);
     }
@@ -304,7 +310,10 @@ fn hot_rings_copy_only_their_changed_slices() {
     assert_eq!(ms.bytes_in, 2 * P + 59 * 0x1000, "{ms:?}");
     assert_eq!(ms.faults, 0, "hot ranges are never guarded");
     assert_eq!(ms.staged_live, 0, "stagings go when their fence passes");
-    assert_eq!(ms.staged_peak_subs, 2, "two segments in flight, each with its own");
+    assert_eq!(
+        ms.staged_peak_subs, 2,
+        "two segments in flight, each with its own"
+    );
     assert_eq!(
         m.block_at(ring.start).unwrap().phase,
         Phase::Open,
@@ -349,12 +358,19 @@ fn hot_pages_without_write_watch_copy_what_is_read_through_any_alias() {
     }
     sc.push(Event::SetAttrs(a, constants()));
     for frame in 0..10u64 {
-        sc.push(Event::CpuWrite(s(b.start + frame * 0x100, b.start + frame * 0x100 + 0x40)));
+        sc.push(Event::CpuWrite(s(
+            b.start + frame * 0x100,
+            b.start + frame * 0x100 + 0x40,
+        )));
         sc.use_(&[s(a.start, a.start + 0x1000)], &[]);
     }
     let (_, m, o) = run(&sc, QUIET, true);
     assert_eq!(m.stats().faults, 0);
-    assert_eq!(m.stats().bytes_in, o.stats().bytes_in, "no way to tell: all it reads");
+    assert_eq!(
+        m.stats().bytes_in,
+        o.stats().bytes_in,
+        "no way to tell: all it reads"
+    );
 }
 
 mod deferred {
@@ -422,12 +438,21 @@ mod deferred {
             self.card.wait(fence)
         }
 
-        fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        fn read_back(
+            &mut self,
+            fence: Fence,
+            from: PhysSpan,
+            out: &mut [u8],
+        ) -> Result<(), MemError> {
             self.card.read_back(fence, from, out)
         }
 
         fn release(&mut self, fence: Fence) {
             self.card.release(fence);
+        }
+
+        fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+            self.card.read_now(from, out)
         }
     }
 }
@@ -470,4 +495,211 @@ fn submission_n_plus_1_is_prepared_while_n_is_in_flight() {
     );
     assert_eq!(m.card().shared_peak, 3);
     assert_eq!(m.stats().staged_live, 0);
+}
+
+// --- G→C: landing what the card wrote, leaving card-only bytes there --------------------
+
+fn render_target() -> Attrs {
+    Attrs {
+        gpu: GpuAccess::ReadWrite,
+        hint: UseHint::RenderTarget,
+        ..Attrs::default()
+    }
+}
+
+/// Two pool pages at three addresses, described as a render target.
+fn aliased_target(sc: &mut Script) -> [Span; 3] {
+    let views = [
+        s(0x500 * P, 0x502 * P),
+        s(0x600 * P, 0x602 * P),
+        s(0x700 * P, 0x702 * P),
+    ];
+    for v in views {
+        sc.push(Event::Reserve(v));
+        sc.push(Event::MapPages {
+            at: v.start,
+            pages: vec![40, 41],
+            prot: Protection::READ_WRITE,
+        });
+    }
+    sc.push(Event::SetAttrs(views[0], render_target()));
+    views
+}
+
+#[test]
+fn card_only_bytes_stay_on_the_card_and_a_rare_reader_faults_once() {
+    let mut sc = Script::default();
+    let [a, b, c] = aliased_target(&mut sc);
+    let other = s(0x40 * P, 0x41 * P);
+    sc.push(Event::Allocate(other, texture()));
+    sc.push(Event::CpuWrite(other));
+    for _ in 0..30 {
+        // Drawn through one address, read by the next pass through another (before the
+        // draw is retired).
+        sc.submit(&[], &[a]);
+        sc.use_(&[b], &[]);
+    }
+    // A long quiet window, then the title reads it once, through the third address.
+    for _ in 0..40 {
+        sc.use_(&[other], &[]);
+    }
+    sc.push(Event::CpuRead(s(c.start + 0x100, c.start + 0x200)));
+    sc.push(Event::CpuRead(c));
+    // Read once, it now lands after every fence.
+    for _ in 0..3 {
+        sc.use_(&[], &[a]);
+    }
+    sc.push(Event::CpuRead(b));
+    let (_, m, o) = run(&sc, QUIET, true);
+    let (ms, os) = (m.stats(), o.stats());
+    assert_eq!(ms.faults, 1, "one fault for the rare reader");
+    assert_eq!(ms.landed_on_fault, 2 * P, "the block lands in full");
+    assert_eq!(ms.left_on_card, 30 * 2 * P);
+    assert_eq!(
+        ms.bytes_out,
+        2 * P + 3 * 2 * P,
+        "the fault, then three landings"
+    );
+    assert_eq!(os.bytes_out, 33 * 2 * P);
+    assert!(ms.bytes_in < os.bytes_in / 10, "{ms:?} {os:?}");
+    assert!(
+        m.ranges()
+            .transitions()
+            .iter()
+            .any(|t| t.from == Some(Class::G)
+                && t.to == Class::GtoC
+                && t.cause == vcs_mem::Cause::CpuAccess)
+    );
+}
+
+#[test]
+fn a_cpu_write_next_to_bytes_left_on_the_card_lands_them_first() {
+    let mut sc = Script::default();
+    let [a, b, _] = aliased_target(&mut sc);
+    // The card writes the first half of the first page...
+    sc.use_(&[], &[s(a.start, a.start + 0x8000)]);
+    // ...the CPU writes into the second half through another address...
+    sc.push(Event::CpuWrite(s(b.start + 0x9000, b.start + 0x9100)));
+    // ...and the card reads all of it.
+    sc.use_(&[a], &[]);
+    sc.push(Event::CpuRead(a));
+    let (_, m, _) = run(&sc, QUIET, true);
+    assert_eq!(m.stats().faults, 1);
+    assert!(
+        m.ranges()
+            .transitions()
+            .iter()
+            .any(|t| t.from == Some(Class::G) && t.to == Class::S)
+    );
+}
+
+#[test]
+fn labels_and_fence_memory_land_after_their_fence() {
+    let mut sc = Script::default();
+    let [a, _, _] = aliased_target(&mut sc);
+    let fences = s(0x80 * P, 0x81 * P);
+    sc.push(Event::Allocate(
+        fences,
+        Attrs {
+            gpu: GpuAccess::ReadWrite,
+            coherent: true,
+            gpu_uncached: true,
+            ..Attrs::default()
+        },
+    ));
+    for frame in 0..10u64 {
+        sc.fence += 1;
+        sc.push(Event::Submit(Submission {
+            fence: Fence(sc.fence),
+            reads: vec![],
+            writes: vec![a, s(fences.start + 0x100, fences.start + 0x140)],
+            labels: vec![vcs_mem::Label {
+                at: fences.start + 8 * frame,
+                bytes: 8,
+                value: 0,
+            }],
+        }));
+        sc.push(Event::Settle(s(
+            fences.start + 8 * frame,
+            fences.start + 8 * frame + 8,
+        )));
+        sc.push(Event::CpuRead(s(
+            fences.start + 0x100,
+            fences.start + 0x140,
+        )));
+    }
+    let (_, m, o) = run(&sc, QUIET, true);
+    let ms = m.stats();
+    assert_eq!(ms.faults, 0);
+    assert_eq!(
+        ms.bytes_out,
+        10 * (0x40 + 8),
+        "the readback and the labels only"
+    );
+    assert_eq!(o.stats().bytes_out, 10 * (2 * P + 0x40 + 8));
+}
+
+#[test]
+fn kernel_writes_and_unmaps_around_bytes_left_on_the_card() {
+    let mut sc = Script::default();
+    let [a, b, c] = aliased_target(&mut sc);
+    sc.use_(&[], &[a]);
+    // A file read into part of it: the rest of the block lands first.
+    sc.push(Event::KernelWriteBegin {
+        id: 1,
+        span: s(b.start + 0x100, b.start + 0x200),
+    });
+    sc.push(Event::KernelWriteEnd(1));
+    sc.use_(&[a], &[a]);
+    // DirectStorage into the second page, reported after: its bytes win.
+    sc.push(Event::KernelWrote(s(c.start + P, c.start + P + 0x800)));
+    sc.push(Event::KernelWrotePhys(PhysSpan::new(
+        Backing::Pages,
+        s(41 * P + 0x1000, 41 * P + 0x1100),
+    )));
+    sc.use_(&[a], &[]);
+    sc.use_(&[], &[a]);
+    // Unmapping two views keeps the bytes on the card (the third shows them)...
+    sc.push(Event::Unmap(a));
+    sc.push(Event::Unmap(b));
+    sc.use_(&[c], &[c]);
+    // ...and unmapping the last lands them.
+    sc.push(Event::Unmap(c));
+    sc.push(Event::Reserve(s(0x900 * P, 0x902 * P)));
+    sc.push(Event::MapPages {
+        at: 0x900 * P,
+        pages: vec![41, 40],
+        prot: Protection::READ,
+    });
+    sc.push(Event::CpuRead(s(0x900 * P, 0x902 * P)));
+    let (_, m, _) = run(&sc, QUIET, true);
+    assert_eq!(m.stats().kernel_refused, 0);
+}
+
+#[test]
+fn our_own_code_reads_the_card_copy_without_landing() {
+    use vcs_mem::{Harness, Mem};
+    let mut m = FakeClassMem::fake(QUIET);
+    let t = s(0x500 * P, 0x501 * P);
+    m.reserve(t).unwrap();
+    m.map_pages(t.start, &[40], Protection::READ_WRITE).unwrap();
+    m.set_attrs(t, render_target()).unwrap();
+    m.submit(&Submission {
+        fence: Fence(1),
+        writes: vec![t],
+        ..Submission::default()
+    })
+    .unwrap();
+    let mut ours = vec![0; 0x100];
+    m.read_current(s(t.start, t.start + 0x100), &mut ours)
+        .unwrap();
+    let want: Vec<u8> = (0..0x100)
+        .map(|o| vcs_mem::card::pattern(1, Backing::Pages, 40 * P + o))
+        .collect();
+    assert_eq!(ours, want, "the card's bytes");
+    let st = m.stats();
+    assert_eq!((st.bytes_out, st.faults, st.card_reads), (0, 0, 0x100));
+    // The title's first read still faults and lands.
+    m.cpu_digest(t).unwrap();
+    assert_eq!(m.stats().faults, 1);
 }

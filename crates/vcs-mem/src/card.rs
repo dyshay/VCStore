@@ -110,6 +110,10 @@ pub trait CardMemory {
     fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
     /// `mem` has landed what submission `fence` wrote; its readback space may be reused.
     fn release(&mut self, fence: Fence);
+    /// The card's current bytes at `from`; every submission that wrote them has passed.
+    /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
+    /// a readback buffer made when they are needed, not after every submission).
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
 }
 
 /// The title's side.
@@ -345,6 +349,11 @@ impl CardMemory for FakeCard {
 
     fn release(&mut self, fence: Fence) {
         self.snapshots.remove(&fence);
+    }
+
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.pages.read(from, out);
+        Ok(())
     }
 }
 

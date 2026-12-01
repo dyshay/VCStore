@@ -147,6 +147,18 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
         self.last_writer(phys).is_some()
     }
 
+    /// The parts of `phys` a GPU write in flight covers.
+    pub(crate) fn in_flight_parts(&self, phys: PhysSpan) -> Vec<Span> {
+        self.in_flight
+            .get(&phys.backing)
+            .map_or_else(Vec::new, |m| {
+                m.overlapping(phys.span)
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .collect()
+            })
+    }
+
     fn last_writer(&self, phys: PhysSpan) -> Option<Fence> {
         self.in_flight
             .get(&phys.backing)?

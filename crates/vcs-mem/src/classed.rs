@@ -16,7 +16,15 @@
 //! |---|---|
 //! | **C→G cold** | Open (write-watch where the OS gives it, else a guard set at each use), then, after [`Config::quiet_epochs`] with no write, **armed** (protected), **asked once more**, and **cold**: protected read-only, never asked. The first write faults, reopens it and reclassifies it. |
 //! | **C→G hot** | Never guarded. With write-watch, the pages written since the last use; without, all that is used. Quiet for [`Config::quiet_epochs`]: armed and cold like the above. |
-//! | everything else | not yet: copied at every use, like the oracle |
+//! | **C→S** (S, G→C, interpreted) | not yet: copied at every use, like the oracle |
+//!
+//! **G→C**: after a fence, only bytes the graph named as written by the card land, to
+//! every view at once (they are kept by physical address). Bytes of class G (card only)
+//! do not land: they are **left on the card**, and every view of their block becomes
+//! no-access. The first title access faults, lands every byte the card holds in that
+//! block and reclassifies it (G → G→C on a read, G → S on a write): a rare reader costs one
+//! fault, never stale bytes. Labels always land. Our own code reads the card's copy
+//! ([`ClassMem::read_current`]), never a landed one.
 //!
 //! What a submission copies goes into a [`Staging`] it owns until its fence passes, so the
 //! next one is prepared, and the CPU writes the same ranges again, while it is in flight.
@@ -116,6 +124,8 @@ struct Pending {
     fence: Fence,
     /// Its writes, then its labels: the order they land in.
     targets: Vec<PhysSpan>,
+    /// How many of `targets` are writes (the rest are labels, which always land).
+    writes: usize,
 }
 
 /// What the mechanisms did.
@@ -152,6 +162,12 @@ pub struct MechStats {
     /// Kernel writes into blocks our guards would have refused (must stay 0: kernel
     /// writes open the blocks first).
     pub kernel_refused: u64,
+    /// Bytes the card wrote that were left there instead of landing.
+    pub left_on_card: u64,
+    /// Bytes landed by a fault (a title access to bytes left on the card).
+    pub landed_on_fault: u64,
+    /// Bytes our own code read from the card's copy.
+    pub card_reads: u64,
     /// Bytes in stagings of submissions still in flight.
     pub staged_live: u64,
     /// The most bytes staged at once.
@@ -190,6 +206,8 @@ pub struct ClassMem<T, C, O> {
     /// Physical bytes whose card copy equals the title's.
     fresh: HashMap<Backing, RangeMap<()>>,
     blocks: BTreeMap<Key, Block>,
+    /// Bytes the card wrote and `mem` left there: the card's copy is newer.
+    on_card: HashMap<Backing, RangeMap<()>>,
     /// Stagings of submissions in flight, in fence order.
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
@@ -231,6 +249,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             next_kernel: 0,
             fresh: HashMap::new(),
             blocks: BTreeMap::new(),
+            on_card: HashMap::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
             stats: MechStats::default(),
@@ -360,11 +379,123 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     /// The guard a block should have now.
-    fn wanted_guard(b: &Block) -> Guard {
+    fn wanted_guard(&self, key: Key, b: &Block) -> Guard {
+        if !self.on_card_parts(block_phys(key)).is_empty() {
+            return Guard::NoAccess;
+        }
         match b.phase {
             Phase::Open => Guard::Open,
             Phase::Guarded | Phase::Armed | Phase::Cold => Guard::ReadOnly,
         }
+    }
+
+    /// The parts of `phys` left on the card.
+    fn on_card_parts(&self, phys: PhysSpan) -> Vec<Span> {
+        self.on_card.get(&phys.backing).map_or_else(Vec::new, |m| {
+            m.overlapping(phys.span)
+                .into_iter()
+                .map(|(s, ())| s)
+                .collect()
+        })
+    }
+
+    /// Leaves `phys` on the card (its bytes are newer there) and closes its blocks.
+    fn leave_on_card(&mut self, phys: PhysSpan) {
+        self.stats.left_on_card += phys.span.len();
+        self.on_card
+            .entry(phys.backing)
+            .or_default()
+            .insert(phys.span, ());
+        for key in keys_of(phys) {
+            self.block(key);
+            self.apply_guard(key);
+        }
+    }
+
+    /// Lands the bytes left on the card in `phys` (from the card's current copy) and
+    /// reclassifies them for the access that needed them (`None`: our own call).
+    fn land_on_card(&mut self, phys: PhysSpan, access: Option<bool>) -> Result<(), MemError> {
+        let parts = self.on_card_parts(phys);
+        if parts.is_empty() {
+            return Ok(());
+        }
+        // A later write in flight over them changes the card's copy: wait for it first.
+        let need = parts
+            .iter()
+            .filter_map(|&s| self.last_writer(PhysSpan::new(phys.backing, s)))
+            .max();
+        if let Some(fence) = need {
+            self.retire(fence)?;
+        }
+        for part in self.on_card_parts(phys) {
+            let piece = PhysSpan::new(phys.backing, part);
+            let t = Instant::now();
+            let mut buf = vec![0; part.len() as usize];
+            self.card.read_now(piece, &mut buf)?;
+            if let Some(m) = self.on_card.get_mut(&phys.backing) {
+                m.remove(part);
+            }
+            self.write_title(piece, &buf)?;
+            self.ranges
+                .book_mut()
+                .note_copy_out(piece, t.elapsed().as_nanos() as u64);
+            self.stats.landed_on_fault += part.len();
+            match access {
+                Some(false) => {
+                    self.ranges.observe(piece, Seen::CpuRead);
+                }
+                Some(true) => {
+                    self.ranges.observe(piece, Seen::CpuWrote { streak: 1 });
+                }
+                None => {}
+            }
+        }
+        for key in keys_of(phys) {
+            self.apply_guard(key);
+        }
+        Ok(())
+    }
+
+    /// Forgets bytes left on the card over `phys`: newer bytes are in title memory.
+    fn drop_on_card(&mut self, phys: PhysSpan) {
+        if let Some(m) = self.on_card.get_mut(&phys.backing) {
+            m.remove(phys.span);
+        }
+        for key in keys_of(phys) {
+            self.apply_guard(key);
+        }
+    }
+
+    /// Our own code reads `span` (descriptors, indirect arguments, a capture): the newest
+    /// bytes, from the card's copy where the card holds them. Nothing lands, no fault is
+    /// taken, no class changes.
+    pub fn read_current(&mut self, span: Span, out: &mut [u8]) -> Result<(), MemError> {
+        let pieces = self.space.resolve(span)?;
+        if out.len() as u64 != span.len() {
+            return Err(MemError::Unmapped(span));
+        }
+        let need = pieces
+            .iter()
+            .filter_map(|&(_, p)| self.last_writer(p))
+            .max();
+        if let Some(fence) = need {
+            // Waits for the card; what it wrote may land or stay there, as its class says.
+            self.retire(fence)?;
+        }
+        for (va, phys) in pieces {
+            let at = (va.start - span.start) as usize;
+            let dst = &mut out[at..at + phys.span.len() as usize];
+            self.title.read(va.start, phys, dst)?;
+            for part in self.on_card_parts(phys) {
+                let from = (part.start - phys.span.start) as usize;
+                self.card.read_now(
+                    PhysSpan::new(phys.backing, part),
+                    &mut dst[from..from + part.len() as usize],
+                )?;
+                self.stats.card_reads += part.len();
+            }
+        }
+        Ok(())
     }
 
     /// Puts the block's guard on every view of it, if it changed.
@@ -372,7 +503,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let Some(b) = self.blocks.get(&key) else {
             return;
         };
-        let want = Self::wanted_guard(b);
+        let want = self.wanted_guard(key, b);
         if want == b.guard {
             return;
         }
@@ -415,7 +546,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.stats.watch_asked_bytes += va.len();
             for w in self.os.take_written(va) {
                 let start = phys.span.start + (w.start - va.start);
-                self.stale(PhysSpan::new(phys.backing, Span::new(start, start + w.len())));
+                self.stale(PhysSpan::new(
+                    phys.backing,
+                    Span::new(start, start + w.len()),
+                ));
                 any = true;
             }
         }
@@ -526,6 +660,16 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         self.stats.faults += 1;
         self.ranges.book_mut().note_fault(block_phys(key));
+        // Bytes left on the card land in full: every run of them this block touches.
+        let runs: Vec<Span> = self.on_card.get(&key.0).map_or_else(Vec::new, |m| {
+            m.overlapping(block_phys(key).span)
+                .into_iter()
+                .filter_map(|(part, ())| m.get(part.start).map(|(run, ())| run))
+                .collect()
+        });
+        for run in runs {
+            self.land_on_card(PhysSpan::new(key.0, run), Some(write))?;
+        }
         if write && b.phase != Phase::Open {
             let cold = b.phase == Phase::Cold;
             if cold {
@@ -547,7 +691,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     fn kernel_touched(&mut self, phys: PhysSpan) {
         self.stale(phys);
         for key in keys_of(phys) {
-            let cold = self.blocks.get(&key).is_some_and(|b| b.phase == Phase::Cold);
+            let cold = self
+                .blocks
+                .get(&key)
+                .is_some_and(|b| b.phase == Phase::Cold);
             if self.blocks.contains_key(&key) {
                 let part = block_phys(key)
                     .span
@@ -582,9 +729,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_backing(&mut self, backing: Backing) {
-        self.ranges.forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
+        self.ranges
+            .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.in_flight.remove(&backing);
         self.fresh.remove(&backing);
+        self.on_card.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
         self.watched.remove(&backing);
     }
@@ -593,12 +742,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
     /// a GPU write in flight.
-    fn copy_in(
-        &mut self,
-        va: Addr,
-        phys: PhysSpan,
-        staging: &mut Staging,
-    ) -> Result<(), MemError> {
+    fn copy_in(&mut self, va: Addr, phys: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
         let mut skip: RangeMap<()> = RangeMap::new();
         let mut in_flight = 0;
         if let Some(m) = self.in_flight.get(&phys.backing) {
@@ -608,6 +752,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         self.stats.kept_on_card += in_flight;
+        for s in self.on_card_parts(phys) {
+            skip.insert(s, ());
+        }
         if let Some(m) = self.fresh.get(&phys.backing) {
             for (s, ()) in m.overlapping(phys.span) {
                 skip.insert(s, ());
@@ -636,6 +783,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let mut buf = vec![0; phys.span.len() as usize];
         self.card.read_back(fence, phys, &mut buf)?;
         self.write_title(phys, &buf)?;
+        // Newer than anything left on the card there.
+        self.drop_on_card(phys);
         self.ranges
             .book_mut()
             .note_copy_out(phys, t.elapsed().as_nanos() as u64);
@@ -673,7 +822,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let Some(sub) = self.pending.pop_front() else {
                 break;
             };
-            for &target in &sub.targets {
+            for (i, &target) in sub.targets.iter().enumerate() {
+                let label = i >= sub.writes;
                 let mine: Vec<Span> =
                     self.in_flight
                         .get(&target.backing)
@@ -685,9 +835,35 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                                 .collect()
                         });
                 for span in mine {
-                    self.land(sub.fence, PhysSpan::new(target.backing, span))?;
+                    let piece = PhysSpan::new(target.backing, span);
                     if let Some(m) = self.in_flight.get_mut(&target.backing) {
                         m.remove(span);
+                    }
+                    if label {
+                        self.land(sub.fence, piece)?;
+                        continue;
+                    }
+                    // Card-only bytes stay there; the rest lands.
+                    let mut at = span.start;
+                    for (p, r) in self.ranges.book().records(piece) {
+                        if p.span.start > at {
+                            self.land(
+                                sub.fence,
+                                PhysSpan::new(target.backing, Span::new(at, p.span.start)),
+                            )?;
+                        }
+                        if r.class == Class::G {
+                            self.leave_on_card(p);
+                        } else {
+                            self.land(sub.fence, p)?;
+                        }
+                        at = p.span.end;
+                    }
+                    if at < span.end {
+                        self.land(
+                            sub.fence,
+                            PhysSpan::new(target.backing, Span::new(at, span.end)),
+                        )?;
                     }
                 }
             }
@@ -704,10 +880,37 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(fence) = need {
             self.retire(fence)?;
         }
-        match pieces.iter().find(|&&(_, p)| self.in_flight_over(p)) {
-            Some(&(va, _)) => Err(MemError::Locked(va)),
-            None => Ok(()),
+        if let Some(&(va, _)) = pieces.iter().find(|&&(_, p)| self.in_flight_over(p)) {
+            return Err(MemError::Locked(va));
         }
+        Ok(())
+    }
+
+    /// [`settle_pieces`](Self::settle_pieces), then lands what the card holds there too.
+    fn settle_and_land(&mut self, pieces: &[(Span, PhysSpan)]) -> Result<(), MemError> {
+        self.settle_pieces(pieces)?;
+        for &(_, phys) in pieces {
+            self.land_on_card(phys, None)?;
+        }
+        Ok(())
+    }
+
+    /// Before `span` stops showing `pieces`: lands what the card holds in the parts no
+    /// view outside `span` shows (the bytes must stay reachable by the title).
+    fn land_unshown(&mut self, span: Span, pieces: &[(Span, PhysSpan)]) -> Result<(), MemError> {
+        self.settle_pieces(pieces)?;
+        for &(_, phys) in pieces {
+            let mut elsewhere: RangeMap<()> = RangeMap::new();
+            for (v, p) in self.space.views_of(phys) {
+                if !span.overlaps(v) {
+                    elsewhere.insert(p.span, ());
+                }
+            }
+            for gap in elsewhere.gaps(phys.span) {
+                self.land_on_card(PhysSpan::new(phys.backing, gap), None)?;
+            }
+        }
+        Ok(())
     }
 
     fn drop_in_flight(&mut self, phys: PhysSpan) {
@@ -738,11 +941,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// The title's protection changed over `span`.
     fn protection_changed(&mut self, span: Span) {
         for (va, phys) in self.space.mapped(span) {
-            let writable = self
-                .space
-                .views_of(phys)
-                .iter()
-                .any(|(v, _)| self.space.mapping_at(v.start).is_some_and(|(_, m)| m.prot.can_write()));
+            let writable = self.space.views_of(phys).iter().any(|(v, _)| {
+                self.space
+                    .mapping_at(v.start)
+                    .is_some_and(|(_, m)| m.prot.can_write())
+            });
             self.ranges.observe(
                 phys,
                 Seen::Protected {
@@ -754,7 +957,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             if !writable {
                 // No view writes it any more: cold at once (still asked once more).
                 for key in keys_of(phys) {
-                    if self.blocks.get(&key).is_some_and(|b| b.phase != Phase::Cold)
+                    if self
+                        .blocks
+                        .get(&key)
+                        .is_some_and(|b| b.phase != Phase::Cold)
                         && self.kind(key) == Kind::Cold
                     {
                         self.arm(key);
@@ -772,7 +978,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn release(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.mapped(span);
-        self.settle_pieces(&pieces)?;
+        self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
         for (va, phys) in self.space.release(span) {
             if matches!(phys.backing, Backing::Private(_)) {
@@ -799,7 +1005,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let span = AddressSpace::pages_span(at, pages.len())
             .ok_or(MemError::NotReserved(Span::new(at, at)))?;
         let old = self.space.mapped(span);
-        self.settle_pieces(&old)?;
+        self.land_unshown(span, &old)?;
         self.unguard(&old);
         if let Err(e) = self.space.map_pages(at, pages, prot) {
             for &(va, phys) in &old {
@@ -825,6 +1031,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
                 m.remove(phys.span);
             }
             self.forget_blocks(phys);
+            if let Some(m) = self.on_card.get_mut(&Backing::Pages) {
+                m.remove(phys.span);
+            }
         }
         Ok(())
     }
@@ -837,7 +1046,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         prot: Protection,
     ) -> Result<(), MemError> {
         let old = self.space.mapped(span);
-        self.settle_pieces(&old)?;
+        self.land_unshown(span, &old)?;
         self.unguard(&old);
         if let Err(e) = self.space.map_view(span, section, offset, prot) {
             for &(va, phys) in &old {
@@ -851,7 +1060,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn unmap(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.mapped(span);
-        self.settle_pieces(&pieces)?;
+        self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
         for (_, phys) in self.space.unmap(span) {
             if let Backing::Section(id) = phys.backing
@@ -896,7 +1105,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn free(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.mapped(span);
-        self.settle_pieces(&pieces)?;
+        self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
         for (va, phys) in self.space.unmap(span) {
             if matches!(phys.backing, Backing::Private(_)) {
@@ -916,6 +1125,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.resolve(span)?;
         self.settle_pieces(&pieces)?;
         for &(_, phys) in &pieces {
+            // Bytes left on the card in these blocks land first: the kernel may write only
+            // part of them.
+            for key in keys_of(phys) {
+                self.land_on_card(block_phys(key), None)?;
+            }
             // The kernel cannot take our faults: open the blocks first.
             self.open_for_kernel(phys);
             self.kernel_touched(phys);
@@ -943,6 +1157,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.stats.kernel_writes += 1;
         for (_, phys) in pieces {
             self.drop_in_flight(phys);
+            self.drop_on_card(phys);
             self.kernel_touched(phys);
         }
         Ok(())
@@ -951,6 +1166,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     fn kernel_wrote_phys(&mut self, phys: PhysSpan) -> Result<(), MemError> {
         self.stats.kernel_writes += 1;
         self.drop_in_flight(phys);
+        self.drop_on_card(phys);
         self.kernel_touched(phys);
         Ok(())
     }
@@ -1046,8 +1262,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             self.stats.staged_live += staging.len() as u64;
             self.staged.push_back(staging);
             self.stats.staged_peak = self.stats.staged_peak.max(self.stats.staged_live);
-            self.stats.staged_peak_subs =
-                self.stats.staged_peak_subs.max(self.staged.len() as u64);
+            self.stats.staged_peak_subs = self.stats.staged_peak_subs.max(self.staged.len() as u64);
         }
 
         let card_sub = CardSubmission {
@@ -1072,9 +1287,26 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             // The card's copy is newer until it lands.
             self.stale(t);
         }
+        let quiet = self.cfg.quiet_epochs;
+        let now = self.now();
+        for &w in &card_sub.writes {
+            let cpu_quiet = keys_of(w).all(|k| {
+                self.blocks
+                    .get(&k)
+                    .is_none_or(|b| now.0 - b.last_write.0 >= quiet && !b.written)
+            });
+            self.ranges.observe(
+                w,
+                Seen::GpuWrote {
+                    named: true,
+                    cpu_quiet,
+                },
+            );
+        }
         self.pending.push_back(Pending {
             fence: sub.fence,
             targets,
+            writes: card_sub.writes.len(),
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
@@ -1089,7 +1321,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.card.wait(fence)?;
         self.passed = self.passed.max(fence);
         // The card has run the copies of submissions up to here: their stagings go.
-        while self.staged.front().is_some_and(|st| st.fence <= self.passed) {
+        while self
+            .staged
+            .front()
+            .is_some_and(|st| st.fence <= self.passed)
+        {
             if let Some(st) = self.staged.pop_front() {
                 self.stats.staged_live -= st.len() as u64;
             }
@@ -1099,7 +1335,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
-        self.settle_pieces(&pieces)
+        self.settle_and_land(&pieces)
     }
 
     fn counters(&self) -> ClassCounters {
@@ -1114,7 +1350,12 @@ impl FakeClassMem {
     /// On fakes, with `cfg`.
     #[must_use]
     pub fn fake(cfg: Config) -> Self {
-        Self::new(FakeTitle::default(), FakeCard::default(), FakeOs::default(), cfg)
+        Self::new(
+            FakeTitle::default(),
+            FakeCard::default(),
+            FakeOs::default(),
+            cfg,
+        )
     }
 
     /// Takes the faults an access to `va` of this kind would take, as the OS would
@@ -1186,8 +1427,28 @@ impl Harness for FakeClassMem {
     }
 
     fn peek_all(&mut self) -> Vec<(Span, u64)> {
-        let pages = &self.title.pages;
-        crate::replay::digests_of_space(&self.space, |phys, out| pages.read(phys, out))
+        let (pages, card) = (&self.title.pages, &self.card.pages);
+        let on_card = &self.on_card;
+        let in_flight = &self.in_flight;
+        crate::replay::digests_of_space(&self.space, |phys, out| {
+            pages.read(phys, out);
+            // What the title would read there: a fault lands the card's bytes.
+            if let Some(m) = on_card.get(&phys.backing) {
+                for (part, ()) in m.overlapping(phys.span) {
+                    let at = (part.start - phys.span.start) as usize;
+                    card.read(
+                        PhysSpan::new(phys.backing, part),
+                        &mut out[at..at + part.len() as usize],
+                    );
+                }
+            }
+            if let Some(m) = in_flight.get(&phys.backing) {
+                for (part, _) in m.overlapping(phys.span) {
+                    let at = (part.start - phys.span.start) as usize;
+                    out[at..at + part.len() as usize].fill(0);
+                }
+            }
+        })
     }
 }
 
@@ -1242,7 +1503,9 @@ mod tests {
 
     fn run(mem: &mut FakeClassMem, events: Vec<Event>) -> crate::replay::ReplayReport {
         replay_with(
-            events.into_iter().map(|event| Ok(Record { nanos: 0, event })),
+            events
+                .into_iter()
+                .map(|event| Ok(Record { nanos: 0, event })),
             mem,
             &mut FakeAlwaysCopy::fake(),
             Checks { at_retire: true },
@@ -1264,7 +1527,9 @@ mod tests {
         let report = run(&mut broken, write_before_arming());
         assert!(!report.agrees());
         assert!(
-            report.divergences[0].what.contains("read other bytes on the card"),
+            report.divergences[0]
+                .what
+                .contains("read other bytes on the card"),
             "{:#?}",
             report.divergences
         );
