@@ -107,6 +107,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         self.inner.read_back(fence, from, out)
     }
 
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<vcs_mem::Span>, MemError> {
+        self.inner.changed(fence, from)
+    }
+
     fn release(&mut self, fence: Fence) {
         self.inner.release(fence);
     }

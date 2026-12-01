@@ -38,8 +38,9 @@ pub struct Options {
     pub side: Option<PathBuf>,
     /// How many differences to print.
     pub first: usize,
-    /// `ClassMem`'s quiet epochs before a block is armed cold.
-    pub quiet_epochs: u64,
+    /// `ClassMem`'s settings (`--quiet-epochs`; `--before` and the `--no-*` options turn
+    /// the follow-up mechanisms off, to measure against them).
+    pub config: Config,
     /// Stop after this many records.
     pub limit: Option<usize>,
     /// Print progress every this many records (0: never).
@@ -52,7 +53,7 @@ impl Options {
         let mut trace: Option<PathBuf> = None;
         let mut side: Option<Option<PathBuf>> = None;
         let mut first = 20;
-        let mut quiet_epochs = Config::default().quiet_epochs;
+        let mut config = Config::default();
         let mut limit = None;
         let mut progress = 1_000_000;
         let mut it = args.iter();
@@ -71,8 +72,17 @@ impl Options {
                 "--no-side" => side = Some(None),
                 "--first" => first = number("--first", value("--first")?)? as usize,
                 "--quiet-epochs" => {
-                    quiet_epochs = number("--quiet-epochs", value("--quiet-epochs")?)?;
+                    config.quiet_epochs = number("--quiet-epochs", value("--quiet-epochs")?)?;
                 }
+                "--before" => {
+                    config = Config {
+                        quiet_epochs: config.quiet_epochs,
+                        ..Config::BEFORE
+                    };
+                }
+                "--no-interpreted" => config.interpreted_changed_only = false,
+                "--no-lazy-s" => config.lazy_s = false,
+                "--no-keep-hot" => config.keep_hot = false,
                 "--limit" => limit = Some(number("--limit", value("--limit")?)? as usize),
                 "--progress" => progress = number("--progress", value("--progress")?)? as usize,
                 s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -97,7 +107,7 @@ impl Options {
             trace,
             side,
             first,
-            quiet_epochs,
+            config,
             limit,
             progress,
         })
@@ -197,9 +207,7 @@ pub fn run(o: &Options) -> Result<String, String> {
     };
     let mut merged = WithSide::new(main, side);
     let started = Instant::now();
-    let mut classed = VersionClassMem::versions(Config {
-        quiet_epochs: o.quiet_epochs,
-    });
+    let mut classed = VersionClassMem::versions(o.config);
     let mut oracle = VersionAlwaysCopy::versions();
     let limit = o.limit.unwrap_or(usize::MAX);
     let progress = o.progress;
@@ -247,6 +255,7 @@ pub fn run(o: &Options) -> Result<String, String> {
         gb(peak_commit)
     );
     let _ = writeln!(out, "trace time covered: {:.1} s", last_nanos as f64 / 1e9);
+    let _ = writeln!(out, "ClassMem settings: {:?}", o.config);
     let (t_pieces, c_pieces) = classed.title().pieces();
     let _ = writeln!(
         out,
@@ -322,7 +331,7 @@ pub fn run(o: &Options) -> Result<String, String> {
     );
     let _ = writeln!(
         out,
-        "\nClassMem mechanisms: write-watch asks {} ({}), guarded {}, armed {} (caught by the last ask {}), cold reopened {}, kernel writes into guards {}, unnamed card writes {}, left on the card {}, landed on a fault {}, staging peak {} submissions",
+        "\nClassMem mechanisms: write-watch asks {} ({}), guarded {}, armed {} (caught by the last ask {}), cold reopened {}, kernel writes into guards {}, unnamed card writes {}, left on the card {} (S {}), landed on a fault {}, staging peak {} submissions",
         m.watch_asks,
         gb(m.watch_asked_bytes),
         gb(m.guarded_bytes),
@@ -332,6 +341,7 @@ pub fn run(o: &Options) -> Result<String, String> {
         m.kernel_refused,
         gb(m.unnamed_bytes),
         gb(m.left_on_card),
+        gb(m.left_on_card_s),
         gb(m.landed_on_fault),
         m.staged_peak_subs
     );
@@ -385,7 +395,11 @@ pub fn run(o: &Options) -> Result<String, String> {
             .join(", ")
     );
     let refused = classed.ranges().book().refused();
-    let _ = writeln!(out, "\nrefused by the rules: {refused}");
+    let _ = writeln!(
+        out,
+        "\nrefused by the rules: {refused}; held back by keeping hot ranges hot: {}",
+        classed.ranges().kept_hot()
+    );
 
     let _ = writeln!(out, "\n## Side file\n");
     match &o.side {
@@ -422,9 +436,20 @@ mod tests {
         .unwrap();
         assert_eq!(o.trace, PathBuf::from("t.vcsmem"));
         assert_eq!(
-            (o.side, o.first, o.quiet_epochs, o.limit),
+            (o.side, o.first, o.config.quiet_epochs, o.limit),
             (None, 5, 8, Some(100))
         );
+        assert_eq!(o.config, Config::quiet(8));
+        let o = Options::parse(&args(&["t", "--quiet-epochs", "16", "--before"])).unwrap();
+        assert_eq!(
+            o.config,
+            Config {
+                quiet_epochs: 16,
+                ..Config::BEFORE
+            }
+        );
+        let o = Options::parse(&args(&["t", "--no-lazy-s"])).unwrap();
+        assert!(!o.config.lazy_s && o.config.keep_hot && o.config.interpreted_changed_only);
         let o = Options::parse(&args(&["t.vcsmem", "--side", "s.x"])).unwrap();
         assert_eq!(o.side, Some(PathBuf::from("s.x")));
         assert!(Options::parse(&args(&["a", "b"])).is_err());

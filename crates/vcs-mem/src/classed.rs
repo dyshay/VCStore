@@ -17,11 +17,19 @@
 //! | **C→G cold** | Open (write-watch where the OS gives it, else a guard set at each use), then, after [`Config::quiet_epochs`] with no write, **armed** (protected), **asked once more**, and **cold**: protected read-only, never asked. The first write faults, reopens it and reclassifies it. |
 //! | **C→G hot** | Never guarded. With write-watch, the pages written since the last use; without, all that is used. Quiet for [`Config::quiet_epochs`]: armed and cold like the above. |
 //! | **S** | The same machine as C→G cold: write-watch where the OS gives it, else a guard set at each use (a fault opens the block until its next use). Written at [`HOT_STREAK`] uses in a row: C→G hot. Quiet: C→G cold. |
-//! | **G→C, interpreted** | Copied at every use (fences and descriptors the CPU writes often are never guarded, part 1 item 4). |
+//! | **Interpreted** | The same machine as C→G cold ([`Config::interpreted_changed_only`]): only what a write was seen on since the last use is copied. `desc` asks the same bookkeeping which addresses were written since it last asked ([`ClassMem::interpreted_written`]) and reads them without a fault ([`ClassMem::read_unfaulting`]). |
+//! | **G→C** | Copied at every use (fences the CPU resets often are never guarded, part 1 item 4). |
 //!
 //! **Safety rule** (part 1): a card write the graph cannot name
-//! ([`ClassMem::submit_with_unnamed`]) makes its range S, and S lands after its fence in
+//! ([`ClassMem::submit_with_unnamed`]) makes its range S, and lands after its fence in
 //! full, never left on the card.
+//!
+//! **S after a named card write** ([`Config::lazy_s`]): what the card wrote is left there
+//! as G's is (below), in blocks of the cold machine; the first CPU access lands it. The
+//! console makes card writes visible to the CPU only at a sync point the title waits for
+//! (a fence or label, with a cache write-back asked for); a title touching those bytes
+//! later gets the newest card bytes from the fault, which is what the console guarantees
+//! at the earliest, never older ones.
 //!
 //! **G→C**: after a fence, only bytes the graph named as written by the card land, to
 //! every view at once (they are kept by physical address). Bytes of class G (card only)
@@ -56,15 +64,58 @@ use crate::space::AddressSpace;
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
 /// Settings of the mechanisms.
+///
+/// The three switches below were measured on the replay of a recorded run
+/// (`docs/replay-2026-12-01.md`, "Follow-up"); [`Config::BEFORE`] turns them all off, to
+/// measure against what came before them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
     /// Epochs (submissions) a block must go without a write before it is armed cold.
     pub quiet_epochs: u64,
+    /// Interpreted ranges (descriptors, indirect arguments) are copied only where a
+    /// write was seen since their last use (write-watch, or a guard where the OS gives
+    /// none), instead of whole at every use.
+    pub interpreted_changed_only: bool,
+    /// S bytes a **named** card write left are kept on the card, like G's, behind a
+    /// no-access guard, and land on the first CPU access (or when our code needs them).
+    /// Only in blocks of the cold machine (a hot block is written by the CPU at every
+    /// use: it would fault every time). Unnamed card writes still land in full.
+    pub lazy_s: bool,
+    /// A named card write into a C→G hot range while the CPU is still writing it keeps
+    /// it hot instead of making it S (which the next writes made hot again).
+    pub keep_hot: bool,
+}
+
+impl Config {
+    /// The settings used unless a caller asks otherwise.
+    pub const DEFAULT: Self = Self {
+        quiet_epochs: 64,
+        interpreted_changed_only: true,
+        lazy_s: true,
+        keep_hot: true,
+    };
+
+    /// The mechanisms as they were before the three switches (for measuring).
+    pub const BEFORE: Self = Self {
+        interpreted_changed_only: false,
+        lazy_s: false,
+        keep_hot: false,
+        ..Self::DEFAULT
+    };
+
+    /// [`Config::DEFAULT`] with `quiet_epochs`.
+    #[must_use]
+    pub const fn quiet(quiet_epochs: u64) -> Self {
+        Self {
+            quiet_epochs,
+            ..Self::DEFAULT
+        }
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { quiet_epochs: 64 }
+        Self::DEFAULT
     }
 }
 
@@ -103,13 +154,15 @@ pub struct Block {
 /// How a block's writes are learnt, from the classes in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    /// Copied at every use: G→C and interpreted ranges, which the CPU writes often and
-    /// which must not be guarded.
+    /// Copied at every use: G→C ranges (fences the CPU resets), which the CPU writes
+    /// often and which must not be guarded; interpreted ranges too without
+    /// [`Config::interpreted_changed_only`].
     Copied,
     /// C→G hot: never guarded (it is written at every use). With write-watch, only the
     /// pages written since the last use are copied; without, all it uses.
     Hot,
-    /// The cold machine: C→G cold, S and G.
+    /// The cold machine: C→G cold, S, G, and interpreted with
+    /// [`Config::interpreted_changed_only`].
     Cold,
 }
 
@@ -133,6 +186,8 @@ struct Pending {
     targets: Vec<PhysSpan>,
     /// How many of `targets` are writes (the rest are labels, which always land).
     writes: usize,
+    /// How many of the writes the graph named (the rest are unnamed: they land in full).
+    named: usize,
 }
 
 /// What the mechanisms did.
@@ -173,6 +228,10 @@ pub struct MechStats {
     pub unnamed_bytes: u64,
     /// Bytes the card wrote that were left there instead of landing.
     pub left_on_card: u64,
+    /// Of those, bytes of class S ([`Config::lazy_s`]).
+    pub left_on_card_s: u64,
+    /// Bytes of card writes the card did not change (not landed: the title keeps its own).
+    pub unchanged: u64,
     /// Bytes landed by a fault (a title access to bytes left on the card).
     pub landed_on_fault: u64,
     /// Bytes our own code read from the card's copy.
@@ -221,6 +280,9 @@ pub struct ClassMem<T, C, O> {
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
+    /// Addresses `desc` was given by [`interpreted_written`](Self::interpreted_written)
+    /// and that no write (CPU, kernel, card) nor a change of mapping touched since.
+    desc_seen: RangeMap<()>,
     stats: MechStats,
     /// Tests only: arm without asking once more (to show the replay catches it).
     #[cfg(test)]
@@ -240,10 +302,12 @@ impl Piece for Via {
 impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// A `mem` over these sides, with an empty address space.
     pub fn new(title: T, card: C, os: O, cfg: Config) -> Self {
+        let mut ranges = Ranges::new();
+        ranges.set_keep_hot(cfg.keep_hot);
         Self {
             cfg,
             space: AddressSpace::new(),
-            ranges: Ranges::new(),
+            ranges,
             attrs: RangeMap::new(),
             title,
             card,
@@ -261,6 +325,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             on_card: HashMap::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
+            desc_seen: RangeMap::new(),
             stats: MechStats::default(),
             #[cfg(test)]
             skip_once_more: false,
@@ -295,6 +360,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// The card's side.
     pub const fn card(&self) -> &C {
         &self.card
+    }
+
+    /// The card's side, to change (tests: how the fake card writes).
+    pub const fn card_mut(&mut self) -> &mut C {
+        &mut self.card
     }
 
     /// The OS side.
@@ -348,6 +418,17 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(m) = self.fresh.get_mut(&phys.backing) {
             m.remove(phys.span);
         }
+        // What `desc` was given there is out of date too, through every view.
+        if !self.desc_seen.is_empty() {
+            for (va, _) in self.space.views_of(phys) {
+                self.desc_seen.remove(va);
+            }
+        }
+    }
+
+    /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
+    fn remapped(&mut self, span: Span) {
+        self.desc_seen.remove(span);
     }
 
     fn make_fresh(&mut self, phys: PhysSpan) {
@@ -365,7 +446,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             return Kind::Copied;
         }
         let has = |c: &[Class]| records.iter().any(|(_, r)| c.contains(&r.class));
-        if has(&[Class::GtoC, Class::Interpreted]) {
+        if has(&[Class::GtoC]) || (!self.cfg.interpreted_changed_only && has(&[Class::Interpreted]))
+        {
             Kind::Copied
         } else if has(&[Class::HotCtoG]) {
             Kind::Hot
@@ -505,6 +587,65 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         Ok(())
+    }
+
+    /// For `desc`: the parts of `within` written since the last call that covered them
+    /// (by the CPU, the kernel or the card, or whose mapping changed), in address order;
+    /// they are forgotten once given. Parts not mapped are given as written (a read there
+    /// fails). The first call gives all of `within`.
+    ///
+    /// Writes are learnt the way the copies to the card learn them: write-watch is asked
+    /// for the blocks under `within`; a guarded block's writes faulted already; a block
+    /// with neither is given whole. Granularity: the OS page with write-watch, the 64 KiB
+    /// block without.
+    pub fn interpreted_written(&mut self, within: Span) -> Vec<Span> {
+        if within.is_empty() {
+            return Vec::new();
+        }
+        let mut keys: Vec<Key> = self
+            .space
+            .mapped(within)
+            .into_iter()
+            .flat_map(|(_, phys)| keys_of(phys))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            self.learn_writes(key);
+        }
+        let out = self.desc_seen.gaps(within);
+        self.desc_seen.insert(within, ());
+        out
+    }
+
+    /// Learns the CPU writes to a block that are not known yet, outside a use by the card
+    /// (what [`sync_block`](Self::sync_block) does first, without its count of uses).
+    fn learn_writes(&mut self, key: Key) {
+        let b = *self.block(key);
+        if b.watch {
+            if self.ask(key) {
+                self.saw_write(key, block_phys(key), false);
+            }
+        } else if !b.guard.blocks(true) {
+            // Writable and unwatched: anything may have been written. A block of the cold
+            // machine is guarded from now on (as its next use would), so the writes after
+            // this call fault instead of being guessed again.
+            self.stale(block_phys(key));
+            if b.phase == Phase::Open && self.kind(key) == Kind::Cold {
+                self.block(key).phase = Phase::Guarded;
+                self.apply_guard(key);
+            }
+        }
+    }
+
+    /// For `desc`: reads title memory at `at` as the title would read it now (the card's
+    /// copy where bytes were left there), with no fault and no change of class; false if
+    /// a byte is not mapped. It waits for card writes in flight over the bytes.
+    pub fn read_unfaulting(&mut self, at: Addr, out: &mut [u8]) -> bool {
+        let Some(span) = Span::at(at, out.len() as u64) else {
+            return false;
+        };
+        self.read_current(span, out).is_ok()
     }
 
     /// Puts the block's guard on every view of it, if it changed.
@@ -838,6 +979,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             };
             for (i, &target) in sub.targets.iter().enumerate() {
                 let label = i >= sub.writes;
+                let named = i < sub.named;
                 let mine: Vec<Span> =
                     self.in_flight
                         .get(&target.backing)
@@ -854,36 +996,59 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                         m.remove(span);
                     }
                     if label {
+                        // A label writes all its bytes.
                         self.land(sub.fence, piece)?;
                         continue;
                     }
-                    // Card-only bytes stay there; the rest lands.
-                    let mut at = span.start;
-                    for (p, r) in self.ranges.book().records(piece) {
-                        if p.span.start > at {
-                            self.land(
-                                sub.fence,
-                                PhysSpan::new(target.backing, Span::new(at, p.span.start)),
-                            )?;
-                        }
-                        if r.class == Class::G {
-                            self.leave_on_card(p);
-                        } else {
-                            self.land(sub.fence, p)?;
-                        }
-                        at = p.span.end;
-                    }
-                    if at < span.end {
-                        self.land(
-                            sub.fence,
-                            PhysSpan::new(target.backing, Span::new(at, span.end)),
-                        )?;
+                    // Only what the card changed: the title's stores to the other bytes,
+                    // made while it ran, stay (they are stale on the card already).
+                    let changed = self.card.changed(sub.fence, piece)?;
+                    self.stats.unchanged +=
+                        span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
+                    for part in changed {
+                        let part = PhysSpan::new(target.backing, part);
+                        self.land_or_leave(sub.fence, part, named)?;
                     }
                 }
             }
             self.card.release(sub.fence);
         }
         Ok(())
+    }
+
+    /// Lands what a card write changed in `phys`, or leaves it on the card: card-only
+    /// bytes, and S bytes of a named write with [`Config::lazy_s`].
+    fn land_or_leave(&mut self, fence: Fence, phys: PhysSpan, named: bool) -> Result<(), MemError> {
+        let mut at = phys.span.start;
+        for (p, r) in self.ranges.book().records(phys) {
+            if p.span.start > at {
+                self.land(
+                    fence,
+                    PhysSpan::new(phys.backing, Span::new(at, p.span.start)),
+                )?;
+            }
+            if r.class == Class::G {
+                self.leave_on_card(p);
+            } else if named && r.class == Class::S && self.lazy_s_in(p) {
+                self.stats.left_on_card_s += p.span.len();
+                self.leave_on_card(p);
+            } else {
+                self.land(fence, p)?;
+            }
+            at = p.span.end;
+        }
+        if at < phys.span.end {
+            self.land(
+                fence,
+                PhysSpan::new(phys.backing, Span::new(at, phys.span.end)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether S bytes a named card write left in `phys` stay on the card.
+    fn lazy_s_in(&self, phys: PhysSpan) -> bool {
+        self.cfg.lazy_s && keys_of(phys).all(|k| self.kind(k) == Kind::Cold)
     }
 
     fn settle_pieces(&mut self, pieces: &[(Span, PhysSpan)]) -> Result<(), MemError> {
@@ -994,6 +1159,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
+        self.remapped(span);
         for (va, phys) in self.space.release(span) {
             if matches!(phys.backing, Backing::Private(_)) {
                 self.os.stop_watch(va);
@@ -1027,6 +1193,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             }
             return Err(e);
         }
+        self.remapped(span);
         self.mapped(span);
         Ok(())
     }
@@ -1068,6 +1235,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             }
             return Err(e);
         }
+        self.remapped(span);
         self.mapped(span);
         Ok(())
     }
@@ -1076,6 +1244,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
+        self.remapped(span);
         for (_, phys) in self.space.unmap(span) {
             if let Backing::Section(id) = phys.backing
                 && self.space.section_bytes(id).is_none()
@@ -1096,6 +1265,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn allocate(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
         let backing = self.space.commit_private(span, Protection::READ_WRITE)?;
+        self.remapped(span);
         self.attrs.insert(span, attrs);
         // Private memory has one view: the OS can watch it, if it was allocated so.
         if self.os.start_watch(span) {
@@ -1121,6 +1291,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
+        self.remapped(span);
         for (va, phys) in self.space.unmap(span) {
             if matches!(phys.backing, Backing::Private(_)) {
                 self.os.stop_watch(va);
@@ -1365,6 +1536,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             fence: sub.fence,
             targets,
             writes: card_sub.writes.len(),
+            named,
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
@@ -1581,7 +1753,7 @@ mod tests {
 
     #[test]
     fn asking_once_more_catches_a_write_made_before_the_protection() {
-        let cfg = Config { quiet_epochs: 3 };
+        let cfg = Config::quiet(3);
         let mut m = FakeClassMem::fake(cfg);
         let report = run(&mut m, write_before_arming());
         assert!(report.agrees(), "{:#?}", report.divergences);

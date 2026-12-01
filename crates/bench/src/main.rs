@@ -12,9 +12,12 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
   Output: %LOCALAPPDATA%\\vcstore\\runs\\probe-inplace-<time>\\
        bench replay-trace [TRACE] [--side FILE | --no-side] [--first N]
                           [--quiet-epochs E] [--limit R] [--progress R]
+                          [--before | --no-interpreted --no-lazy-s --no-keep-hot]
   Replays a recorded memory trace (TRACE, else %VCSTORE_TRACE%) through
   ClassMem and the always-copy oracle, on the CPU, and prints what each
   copied, landed and watched, and the first N differences (default 20).
+  --before turns off what the 2026-12-01 follow-up added (interpreted
+  copied when changed, S left on the card, hot kept hot); --no-* one each.
   The side file defaults to TRACE with `x` appended. The output holds
   addresses: keep it out of the repository.";
 

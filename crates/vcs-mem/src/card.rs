@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::iface::{Fence, MemError};
-use crate::span::{Addr, Backing, PhysSpan};
+use crate::span::{Addr, Backing, PhysSpan, Span};
 
 /// What one submission does on the card, in physical terms.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -109,6 +109,15 @@ pub trait CardMemory {
     /// Bytes of `from` as submission `fence` left them; `from` is within one of its
     /// writes or labels, and the fence has passed.
     fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
+    /// The parts of `from` (within one of submission `fence`'s writes, the fence passed)
+    /// whose bytes the submission changed, in order. A declared write names what the card
+    /// **may** write (a whole buffer bound for writing); the console's card writes only
+    /// the bytes it touches, so the title's stores to the others, made while the
+    /// submission was in flight, must survive the landing. In the game: the readback
+    /// compared with a copy of the target taken right before the submission. Bytes the
+    /// card rewrote with the value they had are not told apart (a CPU store there raced
+    /// the card; the console does not define which one wins).
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError>;
     /// `mem` has landed what submission `fence` wrote; its readback space may be reused.
     fn release(&mut self, fence: Fence);
     /// The card's current bytes at `from`; every submission that wrote them has passed.
@@ -363,6 +372,9 @@ impl FakeCardSide for FakeCard {
     }
 }
 
+/// One target of a submission, the parts of it written, and its bytes afterwards.
+type Snapshot = (PhysSpan, Vec<Span>, Vec<u8>);
+
 /// A card in RAM. A submission runs at once when executed: it records a digest of what
 /// it read, writes [`pattern`] bytes seeded by its fence over its writes, then its labels.
 /// Its fence passes only when waited for, so code that lands before waiting is caught.
@@ -370,7 +382,13 @@ impl FakeCardSide for FakeCard {
 pub struct FakeCard {
     /// The card's copy.
     pub pages: Pages,
-    snapshots: HashMap<Fence, Vec<(PhysSpan, Vec<u8>)>>,
+    /// When not 0, a submission touches only every other run of this many bytes of each
+    /// write (those whose number, counted by physical offset, is even), as a shader
+    /// writing part of a buffer bound whole does.
+    pub touch_stride: u64,
+    /// Per submission: each target, the parts of it the submission wrote, and its bytes
+    /// after the submission.
+    snapshots: HashMap<Fence, Vec<Snapshot>>,
     digests: Vec<(Fence, u64)>,
     executed: Fence,
     passed: Fence,
@@ -419,23 +437,46 @@ impl CardMemory for FakeCard {
             d = digest(d, &buf);
         }
         self.digests.push((sub.fence, d));
+        let targets: Vec<PhysSpan> = sub
+            .writes
+            .iter()
+            .copied()
+            .chain(sub.labels.iter().map(|l| l.0))
+            .collect();
+        // What each write touches (the fake knows it exactly; the game compares the
+        // readback with the target as it was before).
+        let mut touched: Vec<Vec<Span>> = Vec::new();
         for &w in &sub.writes {
-            self.pages.fill(w, sub.fence.0);
+            let mut parts = Vec::new();
+            if self.touch_stride == 0 {
+                parts.push(w.span);
+            } else {
+                let n = self.touch_stride;
+                let mut at = w.span.start;
+                while at < w.span.end {
+                    let end = ((at / n + 1) * n).min(w.span.end);
+                    if (at / n).is_multiple_of(2) {
+                        parts.push(Span::new(at, end));
+                    }
+                    at = end;
+                }
+            }
+            for &p in &parts {
+                self.pages.fill(PhysSpan::new(w.backing, p), sub.fence.0);
+            }
+            touched.push(parts);
         }
+        // A label writes all its bytes.
+        touched.extend(sub.labels.iter().map(|l| vec![l.0.span]));
         for &(at, value) in &sub.labels {
             let bytes = value.to_le_bytes();
             self.pages.write(at, &bytes[..at.span.len() as usize]);
         }
         let mut snap = Vec::new();
-        for target in sub
-            .writes
-            .iter()
-            .copied()
-            .chain(sub.labels.iter().map(|l| l.0))
-        {
+        for (target, parts) in targets.into_iter().zip(touched) {
             let mut buf = vec![0; target.span.len() as usize];
             self.pages.read(target, &mut buf);
-            snap.push((target, buf));
+            snap.push((target, parts, buf));
         }
         self.snapshots.insert(sub.fence, snap);
         self.executed = sub.fence;
@@ -460,14 +501,33 @@ impl CardMemory for FakeCard {
             .snapshots
             .get(&fence)
             .ok_or(MemError::Card("no readback for this fence"))?;
-        let (target, bytes) = snap
+        let (target, _, bytes) = snap
             .iter()
             .rev()
-            .find(|(t, _)| t.backing == from.backing && t.span.contains(from.span))
+            .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
             .ok_or(MemError::Card("not written by this submission"))?;
         let at = (from.span.start - target.span.start) as usize;
         out.copy_from_slice(&bytes[at..at + out.len()]);
         Ok(())
+    }
+
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        if fence > self.passed {
+            return Err(MemError::Card("read back before its fence passed"));
+        }
+        let snap = self
+            .snapshots
+            .get(&fence)
+            .ok_or(MemError::Card("no readback for this fence"))?;
+        let (_, parts, _) = snap
+            .iter()
+            .rev()
+            .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
+            .ok_or(MemError::Card("not written by this submission"))?;
+        Ok(parts
+            .iter()
+            .filter_map(|p| p.intersect(from.span))
+            .collect())
     }
 
     fn release(&mut self, fence: Fence) {
@@ -483,7 +543,6 @@ impl CardMemory for FakeCard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::span::Span;
 
     fn p(a: u64, b: u64) -> PhysSpan {
         PhysSpan::new(Backing::Section(1), Span::new(a, b))

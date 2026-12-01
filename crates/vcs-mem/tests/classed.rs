@@ -95,7 +95,7 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
     (report, test, oracle)
 }
 
-const QUIET: Config = Config { quiet_epochs: 4 };
+const QUIET: Config = Config::quiet(4);
 
 /// Four pool pages shown at three addresses (two writable, one read-only), described as
 /// a texture.
@@ -447,6 +447,14 @@ mod deferred {
             out: &mut [u8],
         ) -> Result<(), MemError> {
             self.card.read_back(fence, from, out)
+        }
+
+        fn changed(
+            &mut self,
+            fence: Fence,
+            from: PhysSpan,
+        ) -> Result<Vec<vcs_mem::Span>, MemError> {
+            self.card.changed(fence, from)
         }
 
         fn release(&mut self, fence: Fence) {
@@ -865,4 +873,285 @@ fn an_unnamed_card_write_makes_s_and_lands_in_full() {
             .class_at(PhysSpan::new(Backing::Pages, s(40 * P, 40 * P + 1))),
         Some(Class::S)
     );
+}
+
+// --- Follow-up of the replay: interpreted, lazy S, hot kept hot -------------------------
+
+fn descriptors() -> Attrs {
+    Attrs {
+        gpu: GpuAccess::Read,
+        hint: UseHint::Descriptors,
+        ..Attrs::default()
+    }
+}
+
+/// A descriptor heap of four blocks, filled, then one small write a frame in a block that
+/// moves, and every frame the card reads all of it. `pages`: on pool pages shown at two
+/// addresses (no write-watch); else a private allocation (write-watched).
+fn descriptor_frames(pages: bool) -> (Script, Span) {
+    let mut sc = Script::default();
+    let heap = s(0x100 * P, 0x104 * P);
+    if pages {
+        let alias = s(0x200 * P, 0x204 * P);
+        for v in [heap, alias] {
+            sc.push(Event::Reserve(v));
+            sc.push(Event::MapPages {
+                at: v.start,
+                pages: vec![60, 61, 62, 63],
+                prot: Protection::READ_WRITE,
+            });
+        }
+        sc.push(Event::SetAttrs(heap, descriptors()));
+    } else {
+        sc.push(Event::Allocate(heap, descriptors()));
+    }
+    sc.push(Event::CpuWrite(heap));
+    for frame in 0..20u64 {
+        let at = heap.start + (frame % 4) * P + 0x3000;
+        sc.push(Event::CpuWrite(s(at, at + 0x40)));
+        sc.use_(&[heap], &[]);
+    }
+    (sc, heap)
+}
+
+#[test]
+fn interpreted_ranges_copy_only_what_changed() {
+    for pages in [false, true] {
+        let (sc, _) = descriptor_frames(pages);
+        let (_, m, o) = run(&sc, QUIET, !pages);
+        let (ms, os) = (m.stats(), o.stats());
+        assert_eq!(os.bytes_in, 20 * 4 * P);
+        if pages {
+            // No write-watch: guarded, the written block faults and is copied whole.
+            assert_eq!(ms.bytes_in, 4 * P + 19 * P, "{ms:?}");
+            assert_eq!(ms.faults, 19);
+        } else {
+            // Write-watch: the written page only, and no fault.
+            assert_eq!(ms.bytes_in, 4 * P + 19 * 0x1000, "{ms:?}");
+            assert_eq!(ms.faults, 0);
+        }
+        // Before: copied whole at every use, like the oracle.
+        let (_, b, _) = run(&sc, Config::BEFORE, !pages);
+        assert_eq!(b.stats().bytes_in, os.bytes_in);
+    }
+}
+
+#[test]
+fn desc_is_told_what_was_written_and_reads_without_a_fault() {
+    use vcs_mem::{Harness, Mem};
+    for watch in [true, false] {
+        let mut m = FakeClassMem::fake(QUIET);
+        m.os_mut().can_watch = watch;
+        let heap = s(0x100 * P, 0x102 * P);
+        if watch {
+            m.allocate(heap, descriptors()).unwrap();
+        } else {
+            m.reserve(heap).unwrap();
+            m.map_pages(heap.start, &[70, 71], Protection::READ_WRITE)
+                .unwrap();
+            m.set_attrs(heap, descriptors()).unwrap();
+        }
+        m.cpu_write(heap, 1).unwrap();
+        assert_eq!(m.interpreted_written(heap), vec![heap], "all of it, once");
+        // The card uses it: from now on the block is watched or guarded.
+        m.submit(&Submission {
+            fence: Fence(1),
+            reads: vec![heap],
+            ..Submission::default()
+        })
+        .unwrap();
+        m.retire(Fence(1)).unwrap();
+        assert!(m.interpreted_written(heap).is_empty());
+        let at = heap.start + P + 0x2345;
+        m.cpu_write(s(at, at + 0x40), 2).unwrap();
+        let page = if watch {
+            s(heap.start + P + 0x2000, heap.start + P + 0x3000)
+        } else {
+            s(heap.start + P, heap.end)
+        };
+        assert_eq!(m.interpreted_written(heap), vec![page]);
+        assert!(m.interpreted_written(heap).is_empty(), "given once");
+        // The copy to the card still finds the write, though desc asked first.
+        let before = m.stats().bytes_in;
+        m.submit(&Submission {
+            fence: Fence(2),
+            reads: vec![heap],
+            ..Submission::default()
+        })
+        .unwrap();
+        assert_eq!(m.stats().bytes_in - before, page.len());
+        // A card write there is a write too.
+        m.submit(&Submission {
+            fence: Fence(3),
+            writes: vec![s(heap.start, heap.start + 0x100)],
+            ..Submission::default()
+        })
+        .unwrap();
+        m.retire(Fence(3)).unwrap();
+        assert_eq!(
+            m.interpreted_written(heap),
+            vec![s(heap.start, heap.start + 0x100)]
+        );
+        // Reads take no fault, and fail outside what is mapped.
+        let faults = m.stats().faults;
+        let mut out = vec![0u8; 0x40];
+        assert!(m.read_unfaulting(at, &mut out));
+        assert!(out.iter().any(|&b| b != 0));
+        assert!(!m.read_unfaulting(heap.end - 0x10, &mut out));
+        assert_eq!(m.stats().faults, faults);
+        // Unmapped parts are given as written.
+        let wider = s(heap.start, heap.end + P);
+        assert_eq!(
+            m.interpreted_written(wider),
+            vec![s(heap.end, heap.end + P)]
+        );
+    }
+}
+
+#[test]
+fn s_bytes_the_card_wrote_wait_on_the_card_for_their_first_reader() {
+    let mut sc = Script::default();
+    let heap = s(0x70 * P, 0x74 * P);
+    let part = s(heap.start + P, heap.start + 3 * P);
+    sc.push(Event::Allocate(heap, unknown()));
+    for _ in 0..5 {
+        // The CPU writes the heap and the card writes part of it in the same frame: S.
+        sc.push(Event::CpuWrite(s(heap.start, heap.start + 0x100)));
+        sc.use_(&[heap], &[part]);
+    }
+    // The card reads what it wrote: nothing to copy, it holds the bytes.
+    sc.use_(&[part], &[]);
+    sc.push(Event::CpuRead(s(part.start + 0x10, part.start + 0x20)));
+    let (_, m, o) = run(&sc, QUIET, true);
+    let (ms, os) = (m.stats(), o.stats());
+    assert_eq!(os.bytes_out, 5 * 2 * P);
+    // The first four writes found the CPU busy in their blocks (S); by the fifth, the
+    // CPU had left them alone for the quiet time (card only). Both wait on the card.
+    assert_eq!(ms.left_on_card, os.bytes_out);
+    assert_eq!(ms.left_on_card_s, 4 * 2 * P);
+    // One fault lands the run the title read, once.
+    assert_eq!(
+        (ms.faults, ms.landed_on_fault, ms.bytes_out),
+        (1, 2 * P, 2 * P),
+        "{ms:?}"
+    );
+    let (_, b, _) = run(&sc, Config::BEFORE, true);
+    // Before: the four S writes landed in full, and the read landed the fifth.
+    assert_eq!(b.stats().bytes_out, os.bytes_out);
+}
+
+#[test]
+fn a_hot_range_the_card_also_writes_stays_hot() {
+    let mut sc = Script::default();
+    let ring = s(0x60 * P, 0x62 * P);
+    sc.push(Event::Allocate(ring, unknown()));
+    for frame in 0..20u64 {
+        let at = ring.start + (frame % 8) * 0x1000;
+        sc.push(Event::CpuWrite(s(at, at + 0x100)));
+        sc.use_(&[ring], &[s(ring.start + 0x9000, ring.start + 0xa000)]);
+    }
+    let changes = |m: &FakeClassMem| {
+        m.ranges()
+            .transitions()
+            .iter()
+            .filter(|t| t.from.is_some())
+            .count()
+    };
+    let (_, m, _) = run(&sc, QUIET, true);
+    let (_, b, _) = run(&sc, Config::BEFORE, true);
+    assert!(
+        m.ranges().kept_hot() > 0 && changes(&m) < changes(&b),
+        "{} against {}",
+        changes(&m),
+        changes(&b)
+    );
+    assert!(
+        b.ranges()
+            .transitions()
+            .iter()
+            .any(|t| t.from == Some(Class::HotCtoG) && t.to == Class::S),
+        "before: the flip"
+    );
+    assert!(
+        !m.ranges()
+            .transitions()
+            .iter()
+            .any(|t| t.from == Some(Class::HotCtoG) && t.to == Class::S)
+    );
+}
+
+// --- Landing only what the card changed ---------------------------------------------------
+
+/// A buffer bound whole for writing, of which the card writes only every other 256 bytes;
+/// the title stores into the others while the submission is in flight. Those stores must
+/// survive the landing, in the oracle and in `ClassMem` (all classes that land: S, G→C,
+/// and G, which a later read lands from the card).
+#[test]
+fn landing_keeps_the_titles_stores_to_bytes_the_card_did_not_write() {
+    use vcs_mem::{FakeCard, Harness, TitleMemory, card::pattern};
+    for (attrs, lazy) in [
+        (unknown(), false),
+        (unknown(), true),
+        (render_target(), true),
+        (
+            Attrs {
+                gpu: GpuAccess::ReadWrite,
+                coherent: true,
+                gpu_uncached: true,
+                ..Attrs::default()
+            },
+            true,
+        ),
+    ] {
+        let cfg = Config {
+            lazy_s: lazy,
+            ..QUIET
+        };
+        let mut m = FakeClassMem::fake(cfg);
+        let mut o = FakeAlwaysCopy::fake();
+        for card in [m.card_mut() as &mut FakeCard, o.card_mut()] {
+            card.touch_stride = 0x100;
+        }
+        let buf = s(0x80 * P, 0x80 * P + 0x1000);
+        for x in [&mut m as &mut dyn Harness, &mut o as &mut dyn Harness] {
+            x.allocate(buf, attrs).unwrap();
+            x.cpu_write(buf, 100).unwrap();
+            x.submit(&Submission {
+                fence: Fence(1),
+                writes: vec![buf],
+                ..Submission::default()
+            })
+            .unwrap();
+            // In flight: the title stores into a run the card does not touch.
+            x.cpu_write(s(buf.start + 0x100, buf.start + 0x200), 200)
+                .unwrap();
+            x.retire(Fence(1)).unwrap();
+        }
+        assert_eq!(m.peek_all(), o.peek_all(), "{attrs:?}");
+        assert_eq!(m.cpu_digest(buf), o.cpu_digest(buf));
+        // The oracle: the title's store survived, and the card's bytes landed.
+        let phys = o.space().resolve(buf).unwrap()[0].1;
+        let mut got = vec![0u8; 0x1000];
+        o.title_mut().read(buf.start, phys, &mut got).unwrap();
+        let byte = |seed, off: u64| pattern(seed, phys.backing, phys.span.start + off);
+        assert_eq!(
+            &got[0x100..0x200],
+            &(0x100..0x200).map(|o| byte(200, o)).collect::<Vec<_>>()[..],
+            "the title's store stays"
+        );
+        assert_eq!(
+            &got[..0x100],
+            &(0..0x100).map(|o| byte(1, o)).collect::<Vec<_>>()[..],
+            "the card wrote 0x0..0x100"
+        );
+        assert_eq!(
+            &got[0x300..0x400],
+            &(0x300..0x400).map(|o| byte(100, o)).collect::<Vec<_>>()[..],
+            "the card did not write 0x300..0x400"
+        );
+        // `ClassMem` landed half, or left it on the card.
+        let st = m.stats();
+        assert_eq!(st.unchanged, 0x800, "{attrs:?}");
+        assert_eq!(st.bytes_out + st.left_on_card, 0x800 + st.landed_on_fault);
+    }
 }

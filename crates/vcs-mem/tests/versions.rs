@@ -252,7 +252,7 @@ fn run<A: Harness, B: Harness>(events: &[Event], test: &mut A, oracle: &mut B) -
 /// those bytes out on both sides.
 #[test]
 fn versions_find_what_bytes_find_and_move_as_much() {
-    let cfg = Config { quiet_epochs: 4 };
+    let cfg = Config::quiet(4);
     for seed in [0x9e37_79b9_7f4a_7c15, 0x2545_f491_4f6c_dd1d, 7] {
         let events = synthetic(seed);
         let (mut bm, mut bo) = (FakeClassMem::fake(cfg), FakeAlwaysCopy::fake());

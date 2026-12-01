@@ -517,6 +517,7 @@ dependencies = [
 name = "vcs-desc"
 version = "0.1.0"
 dependencies = [
+ "vcs-mem",
  "windows",
 ]
 
