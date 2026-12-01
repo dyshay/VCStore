@@ -24,12 +24,27 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
   What one guard fault (vcs-mem's Windows guards and fault handler), one
   re-arm, one write-watch ask and one copy cost on this PC, in µs: median,
   p90, p99, max. CPU only. Defaults: 20000 samples a case; write-watch over
-  64 MB, 512 MB and 4 GB.";
+  64 MB, 512 MB and 4 GB.
+       bench probe-submit [--preset light|town|outdoor] [--mem copy|classes]
+                          [--frames F] [--warmup W] [--workers N] [--out DIR] [--all]
+                          [--draws N] [--dispatches N] [--lists N] [--compute-queues N]
+                          [--uploads N] [--in-flight N] [--target WxH] [--card lean|ram] [--coalesce]
+  The submission path on synthetic frames shaped like the title's: list calls,
+  decoding, the work graph's workers and submitting thread, the Direct3D 12
+  back end on the card and mem (always copy, or the classes with the Windows
+  guards). Per frame: median, p90, p99 of each thread's busy time, translation,
+  ExecuteCommandLists, mem staging and landing, the card's busy and idle time,
+  counts. Defaults: outdoor, copy, 600 frames after 120. --all: every preset
+  with both mems, one child process each. Uses the card: run it alone.
+  Output: %LOCALAPPDATA%\\vcstore\\bench\\probe-submit-<preset>-<mem>-<time>\\";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("probe-faults") {
         return probe_faults(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("probe-submit") {
+        return probe_submit(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("replay-trace") {
         return replay_trace(&args[1..]);
@@ -94,6 +109,36 @@ fn probe_faults(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("bench probe-faults: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn probe_submit(args: &[String]) -> ExitCode {
+    // What the parts log at warning level and above (refusals, errors) goes to stderr.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+        .with_writer(std::io::stderr)
+        .try_init();
+    let options = match bench::probe_submit::Options::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("bench probe-submit: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = if options.all {
+        bench::probe_submit::run_all(&options)
+    } else {
+        bench::probe_submit::run(&options).map(|o| format!("{}run folder: {}", o.text, o.dir.display()))
+    };
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("bench probe-submit: {e}");
             ExitCode::FAILURE
         }
     }
