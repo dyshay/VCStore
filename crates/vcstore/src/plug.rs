@@ -4,36 +4,41 @@
 //! | Part | What | Made by |
 //! |---|---|---|
 //! | [`Plugged::front`] (`vcs_graph::Front`) | the title's queue calls in, frames of the work graph out; the queues it made | `vcs-device`'s [`StreamFront`]: lists decoded by `vcs-gpu-front` at submission (open lists with their kickoffs and close); calls handed over at a present or when the frame thread asks |
-//! | [`Plugged::encoder`] (`vcs_gpu_back::Encoder`) | the graph's works recorded as Direct3D 12 commands on the workers | `vcs-gpu-front`'s `FrontEncoder` over `D3d12Commands`, with [`HostObjectsNotYet`] |
+//! | [`Plugged::encoder`] (`vcs_gpu_back::Encoder`) | the graph's works recorded as Direct3D 12 commands on the workers | `vcs-gpu-front`'s `FrontEncoder` over `D3d12Commands`, with [`TitleObjects`]; its counts in [`Plugged::encoded`] |
 //! | [`Plugged::gpu_side`] (`vcs_hle::seam::gpu::GpuSide`) | `d3d12_xs.dll`'s entry points: the device the title makes, and through it its queues, lists, fences, heaps, resources; frame events and presents | `vcs-device`'s device layer, on the back end's pacer (period, frame slots, tokens, present admission) |
 //! | [`Plugged::device`] (`vcs_res::seam::ConsoleDevice`) | the device the resource side's objects answer with | `vcs-device` |
 //!
 //! Without a device (`--no-gpu`) the front completes every signal at once (the title's
 //! fence waits pass) and the encoder records nothing.
 //!
-//! **What the encoder cannot reach yet** ([`HostObjectsNotYet`]): the resource side's
-//! host pipelines and root signatures (`vcs-res` makes them on a draw it records itself),
-//! host command signatures, `mem`'s card side on Direct3D 12 (title memory as card
-//! buffers; the core runs `mem` over a card kept in RAM) and `vcs-desc`'s tables. Until
-//! they answer, each work is skipped and counted (`Skip::Missing`).
+//! **What the encoder reaches** ([`TitleObjects`]): the resource side's host pipelines,
+//! each with its root signature and where it takes the title's root arguments
+//! (`vcs_res::host_binding_of`, never waited for: a pipeline still being made skips its
+//! work, counted). **Not yet:** `mem`'s card side on Direct3D 12 (title memory as card
+//! buffers; the core runs `mem` over a card kept in RAM), so no root view, vertex or
+//! index buffer has a host address; `vcs-desc`'s heaps on the host, so no descriptor
+//! table; host command signatures. Each work that needs one is skipped and counted by
+//! reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second line).
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vcs_gpu_back::backend::Inbox;
 use vcs_gpu_back::d3d12::{D3d12Host, D3d12List, D3d12Rec};
 use vcs_gpu_back::pacing::Pacing;
 use vcs_gpu_back::record::EncodeWork;
 use vcs_gpu_back::{Encoder, MemUse};
-use vcs_gpu_front::d3d12::{D3d12Commands, HostObjects};
+use vcs_gpu_front::binding::{Binding, RootView, StageBinding, UserWord, ViewKind, ViewUse, Word};
+use vcs_gpu_front::d3d12::{D3d12Commands, HostObjects, HostPipeline};
 use vcs_gpu_front::stream::{Bind, PipelineId, RootSigId, SignatureId};
-use vcs_gpu_front::FrontEncoder;
+use vcs_gpu_front::{EncodeStats, FrontEncoder, Skip};
 use vcs_device::StreamFront;
 use vcs_graph::{ConsoleActions, Plane, Queue};
 use vcs_hle::seam::gpu::GpuSide;
 use vcs_mem::SharedMem;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12CommandSignature, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+    D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12CommandSignature, ID3D12Resource, ID3D12RootSignature,
 };
 
 /// What the device layer may need of the core: the host device and queues
@@ -52,6 +57,8 @@ pub struct Plugged {
     pub encoder: AnyEncoder,
     pub gpu_side: &'static dyn GpuSide,
     pub device: Option<Box<dyn vcs_res::seam::ConsoleDevice>>,
+    /// What the encoder recorded and skipped (with a device).
+    pub encoded: Option<Arc<EncodeStats>>,
 }
 
 /// The parts of `gpu-front`. `None`: a run with no device (`--no-gpu`).
@@ -67,28 +74,112 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
         vcs_device::resource::set_host(Some(Arc::clone(&c.host) as Arc<dyn vcs_gpu_back::TitleResources>));
     }
     let front = Arc::clone(&vcs_device::layer().front);
-    let encoder: Box<dyn Encoder<D3d12Host>> = if with_device {
-        Box::new(FrontEncoder::new(D3d12Commands::new(HostObjectsNotYet)))
+    let (encoder, encoded): (Box<dyn Encoder<D3d12Host>>, _) = if with_device {
+        let e = FrontEncoder::new(D3d12Commands::new(TitleObjects::default()));
+        let stats = e.stats();
+        (Box::new(e), Some(stats))
     } else {
-        Box::new(DropEncoder::default())
+        (Box::new(DropEncoder::default()), None)
     };
     Plugged {
         front,
         encoder: AnyEncoder(encoder),
         gpu_side: &vcs_device::DEVICE_LAYER,
         device: Some(Box::new(vcs_device::device::ConsoleDevice)),
+        encoded,
     }
 }
 
-/// The host objects the encoder asks for, none of which is reachable yet (module
-/// documentation).
-pub struct HostObjectsNotYet;
+/// The host objects the encoder asks for in a run (module documentation).
+#[derive(Default)]
+pub struct TitleObjects {
+    /// Bindings made from the resource side's layouts, by serial, with the host pipeline
+    /// they were made for (a serial used again names another pipeline).
+    bindings: Mutex<HashMap<u32, (usize, Arc<Binding>)>>,
+}
 
-impl HostObjects for HostObjectsNotYet {
-    fn pipeline(&self, _: PipelineId) -> Option<ID3D12PipelineState> {
-        None
+/// Where a translated pipeline takes the title's root arguments, from the resource side's
+/// layout of its root signature.
+#[must_use]
+pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
+    use vcs_res::WordKind;
+    let word = |w: &vcs_res::LayoutWord| UserWord {
+        index: w.index,
+        slot: u32::from(w.slot),
+        dword: w.dword,
+        word: match w.kind {
+            WordKind::Constant => Word::Constant,
+            WordKind::Table => Word::Table,
+            WordKind::Fixed(v) => Word::Fixed(v),
+            WordKind::RootAddress { high } => Word::RootAddress { high },
+            WordKind::ViewBias => Word::ViewBias,
+            WordKind::Zero => Word::Zero,
+            WordKind::Host(what) => Word::Unsupported(what),
+        },
+    };
+    let view = |v: &vcs_res::LayoutView, kind| RootView {
+        slot: u32::from(v.slot),
+        param: v.param,
+        kind,
+        table: v.table,
+        biased: v.biased,
+        use_: match v.own {
+            None => ViewUse::Title,
+            Some(vcs_res::OWN_PAIR_MISSES) => {
+                vcs_res::pair_misses_address().map_or(ViewUse::Unsupported(vcs_res::OWN_PAIR_MISSES), ViewUse::Ours)
+            }
+            Some(what) => ViewUse::Unsupported(what),
+        },
+    };
+    Binding {
+        stages: l
+            .stages
+            .iter()
+            .map(|s| StageBinding {
+                user: s.user_data,
+                words: s.words.iter().map(word).collect(),
+                views: s
+                    .cbvs
+                    .iter()
+                    .map(|v| view(v, ViewKind::Cbv))
+                    .chain(s.srvs.iter().map(|v| view(v, ViewKind::Srv)))
+                    .chain(s.uavs.iter().map(|v| view(v, ViewKind::Uav)))
+                    .collect(),
+            })
+            .collect(),
+        rects: l.rects,
+        mesh: l.mesh,
+    }
+}
+
+impl HostObjects for TitleObjects {
+    fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
+        let l = match vcs_res::host_binding_of(id.0) {
+            vcs_res::HostAsk::Ready(l) => l,
+            vcs_res::HostAsk::Building => return Err(Skip::Missing("host pipeline (being made)")),
+            vcs_res::HostAsk::Unknown => return Err(Skip::Missing("pipeline (unknown to the resource side)")),
+            vcs_res::HostAsk::LeftOut(_) => return Err(Skip::Unsupported("a pipeline left out on purpose")),
+            vcs_res::HostAsk::Refused => {
+                return Err(Skip::Unsupported("a pipeline with no host pipeline (not translated, or refused)"));
+            }
+        };
+        let key = windows::core::Interface::as_raw(&l.pso) as usize;
+        let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+        let binding = match bindings.get(&id.0) {
+            Some((k, b)) if *k == key => Arc::clone(b),
+            _ => {
+                let b = Arc::new(binding_of(&l));
+                bindings.insert(id.0, (key, Arc::clone(&b)));
+                b
+            }
+        };
+        Ok(HostPipeline {
+            pso: l.pso,
+            root: Some((l.root, binding)),
+        })
     }
     fn root_signature(&self, _: RootSigId) -> Option<ID3D12RootSignature> {
+        // Every title pipeline is translated: its host root signature is its own.
         None
     }
     fn command_signature(&self, _: SignatureId) -> Option<ID3D12CommandSignature> {

@@ -686,6 +686,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The host pipeline if it is made; otherwise queues it (on first use) and
 /// returns `None` at once, for a draw that has another pipeline to fall back
 /// on meanwhile.
+/// Why a pipeline is left out on purpose, if it is.
+pub(crate) fn left_out_why(p: &Arc<Pending>) -> Option<&'static str> {
+    p.left_out
+}
+
+/// Whether its making has ended without a host pipeline.
+pub(crate) fn refused(p: &Arc<Pending>) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         return None;

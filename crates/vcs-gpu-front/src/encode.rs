@@ -7,21 +7,33 @@
 //! recorder puts the graph's internal transitions before the command they name, and
 //! the stitch lists between segments come from the graph's tracker.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vcs_gpu_back::record::EncodeWork;
 use vcs_gpu_back::{Encoder, Host, MemUse};
 use vcs_graph::{Access, ConsoleActions, Plane, Queue};
 
+use crate::stream::Call;
 use crate::work::Work;
 
 /// Why a work was not recorded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Skip {
     /// The host cannot do it (yet): what.
     Unsupported(&'static str),
     /// An object it names is not known to the host: which kind.
     Missing(&'static str),
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::Missing(what) => write!(f, "missing: {what}"),
+        }
+    }
 }
 
 /// Records works on a host.
@@ -40,10 +52,29 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
     fn compose(&self, _host: &H, _rec: &mut H::Recording, _queue: Queue, _planes: &[Plane]) {}
 }
 
+/// The kind of a work, as the counters name it.
+#[must_use]
+pub const fn kind(op: &Call) -> &'static str {
+    match op {
+        Call::Draw { .. } | Call::DrawIndexed { .. } => "draw",
+        Call::Dispatch { .. } | Call::DispatchX { .. } => "dispatch",
+        Call::ExecuteIndirect { .. } => "indirect",
+        Call::CopyBuffer { .. } | Call::CopyResource { .. } | Call::CopyMemory { .. } => "copy",
+        Call::FillMemory { .. } => "fill",
+        Call::ClearTarget { .. } | Call::ClearDepth { .. } => "clear",
+        _ => "other",
+    }
+}
+
 /// Counts since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeCounters {
+    /// Works recorded on the host, all kinds.
     pub recorded: u64,
+    /// Of them: draws, dispatches and indirect executions.
+    pub draws: u64,
+    pub dispatches: u64,
+    pub indirect: u64,
     pub skipped: u64,
     /// Works whose words could not be read.
     pub damaged: u64,
@@ -51,23 +82,99 @@ pub struct EncodeCounters {
     pub console_actions: u64,
 }
 
-/// The encoder `vcs_gpu_back::Recorder` runs on the workers.
-pub struct FrontEncoder<C> {
-    commands: C,
+/// What the encoder recorded and why it skipped the rest, shared with whoever reports it
+/// (the run's 5-second line).
+#[derive(Default)]
+pub struct EncodeStats {
     recorded: AtomicU64,
+    draws: AtomicU64,
+    dispatches: AtomicU64,
+    indirect: AtomicU64,
     skipped: AtomicU64,
     damaged: AtomicU64,
     actions: AtomicU64,
+    /// Skips by the kind of work and the reason.
+    skips: Mutex<BTreeMap<(&'static str, Skip), u64>>,
+}
+
+impl EncodeStats {
+    #[must_use]
+    pub fn counters(&self) -> EncodeCounters {
+        EncodeCounters {
+            recorded: self.recorded.load(Ordering::Relaxed),
+            draws: self.draws.load(Ordering::Relaxed),
+            dispatches: self.dispatches.load(Ordering::Relaxed),
+            indirect: self.indirect.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            damaged: self.damaged.load(Ordering::Relaxed),
+            console_actions: self.actions.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Works skipped, by kind and reason, most frequent first.
+    #[must_use]
+    pub fn skips(&self) -> Vec<(&'static str, Skip, u64)> {
+        let mut v: Vec<_> = self
+            .skips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&(k, s), &n)| (k, s, n))
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)).then(a.1.cmp(&b.1)));
+        v
+    }
+
+    fn recorded(&self, op: &Call) {
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+        let n = match kind(op) {
+            "draw" => &self.draws,
+            "dispatch" => &self.dispatches,
+            "indirect" => &self.indirect,
+            _ => return,
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a skip; returns how many works were skipped before it.
+    fn skipped(&self, op: &Call, skip: Skip) -> u64 {
+        *self
+            .skips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((kind(op), skip))
+            .or_default() += 1;
+        self.skipped.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for EncodeStats {
+    /// One line: what ran, then each skip reason with its count.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = self.counters();
+        write!(
+            f,
+            "recorded {} (draws {}, dispatches {}, indirect {}), skipped {}, damaged {}",
+            c.recorded, c.draws, c.dispatches, c.indirect, c.skipped, c.damaged
+        )?;
+        for (kind, skip, n) in self.skips() {
+            write!(f, "; {kind} {skip}: {n}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The encoder `vcs_gpu_back::Recorder` runs on the workers.
+pub struct FrontEncoder<C> {
+    commands: C,
+    stats: Arc<EncodeStats>,
 }
 
 impl<C> FrontEncoder<C> {
-    pub const fn new(commands: C) -> Self {
+    pub fn new(commands: C) -> Self {
         Self {
             commands,
-            recorded: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
-            damaged: AtomicU64::new(0),
-            actions: AtomicU64::new(0),
+            stats: Arc::default(),
         }
     }
 
@@ -77,12 +184,13 @@ impl<C> FrontEncoder<C> {
 
     #[must_use]
     pub fn counters(&self) -> EncodeCounters {
-        EncodeCounters {
-            recorded: self.recorded.load(Ordering::Relaxed),
-            skipped: self.skipped.load(Ordering::Relaxed),
-            damaged: self.damaged.load(Ordering::Relaxed),
-            console_actions: self.actions.load(Ordering::Relaxed),
-        }
+        self.stats.counters()
+    }
+
+    /// The counters, to report while the encoder runs.
+    #[must_use]
+    pub fn stats(&self) -> Arc<EncodeStats> {
+        Arc::clone(&self.stats)
     }
 }
 
@@ -91,7 +199,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         let w = match Work::read(work.words) {
             Ok(w) => w,
             Err(e) => {
-                self.damaged.fetch_add(1, Ordering::Relaxed);
+                self.stats.damaged.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(segment = ?work.segment, index = work.index, error = ?e, "a work's words are damaged: not recorded");
                 return;
             }
@@ -100,14 +208,14 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         memory.reads.extend_from_slice(&w.memory.reads);
         match self.commands.record(host, rec, &w, work.accesses) {
             Ok(()) => {
-                self.recorded.fetch_add(1, Ordering::Relaxed);
+                self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
                 memory.unnamed.extend_from_slice(&w.memory.unnamed);
             }
             Err(skip) => {
                 // A work not recorded writes nothing: declaring its writes would land the
                 // card's bytes over the title's.
-                let n = self.skipped.fetch_add(1, Ordering::Relaxed);
+                let n = self.stats.skipped(&w.op, skip);
                 if n < 16 || n.is_power_of_two() {
                     tracing::warn!(segment = ?work.segment, op = ?w.op, ?skip, skipped = n + 1, "a work not recorded");
                 }
@@ -126,7 +234,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
 
     fn actions(&self, _host: &H, _rec: &mut H::Recording, actions: ConsoleActions) {
         if !actions.is_empty() {
-            self.actions.fetch_add(1, Ordering::Relaxed);
+            self.stats.actions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -139,5 +247,30 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         _memory: &mut MemUse,
     ) {
         self.commands.compose(host, rec, queue, planes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works_are_counted_by_kind_and_skips_by_reason() {
+        let s = EncodeStats::default();
+        let draw = Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 };
+        let dispatch = Call::Dispatch { x: 1, y: 1, z: 1 };
+        s.recorded(&draw);
+        s.recorded(&dispatch);
+        s.recorded(&Call::FillMemory { dst: 0, bytes: 4, value: 0 });
+        let card = Skip::Missing("title memory on the card");
+        assert_eq!(s.skipped(&draw, card), 0);
+        assert_eq!(s.skipped(&draw, card), 1);
+        s.skipped(&dispatch, Skip::Unsupported("x"));
+        let c = s.counters();
+        assert_eq!((c.recorded, c.draws, c.dispatches, c.skipped), (3, 1, 1, 3));
+        assert_eq!(s.skips(), [("draw", card, 2), ("dispatch", Skip::Unsupported("x"), 1)]);
+        let line = s.to_string();
+        assert!(line.starts_with("recorded 3 (draws 1, dispatches 1, indirect 0), skipped 3"), "{line}");
+        assert!(line.contains("draw missing: title memory on the card: 2"), "{line}");
     }
 }

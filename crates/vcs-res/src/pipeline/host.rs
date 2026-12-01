@@ -503,6 +503,34 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VCSTORE_ROOT_SRV_DIRECT").is_none())
 }
 
+/// Whether root view `slot` (a read-write one with `uav`) is one of the translation's
+/// own buffers, not the title's: those stay root descriptors.
+pub(crate) fn is_ours(slot: u8, uav: bool) -> bool {
+    own_name(slot, uav).is_some()
+}
+
+/// Which of the translation's own buffers root view `slot` (a read-write one with
+/// `uav`) is, if it is one.
+pub(crate) fn own_name(slot: u8, uav: bool) -> Option<&'static str> {
+    use vcs_shader::emit::{
+        SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TABLE_STRIDES,
+        SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES,
+    };
+    Some(match (uav, slot) {
+        (true, SLOT_FAULTS) => "fault notes",
+        (true, SLOT_SAMPLED) => "sampled-texture notes",
+        (true, SLOT_MEET) => "meeting counter",
+        (true, SLOT_PAIR_MISSES) => crate::OWN_PAIR_MISSES,
+        (false, SLOT_STRIDES) => "the heap's table of strides",
+        (false, SLOT_TABLE_STRIDES) => "the heap's table of descriptor strides",
+        (false, SLOT_VIEW_ADDRESSES) => "the heap's view addresses",
+        (false, SLOT_MEMORY) => "title memory by address (its directory)",
+        // (a hardware ray tracing structure)
+        (false, s) if (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&s) => "a ray tracing structure",
+        _ => return None,
+    })
+}
+
 /// One root view in the title and its parameter in the host root signature.
 #[derive(Clone, Copy)]
 pub(crate) struct RootViewBinding {
@@ -686,19 +714,7 @@ impl HostPipeline {
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
-                    let ours = if uav {
-                        slot == vcs_shader::emit::SLOT_FAULTS || slot == vcs_shader::emit::SLOT_SAMPLED
-                            || slot == vcs_shader::emit::SLOT_MEET
-                            || slot == vcs_shader::emit::SLOT_PAIR_MISSES
-                    } else {
-                        slot == vcs_shader::emit::SLOT_STRIDES
-                            || slot == vcs_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == vcs_shader::emit::SLOT_VIEW_ADDRESSES
-                            || slot == vcs_shader::emit::SLOT_MEMORY
-                            // (a hardware ray tracing structure)
-                            || (vcs_shader::emit::SLOT_TLAS_BASE..=vcs_shader::emit::SLOT_TLAS_MAX)
-                                .contains(&slot)
-                    };
+                    let ours = is_ours(slot, uav);
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root

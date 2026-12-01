@@ -603,6 +603,187 @@ pub fn host_pipeline_of(
     made
 }
 
+/// What [`host_binding_of`] finds for a serial.
+#[cfg(windows)]
+pub enum HostAsk {
+    /// No live pipeline carries the serial.
+    Unknown,
+    /// Left out on purpose (the reason).
+    LeftOut(&'static str),
+    /// Being made (its first ask queued it); never waited for here.
+    Building,
+    /// Its shaders do not translate, or the host refused it.
+    Refused,
+    Ready(HostLayout),
+}
+
+/// One root view of a host pipeline: the title's root parameter (or a slot of the
+/// translation's own), the host root parameter, a one-view table rather than a root
+/// view, and whether it is bound from the 16 bytes below its address.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutView {
+    pub slot: u8,
+    pub param: u32,
+    pub table: bool,
+    pub biased: bool,
+    /// One of the translation's own buffers, not the title's: which.
+    pub own: Option<&'static str>,
+}
+
+/// What a user-data dword of a translated shader holds (`vcs_shader::emit`'s notes).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordKind {
+    /// The dword of the root constants at the slot.
+    Constant,
+    /// The byte offset of the slot's descriptor table in its heap.
+    Table,
+    /// A value fixed for every draw.
+    Fixed(u32),
+    /// The low or high half of the slot's root view address.
+    RootAddress { high: bool },
+    /// The bytes the slot's root view starts after the 16-byte boundary below it.
+    ViewBias,
+    /// Nothing the slot gives: 0.
+    Zero,
+    /// A host value the caller must make and cannot yet: what.
+    Host(&'static str),
+}
+
+/// One user-data dword: where it goes, the title's root parameter and dword in it.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutWord {
+    pub index: u32,
+    pub slot: u8,
+    pub dword: u32,
+    pub kind: WordKind,
+}
+
+/// What a user-data dword holds.
+#[cfg(windows)]
+fn word_kind(u: &vcs_shader::emit::UserData) -> WordKind {
+    use vcs_shader::RootType;
+    use vcs_shader::emit::{
+        USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+        USER_VIEW_BIAS,
+    };
+    match u.root {
+        RootType::Constants => WordKind::Constant,
+        RootType::Table => WordKind::Table,
+        RootType::Other(k) if k == USER_PIXEL_MASK => WordKind::Fixed(0xf),
+        RootType::Other(k) if k == USER_DISPATCH_THREADS_X => WordKind::Fixed(0),
+        RootType::Other(k) if k == USER_ROOT_ADDRESS => WordKind::RootAddress { high: false },
+        RootType::Other(k) if k == USER_ROOT_ADDRESS + 1 => WordKind::RootAddress { high: true },
+        RootType::Other(k) if k == USER_VIEW_BIAS => WordKind::ViewBias,
+        RootType::Other(k) if k == USER_MEMORY_BASE => WordKind::Host("title memory by address (its directory)"),
+        RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
+            WordKind::Host("the address of a view in a descriptor table")
+        }
+        RootType::Other(_) => WordKind::Host("a host value this build does not know"),
+        _ => WordKind::Zero,
+    }
+}
+
+/// One stage of a host pipeline: its user data (host root parameter, dwords, what each
+/// dword holds) and its root views.
+#[cfg(windows)]
+#[derive(Clone, Debug, Default)]
+pub struct LayoutStage {
+    pub user_data: Option<(u32, u32)>,
+    pub words: Vec<LayoutWord>,
+    pub cbvs: Vec<LayoutView>,
+    pub srvs: Vec<LayoutView>,
+    pub uavs: Vec<LayoutView>,
+}
+
+/// A host pipeline and where its root signature takes the title's root arguments.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct HostLayout {
+    pub pso: windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    pub root: windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    pub compute: bool,
+    pub mesh: bool,
+    pub rects: bool,
+    pub stages: Vec<LayoutStage>,
+}
+
+/// The host pipeline of the title pipeline whose packet carries `serial`, with the
+/// layout of its root signature ([`HostLayout`]), or why there is none now. Like
+/// [`host_pipeline_of`], the first ask queues it on the workers and nothing waits.
+#[cfg(windows)]
+#[must_use]
+pub fn host_binding_of(serial: u32) -> HostAsk {
+    let this = {
+        let serials = serials();
+        let Some(&this) = serials.get(&serial) else {
+            return HostAsk::Unknown;
+        };
+        let this = this as This;
+        if !object::add_ref_alive(this) {
+            return HostAsk::Unknown;
+        }
+        this
+    };
+    let pending = &pipeline(this).host;
+    let ask = if let Some(why) = make::left_out_why(pending) {
+        HostAsk::LeftOut(why)
+    } else {
+        match make::made_or_start(pending) {
+            Some(h) => {
+                let tabled = host::bounded_root_srvs();
+                // Root views: CBVs stay root descriptors; the title's SRVs and UAVs
+                // are one-view tables with bounded root views, the translation's own
+                // stay descriptors (`host::is_ours`).
+                let views = |v: &[host::RootViewBinding], kind: u8| -> Vec<LayoutView> {
+                    v.iter()
+                        .map(|b| {
+                            let own = if kind == 0 { None } else { host::own_name(b.slot, kind == 2) };
+                            LayoutView {
+                                slot: b.slot,
+                                param: b.param,
+                                table: kind != 0 && tabled && own.is_none(),
+                                biased: b.biased,
+                                own,
+                            }
+                        })
+                        .collect()
+                };
+                HostAsk::Ready(HostLayout {
+                    pso: h.pso.clone(),
+                    root: h.root.clone(),
+                    compute: h.compute,
+                    mesh: h.mesh,
+                    rects: h.rects,
+                    stages: h
+                        .stages
+                        .iter()
+                        .map(|s| LayoutStage {
+                            user_data: s.user_data,
+                            words: s
+                                .translated()
+                                .host
+                                .user_data
+                                .iter()
+                                .map(|u| LayoutWord { index: u.index, slot: u.slot, dword: u.dword, kind: word_kind(u) })
+                                .collect(),
+                            cbvs: views(&s.root_cbvs, 0),
+                            srvs: views(&s.root_srvs, 1),
+                            uavs: views(&s.root_uavs, 2),
+                        })
+                        .collect(),
+                })
+            }
+            None if make::refused(pending) => HostAsk::Refused,
+            None => HostAsk::Building,
+        }
+    };
+    release(this);
+    ask
+}
+
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 

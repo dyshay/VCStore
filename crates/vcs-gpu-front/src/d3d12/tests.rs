@@ -44,6 +44,9 @@ struct Objects {
     memory: ID3D12Resource,
     root: Option<ID3D12RootSignature>,
     pipeline: Option<ID3D12PipelineState>,
+    /// The pipeline takes its root arguments as translated shaders do (its root
+    /// signature is `root`).
+    binding: Option<std::sync::Arc<crate::binding::Binding>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -52,8 +55,13 @@ unsafe impl Send for Objects {}
 unsafe impl Sync for Objects {}
 
 impl HostObjects for Objects {
-    fn pipeline(&self, _: PipelineId) -> Option<ID3D12PipelineState> {
-        self.pipeline.clone()
+    fn pipeline(&self, _: PipelineId) -> Result<HostPipeline, Skip> {
+        let pso = self.pipeline.clone().ok_or(Skip::Missing("pipeline"))?;
+        let root = match &self.binding {
+            Some(b) => Some((self.root.clone().ok_or(Skip::Missing("root signature"))?, b.clone())),
+            None => None,
+        };
+        Ok(HostPipeline { pso, root })
     }
     fn root_signature(&self, _: RootSigId) -> Option<ID3D12RootSignature> {
         self.root.clone()
@@ -154,6 +162,7 @@ fn copies_fills_and_clears_reach_the_card() {
         memory: memory.clone(),
         root: None,
         pipeline: None,
+        binding: None,
     });
     let rec = |w: Work| {
         rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
@@ -263,6 +272,7 @@ fn a_dispatch_writes_title_memory_through_its_root_view() {
         memory: memory.clone(),
         root: Some(root),
         pipeline: Some(pipeline),
+        binding: None,
     });
     let mut state = State::default();
     for c in [
@@ -324,6 +334,7 @@ fn a_draw_fills_its_render_target() {
         memory,
         root: Some(root),
         pipeline: Some(pipeline),
+        binding: None,
     });
     let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
     rig.host.register(ResourceId(3), &rt, ResKind::Texture);
@@ -426,6 +437,7 @@ fn upload_cbv_and_uav_in_one_segment(force_legacy: bool) {
         memory: memory.clone(),
         root: Some(root),
         pipeline: Some(pipeline),
+        binding: None,
     }));
     let uploaded: Vec<u8> = (0..64u32).flat_map(|i| (i * 10).to_le_bytes()).collect();
     let bridge = Arc::new(StageOnce {
@@ -507,7 +519,7 @@ fn clears_of_title_targets_are_recorded() {
     let Some((device, _one)) = device() else { return };
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
-    let commands = D3d12Commands::new(Objects { memory, root: None, pipeline: None });
+    let commands = D3d12Commands::new(Objects { memory, root: None, pipeline: None, binding: None });
     let target = |format| TitleResourceDesc {
         dimension: 3,
         width: 64,

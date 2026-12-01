@@ -17,7 +17,10 @@
 //!   layout of a record, and the check of records on the CPU.
 //! - [`objects`]: what the front asks the device layer (resources' places in title
 //!   memory, signatures, table entries).
-//! - [`encode`]: `vcs_gpu_back::Encoder` over a [`encode::HostCommands`];
+//! - [`binding`]: where a host pipeline takes the title's root arguments (the translated
+//!   shaders' user data and root views), and the values put there.
+//! - [`encode`]: `vcs_gpu_back::Encoder` over a [`encode::HostCommands`], with counts of
+//!   what it recorded and of what it skipped, by reason ([`encode::EncodeStats`]);
 //!   [`d3d12`] records Direct3D 12 commands (dispatch, draw, indexed draw, indirect
 //!   execution, copies, clears); [`fake`] logs them on the CPU.
 //!
@@ -34,6 +37,7 @@
 //! The tests in [`d3d12`] that need a device run only with `VCSTORE_TEST_DEVICE` set
 //! (`1`: the default adapter, `warp`: WARP).
 
+pub mod binding;
 pub mod build;
 #[cfg(windows)]
 pub mod d3d12;
@@ -46,7 +50,7 @@ pub mod words;
 pub mod work;
 
 pub use build::{Built, Counters, build, segment_footprint};
-pub use encode::{EncodeCounters, FrontEncoder, HostCommands, Skip};
+pub use encode::{EncodeCounters, EncodeStats, FrontEncoder, HostCommands, Skip};
 pub use indirect::{Argument, Signature};
 pub use objects::{FakeObjects, Objects, ResourceInfo, TableUsage, TableView};
 pub use stream::{Bind, Call, PipelineId, RootSigId, RootValue, SignatureId};

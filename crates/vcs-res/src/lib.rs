@@ -93,7 +93,22 @@ pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
 }
 
 #[cfg(windows)]
-pub use pipeline::host_pipeline_of;
+pub use pipeline::{
+    HostAsk, HostLayout, LayoutStage, LayoutView, LayoutWord, WordKind, host_binding_of, host_pipeline_of,
+};
+
+/// The name [`LayoutView::own`] gives the buffer of [`pair_misses_address`].
+#[cfg(windows)]
+pub const OWN_PAIR_MISSES: &str = "pair-meeting notes";
+
+/// The host address of the buffer where console wave64 programs note the meetings of
+/// their two halves that ran out (the translation's own root view `SLOT_PAIR_MISSES`);
+/// `None` without a host.
+#[cfg(windows)]
+#[must_use]
+pub fn pair_misses_address() -> Option<u64> {
+    pairmiss::address()
+}
 
 /// The serial a pipeline's packet carries (dword 5), which names it in a
 /// list's stream; 0 for null.

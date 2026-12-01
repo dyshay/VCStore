@@ -20,7 +20,7 @@
 //! pass, so the next work sees its bytes. Copy lists, which run no shader, copy with the
 //! host's copy when the two ends lie in different buffers, and refuse otherwise (counted).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vcs_gpu_back::d3d12::{D3d12Host, D3d12Rec};
 use vcs_graph::Access;
@@ -41,13 +41,29 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::core::PCSTR;
 
+use crate::binding::{self, Binding, RootView, ViewKind, ViewUse};
 use crate::encode::{HostCommands, Skip};
 use crate::stream::{Bind, Call, DepthView, PipelineId, RootSigId, RootValue, SignatureId, TargetView};
 use crate::work::{State, Work};
 
+/// A host pipeline: its state, its root signature, and where it takes the title's root
+/// arguments.
+#[derive(Clone)]
+pub struct HostPipeline {
+    pub pso: ID3D12PipelineState,
+    /// The pipeline's own root signature (the translated shaders'), with its
+    /// [`Binding`]; `None`: the root signature the title set, whose parameters are the
+    /// title's slots.
+    pub root: Option<(ID3D12RootSignature, Arc<Binding>)>,
+}
+
 /// The host objects made for the title's, and where title memory lies on the card.
 pub trait HostObjects: Send + Sync + 'static {
-    fn pipeline(&self, id: PipelineId) -> Option<ID3D12PipelineState>;
+    /// The host pipeline of the title's pipeline `id`, or why there is none now (being
+    /// made: never waited for here).
+    fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip>;
+    /// The host root signature of the title's root signature `id` (pipelines with no
+    /// [`Binding`]).
     fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature>;
     fn command_signature(&self, id: SignatureId) -> Option<ID3D12CommandSignature>;
     /// The card's copy of title bytes `[addr, addr + len)`: a buffer and the offset of
@@ -55,8 +71,30 @@ pub trait HostObjects: Send + Sync + 'static {
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)>;
     /// The host GPU address of the card's copy of title address `addr`.
     fn gpu_address(&self, addr: u64) -> Option<u64>;
-    /// The host handle of the title's descriptor table `handle`, bound at root `slot`.
+    /// The host handle of the title's descriptor table `handle`, bound at root `slot`
+    /// (pipelines with no [`Binding`]).
     fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE>;
+    /// The byte offset of descriptor table `handle` in its heap, that heap being the view
+    /// heap the host's lists are opened with, in the title's order (translated shaders
+    /// index it directly). Default: no such heap.
+    fn table_offset(&self, _handle: u64) -> Result<u32, Skip> {
+        Err(Skip::Missing("the title's view heap on the host"))
+    }
+}
+
+/// The reason a work is skipped when title memory is not on the card.
+pub const NO_CARD_COPY: Skip = Skip::Missing("title memory on the card");
+
+/// [`binding::Values`] through the host objects.
+struct ValuesOf<'a, O>(&'a O);
+
+impl<O: HostObjects> binding::Values for ValuesOf<'_, O> {
+    fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
+        self.0.table_offset(handle)
+    }
+    fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
+        self.0.gpu_address(addr).ok_or(NO_CARD_COPY)
+    }
 }
 
 /// Render-target views in a heap of this module.
@@ -285,15 +323,27 @@ impl<O: HostObjects> D3d12Commands<O> {
         Ok(v)
     }
 
-    fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind) -> Result<(), Skip> {
+    /// Sets the pipeline, its root signature and the root arguments of `bind`; returns
+    /// the pipeline's binding (`None`: the title's slots are the host's parameters).
+    fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind) -> Result<Option<Arc<Binding>>, Skip> {
         let o = &self.objects;
-        let root = state
-            .root_signature(bind)
-            .ok_or(Skip::Missing("root signature"))?;
-        let root = o.root_signature(root).ok_or(Skip::Missing("root signature"))?;
-        let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline"))?;
-        let pipeline = o.pipeline(pipeline).ok_or(Skip::Missing("pipeline"))?;
+        let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
+        let pipeline = o.pipeline(pipeline)?;
         let compute = bind == Bind::Compute;
+        let (root, binding) = if let Some((root, binding)) = pipeline.root {
+            (root, Some(binding))
+        } else {
+            let root = state.root_signature(bind).ok_or(Skip::Missing("root signature"))?;
+            (o.root_signature(root).ok_or(Skip::Missing("root signature"))?, None)
+        };
+        if let Some(b) = &binding {
+            if b.stages.is_empty() {
+                return Err(Skip::Unsupported("a host pipeline with no stage"));
+            }
+            if b.mesh && !compute {
+                return Err(Skip::Unsupported("a mesh pipeline under a draw call"));
+            }
+        }
         // SAFETY: an open list of ours; objects the host keeps alive until the list has
         // run (the resource side holds them for the title's lifetime of the object).
         unsafe {
@@ -302,50 +352,43 @@ impl<O: HostObjects> D3d12Commands<O> {
             } else {
                 list.SetGraphicsRootSignature(&root);
             }
-            list.SetPipelineState(&pipeline);
+            list.SetPipelineState(&pipeline.pso);
         }
+        match &binding {
+            Some(b) => self.translated(list, state, bind, b)?,
+            None => self.plain(list, state, bind)?,
+        }
+        Ok(binding)
+    }
+
+    /// The title's root arguments at the host's parameters of the same index.
+    fn plain(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind) -> Result<(), Skip> {
+        let o = &self.objects;
+        let compute = bind == Bind::Compute;
         for (slot, value) in state.root_args(bind) {
             let slot = *slot;
-            let va = |a: u64| o.gpu_address(a).ok_or(Skip::Missing("title memory on the card"));
-            // SAFETY: as above; constants are read during the call.
-            unsafe {
-                match value {
-                    RootValue::Constants { offset, values } => {
-                        let (n, p) = (values.len() as u32, values.as_ptr().cast());
+            let va = |a: u64| o.gpu_address(a).ok_or(NO_CARD_COPY);
+            match value {
+                RootValue::Constants { offset, values } => {
+                    let (n, p) = (values.len() as u32, values.as_ptr().cast());
+                    // SAFETY: an open list; the constants are read during the call.
+                    unsafe {
                         if compute {
                             list.SetComputeRoot32BitConstants(slot, n, p, *offset);
                         } else {
                             list.SetGraphicsRoot32BitConstants(slot, n, p, *offset);
                         }
                     }
-                    RootValue::Cbv(a) => {
-                        let a = va(*a)?;
-                        if compute {
-                            list.SetComputeRootConstantBufferView(slot, a);
-                        } else {
-                            list.SetGraphicsRootConstantBufferView(slot, a);
-                        }
-                    }
-                    RootValue::Srv(a) => {
-                        let a = va(*a)?;
-                        if compute {
-                            list.SetComputeRootShaderResourceView(slot, a);
-                        } else {
-                            list.SetGraphicsRootShaderResourceView(slot, a);
-                        }
-                    }
-                    RootValue::Uav(a) => {
-                        let a = va(*a)?;
-                        if compute {
-                            list.SetComputeRootUnorderedAccessView(slot, a);
-                        } else {
-                            list.SetGraphicsRootUnorderedAccessView(slot, a);
-                        }
-                    }
-                    RootValue::Table(h) => {
-                        let t = o
-                            .table(bind, slot, *h)
-                            .ok_or(Skip::Missing("descriptor table"))?;
+                }
+                RootValue::Cbv(a) => set_view(list, compute, ViewKind::Cbv, slot, va(*a)?),
+                RootValue::Srv(a) => set_view(list, compute, ViewKind::Srv, slot, va(*a)?),
+                RootValue::Uav(a) => set_view(list, compute, ViewKind::Uav, slot, va(*a)?),
+                RootValue::Table(h) => {
+                    let t = o
+                        .table(bind, slot, *h)
+                        .ok_or(Skip::Missing("descriptor table"))?;
+                    // SAFETY: an open list; a handle in the heap the list is opened with.
+                    unsafe {
                         if compute {
                             list.SetComputeRootDescriptorTable(slot, t);
                         } else {
@@ -358,6 +401,63 @@ impl<O: HostObjects> D3d12Commands<O> {
         Ok(())
     }
 
+    /// The title's root arguments where the translated shaders read them: each stage's
+    /// user data, and its root views ([`binding`]).
+    fn translated(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, b: &Binding) -> Result<(), Skip> {
+        let o = &self.objects;
+        let compute = bind == Bind::Compute;
+        let args = state.root_args(bind);
+        // Everything is found before anything is set: a work skipped records nothing
+        // but its pipeline.
+        let mut stages = Vec::with_capacity(b.stages.len());
+        for stage in &b.stages {
+            let values = binding::user_values(stage, args, &ValuesOf(o))?;
+            let views = stage
+                .views
+                .iter()
+                .map(|v| Ok((v, self.root_view(args, v)?)))
+                .collect::<Result<Vec<_>, Skip>>()?;
+            stages.push((stage.user, values, views));
+        }
+        for (user, values, views) in stages {
+            if let Some((param, dwords)) = user {
+                // SAFETY: an open list; `values` holds `dwords` values and outlives the call.
+                unsafe {
+                    if compute {
+                        list.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    } else {
+                        list.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    }
+                }
+            }
+            for (v, gpu) in views {
+                set_view(list, compute, v.kind, v.param, gpu);
+            }
+        }
+        Ok(())
+    }
+
+    /// The host address a root view of a translated pipeline is bound at.
+    fn root_view(&self, args: &std::collections::BTreeMap<u32, RootValue>, v: &RootView) -> Result<u64, Skip> {
+        let address = match v.use_ {
+            ViewUse::Ours(gpu) => return Ok(gpu),
+            ViewUse::Unsupported(what) => return Err(Skip::Unsupported(what)),
+            ViewUse::Title => match args.get(&v.slot) {
+                Some(RootValue::Cbv(a) | RootValue::Srv(a) | RootValue::Uav(a)) => *a,
+                _ => return Err(Skip::Missing("a root view the shader reads (not set)")),
+            },
+        };
+        if v.table {
+            // A one-view table needs a slot in the shader-visible heap the lists are
+            // opened with, which `desc` fills.
+            return Err(Skip::Missing("a one-view table for a root view (the title's view heap on the host)"));
+        }
+        let gpu = self.objects.gpu_address(address).ok_or(NO_CARD_COPY)?;
+        // Raw read-write views, and biased ones, from the 16 bytes below; the shader adds
+        // the rest.
+        Ok(if v.biased || v.kind == ViewKind::Uav { gpu & !15 } else { gpu })
+    }
+
     /// Graphics state, targets included; `then` records the draw while the target heap
     /// is held.
     fn graphics(
@@ -368,7 +468,17 @@ impl<O: HostObjects> D3d12Commands<O> {
         indexed: bool,
         then: impl FnOnce(),
     ) -> Result<(), Skip> {
-        self.roots(list, state, Bind::Graphics)?;
+        let layout = self.roots(list, state, Bind::Graphics)?;
+        let (topology, exact) = binding::host_topology(state.topology);
+        if !exact {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(topology = state.topology, "a console topology drawn as a triangle list (logged once)");
+            }
+        }
+        if state.topology == binding::RECTANGLES && !layout.as_ref().is_some_and(|b| b.rects) {
+            return Err(Skip::Unsupported("rectangles under a pipeline made without its rectangle stage"));
+        }
         let o = &self.objects;
         let va = |a: u64| o.gpu_address(a).ok_or(Skip::Missing("title memory on the card"));
         let ib = match (indexed, state.index) {
@@ -426,7 +536,7 @@ impl<O: HostObjects> D3d12Commands<O> {
         // SAFETY: an open list of ours; the views were written just now and are read by
         // this call, under the heap's lock; arrays outlive the calls.
         unsafe {
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(state.topology as i32));
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology as i32));
             if let Some(ib) = &ib {
                 list.IASetIndexBuffer(Some(std::ptr::from_ref(ib)));
             }
@@ -454,6 +564,22 @@ impl<O: HostObjects> D3d12Commands<O> {
     }
 }
 
+/// Sets root view `param` of `kind` at host address `gpu`.
+fn set_view(list: &ID3D12GraphicsCommandList, compute: bool, kind: ViewKind, param: u32, gpu: u64) {
+    // SAFETY: an open list of ours; the address is in a buffer the host keeps until the
+    // list has run.
+    unsafe {
+        match (compute, kind) {
+            (false, ViewKind::Cbv) => list.SetGraphicsRootConstantBufferView(param, gpu),
+            (false, ViewKind::Srv) => list.SetGraphicsRootShaderResourceView(param, gpu),
+            (false, ViewKind::Uav) => list.SetGraphicsRootUnorderedAccessView(param, gpu),
+            (true, ViewKind::Cbv) => list.SetComputeRootConstantBufferView(param, gpu),
+            (true, ViewKind::Srv) => list.SetComputeRootShaderResourceView(param, gpu),
+            (true, ViewKind::Uav) => list.SetComputeRootUnorderedAccessView(param, gpu),
+        }
+    }
+}
+
 fn unknown(what: &'static str) -> impl Fn(windows::core::Error) -> Skip {
     move |_| Skip::Unsupported(what)
 }
@@ -472,6 +598,9 @@ fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Resu
     let d = unsafe { res.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return Err(Skip::Unsupported("a render target that is not a 2-D texture"));
+    }
+    if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 == 0 {
+        return Err(Skip::Unsupported("a render target whose host copy cannot be drawn to (a depth buffer, or its format)"));
     }
     let (mip, slice) = mip_slice(view.sub.index, u32::from(d.MipLevels));
     // The console's own formats name the host format its resource was made with.
@@ -515,6 +644,9 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
     let d = unsafe { res.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 {
         return Err(Skip::Unsupported("a depth target that is not a single-sampled 2-D texture"));
+    }
+    if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0 {
+        return Err(Skip::Unsupported("a depth target whose host copy is no depth buffer"));
     }
     let (mip, slice) = mip_slice(view.view.sub.index, u32::from(d.MipLevels));
     let format = if view.view.format == 0 || view.view.format == DXGI_FORMAT_UNKNOWN.0 as u32 {
