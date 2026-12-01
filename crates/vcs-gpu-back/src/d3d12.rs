@@ -1,0 +1,1202 @@
+//! [`Host`] on a Direct3D 12 device, the flip-model [`SwapChain`], and `vcs-res`'s
+//! `Submission` seam ([`ResSubmission`]).
+//!
+//! - **Queues**: one per title queue, of the kind [`crate::barrier::host_kind`] gives,
+//!   each with a fence signalled after every `ExecuteCommandLists`.
+//! - **Lists**: kept until their queue's fence passes, then reset and given out again by
+//!   [`Host::open`] (on the workers, so the submitting thread resets nothing). Direct and
+//!   compute lists start with the shader-visible view heap `desc` fills bound
+//!   ([`D3d12Host::set_view_heap`]).
+//! - **Barriers**: enhanced (`ID3D12GraphicsCommandList7::Barrier`) when
+//!   `D3D12_OPTIONS12` says the runtime has them (the Agility SDK level the program
+//!   ships), legacy `ResourceBarrier` otherwise.
+//! - **Uploads**: a staging's slices are copied into an upload ring
+//!   ([`crate::ring`]) and from there into the card's copy of title memory, located by
+//!   [`CardSpace`] (`mem`'s card side; until it is installed, uploads are refused).
+
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use vcs_graph::{Plane, ResourceId};
+use vcs_mem::{PhysSpan, Staging};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+// The D3D12 namespace is used by hundreds of names here.
+#[allow(clippy::wildcard_imports)]
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory2, IDXGIFactory4, IDXGIFactory5,
+    IDXGISwapChain3,
+};
+use windows::Win32::Graphics::Dxgi::{DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::Interface;
+
+use crate::backend::Inbox;
+use crate::barrier::{Access, BarrierModel, HostBarrier, Layout, Sub, Sync};
+use crate::host::{Host, HostError, HostFenceId, HostKind, HostQueueId, LOST, ResKind};
+use crate::mem_bridge::lock;
+use crate::present::{PresentOutcome, Presenter};
+use crate::ring::{Ring, RingFull};
+
+fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> HostError {
+    move |e| HostError::Failed(what, e.code().0)
+}
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const fn list_type(kind: HostKind) -> D3D12_COMMAND_LIST_TYPE {
+    match kind {
+        HostKind::Direct => D3D12_COMMAND_LIST_TYPE_DIRECT,
+        HostKind::Compute => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        HostKind::Copy => D3D12_COMMAND_LIST_TYPE_COPY,
+    }
+}
+
+const fn kind_index(kind: HostKind) -> usize {
+    match kind {
+        HostKind::Direct => 0,
+        HostKind::Compute => 1,
+        HostKind::Copy => 2,
+    }
+}
+
+/// Where `mem`'s card side keeps the card's copy of a physical range: a buffer and the
+/// offset of the range's first byte in it. One range given to `locate` lies within one
+/// buffer.
+pub trait CardSpace: Send + std::marker::Sync {
+    fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)>;
+}
+
+struct HostQ {
+    queue: ID3D12CommandQueue,
+    kind: HostKind,
+    fence_id: HostFenceId,
+    fence: ID3D12Fence,
+    /// The last value signalled; held while executing so values follow call order.
+    value: Mutex<u64>,
+}
+
+struct Retired {
+    list: ID3D12GraphicsCommandList,
+    alloc: ID3D12CommandAllocator,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+/// An open list.
+pub struct D3d12Rec {
+    pub list: ID3D12GraphicsCommandList,
+    pub alloc: ID3D12CommandAllocator,
+    pub kind: HostKind,
+    list7: Option<ID3D12GraphicsCommandList7>,
+    regions: Vec<u64>,
+}
+
+/// A closed list.
+pub struct D3d12List {
+    pub list: ID3D12GraphicsCommandList,
+    pub alloc: ID3D12CommandAllocator,
+    pub kind: HostKind,
+    regions: Vec<u64>,
+}
+
+// SAFETY: a list is recorded by one thread at a time (it moves between threads, it is
+// never shared); D3D12 allows a list and its allocator to be used from any thread.
+unsafe impl Send for D3d12Rec {}
+// SAFETY: as above.
+unsafe impl Send for D3d12List {}
+
+struct Upload {
+    buffer: ID3D12Resource,
+    mapped: *mut u8,
+    ring: Ring,
+}
+
+/// Bytes of the upload ring. Probe #2 read 12.5 MB of constants a frame, 5 % of it
+/// rewritten; 64 MiB holds several frames of that.
+pub const UPLOAD_RING: u64 = 64 << 20;
+
+/// [`Host`] on a D3D12 device.
+pub struct D3d12Host {
+    device: ID3D12Device,
+    model: BarrierModel,
+    queues: RwLock<Vec<Arc<HostQ>>>,
+    fences: RwLock<Vec<ID3D12Fence>>,
+    pools: [Mutex<Vec<Retired>>; 3],
+    resources: RwLock<HashMap<ResourceId, (ID3D12Resource, ResKind)>>,
+    view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
+    card: RwLock<Option<Box<dyn CardSpace>>>,
+    upload: Mutex<Option<Upload>>,
+}
+
+// SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
+// kept in the pools are only touched under their mutex; the upload ring's mapped
+// pointer is only written under its mutex, to regions no queue is reading.
+unsafe impl Send for D3d12Host {}
+// SAFETY: as above.
+unsafe impl std::marker::Sync for D3d12Host {}
+
+/// Whether the runtime and driver take enhanced barriers.
+#[must_use]
+pub fn enhanced_barriers(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of its size; an older runtime returns an error.
+    let known = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut o).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+        )
+    };
+    known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+}
+
+impl D3d12Host {
+    /// A host on `device`. `force_legacy` takes legacy barriers even where enhanced ones
+    /// exist (to test the fallback on a card that has both).
+    pub fn new(device: &ID3D12Device, force_legacy: bool) -> Result<Self, HostError> {
+        let model = if !force_legacy && enhanced_barriers(device) {
+            BarrierModel::Enhanced
+        } else {
+            BarrierModel::Legacy
+        };
+        Ok(Self {
+            device: device.clone(),
+            model,
+            queues: RwLock::new(Vec::new()),
+            fences: RwLock::new(Vec::new()),
+            pools: [
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+            ],
+            resources: RwLock::new(HashMap::new()),
+            view_heap: RwLock::new(None),
+            card: RwLock::new(None),
+            upload: Mutex::new(None),
+        })
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
+    /// The D3D12 queue behind a host queue (for a swap chain).
+    #[must_use]
+    pub fn raw_queue(&self, queue: HostQueueId) -> ID3D12CommandQueue {
+        read(&self.queues)[queue.0 as usize].queue.clone()
+    }
+
+    /// The D3D12 fence behind a host fence.
+    #[must_use]
+    pub fn raw_fence(&self, fence: HostFenceId) -> ID3D12Fence {
+        read(&self.fences)[fence.0 as usize].clone()
+    }
+
+    /// A title resource's host resource, for barriers. With enhanced barriers, a
+    /// texture made by the legacy calls must be in the common state when first given to
+    /// the graph (declared `State::COMMON`): D3D12 only lets such textures move between
+    /// the two barrier models through the common layout.
+    pub fn register(&self, id: ResourceId, resource: &ID3D12Resource, kind: ResKind) {
+        write(&self.resources).insert(id, (resource.clone(), kind));
+    }
+
+    pub fn unregister(&self, id: ResourceId) {
+        write(&self.resources).remove(&id);
+    }
+
+    /// The shader-visible view heap (`vcs_desc::d3d12::D3d12Host::heap`), bound on every
+    /// direct and compute list opened from now on.
+    pub fn set_view_heap(&self, heap: Option<ID3D12DescriptorHeap>) {
+        *write(&self.view_heap) = heap;
+    }
+
+    /// `mem`'s card side, for uploads.
+    pub fn set_card_space(&self, card: Box<dyn CardSpace>) {
+        *write(&self.card) = Some(card);
+    }
+
+    fn resource(&self, id: ResourceId) -> Option<ID3D12Resource> {
+        read(&self.resources).get(&id).map(|(r, _)| r.clone())
+    }
+
+    fn fence(&self, id: HostFenceId) -> Option<ID3D12Fence> {
+        read(&self.fences).get(id.0 as usize).cloned()
+    }
+
+    fn add_fence(&self, fence: ID3D12Fence) -> HostFenceId {
+        let mut f = write(&self.fences);
+        f.push(fence);
+        HostFenceId(f.len() as u32 - 1)
+    }
+
+    fn queue(&self, id: HostQueueId) -> Arc<HostQ> {
+        Arc::clone(&read(&self.queues)[id.0 as usize])
+    }
+
+    fn bind_heap(&self, kind: HostKind, list: &ID3D12GraphicsCommandList) {
+        if kind == HostKind::Copy {
+            return;
+        }
+        if let Some(heap) = read(&self.view_heap).as_ref() {
+            // SAFETY: an open list of ours and a live heap.
+            unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
+        }
+    }
+
+    fn upload_ring(&self) -> Result<std::sync::MutexGuard<'_, Option<Upload>>, HostError> {
+        let mut u = lock(&self.upload);
+        if u.is_none() {
+            let buffer = buffer(&self.device, UPLOAD_RING, D3D12_HEAP_TYPE_UPLOAD)?;
+            let mut mapped = std::ptr::null_mut();
+            let none = D3D12_RANGE { Begin: 0, End: 0 };
+            // SAFETY: an upload buffer of ours, mapped once for its life.
+            unsafe { buffer.Map(0, Some(&raw const none), Some(&raw mut mapped)) }
+                .map_err(failed("Map(upload ring)"))?;
+            *u = Some(Upload {
+                buffer,
+                mapped: mapped.cast(),
+                ring: Ring::new(UPLOAD_RING),
+            });
+        }
+        Ok(u)
+    }
+
+    fn legacy_barriers(&self, list: &ID3D12GraphicsCommandList, barriers: &[HostBarrier]) {
+        let mut out = Vec::with_capacity(barriers.len());
+        let mut held = Vec::new();
+        for b in barriers {
+            match *b {
+                HostBarrier::Transition {
+                    resource,
+                    sub,
+                    before,
+                    after,
+                } => {
+                    let Some(res) = self.resource(resource) else {
+                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        continue;
+                    };
+                    out.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                // SAFETY: a borrowed pointer, kept alive by `held`.
+                                pResource: unsafe { std::mem::transmute_copy(&res) },
+                                Subresource: subresource(sub),
+                                StateBefore: D3D12_RESOURCE_STATES(before.0 as i32),
+                                StateAfter: D3D12_RESOURCE_STATES(after.0 as i32),
+                            }),
+                        },
+                    });
+                    held.push(res);
+                }
+                HostBarrier::Uav => out.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: ManuallyDrop::new(None),
+                        }),
+                    },
+                }),
+                _ => tracing::error!(?b, "an enhanced barrier on a legacy host"),
+            }
+        }
+        if !out.is_empty() {
+            // SAFETY: an open list; every resource named is held in `held` for the call.
+            unsafe { list.ResourceBarrier(&out) };
+        }
+        drop(held);
+    }
+
+    fn enhanced_barriers(&self, list7: &ID3D12GraphicsCommandList7, barriers: &[HostBarrier]) {
+        let mut textures = Vec::new();
+        let mut buffers = Vec::new();
+        let mut globals = Vec::new();
+        let mut held = Vec::new();
+        for b in barriers {
+            match *b {
+                HostBarrier::Texture {
+                    resource,
+                    sub,
+                    sync_before,
+                    sync_after,
+                    access_before,
+                    access_after,
+                    layout_before,
+                    layout_after,
+                } => {
+                    let Some(res) = self.resource(resource) else {
+                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        continue;
+                    };
+                    let (first, mips) = match sub {
+                        Sub::All => (u32::MAX, 0),
+                        Sub::One(i) => (i, 0),
+                    };
+                    textures.push(D3D12_TEXTURE_BARRIER {
+                        SyncBefore: sync(sync_before),
+                        SyncAfter: sync(sync_after),
+                        AccessBefore: access(access_before),
+                        AccessAfter: access(access_after),
+                        LayoutBefore: layout(layout_before),
+                        LayoutAfter: layout(layout_after),
+                        // SAFETY: a borrowed pointer, kept alive by `held`.
+                        pResource: unsafe { std::mem::transmute_copy(&res) },
+                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                            IndexOrFirstMipLevel: first,
+                            NumMipLevels: mips,
+                            ..Default::default()
+                        },
+                        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                    });
+                    held.push(res);
+                }
+                HostBarrier::Buffer {
+                    resource,
+                    sync_before,
+                    sync_after,
+                    access_before,
+                    access_after,
+                } => {
+                    let Some(res) = self.resource(resource) else {
+                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        continue;
+                    };
+                    buffers.push(D3D12_BUFFER_BARRIER {
+                        SyncBefore: sync(sync_before),
+                        SyncAfter: sync(sync_after),
+                        AccessBefore: access(access_before),
+                        AccessAfter: access(access_after),
+                        // SAFETY: a borrowed pointer, kept alive by `held`.
+                        pResource: unsafe { std::mem::transmute_copy(&res) },
+                        Offset: 0,
+                        Size: u64::MAX,
+                    });
+                    held.push(res);
+                }
+                HostBarrier::Global {
+                    sync_before,
+                    sync_after,
+                    access_before,
+                    access_after,
+                } => globals.push(D3D12_GLOBAL_BARRIER {
+                    SyncBefore: sync(sync_before),
+                    SyncAfter: sync(sync_after),
+                    AccessBefore: access(access_before),
+                    AccessAfter: access(access_after),
+                }),
+                _ => tracing::error!(?b, "a legacy barrier on an enhanced host"),
+            }
+        }
+        let mut groups = Vec::new();
+        if !globals.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: globals.as_ptr(),
+                },
+            });
+        }
+        if !buffers.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buffers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: buffers.as_ptr(),
+                },
+            });
+        }
+        if !textures.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: textures.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: textures.as_ptr(),
+                },
+            });
+        }
+        if !groups.is_empty() {
+            // SAFETY: an open list; the arrays and resources outlive the call.
+            unsafe { list7.Barrier(&groups) };
+        }
+        drop(held);
+    }
+
+    /// The device's debug messages of error severity, if its debug layer is on.
+    #[must_use]
+    pub fn debug_errors(&self) -> Vec<String> {
+        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: the message queue of our device; each message is read into a buffer of
+        // the size the first call gives.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                if queue.GetMessage(i, None, &raw mut len).is_err() || len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(msg), &raw mut len).is_err() {
+                    continue;
+                }
+                let m = &*msg;
+                if m.Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                    || m.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                {
+                    out.push(windows::core::PCSTR(m.pDescription).to_string().unwrap_or_default());
+                }
+            }
+        }
+        out
+    }
+}
+
+fn subresource(sub: Sub) -> u32 {
+    match sub {
+        Sub::All => D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        Sub::One(i) => i,
+    }
+}
+
+const fn sync(s: Sync) -> D3D12_BARRIER_SYNC {
+    D3D12_BARRIER_SYNC(s.0 as i32)
+}
+
+const fn access(a: Access) -> D3D12_BARRIER_ACCESS {
+    D3D12_BARRIER_ACCESS(a.0 as i32)
+}
+
+const fn layout(l: Layout) -> D3D12_BARRIER_LAYOUT {
+    match l {
+        Layout::Common => D3D12_BARRIER_LAYOUT_COMMON,
+        Layout::GenericRead => D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        Layout::RenderTarget => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        Layout::UnorderedAccess => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        Layout::DepthStencilWrite => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        Layout::DepthStencilRead => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+        Layout::ShaderResource => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        Layout::CopySource => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        Layout::CopyDest => D3D12_BARRIER_LAYOUT_COPY_DEST,
+    }
+}
+
+/// A committed buffer of `bytes` on a heap of `heap`.
+pub fn buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    heap: D3D12_HEAP_TYPE,
+) -> Result<ID3D12Resource, HostError> {
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: heap,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // Buffers on the card are title memory, which shaders write.
+        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let state = if heap == D3D12_HEAP_TYPE_UPLOAD {
+        D3D12_RESOURCE_STATE_GENERIC_READ
+    } else if heap == D3D12_HEAP_TYPE_READBACK {
+        D3D12_RESOURCE_STATE_COPY_DEST
+    } else {
+        D3D12_RESOURCE_STATE_COMMON
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation.
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const props,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            state,
+            None,
+            &raw mut out,
+        )
+    }
+    .map_err(failed("CreateCommittedResource(buffer)"))?;
+    out.ok_or(HostError::Failed("CreateCommittedResource(buffer)", 0))
+}
+
+impl Host for D3d12Host {
+    type Recording = D3d12Rec;
+    type List = D3d12List;
+
+    fn model(&self) -> BarrierModel {
+        self.model
+    }
+
+    fn create_queue(&self, kind: HostKind) -> Result<HostQueueId, HostError> {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: list_type(kind),
+            ..Default::default()
+        };
+        // SAFETY: plain object creation.
+        let (queue, fence) = unsafe {
+            let queue: ID3D12CommandQueue = self
+                .device
+                .CreateCommandQueue(&raw const desc)
+                .map_err(failed("CreateCommandQueue"))?;
+            let fence: ID3D12Fence = self
+                .device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .map_err(failed("CreateFence"))?;
+            (queue, fence)
+        };
+        let fence_id = self.add_fence(fence.clone());
+        let mut q = write(&self.queues);
+        q.push(Arc::new(HostQ {
+            queue,
+            kind,
+            fence_id,
+            fence,
+            value: Mutex::new(0),
+        }));
+        Ok(HostQueueId(q.len() as u16 - 1))
+    }
+
+    fn queue_kind(&self, queue: HostQueueId) -> HostKind {
+        self.queue(queue).kind
+    }
+
+    fn queue_fence(&self, queue: HostQueueId) -> HostFenceId {
+        self.queue(queue).fence_id
+    }
+
+    fn create_fence(&self, initial: u64) -> Result<HostFenceId, HostError> {
+        // SAFETY: plain object creation.
+        let fence: ID3D12Fence = unsafe { self.device.CreateFence(initial, D3D12_FENCE_FLAG_NONE) }
+            .map_err(failed("CreateFence"))?;
+        Ok(self.add_fence(fence))
+    }
+
+    fn open(&self, kind: HostKind) -> Result<D3d12Rec, HostError> {
+        let reused = {
+            let mut pool = lock(&self.pools[kind_index(kind)]);
+            // SAFETY: reading a fence of ours.
+            let at = pool
+                .iter()
+                .position(|r| unsafe { r.fence.GetCompletedValue() } >= r.value);
+            at.map(|i| pool.swap_remove(i))
+        };
+        let (list, alloc) = match reused {
+            Some(r) => {
+                // SAFETY: the list's run has finished (its fence passed), so its
+                // allocator and the list may be reset.
+                unsafe {
+                    r.alloc.Reset().map_err(failed("ID3D12CommandAllocator::Reset"))?;
+                    r.list
+                        .Reset(&r.alloc, None::<&ID3D12PipelineState>)
+                        .map_err(failed("ID3D12GraphicsCommandList::Reset"))?;
+                }
+                (r.list, r.alloc)
+            }
+            None => {
+                // SAFETY: plain object creation; the list starts open.
+                unsafe {
+                    let alloc: ID3D12CommandAllocator = self
+                        .device
+                        .CreateCommandAllocator(list_type(kind))
+                        .map_err(failed("CreateCommandAllocator"))?;
+                    let list: ID3D12GraphicsCommandList = self
+                        .device
+                        .CreateCommandList(0, list_type(kind), &alloc, None::<&ID3D12PipelineState>)
+                        .map_err(failed("CreateCommandList"))?;
+                    (list, alloc)
+                }
+            }
+        };
+        self.bind_heap(kind, &list);
+        let list7 = match self.model {
+            BarrierModel::Enhanced => list.cast::<ID3D12GraphicsCommandList7>().ok(),
+            BarrierModel::Legacy => None,
+        };
+        Ok(D3d12Rec {
+            list,
+            alloc,
+            kind,
+            list7,
+            regions: Vec::new(),
+        })
+    }
+
+    fn barriers(&self, rec: &mut D3d12Rec, barriers: &[HostBarrier]) {
+        match (&rec.list7, self.model) {
+            (Some(l7), BarrierModel::Enhanced) => self.enhanced_barriers(l7, barriers),
+            (None, BarrierModel::Enhanced) => {
+                tracing::error!("an enhanced host whose list has no Barrier: barriers dropped");
+            }
+            (_, BarrierModel::Legacy) => self.legacy_barriers(&rec.list, barriers),
+        }
+    }
+
+    fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>) -> Result<(), HostError> {
+        let card = read(&self.card);
+        let card = card
+            .as_ref()
+            .ok_or(HostError::Unsupported("uploads before mem's card space is installed"))?;
+        let mut guard = self.upload_ring()?;
+        if let Some(up) = guard.as_mut() {
+            up.ring.free(|f| self.completed(f));
+        }
+        for (to, bytes) in staging.slices() {
+            let (dst, offset) = card
+                .locate(to)
+                .ok_or(HostError::Unsupported("a staged range the card space does not hold"))?;
+            let up = guard.as_mut().expect("made above");
+            let region = loop {
+                match up.ring.alloc(bytes.len() as u64, 16) {
+                    Ok(r) => break r,
+                    Err(RingFull::WaitFor(f, v)) => {
+                        // The oldest copies are still being read: wait for them (a stall
+                        // of the submitting thread; the ring is sized so it is rare).
+                        let fence = self.fence(f).ok_or(HostError::Unsupported("fence"))?;
+                        wait_fence(&fence, v, Duration::from_secs(5))?;
+                        up.ring.free(|f| self.completed(f));
+                    }
+                    Err(RingFull::Untagged | RingFull::TooLarge) => {
+                        return Err(HostError::Unsupported("a staging larger than the upload ring"));
+                    }
+                }
+            };
+            // SAFETY: the region is ours until its fence passes; the mapping is the
+            // ring's buffer, `UPLOAD_RING` bytes long.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    up.mapped.add(region.offset as usize),
+                    bytes.len(),
+                );
+                rec.list.CopyBufferRegion(
+                    &dst,
+                    offset,
+                    &up.buffer,
+                    region.offset,
+                    bytes.len() as u64,
+                );
+            }
+            rec.regions.push(region.id);
+        }
+        Ok(())
+    }
+
+    fn close(&self, rec: D3d12Rec) -> Result<D3d12List, HostError> {
+        // SAFETY: an open list of ours.
+        unsafe { rec.list.Close() }.map_err(failed("ID3D12GraphicsCommandList::Close"))?;
+        Ok(D3d12List {
+            list: rec.list,
+            alloc: rec.alloc,
+            kind: rec.kind,
+            regions: rec.regions,
+        })
+    }
+
+    fn execute(&self, queue: HostQueueId, lists: Vec<D3d12List>) -> Result<u64, HostError> {
+        let q = self.queue(queue);
+        let raw: Vec<Option<ID3D12CommandList>> = lists
+            .iter()
+            .map(|l| l.list.cast::<ID3D12CommandList>().ok())
+            .collect();
+        let value = {
+            let mut v = lock(&q.value);
+            *v += 1;
+            // SAFETY: closed lists of ours, then a signal of the queue's fence.
+            unsafe {
+                q.queue.ExecuteCommandLists(&raw);
+                q.queue.Signal(&q.fence, *v).map_err(failed("Signal"))?;
+            }
+            *v
+        };
+        if lists.iter().any(|l| !l.regions.is_empty())
+            && let Some(up) = lock(&self.upload).as_mut()
+        {
+            for l in &lists {
+                for &id in &l.regions {
+                    up.ring.tag(id, (q.fence_id, value));
+                }
+            }
+        }
+        let mut pool = lock(&self.pools[kind_index(q.kind)]);
+        for l in lists {
+            pool.push(Retired {
+                list: l.list,
+                alloc: l.alloc,
+                fence: q.fence.clone(),
+                value,
+            });
+        }
+        Ok(value)
+    }
+
+    fn executed(&self, queue: HostQueueId) -> u64 {
+        *lock(&self.queue(queue).value)
+    }
+
+    fn signal(&self, queue: HostQueueId, fence: HostFenceId, value: u64) -> Result<(), HostError> {
+        let q = self.queue(queue);
+        let f = self.fence(fence).ok_or(HostError::Unsupported("fence"))?;
+        // SAFETY: a queue and a fence of ours.
+        unsafe { q.queue.Signal(&f, value) }.map_err(failed("Signal"))
+    }
+
+    fn wait(&self, queue: HostQueueId, fence: HostFenceId, value: u64) -> Result<(), HostError> {
+        let q = self.queue(queue);
+        let f = self.fence(fence).ok_or(HostError::Unsupported("fence"))?;
+        // SAFETY: a queue and a fence of ours.
+        unsafe { q.queue.Wait(&f, value) }.map_err(failed("Wait"))
+    }
+
+    fn signal_cpu(&self, fence: HostFenceId, value: u64) -> Result<(), HostError> {
+        let f = self.fence(fence).ok_or(HostError::Unsupported("fence"))?;
+        // SAFETY: a fence of ours.
+        unsafe { f.Signal(value) }.map_err(failed("ID3D12Fence::Signal"))
+    }
+
+    fn completed(&self, fence: HostFenceId) -> u64 {
+        // SAFETY: a fence of ours.
+        self.fence(fence)
+            .map_or(0, |f| unsafe { f.GetCompletedValue() })
+    }
+
+    fn wait_cpu(
+        &self,
+        targets: &[(HostFenceId, u64)],
+        timeout: Duration,
+    ) -> Result<bool, HostError> {
+        let mut fences = Vec::with_capacity(targets.len());
+        let mut values = Vec::with_capacity(targets.len());
+        for &(f, v) in targets {
+            let c = self.completed(f);
+            if c == LOST {
+                return Err(HostError::Lost);
+            }
+            if c >= v {
+                return Ok(true);
+            }
+            fences.push(self.fence(f));
+            values.push(v);
+        }
+        if fences.is_empty() {
+            return Ok(true);
+        }
+        let device1: ID3D12Device1 = self
+            .device
+            .cast()
+            .map_err(failed("ID3D12Device1"))?;
+        // SAFETY: an event of our own for this wait, closed before returning; the fences
+        // and values outlive the call.
+        unsafe {
+            let event = CreateEventW(None, false, false, None).map_err(failed("CreateEventW"))?;
+            let set = device1.SetEventOnMultipleFenceCompletion(
+                fences.as_ptr(),
+                values.as_ptr(),
+                fences.len() as u32,
+                D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
+                event,
+            );
+            let r = WaitForSingleObject(event, timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32);
+            let _ = CloseHandle(event);
+            set.map_err(failed("SetEventOnMultipleFenceCompletion"))?;
+            Ok(r == WAIT_OBJECT_0)
+        }
+    }
+
+    fn resource_kind(&self, resource: ResourceId) -> ResKind {
+        read(&self.resources)
+            .get(&resource)
+            .map_or(ResKind::Texture, |(_, k)| *k)
+    }
+}
+
+/// Waits on the CPU for `fence` to reach `value`.
+fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<bool, HostError> {
+    // SAFETY: an event of our own for this wait, closed before returning.
+    unsafe {
+        let c = fence.GetCompletedValue();
+        if c == LOST {
+            return Err(HostError::Lost);
+        }
+        if c >= value {
+            return Ok(true);
+        }
+        let event = CreateEventW(None, false, false, None).map_err(failed("CreateEventW"))?;
+        let set = fence.SetEventOnCompletion(value, event);
+        let r = WaitForSingleObject(event, timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32);
+        let _ = CloseHandle(event);
+        set.map_err(failed("SetEventOnCompletion"))?;
+        Ok(r == WAIT_OBJECT_0)
+    }
+}
+
+/// A flip-model swap chain with a waitable object, presenting the composed output.
+///
+/// The composition renders into [`output`](Self::output) and leaves it as a render
+/// target; [`Presenter::present`] copies it into the current back buffer on the
+/// presenting queue and presents. NVIDIA: a 1080p-to-4K copy is well under a tenth of a
+/// millisecond on the RTX 4090, and it frees the composition from knowing which back
+/// buffer the chain will be at.
+pub struct SwapChain {
+    chain: IDXGISwapChain3,
+    output: ID3D12Resource,
+    waitable: HANDLE,
+    tearing: bool,
+}
+
+// SAFETY: DXGI swap chains are used from the submitting thread only; the waitable object
+// is a plain handle.
+unsafe impl Send for SwapChain {}
+
+impl SwapChain {
+    /// Buffers in the chain.
+    pub const BUFFERS: u32 = 3;
+
+    /// A chain on `hwnd` presenting on `queue`, and its output texture.
+    pub fn new(
+        host: &D3d12Host,
+        queue: HostQueueId,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Self, HostError> {
+        // SAFETY: plain object creation for the caller's window.
+        unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+                .map_err(failed("CreateDXGIFactory2"))?;
+            let tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                let mut allow = windows::core::BOOL(0);
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut allow).cast(),
+                    size_of_val(&allow) as u32,
+                )
+                .is_ok()
+                    && allow.as_bool()
+            });
+            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+            if tearing {
+                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+            }
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: Self::BUFFERS,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: DXGI_SWAP_CHAIN_FLAG(flags).0 as u32,
+                ..Default::default()
+            };
+            let chain = factory
+                .CreateSwapChainForHwnd(&host.raw_queue(queue), hwnd, &raw const desc, None, None)
+                .map_err(failed("CreateSwapChainForHwnd"))?
+                .cast::<IDXGISwapChain3>()
+                .map_err(failed("IDXGISwapChain3"))?;
+            chain
+                .SetMaximumFrameLatency(crate::pacing::MAX_IN_FLIGHT as u32)
+                .map_err(failed("SetMaximumFrameLatency"))?;
+            let waitable = chain.GetFrameLatencyWaitableObject();
+            let output = texture(
+                host.device(),
+                width,
+                height,
+                format,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )?;
+            Ok(Self {
+                chain,
+                output,
+                waitable,
+                tearing,
+            })
+        }
+    }
+
+    /// The texture the composition renders into (left in the render-target state).
+    #[must_use]
+    pub fn output(&self) -> &ID3D12Resource {
+        &self.output
+    }
+
+    /// Lets the chain go once its queue has run everything up to and after its last
+    /// present. Releasing a chain whose presents are still queued ends the process on
+    /// the 4090 and on WARP alike, so a chain is closed this way, not dropped.
+    pub fn close(self, host: &D3d12Host, queue: HostQueueId) -> Result<(), HostError> {
+        let idle = host.create_fence(0)?;
+        host.signal(queue, idle, 1)?;
+        if !host.wait_cpu(&[(idle, 1)], Duration::from_secs(10))? {
+            return Err(HostError::Failed("the presenting queue did not go idle", 0));
+        }
+        drop(self);
+        Ok(())
+    }
+
+    /// Signalled when the chain can take another frame: what the HLE's frame event
+    /// waits on.
+    #[must_use]
+    pub fn waitable(&self) -> HANDLE {
+        self.waitable
+    }
+}
+
+impl Drop for SwapChain {
+    fn drop(&mut self) {
+        // SAFETY: the chain's own waitable object, closed once.
+        unsafe {
+            let _ = CloseHandle(self.waitable);
+        }
+    }
+}
+
+/// A render-target texture, made in `state`. A texture the graph tracks on an enhanced
+/// host must start in the common state: D3D12 lets legacy-made resources take enhanced
+/// barriers only from the common state or layout.
+pub fn texture(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource, HostError> {
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation.
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const props,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            state,
+            None,
+            &raw mut out,
+        )
+    }
+    .map_err(failed("CreateCommittedResource(texture)"))?;
+    out.ok_or(HostError::Failed("CreateCommittedResource(texture)", 0))
+}
+
+fn transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer; the caller keeps the resource alive.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+const fn lost(hr: i32) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED.0 || hr == DXGI_ERROR_DEVICE_RESET.0
+}
+
+impl Presenter<D3d12Host> for SwapChain {
+    fn present(&mut self, host: &D3d12Host, queue: HostQueueId, _planes: &[Plane]) -> PresentOutcome {
+        // SAFETY: the chain's buffers and our output, recorded into a list of ours that
+        // runs on the chain's queue before the present.
+        unsafe {
+            let index = self.chain.GetCurrentBackBufferIndex();
+            let Ok(back) = self.chain.GetBuffer::<ID3D12Resource>(index) else {
+                return PresentOutcome::Skipped;
+            };
+            let Ok(rec) = host.open(HostKind::Direct) else {
+                return PresentOutcome::Skipped;
+            };
+            // Legacy transitions on both models: these two resources are the
+            // presenter's own, never in the graph's states.
+            rec.list.ResourceBarrier(&[
+                transition(&self.output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            rec.list.CopyResource(&back, &self.output);
+            rec.list.ResourceBarrier(&[
+                transition(&self.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+            ]);
+            let Ok(list) = host.close(rec) else {
+                return PresentOutcome::Skipped;
+            };
+            if host.execute(queue, vec![list]).is_err() {
+                return PresentOutcome::Skipped;
+            }
+            let flags = if self.tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let first = self.chain.Present(0, flags).0;
+            if lost(first) {
+                return PresentOutcome::Lost(first);
+            }
+            let retry = (first < 0 && self.tearing).then(|| self.chain.Present(0, DXGI_PRESENT(0)).0);
+            if let Some(hr) = retry
+                && lost(hr)
+            {
+                return PresentOutcome::Lost(hr);
+            }
+            PresentOutcome::Shown { first, retry }
+        }
+    }
+}
+
+/// `vcs-res`'s `Submission` seam: the resource side's lists run on the graphics queue,
+/// put in order by the submitting thread before its next segment there (the
+/// backend's [`Inbox`]).
+pub struct ResSubmission {
+    host: Arc<D3d12Host>,
+    inbox: Arc<Inbox<D3d12List>>,
+    last: Mutex<u64>,
+}
+
+impl ResSubmission {
+    pub fn new(host: Arc<D3d12Host>, inbox: Arc<Inbox<D3d12List>>) -> Self {
+        Self {
+            host,
+            inbox,
+            last: Mutex::new(0),
+        }
+    }
+}
+
+impl vcs_res::seam::Submission for ResSubmission {
+    fn new_list(&self) -> windows::core::Result<vcs_res::seam::HostList> {
+        let rec = self
+            .host
+            .open(HostKind::Direct)
+            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+        Ok(vcs_res::seam::HostList {
+            list: rec.list,
+            allocator: rec.alloc,
+        })
+    }
+
+    fn execute(&self, lists: &[&vcs_res::seam::HostList]) {
+        let closed = lists.iter().map(|l| {
+            l.close();
+            D3d12List {
+                list: l.list.clone(),
+                alloc: l.allocator.clone(),
+                kind: HostKind::Direct,
+                regions: Vec::new(),
+            }
+        });
+        let ticket = self.inbox.push(closed.collect::<Vec<_>>());
+        *lock(&self.last) = ticket;
+    }
+
+    fn settle(&self) {
+        let ticket = *lock(&self.last);
+        if ticket == 0 {
+            return;
+        }
+        // The submitting thread runs the inbox before its next graphics segment and at
+        // each frame's end; a settle while no frame runs waits that long at most.
+        match self.inbox.wait_run(ticket, Duration::from_secs(5)) {
+            Some(Some((f, v))) => {
+                let fence = self.host.raw_fence(f);
+                if let Err(e) = wait_fence(&fence, v, Duration::from_secs(10)) {
+                    tracing::error!(error = %e, "settle: the resource side's lists did not finish");
+                }
+            }
+            Some(None) => {}
+            None => tracing::warn!("settle: no frame ran the resource side's lists within 5 s"),
+        }
+    }
+}
+
+/// A device on the default adapter, or WARP; with the debug layer when `debug` (if the
+/// system has it).
+pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError> {
+    // SAFETY: plain object creation.
+    unsafe {
+        if debug {
+            let mut d: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&raw mut d).is_ok()
+                && let Some(d) = d
+            {
+                d.EnableDebugLayer();
+            }
+        }
+        let mut device: Option<ID3D12Device> = None;
+        if warp {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(failed("CreateDXGIFactory2"))?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().map_err(failed("EnumWarpAdapter"))?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)
+        } else {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device)
+        }
+        .map_err(failed("D3D12CreateDevice"))?;
+        device.ok_or(HostError::Failed("D3D12CreateDevice", 0))
+    }
+}
+
+#[cfg(test)]
+mod tests;

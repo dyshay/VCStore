@@ -1,0 +1,123 @@
+//! The one trait D3D12 sits behind: queues, fences, command lists, barriers, uploads.
+//!
+//! [`crate::d3d12::D3d12Host`] implements it on a device and [`crate::fake::FakeHost`] on
+//! the CPU. Methods take `&self`: lists are opened and recorded on the graph's workers
+//! while the submitting thread executes others, as D3D12 allows (devices, queues and
+//! fences are free-threaded; one list is recorded by one thread at a time).
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use vcs_graph::ResourceId;
+use vcs_mem::Staging;
+
+use crate::barrier::{BarrierModel, HostBarrier};
+
+/// The kind of a host queue, as D3D12 has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostKind {
+    /// Draws, dispatches, copies: every barrier is legal here.
+    Direct,
+    /// Dispatches and copies.
+    Compute,
+    /// Copies only.
+    Copy,
+}
+
+/// A host queue, as the host numbered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostQueueId(pub u16);
+
+/// A host fence, as the host numbered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostFenceId(pub u32);
+
+/// What a title resource is on the host: barriers differ (a buffer has no layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResKind {
+    Buffer,
+    Texture,
+}
+
+/// Why the host refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// The device was lost (every fence then reads `u64::MAX`).
+    Lost,
+    /// A call failed, with its result code.
+    Failed(&'static str, i32),
+    /// Something this host does not have yet.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lost => write!(f, "the device was lost"),
+            Self::Failed(what, hr) => write!(f, "{what} failed: {hr:#010x}"),
+            Self::Unsupported(what) => write!(f, "not supported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// The fence value a lost device reports for every fence.
+pub const LOST: u64 = u64::MAX;
+
+/// The device.
+pub trait Host: Send + Sync + 'static {
+    /// An open command list and what it was opened for.
+    type Recording: Send + 'static;
+    /// A closed command list, ready to run.
+    type List: Send + 'static;
+
+    /// Which barriers the device takes (decided once, at start).
+    fn model(&self) -> BarrierModel;
+
+    /// A new queue of `kind`. Each has a fence of its own, signalled after every
+    /// [`execute`](Self::execute) ([`queue_fence`](Self::queue_fence)).
+    fn create_queue(&self, kind: HostKind) -> Result<HostQueueId, HostError>;
+    /// The kind of a queue.
+    fn queue_kind(&self, queue: HostQueueId) -> HostKind;
+    /// The fence `execute` signals on `queue`.
+    fn queue_fence(&self, queue: HostQueueId) -> HostFenceId;
+    /// A new fence at `initial`.
+    fn create_fence(&self, initial: u64) -> Result<HostFenceId, HostError>;
+
+    /// An open list for a queue of `kind`: a recycled one whose run has finished, or a
+    /// new one. Called on the workers.
+    fn open(&self, kind: HostKind) -> Result<Self::Recording, HostError>;
+    /// Records barriers.
+    fn barriers(&self, rec: &mut Self::Recording, barriers: &[HostBarrier]);
+    /// Records copies of a staging's slices into the card's copy of title memory.
+    fn upload(&self, rec: &mut Self::Recording, staging: &Arc<Staging>) -> Result<(), HostError>;
+    /// Closes a list.
+    fn close(&self, rec: Self::Recording) -> Result<Self::List, HostError>;
+
+    /// Runs `lists` in order on `queue` (one `ExecuteCommandLists`), then signals the
+    /// queue's fence; returns the value signalled. The host keeps the lists until that
+    /// value has passed, then recycles them.
+    fn execute(&self, queue: HostQueueId, lists: Vec<Self::List>) -> Result<u64, HostError>;
+    /// The queue's fence value of the last `execute` (0 before any).
+    fn executed(&self, queue: HostQueueId) -> u64;
+    /// `queue` sets `fence` to `value` once its work so far is done.
+    fn signal(&self, queue: HostQueueId, fence: HostFenceId, value: u64) -> Result<(), HostError>;
+    /// `queue` stands until `fence` reaches `value`.
+    fn wait(&self, queue: HostQueueId, fence: HostFenceId, value: u64) -> Result<(), HostError>;
+    /// The CPU sets `fence` to `value`.
+    fn signal_cpu(&self, fence: HostFenceId, value: u64) -> Result<(), HostError>;
+    /// The value `fence` has reached ([`LOST`] once the device is lost).
+    fn completed(&self, fence: HostFenceId) -> u64;
+    /// Blocks until any of `targets` is reached, or `timeout`: whether one was.
+    fn wait_cpu(
+        &self,
+        targets: &[(HostFenceId, u64)],
+        timeout: Duration,
+    ) -> Result<bool, HostError>;
+
+    /// What a title resource is on the host. Unknown resources are textures (the
+    /// stricter barriers).
+    fn resource_kind(&self, resource: ResourceId) -> ResKind;
+}

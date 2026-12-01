@@ -1,0 +1,254 @@
+//! The graph's runner on this backend, on the CPU: `vcs-graph`'s fake memory, this
+//! crate's fake host checking every barrier, every state a command uses, every list's
+//! queue kind and every cross-queue race.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use vcs_graph::fake::FakeMemory;
+use vcs_graph::{
+    Access, Command, Compare, Config, FenceId, Frame, List, Placement, Plane, Queue, QueueKind,
+    Rect, ResourceId, Runner, Scaling, State, Subresource, WaitMemory, Width, WriteLabel,
+};
+use vcs_gpu_back::fake::{FakeBridge, FakeEncoder, FakeHost};
+use vcs_gpu_back::{Backend, BackendConfig, BarrierModel, Recorder, ResKind};
+
+type FakeRunner = Runner<Recorder<FakeHost, FakeEncoder>, Backend<FakeHost, FakeBridge>, FakeMemory>;
+
+struct World {
+    runner: FakeRunner,
+    host: Arc<FakeHost>,
+    memory: Arc<FakeMemory>,
+    bridge: Arc<FakeBridge>,
+}
+
+fn world(model: BarrierModel, batch: bool, stage: u64) -> World {
+    let host = Arc::new(FakeHost::new(model));
+    let memory = Arc::new(FakeMemory::default());
+    let mut bridge = FakeBridge::new(Arc::clone(&memory));
+    bridge.stage = stage;
+    let bridge = Arc::new(bridge);
+    let backend = Backend::new(
+        Arc::clone(&host),
+        Arc::clone(&bridge),
+        BackendConfig {
+            batch,
+            frames_in_flight: 2,
+        },
+    );
+    let runner = Runner::new(
+        Arc::new(Recorder::new(Arc::clone(&host), FakeEncoder)),
+        backend,
+        Arc::clone(&memory),
+        Config {
+            workers: 3,
+            stall: Duration::from_secs(2),
+            label_fence: false,
+        },
+    );
+    World {
+        runner,
+        host,
+        memory,
+        bridge,
+    }
+}
+
+impl World {
+    fn declare(&mut self, r: u32, subs: u32, state: State, kind: ResKind) {
+        self.runner.declare(ResourceId(r), subs, state);
+        self.host.declare(ResourceId(r), subs, state, kind);
+    }
+
+    /// Runs `frames` times, then waits for everything to land.
+    fn run(&mut self, frame: &Frame, frames: usize) -> u32 {
+        let mut forced = 0;
+        for _ in 0..frames {
+            let report = self.runner.run_frame(frame);
+            forced += report.counters.forced_waits;
+            self.runner.queues_mut().flush_all();
+        }
+        let lander = self.runner.queues().lander();
+        assert!(
+            lander.wait_landed(lander.last(), Duration::from_secs(10)),
+            "everything lands"
+        );
+        forced
+    }
+
+    fn check(&self) {
+        let errors = self.host.errors();
+        assert!(errors.is_empty(), "{errors:#?}");
+        assert!(self.host.idle(), "every queue ran all it was given");
+        assert_eq!(self.runner.queues().counters().errors, 0);
+    }
+}
+
+fn work(accesses: &[(Subresource, State)]) -> Command {
+    Command::Work {
+        words: vec![0],
+        accesses: accesses.iter().map(|&(s, st)| Access::new(s, st)).collect(),
+    }
+}
+
+fn read_mem(addr: u64, len: u32, accesses: &[(Subresource, State)]) -> Command {
+    Command::Work {
+        words: vec![1, addr as u32, (addr >> 32) as u32, len],
+        accesses: accesses.iter().map(|&(s, st)| Access::new(s, st)).collect(),
+    }
+}
+
+fn plane(sub: Subresource) -> Plane {
+    Plane {
+        sub,
+        source: Rect {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        },
+        placement: Placement::FULL,
+        scaling: Scaling::Default,
+        token: 0,
+    }
+}
+
+const RT: Subresource = Subresource::new(1, 0);
+const BUF: Subresource = Subresource::new(2, 0);
+const OUT: Subresource = Subresource::new(3, 0);
+const SHOWN: Subresource = Subresource::new(4, 0);
+const FLAG: u64 = 0x1000;
+const FENCE_AT: u64 = 0x2000;
+
+/// Graphics draws a render target and writes a label; compute waits on the label, reads
+/// the target and writes a buffer; the copy queue waits on compute's title fence and
+/// copies the buffer; the copy queue's fence is placed in memory; graphics presents
+/// another texture.
+fn three_queues() -> Frame {
+    let gfx: List = vec![
+        work(&[(RT, State::RENDER_TARGET)]),
+        Command::WriteLabel(WriteLabel::set(FLAG, Width::W32, 1)),
+    ]
+    .into();
+    let compute: List = vec![
+        Command::WaitMemory(WaitMemory::new(FLAG, Width::W32, Compare::Equal, 1)),
+        read_mem(0x10_0000, 256, &[(RT, State::SHADER_RESOURCE), (BUF, State::UNORDERED_ACCESS)]),
+        Command::WriteLabel(WriteLabel::set(FLAG, Width::W32, 0)),
+    ]
+    .into();
+    let copy: List = vec![work(&[(BUF, State::COPY_SOURCE), (OUT, State::COPY_DEST)])].into();
+    let mut frame = Frame::new();
+    frame
+        .execute(Queue::GRAPHICS, &[gfx])
+        .execute(Queue::COMPUTE, &[compute])
+        .signal(Queue::COMPUTE, FenceId(1), 1)
+        .wait_fence(Queue::COPY, FenceId(1), 1)
+        .execute(Queue::COPY, &[copy])
+        .signal_at(Queue::COPY, FenceId(2), 9, FENCE_AT)
+        .present(Queue::GRAPHICS, &[plane(SHOWN)]);
+    frame
+}
+
+fn run_three_queues(model: BarrierModel, batch: bool) -> World {
+    let mut w = world(model, batch, 64);
+    w.declare(1, 1, State::RENDER_TARGET, ResKind::Texture);
+    w.declare(2, 1, State::COMMON, ResKind::Buffer);
+    w.declare(3, 1, State::COMMON, ResKind::Buffer);
+    w.declare(4, 1, State::SHADER_RESOURCE, ResKind::Texture);
+    let forced = w.run(&three_queues(), 4);
+    assert_eq!(forced, 0, "the labels met the waits");
+    w.check();
+    assert_eq!(w.memory.value(FENCE_AT), 9, "the fence in memory landed");
+    assert_eq!(w.memory.value(FLAG), 0, "the last label landed");
+    w
+}
+
+#[test]
+fn enhanced_barriers_lift_what_compute_cannot_do() {
+    let w = run_three_queues(BarrierModel::Enhanced, false);
+    let c = w.runner.queues().counters();
+    // Each frame: render target -> shader read, which compute cannot name.
+    assert_eq!(c.lifts, 4, "{c:?}");
+    assert!(c.stitch_barriers > 0);
+    assert_eq!(c.presents, 4);
+    assert_eq!(c.stagings, 4, "one staging per frame, before the reading segment");
+    assert_eq!(w.host.uploaded(), 4 * 64);
+}
+
+#[test]
+fn legacy_barriers_run_every_queue_on_direct_queues() {
+    let w = run_three_queues(BarrierModel::Legacy, false);
+    assert_eq!(w.runner.queues().counters().lifts, 0);
+}
+
+#[test]
+fn batching_puts_segments_of_a_queue_in_one_call() {
+    for model in [BarrierModel::Enhanced, BarrierModel::Legacy] {
+        let w = run_three_queues(model, true);
+        assert!(w.runner.queues().counters().executes > 0);
+    }
+}
+
+#[test]
+fn every_submission_reaches_mem_in_order_and_lands_in_order() {
+    let w = run_three_queues(BarrierModel::Enhanced, false);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    let seqs: Vec<u64> = submitted.iter().map(|s| s.0).collect();
+    assert!(seqs.windows(2).all(|p| p[1] == p[0] + 1), "{seqs:?}");
+    assert!(
+        submitted.iter().any(|s| !s.1.reads.is_empty()),
+        "the encoder's reads reach mem"
+    );
+    let landed = w.bridge.landed.lock().unwrap();
+    assert!(landed.windows(2).all(|p| p[1] > p[0]));
+    assert_eq!(landed.last().copied(), seqs.last().copied());
+}
+
+/// Many segments on two compute queues and graphics sharing sub-resources in changing
+/// states: no wrong "before", no wrong state at use, no race.
+#[test]
+fn shared_subresources_across_queues_stay_consistent() {
+    let c1 = Queue::new(QueueKind::Compute, 1);
+    let states = [
+        State::SHADER_RESOURCE,
+        State::UNORDERED_ACCESS,
+        State::COPY_SOURCE,
+        State::SHADER_RESOURCE.combine(State::COPY_SOURCE),
+    ];
+    for model in [BarrierModel::Enhanced, BarrierModel::Legacy] {
+        for batch in [false, true] {
+            let mut w = world(model, batch, 0);
+            for r in 10..14 {
+                w.declare(r, 2, State::COMMON, ResKind::Texture);
+            }
+            w.declare(20, 1, State::COMMON, ResKind::Buffer);
+            let mut frame = Frame::new();
+            for k in 0..24usize {
+                let r = 10 + (k % 4) as u32;
+                let sub = Subresource::new(r, (k / 4 % 2) as u32);
+                let st = states[k % states.len()];
+                let queue = [Queue::GRAPHICS, Queue::COMPUTE, c1][k % 3];
+                let mut cmds = vec![work(&[(sub, st), (Subresource::new(20, 0), State::UNORDERED_ACCESS)])];
+                if queue == Queue::GRAPHICS && k % 2 == 0 {
+                    cmds.push(work(&[(sub, State::RENDER_TARGET)]));
+                }
+                frame.execute(queue, &[cmds.into()]);
+            }
+            frame.present(Queue::GRAPHICS, &[plane(Subresource::new(10, 0))]);
+            assert_eq!(w.run(&frame, 3), 0);
+            w.check();
+        }
+    }
+}
+
+#[test]
+fn pacing_counts_presents_and_frames_pass() {
+    let w = run_three_queues(BarrierModel::Enhanced, false);
+    let pacing = w.runner.queues().pacing();
+    pacing.retire();
+    assert_eq!(pacing.frames().presented(), 4);
+    assert_eq!(pacing.in_flight(), 0, "every frame passed on the fake card");
+    assert!(pacing.wait_slot(Duration::from_millis(10)).unwrap());
+    let win = pacing.take_window();
+    assert_eq!(win.attempts, 4);
+}

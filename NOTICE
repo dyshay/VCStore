@@ -25,7 +25,9 @@ also takes two files of VIctory's victory-gpu (console.rs whole, and the
 COM ids and result codes of object.rs as com.rs); it does not take
 VIctory's mousehook.rs (hooks at fixed places of one title's code), its
 XG oracle bench (an NDA library as oracle), nor what belonged to its GPU
-crate's memory bridge (see docs/import-map.md).
+crate's memory bridge (see docs/import-map.md). vcs-gpu-back takes one
+file of VIctory's victory-gpu: host/pacing.rs (the window of present
+intervals), as crates/vcs-gpu-back/src/pacing/window.rs.
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):

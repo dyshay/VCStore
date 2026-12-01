@@ -1,0 +1,32 @@
+[package]
+name = "vcs-gpu-back"
+description = "Runs the work graph on Direct3D 12: host queues, fences per submission, barriers, staged uploads, landings, frame pacing and presentation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Everything but `d3d12` is the model behind traits and runs on the CPU with vcs-graph's
+# fake memory and this crate's fake host. Only `d3d12` needs `windows`.
+[dependencies]
+tracing.workspace = true
+vcs-desc.workspace = true
+vcs-graph.workspace = true
+vcs-mem.workspace = true
+vcs-res.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

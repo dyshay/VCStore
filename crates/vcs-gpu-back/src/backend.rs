@@ -1,0 +1,638 @@
+//! `vcs_graph::Queues` on a [`Host`]: what the submitting thread does.
+//!
+//! It only puts things in order (design part 2, 4.4). Per title queue: a host queue, a
+//! progress fence for the graph's cross-queue waits, and the host queue's own fence,
+//! signalled after every `ExecuteCommandLists` (the fence per submission). For a segment:
+//!
+//! 1. the stitch barriers the segment's queue cannot make are **lifted** to the direct
+//!    queue, after the same waits, and the segment's queue waits for them
+//!    ([`crate::barrier`]);
+//! 2. `mem` is told the segment goes now ([`MemBridge::submit`]); the stagings it returns
+//!    are copied on the segment's own queue, in an `ExecuteCommandLists` before the
+//!    segment's (the boundary makes the copies visible to it);
+//! 3. the remaining stitch barriers and the segment's list run in one
+//!    `ExecuteCommandLists`;
+//! 4. the segment is placed on the timeline behind the queue fence's new value, for the
+//!    [`Lander`].
+//!
+//! Labels, and title fences the title placed in memory, are submissions with no list:
+//! they stand behind the last value of their queue's fence, so they land as soon as the
+//! work before them has run.
+//!
+//! **Batching** (`VCSTORE_ECL_BATCH=1`, off by default; a performance path being
+//! measured). NVIDIA: each `ExecuteCommandLists` costs the submitting thread a few
+//! microseconds to tens of microseconds, and the graph cuts a frame into hundreds of
+//! segments. With batching on, a queue's lists are held until a fence operation, a
+//! present or the end of the frame, then run in one call; between two segments of one
+//! call goes a barrier that finishes what the first wrote with no state change, as the
+//! boundary would have.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use vcs_graph::{Barrier, FenceId, Plane, Queue, Queues, Width, WriteLabel};
+
+use crate::barrier::{BarrierModel, between_segments, host_kind, plan_stitch};
+use crate::host::{Host, HostError, HostFenceId, HostKind, HostQueueId};
+use crate::lander::Lander;
+use crate::mem_bridge::{MemBridge, MemUse, lock};
+use crate::pacing::{Frames, MAX_IN_FLIGHT, Pacing};
+use crate::present::{PresentOutcome, Presenter};
+use crate::record::Recorded;
+
+/// Settings of the backend.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendConfig {
+    /// `VCSTORE_ECL_BATCH=1`: a queue's lists run in one `ExecuteCommandLists` per fence
+    /// operation instead of one per segment. Off by default; being measured.
+    pub batch: bool,
+    /// Frames in flight at most ([`MAX_IN_FLIGHT`]).
+    pub frames_in_flight: usize,
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            batch: std::env::var_os("VCSTORE_ECL_BATCH").is_some_and(|v| v == "1"),
+            frames_in_flight: MAX_IN_FLIGHT,
+        }
+    }
+}
+
+/// What the submitting thread did, for the bench (design part 2, 4.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendCounters {
+    /// `ExecuteCommandLists` calls and the lists in them.
+    pub executes: u64,
+    pub lists: u64,
+    pub segments: u64,
+    pub compositions: u64,
+    /// Stitch barriers made on the segment's queue, and lifted to the direct queue.
+    pub stitch_barriers: u64,
+    pub lifted_barriers: u64,
+    pub lifts: u64,
+    /// Barriers put between segments of one call (batching).
+    pub between_barriers: u64,
+    /// Internal transitions a segment's queue could not make.
+    pub illegal_internal: u64,
+    /// Stagings copied before segments, and their bytes.
+    pub stagings: u64,
+    pub staged_bytes: u64,
+    pub labels: u64,
+    pub title_signals: u64,
+    pub title_waits: u64,
+    pub progress_signals: u64,
+    pub progress_waits: u64,
+    pub presents: u64,
+    /// Lists the host refused to record or run, and failed host calls.
+    pub errors: u64,
+    /// Time the submitting thread spent in these calls.
+    pub busy_ns: u64,
+}
+
+struct QueueState<L> {
+    host: HostQueueId,
+    kind: HostKind,
+    progress: HostFenceId,
+    /// Lists held for one call (batching), and the submissions they carry.
+    batch: Vec<L>,
+    batch_seqs: Vec<u64>,
+    /// Progress waits since the queue's last call: what a lifted barrier must wait for
+    /// too. Only the graph's own waits (never a title fence, which the CPU may signal
+    /// only after the direct queue has moved).
+    waits: Vec<(HostFenceId, u64)>,
+}
+
+/// Lists the resource side runs (`vcs_res::seam::Submission`), put on the graphics queue
+/// in order by the submitting thread.
+pub struct Inbox<L> {
+    state: Mutex<InboxState<L>>,
+    cv: Condvar,
+}
+
+struct InboxState<L> {
+    lists: Vec<L>,
+    pushed: u64,
+    /// Pushes run so far, and the fence value they run behind.
+    drained: u64,
+    at: Option<(HostFenceId, u64)>,
+}
+
+impl<L> Inbox<L> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InboxState {
+                lists: Vec::new(),
+                pushed: 0,
+                drained: 0,
+                at: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Lists to run on the graphics queue before the next segment there; returns a
+    /// ticket for [`wait_run`](Self::wait_run).
+    pub fn push(&self, lists: impl IntoIterator<Item = L>) -> u64 {
+        let mut s = lock(&self.state);
+        s.lists.extend(lists);
+        s.pushed += 1;
+        s.pushed
+    }
+
+    /// Waits until push `ticket` was put on the queue (at most `timeout`); the fence
+    /// value it runs behind.
+    pub fn wait_run(&self, ticket: u64, timeout: Duration) -> Option<Option<(HostFenceId, u64)>> {
+        let end = Instant::now() + timeout;
+        let mut s = lock(&self.state);
+        while s.drained < ticket {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            s = self
+                .cv
+                .wait_timeout(s, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        Some(s.at)
+    }
+
+    fn take(&self) -> (Vec<L>, u64) {
+        let mut s = lock(&self.state);
+        (std::mem::take(&mut s.lists), s.pushed)
+    }
+
+    fn ran(&self, upto: u64, at: Option<(HostFenceId, u64)>) {
+        let mut s = lock(&self.state);
+        if upto > s.drained {
+            s.drained = upto;
+            s.at = at;
+        }
+        drop(s);
+        self.cv.notify_all();
+    }
+}
+
+/// The graph's host queues on `H`, telling `mem` through `B`.
+pub struct Backend<H: Host, B: MemBridge> {
+    host: Arc<H>,
+    bridge: Arc<B>,
+    model: BarrierModel,
+    config: BackendConfig,
+    queues: BTreeMap<Queue, QueueState<H::List>>,
+    title_fences: HashMap<FenceId, HostFenceId>,
+    lander: Lander,
+    pacing: Arc<Pacing<H>>,
+    presenter: Option<Box<dyn Presenter<H>>>,
+    inbox: Arc<Inbox<H::List>>,
+    counters: BackendCounters,
+    last_error: Option<String>,
+}
+
+impl<H: Host, B: MemBridge> Backend<H, B> {
+    pub fn new(host: Arc<H>, bridge: Arc<B>, config: BackendConfig) -> Self {
+        let model = host.model();
+        let lander = Lander::spawn(Arc::clone(&host), Arc::clone(&bridge));
+        let pacing = Arc::new(Pacing::new(
+            Arc::clone(&host),
+            Frames::new(),
+            config.frames_in_flight,
+        ));
+        tracing::info!(?model, batch = config.batch, "gpu-back");
+        Self {
+            host,
+            bridge,
+            model,
+            config,
+            queues: BTreeMap::new(),
+            title_fences: HashMap::new(),
+            lander,
+            pacing,
+            presenter: None,
+            inbox: Arc::new(Inbox::new()),
+            counters: BackendCounters::default(),
+            last_error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &Arc<H> {
+        &self.host
+    }
+
+    #[must_use]
+    pub fn bridge(&self) -> &Arc<B> {
+        &self.bridge
+    }
+
+    #[must_use]
+    pub const fn model(&self) -> BarrierModel {
+        self.model
+    }
+
+    #[must_use]
+    pub const fn counters(&self) -> BackendCounters {
+        self.counters
+    }
+
+    /// What the last error counted in [`BackendCounters::errors`] was.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn error(&mut self, what: String) {
+        self.counters.errors += 1;
+        tracing::error!("{what}");
+        self.last_error = Some(what);
+    }
+
+    /// The counters since the last call.
+    pub fn take_counters(&mut self) -> BackendCounters {
+        std::mem::take(&mut self.counters)
+    }
+
+    #[must_use]
+    pub fn lander(&self) -> &Lander {
+        &self.lander
+    }
+
+    /// Frame pacing, to share with the HLE's frame events and `vcs-res`'s frame clock.
+    #[must_use]
+    pub fn pacing(&self) -> &Arc<Pacing<H>> {
+        &self.pacing
+    }
+
+    /// The resource side's lists, run on the graphics queue in order.
+    #[must_use]
+    pub fn inbox(&self) -> &Arc<Inbox<H::List>> {
+        &self.inbox
+    }
+
+    pub fn set_presenter(&mut self, presenter: Box<dyn Presenter<H>>) {
+        self.presenter = Some(presenter);
+    }
+
+    /// The host queue a title queue runs on (made on first use).
+    pub fn host_queue(&mut self, queue: Queue) -> Result<HostQueueId, HostError> {
+        Ok(self.state(queue)?.host)
+    }
+
+    /// The host fence standing for a title fence (made on first use).
+    pub fn title_fence(&mut self, fence: FenceId) -> Result<HostFenceId, HostError> {
+        if let Some(&f) = self.title_fences.get(&fence) {
+            return Ok(f);
+        }
+        let f = self.host.create_fence(0)?;
+        self.title_fences.insert(fence, f);
+        Ok(f)
+    }
+
+    /// The CPU signals a title fence (the HLE's `Signal` on a fence object).
+    pub fn cpu_signal(&mut self, fence: FenceId, value: u64) {
+        let r = self
+            .title_fence(fence)
+            .and_then(|f| self.host.signal_cpu(f, value));
+        self.note(r);
+    }
+
+    /// Runs every list held (batching) and the resource side's lists. The driver calls
+    /// it at the end of each frame.
+    pub fn flush_all(&mut self) {
+        let start = Instant::now();
+        self.drain_inbox();
+        let queues: Vec<Queue> = self.queues.keys().copied().collect();
+        for q in queues {
+            self.flush(q);
+        }
+        self.busy(start);
+    }
+
+    fn busy(&mut self, start: Instant) {
+        self.counters.busy_ns += start.elapsed().as_nanos() as u64;
+    }
+
+    fn note<T>(&mut self, r: Result<T, HostError>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error(format!("host call failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn state(&mut self, queue: Queue) -> Result<&mut QueueState<H::List>, HostError> {
+        if !self.queues.contains_key(&queue) {
+            let kind = host_kind(self.model, queue.kind);
+            let host = self.host.create_queue(kind)?;
+            let progress = self.host.create_fence(0)?;
+            self.queues.insert(
+                queue,
+                QueueState {
+                    host,
+                    kind,
+                    progress,
+                    batch: Vec::new(),
+                    batch_seqs: Vec::new(),
+                    waits: Vec::new(),
+                },
+            );
+        }
+        Ok(self.queues.get_mut(&queue).expect("just made"))
+    }
+
+    /// Runs `lists` on `queue` now; places `seqs` behind the call.
+    fn run(&mut self, queue: Queue, lists: Vec<H::List>, seqs: &[u64]) {
+        let Ok(s) = self.state(queue) else { return };
+        let hq = s.host;
+        s.waits.clear();
+        let n = lists.len() as u64;
+        let r = self.host.execute(hq, lists);
+        let at = self
+            .note(r)
+            .map(|v| (self.host.queue_fence(hq), v));
+        self.counters.executes += 1;
+        self.counters.lists += n;
+        for &seq in seqs {
+            self.lander.place(seq, at);
+        }
+    }
+
+    /// Runs what `queue` holds (batching).
+    fn flush(&mut self, queue: Queue) {
+        let Some(s) = self.queues.get_mut(&queue) else {
+            return;
+        };
+        if s.batch.is_empty() {
+            for seq in std::mem::take(&mut s.batch_seqs) {
+                self.lander.place(seq, None);
+            }
+            return;
+        }
+        let lists = std::mem::take(&mut s.batch);
+        let seqs = std::mem::take(&mut s.batch_seqs);
+        self.run(queue, lists, &seqs);
+    }
+
+    /// Where the last work put on `queue` ends: (its fence, the value), `None` if
+    /// nothing was put there.
+    fn after(&self, queue: Queue) -> Option<(HostFenceId, u64)> {
+        let s = self.queues.get(&queue)?;
+        let v = self.host.executed(s.host);
+        (v > 0).then(|| (self.host.queue_fence(s.host), v))
+    }
+
+    fn drain_inbox(&mut self) {
+        let (lists, upto) = self.inbox.take();
+        if lists.is_empty() {
+            return;
+        }
+        self.flush(Queue::GRAPHICS);
+        self.run(Queue::GRAPHICS, lists, &[]);
+        let at = self.after(Queue::GRAPHICS);
+        self.inbox.ran(upto, at);
+    }
+
+    /// Stitch barriers the segment's queue cannot make, made by the direct queue (the
+    /// graphics queue's host queue) after the waits the segment's queue was given.
+    fn lift(&mut self, queue: Queue, lifted: &[crate::HostBarrier]) {
+        self.flush(queue);
+        self.flush(Queue::GRAPHICS);
+        let Ok(direct) = self.host_queue(Queue::GRAPHICS) else {
+            return;
+        };
+        let Some(s) = self.queues.get(&queue) else {
+            return;
+        };
+        let (hq, waits) = (s.host, s.waits.clone());
+        for (f, v) in waits {
+            let r = self.host.wait(direct, f, v);
+            self.note(r);
+        }
+        let Some(mut rec) = (match self.host.open(HostKind::Direct) {
+            Ok(r) => Some(r),
+            Err(e) => self.note(Err(e)),
+        }) else {
+            return;
+        };
+        self.host.barriers(&mut rec, lifted);
+        let Some(list) = (match self.host.close(rec) {
+            Ok(l) => Some(l),
+            Err(e) => self.note(Err(e)),
+        }) else {
+            return;
+        };
+        self.run(Queue::GRAPHICS, vec![list], &[]);
+        if let Some((f, v)) = self.after(Queue::GRAPHICS) {
+            let r = self.host.wait(hq, f, v);
+            self.note(r);
+        }
+        self.counters.lifts += 1;
+        self.counters.lifted_barriers += lifted.len() as u64;
+    }
+
+    /// A submission with no list: it stands behind the last work of `queue`.
+    fn submit_label(&mut self, queue: Queue, label: WriteLabel) {
+        self.flush(queue);
+        let seq = self.lander.push(vec![label]);
+        let stagings = self.bridge.submit(seq, &MemUse::default(), &[label]);
+        if !stagings.is_empty() {
+            tracing::warn!("mem staged bytes for a label; they are not copied");
+        }
+        let at = self.after(queue);
+        self.lander.place(seq, at);
+        self.counters.labels += 1;
+    }
+
+    fn open_barriers(
+        &mut self,
+        kind: HostKind,
+        barriers: &[crate::HostBarrier],
+    ) -> Option<H::List> {
+        let rec = self.host.open(kind);
+        let mut rec = self.note(rec)?;
+        self.host.barriers(&mut rec, barriers);
+        let list = self.host.close(rec);
+        self.note(list)
+    }
+}
+
+impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
+    type Buffer = Recorded<H::List>;
+
+    fn execute(&mut self, queue: Queue, stitch: &[Barrier], buffer: Recorded<H::List>) {
+        let start = Instant::now();
+        if queue == Queue::GRAPHICS {
+            self.drain_inbox();
+        }
+        let s = match self.state(queue) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error(format!("no host queue for {queue:?}: {e}"));
+                return;
+            }
+        };
+        let kind = s.kind;
+        if buffer.kind != kind {
+            self.error(format!(
+                "{queue:?}: a {:?} list on a {kind:?} queue",
+                buffer.kind
+            ));
+        }
+        let host = Arc::clone(&self.host);
+        let plan = plan_stitch(self.model, stitch, kind, |r| host.resource_kind(r));
+        if !plan.lifted.is_empty() {
+            self.lift(queue, &plan.lifted);
+        }
+
+        // `mem` first: the segment goes to the card now.
+        let seq = self.lander.push(Vec::new());
+        let stagings = self.bridge.submit(seq, &buffer.memory, &[]);
+        if !stagings.is_empty() {
+            let rec = self.host.open(kind);
+            if let Some(mut rec) = self.note(rec) {
+                let mut ok = true;
+                for st in &stagings {
+                    self.counters.stagings += 1;
+                    self.counters.staged_bytes += st.len() as u64;
+                    let r = self.host.upload(&mut rec, st);
+                    ok &= self.note(r).is_some();
+                }
+                let list = self.host.close(rec);
+                if let (true, Some(list)) = (ok, self.note(list)) {
+                    // Copies in a call of their own: its boundary makes them visible.
+                    self.flush(queue);
+                    self.run(queue, vec![list], &[]);
+                }
+            }
+        }
+
+        self.counters.stitch_barriers += plan.local.len() as u64;
+        let mut local = plan.local;
+        let batching = self.config.batch
+            && self
+                .queues
+                .get(&queue)
+                .is_some_and(|s| !s.batch.is_empty());
+        if batching {
+            local.insert(0, between_segments(self.model, kind));
+            self.counters.between_barriers += 1;
+        }
+        let mut lists = Vec::with_capacity(2);
+        if !local.is_empty()
+            && let Some(l) = self.open_barriers(kind, &local)
+        {
+            lists.push(l);
+        }
+        if let Some(l) = buffer.list {
+            lists.push(l);
+        } else {
+            let why = buffer.error.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.error(format!("{:?} was not recorded: {why}", buffer.segment));
+        }
+        if buffer.segment.is_some() {
+            self.counters.segments += 1;
+        } else {
+            self.counters.compositions += 1;
+        }
+        self.counters.illegal_internal += u64::from(buffer.illegal);
+        if self.config.batch {
+            let s = self.queues.get_mut(&queue).expect("made above");
+            s.batch.extend(lists);
+            s.batch_seqs.push(seq);
+        } else if lists.is_empty() {
+            let at = self.after(queue);
+            self.lander.place(seq, at);
+        } else {
+            self.run(queue, lists, &[seq]);
+        }
+        self.busy(start);
+    }
+
+    fn signal_progress(&mut self, queue: Queue, value: u64) {
+        let start = Instant::now();
+        self.flush(queue);
+        if let Ok(s) = self.state(queue) {
+            let (hq, f) = (s.host, s.progress);
+            let r = self.host.signal(hq, f, value);
+            self.note(r);
+            self.counters.progress_signals += 1;
+        }
+        self.busy(start);
+    }
+
+    fn wait_progress(&mut self, queue: Queue, on: Queue, value: u64) {
+        let start = Instant::now();
+        self.flush(queue);
+        let Ok(f) = self.state(on).map(|s| s.progress) else {
+            return;
+        };
+        if let Ok(s) = self.state(queue) {
+            s.waits.push((f, value));
+            let hq = s.host;
+            let r = self.host.wait(hq, f, value);
+            self.note(r);
+            self.counters.progress_waits += 1;
+        }
+        self.busy(start);
+    }
+
+    fn signal_fence(&mut self, queue: Queue, fence: FenceId, value: u64, addr: Option<u64>) {
+        let start = Instant::now();
+        self.flush(queue);
+        let f = self.title_fence(fence);
+        if let (Some(f), Ok(hq)) = (self.note(f), self.host_queue(queue)) {
+            let r = self.host.signal(hq, f, value);
+            self.note(r);
+            self.counters.title_signals += 1;
+        }
+        if let Some(addr) = addr {
+            // A fence the title reads in memory: a label, landed early.
+            self.submit_label(queue, WriteLabel::set(addr, Width::W64, value));
+        }
+        self.busy(start);
+    }
+
+    fn wait_fence(&mut self, queue: Queue, fence: FenceId, value: u64) {
+        let start = Instant::now();
+        self.flush(queue);
+        let f = self.title_fence(fence);
+        if let (Some(f), Ok(hq)) = (self.note(f), self.host_queue(queue)) {
+            let r = self.host.wait(hq, f, value);
+            self.note(r);
+            self.counters.title_waits += 1;
+        }
+        self.busy(start);
+    }
+
+    fn write_label(&mut self, queue: Queue, label: WriteLabel) {
+        let start = Instant::now();
+        self.submit_label(queue, label);
+        self.busy(start);
+    }
+
+    fn present(&mut self, queue: Queue, planes: &[Plane]) {
+        let start = Instant::now();
+        self.flush(queue);
+        let Ok(hq) = self.host_queue(queue) else {
+            return;
+        };
+        let outcome = match self.presenter.as_mut() {
+            Some(p) => p.present(&self.host, hq, planes),
+            None => PresentOutcome::Skipped,
+        };
+        if let PresentOutcome::Lost(hr) = outcome {
+            tracing::error!(hr = format_args!("{hr:#010x}"), "present: device or output lost");
+        }
+        let at = self
+            .after(queue)
+            .unwrap_or((self.host.queue_fence(hq), 0));
+        self.pacing.presented(at, &outcome);
+        self.counters.presents += 1;
+        self.busy(start);
+    }
+}
