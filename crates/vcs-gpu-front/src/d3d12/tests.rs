@@ -884,3 +884,48 @@ fn the_console_store_program_translates() {
     assert!(words.contains(&(1, 0, vcs_shader::RootType::Constants)), "{words:?}");
     assert!(words.contains(&(1, 1, vcs_shader::RootType::Constants)), "{words:?}");
 }
+
+/// A present's composition: a 32 x 32 plane, red on its left half and green on its
+/// right, drawn scaled into a 16 x 16 output (the title's size is not the window's); the
+/// output, cleared first, shows both halves.
+#[test]
+fn a_composition_draws_its_plane_scaled_into_the_output() {
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let plane = texture(&device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("plane");
+    let output = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("output");
+    rig.host.register(ResourceId(1), &plane, ResKind::Texture);
+    rig.host.set_output(Some(output.clone()));
+    let commands = D3d12Commands::new(Objects {
+        memory: buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory"),
+        root: None,
+        pipeline: None,
+        binding: None,
+    });
+    // Green, then the left half red, straight on the host copy; then read by shaders.
+    rig.run(|r| {
+        let mut heap = ViewHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1).expect("rtv heap");
+        let rtv = heap.take();
+        let half = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 32 };
+        // SAFETY: an open list of ours; the plane is a render target.
+        unsafe {
+            device.CreateRenderTargetView(&plane, None, rtv);
+            r.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
+            r.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], Some(&[half]));
+            r.list.ResourceBarrier(&[transition(&plane, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+        }
+    });
+    let planes = [vcs_graph::Plane {
+        sub: Subresource::new(1, 0),
+        source: vcs_graph::Rect { left: 0, top: 0, right: 32, bottom: 32 },
+        placement: vcs_graph::Placement::FULL,
+        scaling: vcs_graph::Scaling::Default,
+        token: 0,
+    }];
+    rig.run(|r| commands.compose(&rig.host, r, vcs_graph::Queue::GRAPHICS, &planes));
+    let row = read_texture(&rig, &output, 16, 16);
+    assert_eq!(&row[..4], &[255, 0, 0, 255], "the left half: red");
+    assert_eq!(&row[15 * 4..16 * 4], &[0, 255, 0, 255], "the right half: green");
+    let errors = rig.host.debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}

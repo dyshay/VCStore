@@ -210,6 +210,8 @@ pub struct D3d12Host {
     pools: [Mutex<Vec<Retired>>; 3],
     resources: RwLock<HashMap<ResourceId, (ID3D12Resource, ResKind)>>,
     view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
+    /// The presenter's output, the texture compositions render into ([`SwapChain`]).
+    output: RwLock<Option<ID3D12Resource>>,
     card: RwLock<Option<Box<dyn CardSpace>>>,
     upload: Mutex<Option<Upload>>,
     /// Bytes of the upload ring, when it is made.
@@ -263,6 +265,7 @@ impl D3d12Host {
             ],
             resources: RwLock::new(HashMap::new()),
             view_heap: RwLock::new(None),
+            output: RwLock::new(None),
             card: RwLock::new(None),
             upload: Mutex::new(None),
             upload_bytes: UPLOAD_RING,
@@ -318,6 +321,18 @@ impl D3d12Host {
     #[must_use]
     pub fn view_heap(&self) -> Option<ID3D12DescriptorHeap> {
         read(&self.view_heap).clone()
+    }
+
+    /// The texture compositions render into (the swap chain's output, left in the
+    /// render-target state between calls), set by the chain when it is made.
+    pub fn set_output(&self, output: Option<ID3D12Resource>) {
+        *write(&self.output) = output;
+    }
+
+    /// The texture compositions render into, if a presenter set one.
+    #[must_use]
+    pub fn output(&self) -> Option<ID3D12Resource> {
+        read(&self.output).clone()
     }
 
     /// `mem`'s card side, for uploads.
@@ -1232,6 +1247,8 @@ impl SwapChain {
                 format,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )?;
+            // Compositions render into it from now on.
+            host.set_output(Some(output.clone()));
             Ok(Self {
                 chain,
                 output,
@@ -1255,6 +1272,9 @@ impl SwapChain {
     /// present. Releasing a chain whose presents are still queued ends the process on
     /// the 4090 and on WARP alike, so a chain is closed this way, not dropped.
     pub fn close(self, host: &D3d12Host, queue: HostQueueId) -> Result<(), HostError> {
+        if host.output().is_some_and(|o| o == self.output) {
+            host.set_output(None);
+        }
         let idle = host.create_fence(0)?;
         host.signal(queue, idle, 1)?;
         if !host.wait_cpu(&[(idle, 1)], Duration::from_secs(10))? {

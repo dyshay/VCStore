@@ -290,6 +290,7 @@ pub struct D3d12Commands<O> {
     views: Mutex<Option<Views>>,
     kernels: OnceLock<Option<Kernels>>,
     heaps: OnceLock<Option<OwnHeaps>>,
+    composition: compose::Composition,
 }
 
 impl<O: HostObjects> D3d12Commands<O> {
@@ -299,6 +300,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             views: Mutex::new(None),
             kernels: OnceLock::new(),
             heaps: OnceLock::new(),
+            composition: compose::Composition::new(),
         }
     }
 
@@ -933,7 +935,13 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         }
         Ok(())
     }
+
+    fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
+        self.composition.record(host, rec, planes);
+    }
 }
+
+pub mod compose;
 
 #[cfg(test)]
 mod tests;
