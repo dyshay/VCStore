@@ -780,3 +780,34 @@ fn device_fills_tiny_textures_and_their_mips() {
     assert!(host.wait_cpu(&[(fence, host.executed(q))], Duration::from_secs(10)).unwrap());
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
+
+/// A copy of a texture the card only reads is made writable where its format allows (a
+/// shader may write it through a view the title made for that), and a copy the card
+/// writes is no longer filled again from title memory.
+#[test]
+fn device_read_only_copies_are_writable_where_the_format_allows() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let mut title = vec![7u8; 64 * 64];
+    let other = vec![7u8; 64 * 64];
+    // R8 (a movie's plane) takes writes; BC1 cannot.
+    for (id, format, at) in [(1u32, 61u32, title.as_ptr() as u64), (2, 71, other.as_ptr() as u64)] {
+        let d = TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0, layout: 0x100, address: at };
+        host.created(ResourceId(id), &d).expect("told");
+        let copy = host.read_only_copy(ResourceId(id)).expect("made");
+        // SAFETY: a resource of ours.
+        let flags = unsafe { copy.GetDesc() }.Flags;
+        assert_eq!(flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0, format == 61, "format {format}");
+    }
+    host.before_segment(q);
+    let filled = host.fill_counters().fills;
+    host.written_on_card(ResourceId(1));
+    title.fill(9);
+    for _ in 0..3 {
+        host.before_segment(q);
+    }
+    assert_eq!(host.fill_counters().fills, filled, "its title bytes changed: not filled again");
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}

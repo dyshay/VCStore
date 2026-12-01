@@ -255,6 +255,9 @@ pub struct DescHeap {
     counters: Counters,
     /// Buffer slots of the direct region are raw views ([`direct_raw_asked`]).
     direct_raw: bool,
+    /// Direct slots a shader writes through: made as read-write views
+    /// ([`DescHeap::writable`]).
+    writable: BTreeSet<u32>,
 }
 
 /// `VCSTORE_DIRECT_RAW=1` (a path being measured: off by default): the direct region's
@@ -269,6 +272,17 @@ pub fn direct_raw_asked() -> bool {
 }
 
 impl DescHeap {
+    /// Direct slot `i` is written through by a shader (its translation says so): from the
+    /// next check on it is made as a read-write view (raw for a buffer), and stays so.
+    /// Whether it was not already.
+    pub fn writable(&mut self, i: u32) -> bool {
+        if i >= self.layout.direct() || !self.writable.insert(i) {
+            return false;
+        }
+        self.moved.insert(i);
+        true
+    }
+
     /// Buffer slots of the direct region as raw views ([`direct_raw_asked`]).
     pub fn set_direct_raw(&mut self, on: bool) {
         if on != self.direct_raw {
@@ -306,6 +320,7 @@ impl DescHeap {
             frame: 0,
             counters: Counters::default(),
             direct_raw: false,
+            writable: BTreeSet::new(),
         }
     }
 
@@ -613,7 +628,12 @@ impl DescHeap {
             },
         );
         let generation = host.generation(&view);
-        let usage = if self.direct_raw && matches!(view, View::Buffer(_)) { Usage::SrvRaw } else { Usage::Srv };
+        let usage = match (self.writable.contains(&i), &view) {
+            (true, View::Buffer(_)) => Usage::UavRaw,
+            (true, _) => Usage::Uav,
+            (false, View::Buffer(_)) if self.direct_raw => Usage::SrvRaw,
+            (false, _) => Usage::Srv,
+        };
         let key = ViewKey::of(&view, generation, usage).expect("not null");
         if let Ok(staged) = self.cache.get(&key, &view, host) {
             host.copy(i, staged);

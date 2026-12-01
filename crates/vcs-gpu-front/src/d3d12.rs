@@ -84,6 +84,9 @@ pub trait HostObjects: Send + Sync + 'static {
     /// arguments `args` of a draw into a presented texture name (a look at a present
     /// that shows nothing). Default: nothing.
     fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)]) {}
+    /// The descriptor at title address `at` (a slot of the title's view heap) is written
+    /// through by a shader: its host view must take writes. Default: nothing.
+    fn writable(&self, _at: u64) {}
     /// The title memory the buffer views of the descriptor tables in `args` show, as the
     /// title's heap holds them now: what a work reads there must be on the card. Default:
     /// none.
@@ -511,6 +514,14 @@ impl<O: HostObjects> D3d12Commands<O> {
                 .map(|v| Ok((v, self.root_view(args, v)?)))
                 .collect::<Result<Vec<_>, Skip>>()?;
             stages.push((stage.user, values, views));
+        }
+        // Table entries the stages write through: their slots take writes.
+        for stage in &b.stages {
+            for &(slot, entry) in &stage.table_uavs {
+                if let Some(RootValue::Table(handle)) = args.get(&slot) {
+                    o.writable(handle + u64::from(entry) * 32);
+                }
+            }
         }
         for (user, values, views) in stages {
             if let Some((param, dwords)) = user {

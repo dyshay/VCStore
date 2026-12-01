@@ -358,6 +358,30 @@ impl DescRun {
             .collect()
     }
 
+    /// The direct heap's slot at title address `at` is written through by a shader: it is
+    /// made a read-write view from the next check on, and the texture it names, if the
+    /// host fills a copy of it from title memory, is written on the card from now on (no
+    /// longer filled again from title memory, which does not see the writes).
+    pub fn writable(&self, at: u64) {
+        let Some((base, slots)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else { return };
+        let Some(i) = at.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else { return };
+        if i >= u64::from(slots) {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        if !inner.heap.writable(i as u32) {
+            return;
+        }
+        let words = inner.direct.and_then(|b| inner.heaps.get(&b)).and_then(|&(id, _)| inner.heap.slot_words(id, i as u32));
+        drop(inner);
+        if let Some(Ok(vcs_desc::View::Image(v))) = words.map(vcs_desc::decode_view)
+            && let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address)
+        {
+            self.host.written_on_card(r);
+            tracing::info!(slot = i, resource = r.0, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
+        }
+    }
+
     /// The buffers the first `n` slots of the direct heap from table `handle` name: (what,
     /// title address, bytes), for a read-back.
     pub fn table_bytes(&self, handle: u64, n: u32) -> Vec<(String, u64, u64)> {

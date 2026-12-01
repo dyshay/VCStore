@@ -680,6 +680,7 @@ fn test_host_binding(stages: &[&vcs_shader::emit::HostShader]) -> crate::binding
                         use_: ViewUse::Title,
                     })
                     .collect(),
+                table_uavs: Vec::new(),
             })
             .collect(),
         rects: false,
@@ -865,6 +866,7 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
             user: Some((0, 1)),
             words: Vec::new(),
             views: vec![RootView { slot: 3, param: 1, kind: ViewKind::Uav, table: false, biased: false, use_: ViewUse::Title }],
+            table_uavs: Vec::new(),
         }],
         rects: false,
         mesh: false,

@@ -74,6 +74,8 @@ struct Entry {
     skip: bool,
     /// The hash of the bytes last filled.
     digest: Option<u64>,
+    /// Written on the card through a view: filled once (its first contents), never again.
+    on_card: bool,
 }
 
 #[derive(Default)]
@@ -202,7 +204,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None });
+        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, on_card: false });
     }
 
     /// The title released `id`.
@@ -211,6 +213,15 @@ impl ReadOnly {
         if st.entries.remove(&id).is_some_and(|e| e.made) {
             st.order.retain(|r| *r != id);
         }
+    }
+
+    /// Texture `id` is written on the card: not filled again once filled.
+    pub fn written_on_card(&self, id: ResourceId) {
+        let mut st = lock(&self.0);
+        if let Some(e) = st.entries.get_mut(&id) {
+            e.on_card = true;
+        }
+        st.hot.remove(&id);
     }
 
     /// What the fills did.
@@ -266,7 +277,7 @@ impl ReadOnly {
         // The hot ones, every time.
         let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
         for id in hot {
-            let Some(old) = st.entries.get(&id).and_then(|e| e.digest) else {
+            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else {
                 st.hot.remove(&id);
                 continue;
             };
@@ -300,7 +311,7 @@ impl ReadOnly {
             let i = st.next % n.max(1);
             st.next = i + 1;
             let id = st.order[i];
-            let Some(old) = st.entries.get(&id).and_then(|e| e.digest) else { continue };
+            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else { continue };
             if todo.iter().any(|t| t.0 == id) {
                 continue;
             }

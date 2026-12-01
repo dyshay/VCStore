@@ -730,6 +730,9 @@ pub struct LayoutStage {
     pub cbvs: Vec<LayoutView>,
     pub srvs: Vec<LayoutView>,
     pub uavs: Vec<LayoutView>,
+    /// The descriptor-table entries the stage writes through (unordered access): the
+    /// title's root parameter of the table and the entry's index in it.
+    pub table_uavs: Vec<(u8, u32)>,
 }
 
 /// A host pipeline and where its root signature takes the title's root arguments.
@@ -806,6 +809,13 @@ pub fn host_binding_of(serial: u32) -> HostAsk {
                             cbvs: views(&s.root_cbvs, 0),
                             srvs: views(&s.root_srvs, 1),
                             uavs: views(&s.root_uavs, 2),
+                            table_uavs: s
+                                .translated()
+                                .used
+                                .iter()
+                                .filter(|u| u.kind == vcs_shader::ResourceType::Uav && u.root == vcs_shader::RootType::Table)
+                                .map(|u| (u.slot, u.table_offset_dwords / 8))
+                                .collect(),
                         })
                         .collect(),
                 })

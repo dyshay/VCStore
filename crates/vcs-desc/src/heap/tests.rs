@@ -206,6 +206,21 @@ fn direct_buffer_slots_can_be_raw_views() {
     assert_eq!(w.host.at(3), Some(expected(image(0x20_0000), Usage::Srv)));
 }
 
+/// A slot a shader writes through is made again, at the next check, as a read-write view
+/// (raw for a buffer), and stays so.
+#[test]
+fn a_slot_written_through_becomes_a_read_write_view() {
+    let mut w = world(24, 32);
+    w.put(0, buffer(0x1000));
+    w.put(3, image(0x20_0000));
+    w.check();
+    assert!(w.heap.writable(3) && w.heap.writable(0));
+    assert!(!w.heap.writable(3), "once");
+    w.check();
+    assert_eq!(w.host.at(3), Some(expected(image(0x20_0000), Usage::Uav)));
+    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::UavRaw)));
+}
+
 #[test]
 fn only_written_pages_are_read_again() {
     // 4096 slots: two 64 KiB pages.

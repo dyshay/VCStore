@@ -360,7 +360,15 @@ impl D3d12Host {
             return Some(r);
         }
         let desc = self.read_only.to_make(id)?;
-        match title_texture(&self.device, &desc) {
+        // Made writable where the format allows (a shader may write it through a view the
+        // title made for that: `written_on_card`), else as the title made it.
+        let made = if typed_uav(&self.device, crate::resources::host_format(desc.format)) {
+            let writable = crate::resources::TitleResourceDesc { flags: desc.flags | 0x4, ..desc };
+            title_texture(&self.device, &writable).or_else(|_| title_texture(&self.device, &desc))
+        } else {
+            title_texture(&self.device, &desc)
+        };
+        match made {
             Ok(r) => {
                 self.register(id, &r, ResKind::Texture);
                 self.read_only.made(id);
@@ -389,6 +397,13 @@ impl D3d12Host {
             })
         };
         Some((id, self.read_only_copy(id)?))
+    }
+
+    /// Title texture `id` is written on the card through a view (a shader writes it): its
+    /// copy, if it is one the host fills from title memory, is not filled again (title
+    /// memory does not see the card's writes).
+    pub fn written_on_card(&self, id: ResourceId) {
+        self.read_only.written_on_card(id);
     }
 
     /// What the fills of the read-only textures' copies did.
@@ -1651,6 +1666,14 @@ impl crate::resources::TitleResources for D3d12Host {
         kept.retain(|(_, marks)| marks.iter().any(|&(f, v)| self.completed(f) < v));
         kept.push((r, marks));
     }
+}
+
+/// Whether the card writes `format` through typed read-write views.
+fn typed_uav(device: &ID3D12Device, format: u32) -> bool {
+    let mut f = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+    // SAFETY: a feature structure of its size.
+    let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
+    ok && f.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
 }
 
 /// A render-target texture, made in `state`. A texture the graph tracks on an enhanced

@@ -163,6 +163,7 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
                     .chain(s.srvs.iter().map(|v| view(v, ViewKind::Srv)))
                     .chain(s.uavs.iter().map(|v| view(v, ViewKind::Uav)))
                     .collect(),
+                table_uavs: s.table_uavs.iter().map(|&(slot, entry)| (u32::from(slot), entry)).collect(),
             })
             .collect(),
         rects: l.rects,
@@ -210,6 +211,11 @@ fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
 pub static SHADER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 impl HostObjects for TitleObjects {
+    fn writable(&self, at: u64) {
+        if let Some(desc) = &self.desc {
+            desc.writable(at);
+        }
+    }
     fn table_spans(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<vcs_mem::Span> {
         args.iter()
             .filter_map(|(_, v)| match v {

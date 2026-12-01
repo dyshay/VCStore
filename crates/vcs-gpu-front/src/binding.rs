@@ -94,6 +94,9 @@ pub struct StageBinding {
     pub user: Option<(u32, u32)>,
     pub words: Vec<UserWord>,
     pub views: Vec<RootView>,
+    /// The descriptor-table entries the stage writes through: the title's root parameter
+    /// of the table and the entry's index in it.
+    pub table_uavs: Vec<(u32, u32)>,
 }
 
 /// Where a host pipeline takes the title's root arguments.
@@ -214,6 +217,7 @@ mod tests {
                 word(7, 5, 0, Word::Constant),
             ],
             views: Vec::new(),
+            table_uavs: Vec::new(),
         };
         let mut args = BTreeMap::new();
         // Constants set from dword 1 on: dword 0 unset reads 0, dword 2 is the second.
@@ -230,6 +234,7 @@ mod tests {
             user: Some((0, 4)),
             words: vec![word(0, 0, 0, Word::Unsupported("title memory by address"))],
             views: Vec::new(),
+            table_uavs: Vec::new(),
         };
         assert_eq!(
             user_values(&stage, &BTreeMap::new(), &Host),
@@ -239,6 +244,7 @@ mod tests {
             user: Some((0, 4)),
             words: vec![word(0, 0, 0, Word::Table)],
             views: Vec::new(),
+            table_uavs: Vec::new(),
         };
         let mut args = BTreeMap::new();
         args.insert(0, RootValue::Table(0x10));
