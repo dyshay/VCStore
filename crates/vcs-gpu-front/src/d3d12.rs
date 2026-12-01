@@ -757,8 +757,30 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 }
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
-    #[allow(clippy::too_many_lines)]
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+        self.record_work(host, rec, work)?;
+        // The colour targets it wrote, for the composition's account of its planes.
+        let wrote: Vec<u32> = match work.op {
+            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } => {
+                work.state.colors.iter().map(|c| c.sub.resource.0).collect()
+            }
+            Call::ClearTarget { view, .. } => vec![view.sub.resource.0],
+            _ => Vec::new(),
+        };
+        for r in wrote {
+            self.composition.wrote(r);
+        }
+        Ok(())
+    }
+
+    fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
+        self.composition.record(host, rec, planes);
+    }
+}
+
+impl<O: HostObjects> D3d12Commands<O> {
+    #[allow(clippy::too_many_lines)]
+    fn record_work(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work) -> Result<(), Skip> {
         if matches!(
             work.op,
             Call::Dispatch { .. } | Call::DispatchX { .. } | Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }
@@ -934,10 +956,6 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             _ => return Err(Skip::Unsupported("not a work")),
         }
         Ok(())
-    }
-
-    fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
-        self.composition.record(host, rec, planes);
     }
 }
 

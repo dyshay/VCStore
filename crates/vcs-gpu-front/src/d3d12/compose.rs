@@ -247,8 +247,22 @@ enum Made {
     Ready(Box<Composer>),
 }
 
-/// The composer, made on first use.
-pub struct Composition(Mutex<Made>);
+/// The composer, made on first use, and what the recorded works drew into since the
+/// last composition (colour targets by resource, works each): the account a present
+/// logs of its planes.
+pub struct Composition(Mutex<Made>, Mutex<Account>);
+
+#[derive(Default)]
+struct Account {
+    /// Works that wrote each colour target since the last composition.
+    wrote: std::collections::BTreeMap<u32, u64>,
+    compositions: u64,
+}
+
+/// Whether composition `n` (from 0) logs its account: the first ones, then one in 30.
+const fn says(n: u64) -> bool {
+    n < 4 || n.is_multiple_of(30)
+}
 
 impl Default for Composition {
     fn default() -> Self {
@@ -259,11 +273,17 @@ impl Default for Composition {
 impl Composition {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Mutex::new(Made::Not))
+        Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0 }))
+    }
+
+    /// A recorded work wrote colour target `resource`.
+    pub fn wrote(&self, resource: u32) {
+        *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wrote.entry(resource).or_default() += 1;
     }
 
     /// Records `planes` into the host's output (module documentation).
     pub fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, planes: &[Plane]) {
+        self.account(host, planes);
         let mut c = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*c, Made::Not) {
             *c = match Composer::new(host.device()) {
@@ -280,6 +300,43 @@ impl Composition {
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(what, "a plane not composed (logged once)");
             }
+        }
+    }
+}
+
+impl Composition {
+    /// Logs, now and then, each plane's resource, its host copy and how many recorded
+    /// works drew into it since the last composition (and into other targets).
+    fn account(&self, host: &D3d12Host, planes: &[Plane]) {
+        let mut a = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wrote = std::mem::take(&mut a.wrote);
+        let n = a.compositions;
+        a.compositions += 1;
+        drop(a);
+        if !says(n) {
+            return;
+        }
+        let others: u64 = wrote.iter().filter(|(r, _)| !planes.iter().any(|p| p.sub.resource.0 == **r)).map(|(_, w)| w).sum();
+        if planes.is_empty() {
+            tracing::info!(composition = n, others, "a present with no plane");
+        }
+        for p in planes {
+            let copy = host.resource(p.sub.resource).map(|r| {
+                // SAFETY: a resource of the host's.
+                let d = unsafe { r.GetDesc() };
+                (d.Width, d.Height, d.Format.0, d.Flags.0)
+            });
+            tracing::info!(
+                composition = n,
+                resource = p.sub.resource.0,
+                sub = p.sub.index,
+                ?copy,
+                drawn = wrote.get(&p.sub.resource.0).copied().unwrap_or(0),
+                other_targets = others,
+                source = ?p.source,
+                placement = ?p.placement,
+                "a present's plane: its host copy (width, height, format, flags) and the recorded works that drew into it since the last present"
+            );
         }
     }
 }
