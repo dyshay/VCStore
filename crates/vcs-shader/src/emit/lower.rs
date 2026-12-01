@@ -8314,8 +8314,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         // With no twins (`raw_views` 0) the slot itself is read raw: the host makes the
-        // direct region's buffer slots raw views (`VCSTORE_DIRECT_RAW=1`, which this
-        // switch goes with).
+        // direct region's buffer slots raw views.
         let x = self.x;
         let scalar = &self.scalar;
         let through_heap = src.leaves().iter().all(|leaf| match leaf {
