@@ -16,7 +16,12 @@
 //! |---|---|
 //! | **C→G cold** | Open (write-watch where the OS gives it, else a guard set at each use), then, after [`Config::quiet_epochs`] with no write, **armed** (protected), **asked once more**, and **cold**: protected read-only, never asked. The first write faults, reopens it and reclassifies it. |
 //! | **C→G hot** | Never guarded. With write-watch, the pages written since the last use; without, all that is used. Quiet for [`Config::quiet_epochs`]: armed and cold like the above. |
-//! | **C→S** (S, G→C, interpreted) | not yet: copied at every use, like the oracle |
+//! | **S** | The same machine as C→G cold: write-watch where the OS gives it, else a guard set at each use (a fault opens the block until its next use). Written at [`HOT_STREAK`] uses in a row: C→G hot. Quiet: C→G cold. |
+//! | **G→C, interpreted** | Copied at every use (fences and descriptors the CPU writes often are never guarded, part 1 item 4). |
+//!
+//! **Safety rule** (part 1): a card write the graph cannot name
+//! ([`ClassMem::submit_with_unnamed`]) makes its range S, and S lands after its fence in
+//! full, never left on the card.
 //!
 //! **G→C**: after a fence, only bytes the graph named as written by the card land, to
 //! every view at once (they are kept by physical address). Bytes of class G (card only)
@@ -97,12 +102,13 @@ pub struct Block {
 /// How a block's writes are learnt, from the classes in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    /// No way to tell: copied at every use.
+    /// Copied at every use: G→C and interpreted ranges, which the CPU writes often and
+    /// which must not be guarded.
     Copied,
     /// C→G hot: never guarded (it is written at every use). With write-watch, only the
     /// pages written since the last use are copied; without, all it uses.
     Hot,
-    /// The cold machine.
+    /// The cold machine: C→G cold, S and G.
     Cold,
 }
 
@@ -162,6 +168,8 @@ pub struct MechStats {
     /// Kernel writes into blocks our guards would have refused (must stay 0: kernel
     /// writes open the blocks first).
     pub kernel_refused: u64,
+    /// Bytes of card writes the graph could not name (each made S and landed in full).
+    pub unnamed_bytes: u64,
     /// Bytes the card wrote that were left there instead of landing.
     pub left_on_card: u64,
     /// Bytes landed by a fault (a title access to bytes left on the card).
@@ -356,7 +364,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             return Kind::Copied;
         }
         let has = |c: &[Class]| records.iter().any(|(_, r)| c.contains(&r.class));
-        if has(&[Class::GtoC, Class::Interpreted, Class::S]) {
+        if has(&[Class::GtoC, Class::Interpreted]) {
             Kind::Copied
         } else if has(&[Class::HotCtoG]) {
             Kind::Hot
@@ -1191,6 +1199,36 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn submit(&mut self, sub: &Submission) -> Result<(), MemError> {
+        self.submit_inner(sub, &[])
+    }
+
+    fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.retire_inner(fence)
+    }
+
+    fn settle(&mut self, span: Span) -> Result<(), MemError> {
+        let pieces = self.space.resolve(span)?;
+        self.settle_and_land(&pieces)
+    }
+
+    fn counters(&self) -> ClassCounters {
+        self.ranges.book().counters()
+    }
+}
+
+impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
+    /// [`Mem::submit`], with writes the graph cannot name: `unnamed` are the ranges such
+    /// a write may reach (a whole buffer bound for a computed address). Part 1's safety
+    /// rule: they become S and land after the fence in full.
+    pub fn submit_with_unnamed(
+        &mut self,
+        sub: &Submission,
+        unnamed: &[Span],
+    ) -> Result<(), MemError> {
+        self.submit_inner(sub, unnamed)
+    }
+
+    fn submit_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
         if sub.fence <= self.submitted {
             return Err(MemError::FenceOrder {
                 last: self.submitted,
@@ -1203,6 +1241,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         let mut writes = Vec::new();
         for &span in &sub.writes {
+            writes.extend(self.space.resolve(span)?);
+        }
+        let named = writes.len();
+        for &span in unnamed {
             writes.extend(self.space.resolve(span)?);
         }
         let mut labels = Vec::new();
@@ -1289,7 +1331,17 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         let quiet = self.cfg.quiet_epochs;
         let now = self.now();
-        for &w in &card_sub.writes {
+        for &w in &card_sub.writes[named..] {
+            self.stats.unnamed_bytes += w.span.len();
+            self.ranges.observe(
+                w,
+                Seen::GpuWrote {
+                    named: false,
+                    cpu_quiet: false,
+                },
+            );
+        }
+        for &w in &card_sub.writes[..named] {
             let cpu_quiet = keys_of(w).all(|k| {
                 self.blocks
                     .get(&k)
@@ -1314,7 +1366,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Ok(())
     }
 
-    fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
+    fn retire_inner(&mut self, fence: Fence) -> Result<(), MemError> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
@@ -1331,15 +1383,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             }
         }
         self.land_passed()
-    }
-
-    fn settle(&mut self, span: Span) -> Result<(), MemError> {
-        let pieces = self.space.resolve(span)?;
-        self.settle_and_land(&pieces)
-    }
-
-    fn counters(&self) -> ClassCounters {
-        self.ranges.book().counters()
     }
 }
 

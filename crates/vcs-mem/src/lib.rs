@@ -13,6 +13,15 @@
 //! 4. **Traces** ([`trace`]) of the interface calls, with no title bytes, and a **replay**
 //!    ([`replay`]) that checks a `mem` against the oracle.
 //!
+//! Weeks 3-4 add the class mechanisms, each replayed against the oracle:
+//!
+//! 5. **Classes over time** ([`ranges`]): explicit transitions per epoch.
+//! 6. **`ClassMem`** ([`classed`]): C→G cold blocks (armed, asked once more, cold),
+//!    C→G hot by copy of the changed slices staged per submission, G→C landing only
+//!    what the card wrote and leaving card-only bytes there behind no-access guards, S
+//!    watched (write-watch, guards elsewhere) and the safety rule. Faults and protections
+//!    go through [`Guards`] ([`FakeOs`] in tests).
+//!
 //! # The interface, from `VIctory`'s HLE
 //!
 //! `VIctory`'s HLE reaches its GPU crate by 105 paths (`docs/import-map.md`). Those that
@@ -56,9 +65,12 @@
 //! - **Labels inside a segment, top-of-pipe writes and clock values**: a label is a
 //!   segment's last write here; values the GPU fills with a timestamp need no landing of
 //!   a title value but must still land.
-//! - **Class mechanisms**: guards, write-watch, copy of changed slices, upload heap,
-//!   labels landed early, card-only residency. Weeks 3-4, one class at a time, each
-//!   replayed against this oracle.
+//! - **The upload heap and labels landed early**: the upload heap only for ranges the
+//!   census proves unaliased and never CPU-read (part 1, R5); label→fence is cut from A.
+//! - **The Windows [`Guards`]**: `VirtualProtect` over each view, a vectored handler
+//!   calling [`ClassMem::fault`], `GetWriteWatch` with reset. Protection is per 4 KiB
+//!   page there, and our own landings must write through an unguarded path (they would
+//!   fault, and write-watch would count them as title writes).
 //! - **Soft and lazy views** (`use_soft_views`, `use_lazy_views`, `SoftViews`,
 //!   `soft_view_guards`) and `titlewrite::import`: they exist to make guarded views
 //!   writable by the kernel; with no guards there is nothing to open. They return with
@@ -73,9 +85,11 @@
 //! - **Several queues**: one in-order fence timeline for now (part 2, 6.2); per-queue
 //!   fences come with the graph.
 //! - **Threads**: [`Mem`] takes `&mut self`; the shared front the HLE's threads and the
-//!   fault handler need (no lock the submitting thread holds) comes with the first guard.
+//!   fault handler need (no lock the submitting thread holds) comes with the Windows
+//!   guards.
 //! - **An index from physical ranges to views**: [`AddressSpace::views_of`] scans every
-//!   view, enough for the oracle and the replay.
+//!   view, enough for the oracle and the replay; [`ClassMem`] calls it to guard a block
+//!   on every view, so the real title needs the index.
 //! - **The game's [`TitleMemory`] and [`CardMemory`]**: a copy that fails instead of
 //!   faulting (`VIctory` `safecopy.rs` is a TAKE module) and D3D12 buffers with a readback
 //!   after each submission.

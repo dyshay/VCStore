@@ -177,7 +177,7 @@ fn a_write_through_any_alias_of_a_cold_block_faults_reopens_and_reclassifies() {
     let (_, m, o) = run(&sc, QUIET, false);
     let ms = m.stats();
     assert!(ms.reopened >= 3, "{ms:?}");
-    assert!(ms.bytes_in < o.stats().bytes_in / 2, "{ms:?}");
+    assert!(ms.bytes_in < o.stats().bytes_in / 8, "{ms:?}");
     // Each reopened block went cold → S, for a CPU access, and was seen in the book.
     let flips: Vec<_> = m
         .ranges()
@@ -264,9 +264,8 @@ fn private_textures_go_cold_by_write_watch_and_stop_being_asked() {
     // 8 blocks asked until cold (4 uses) plus one arm-ask each; not 100 uses × 8 blocks.
     assert!(ms.watch_asks < 8 * 6, "{ms:?}");
     assert_eq!(ms.faults, 1);
-    // The fill, then the reopened block, now S: copied at every use (S has no mechanism
-    // yet).
-    assert_eq!(ms.bytes_in, 8 * P + 50 * P);
+    // The fill, then the page written in the reopened block (now S, watched).
+    assert_eq!(ms.bytes_in, 8 * P + 0x1000);
     assert_eq!(o.stats().bytes_in, 100 * 8 * P);
 }
 
@@ -702,4 +701,165 @@ fn our_own_code_reads_the_card_copy_without_landing() {
     // The title's first read still faults and lands.
     m.cpu_digest(t).unwrap();
     assert_eq!(m.stats().faults, 1);
+}
+
+// --- S: write-watch, guards elsewhere, and the safety rule -----------------------------
+
+fn unknown() -> Attrs {
+    Attrs {
+        gpu: GpuAccess::ReadWrite,
+        ..Attrs::default()
+    }
+}
+
+#[test]
+fn s_ranges_are_watched_not_copied() {
+    let mut sc = Script::default();
+    let heap = s(0x70 * P, 0x74 * P);
+    sc.push(Event::Allocate(heap, unknown()));
+    sc.push(Event::CpuWrite(heap));
+    for frame in 0..40u64 {
+        // A few bytes of the first block; the other three are left alone.
+        let at = heap.start + (frame % 7) * 0x2000;
+        sc.push(Event::CpuWrite(s(at, at + 0x30)));
+        sc.use_(&[heap], &[]);
+    }
+    let (_, m, o) = run(&sc, QUIET, true);
+    let (ms, os) = (m.stats(), o.stats());
+    assert_eq!(os.bytes_in, 40 * 4 * P);
+    assert_eq!(
+        ms.bytes_in,
+        4 * P + 39 * 0x1000,
+        "the fill, then one page a frame"
+    );
+    assert!(ms.watched() < os.bytes_in, "{ms:?}");
+}
+
+#[test]
+fn s_pages_without_write_watch_are_guarded_then_hot_then_cold() {
+    let mut sc = Script::default();
+    let [a, b] = [s(0x100 * P, 0x101 * P), s(0x200 * P, 0x201 * P)];
+    for v in [a, b] {
+        sc.push(Event::Reserve(v));
+        sc.push(Event::MapPages {
+            at: v.start,
+            pages: vec![50],
+            prot: Protection::READ_WRITE,
+        });
+    }
+    sc.push(Event::CpuWrite(a));
+    // Written through the alias at every use: guarded, a fault per use, then hot.
+    for frame in 0..10u64 {
+        sc.push(Event::CpuWrite(s(
+            b.start + frame * 0x40,
+            b.start + frame * 0x40 + 8,
+        )));
+        sc.use_(&[a], &[]);
+    }
+    // Then left alone: still hot (no write-watch to tell), copied at every use.
+    for _ in 0..10 {
+        sc.use_(&[a], &[]);
+    }
+    let (_, m, o) = run(&sc, QUIET, false);
+    let ms = m.stats();
+    assert!(
+        ms.faults <= 3,
+        "a fault per use only until it is hot: {ms:?}"
+    );
+    let t = m.ranges().transitions();
+    assert!(
+        t.iter()
+            .any(|t| t.from == Some(Class::S) && t.to == Class::HotCtoG)
+    );
+    assert!(ms.bytes_in <= o.stats().bytes_in);
+}
+
+#[test]
+fn quiet_s_goes_cold_and_a_write_brings_it_back() {
+    let mut sc = Script::default();
+    let heap = s(0x70 * P, 0x71 * P);
+    sc.push(Event::Allocate(heap, unknown()));
+    sc.push(Event::CpuWrite(heap));
+    for _ in 0..10 {
+        sc.use_(&[heap], &[]);
+    }
+    sc.push(Event::CpuWrite(s(heap.start + 0x10, heap.start + 0x20)));
+    for _ in 0..10 {
+        sc.use_(&[heap], &[]);
+    }
+    let (_, m, o) = run(&sc, QUIET, true);
+    let classes: Vec<(Option<Class>, Class)> = m
+        .ranges()
+        .transitions()
+        .iter()
+        .map(|t| (t.from, t.to))
+        .collect();
+    assert_eq!(
+        classes,
+        vec![
+            (None, Class::S),
+            (Some(Class::S), Class::ColdCtoG),
+            (Some(Class::ColdCtoG), Class::S),
+            (Some(Class::S), Class::ColdCtoG),
+        ]
+    );
+    assert_eq!(m.stats().bytes_in, P + 0x1000);
+    assert_eq!(o.stats().bytes_in, 20 * P);
+}
+
+#[test]
+fn an_unnamed_card_write_makes_s_and_lands_in_full() {
+    use vcs_mem::{Harness, Mem};
+    let mut m = FakeClassMem::fake(QUIET);
+    let mut o = FakeAlwaysCopy::fake();
+    let t = s(0x500 * P, 0x502 * P);
+    let alias = s(0x600 * P, 0x602 * P);
+    for x in [&mut m as &mut dyn Mem, &mut o as &mut dyn Mem] {
+        x.reserve(t).unwrap();
+        x.reserve(alias).unwrap();
+        x.map_pages(t.start, &[40, 41], Protection::READ_WRITE)
+            .unwrap();
+        x.map_pages(alias.start, &[40, 41], Protection::READ_WRITE)
+            .unwrap();
+        x.set_attrs(t, render_target()).unwrap();
+    }
+    // A named write: left on the card.
+    let named = Submission {
+        fence: Fence(1),
+        writes: vec![s(t.start, t.start + 0x1000)],
+        ..Submission::default()
+    };
+    m.submit(&named).unwrap();
+    o.submit(&named).unwrap();
+    m.retire(Fence(1)).unwrap();
+    o.retire(Fence(1)).unwrap();
+    assert_eq!(m.stats().left_on_card, 0x1000);
+    // A write the graph cannot name, anywhere in the target: the oracle copies it all
+    // anyway; ClassMem makes it S and lands it in full.
+    let unnamed = Submission {
+        fence: Fence(2),
+        reads: vec![t],
+        ..Submission::default()
+    };
+    m.submit_with_unnamed(&unnamed, &[t]).unwrap();
+    o.submit(&Submission {
+        writes: vec![t],
+        ..unnamed.clone()
+    })
+    .unwrap();
+    m.retire(Fence(2)).unwrap();
+    o.retire(Fence(2)).unwrap();
+    let st = m.stats();
+    assert_eq!(st.unnamed_bytes, 2 * P);
+    assert_eq!(st.bytes_out, 2 * P, "landed in full, not left on the card");
+    assert_eq!(m.card_digests(), o.card_digests());
+    assert_eq!(m.peek_all(), o.peek_all());
+    // The title reads it with no fault.
+    assert_eq!(m.cpu_digest(alias), o.cpu_digest(alias));
+    assert_eq!(m.stats().faults, 0);
+    assert_eq!(
+        m.ranges()
+            .class_at(PhysSpan::new(Backing::Pages, s(40 * P, 40 * P + 1))),
+        Some(Class::S)
+    );
 }
