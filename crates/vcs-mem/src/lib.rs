@@ -82,7 +82,9 @@
 
 pub mod card;
 pub mod class;
+pub mod classed;
 pub mod copy;
+pub mod guard;
 pub mod iface;
 pub mod range_map;
 pub mod ranges;
@@ -93,7 +95,9 @@ pub mod trace;
 
 pub use card::{CardMemory, CardSubmission, FakeCard, FakeTitle, TitleMemory};
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};
+pub use classed::{ClassMem, Config, FakeClassMem, MechStats, Phase};
 pub use copy::{AlwaysCopy, CopyStats, FakeAlwaysCopy};
+pub use guard::{FakeOs, Guard, Guards};
 pub use iface::{
     Attrs, CpuCaching, Fence, GpuAccess, KernelWrite, Label, LockId, Mem, MemError, Protection,
     SectionId, Submission, UseHint,
