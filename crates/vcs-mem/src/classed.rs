@@ -1593,19 +1593,36 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 },
             );
         }
+        // Whether the CPU left a block quiet is the block's own: a write is seen block by
+        // block (runs of blocks alike seen at once), so what `mem` learns does not depend
+        // on how the write's bytes were cut into spans (`crate::span::merged`).
         for &w in &card_sub.writes[..named] {
-            let cpu_quiet = keys_of(w).all(|k| {
+            let quiet_at = |k: Key| {
                 self.blocks
                     .get(&k)
                     .is_none_or(|b| now.0 - b.last_write.0 >= quiet && !b.written)
-            });
-            self.ranges.observe(
-                w,
-                Seen::GpuWrote {
-                    named: true,
-                    cpu_quiet,
-                },
-            );
+            };
+            let mut runs: Vec<(PhysSpan, bool)> = Vec::new();
+            for k in keys_of(w) {
+                let cpu_quiet = quiet_at(k);
+                let part = Span::new(
+                    (k.1 * PAGE_64K).max(w.span.start),
+                    (k.1 + 1).saturating_mul(PAGE_64K).min(w.span.end),
+                );
+                match runs.last_mut() {
+                    Some((run, q)) if *q == cpu_quiet => run.span.end = part.end,
+                    _ => runs.push((PhysSpan::new(w.backing, part), cpu_quiet)),
+                }
+            }
+            for (run, cpu_quiet) in runs {
+                self.ranges.observe(
+                    run,
+                    Seen::GpuWrote {
+                        named: true,
+                        cpu_quiet,
+                    },
+                );
+            }
         }
         self.pending.push_back(Pending {
             fence: sub.fence,
@@ -1866,5 +1883,52 @@ mod tests {
             "{:#?}",
             report.divergences
         );
+    }
+
+    /// A card write is seen block by block: two writes that touch, one over a block the
+    /// CPU left alone and one reaching into a block it just wrote, class the same bytes
+    /// as the one span they merge into.
+    #[test]
+    fn a_card_write_is_classed_the_same_however_its_spans_are_cut() {
+        let classes_after = |writes: Vec<Span>| {
+            let mut m = FakeClassMem::fake(Config::quiet(2));
+            let all = s(0x10 * P, 0x12 * P);
+            m.reserve(all).unwrap();
+            m.section_created(1, 2 * P).unwrap();
+            m.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+            let rw = Attrs {
+                gpu: GpuAccess::ReadWrite,
+                ..Attrs::default()
+            };
+            m.set_attrs(all, rw).unwrap();
+            // The card reads both blocks for a while; the CPU leaves them alone.
+            for f in 1..=3 {
+                m.submit(&Submission {
+                    fence: Fence(f),
+                    reads: vec![all],
+                    ..Submission::default()
+                })
+                .unwrap();
+                m.retire(Fence(f)).unwrap();
+            }
+            // The CPU writes the second block now; the first it never wrote.
+            m.cpu_write(s(0x11 * P, 0x11 * P + 0x40), 1).unwrap();
+            m.submit(&Submission {
+                fence: Fence(4),
+                writes,
+                ..Submission::default()
+            })
+            .unwrap();
+            let book = m.ranges().book();
+            [0, 0x80, 0x100, P - 1, P, P + 0x100]
+                .map(|o| book.class_at(Backing::Section(1), o))
+        };
+        let found = vec![s(0x10 * P, 0x10 * P + 0x100), s(0x10 * P + 0x80, 0x11 * P + 0x100)];
+        let merged = crate::span::merged(&found);
+        assert_eq!(merged.len(), 1);
+        let a = classes_after(found);
+        assert_eq!(a, classes_after(merged));
+        assert_eq!(a[0], Some(Class::G), "the block the CPU left alone");
+        assert_ne!(a[4], Some(Class::G), "the block the CPU just wrote");
     }
 }

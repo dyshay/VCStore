@@ -76,8 +76,14 @@ impl Script {
     }
 }
 
-/// Replays `script` into a fresh `ClassMem` and a fresh oracle.
-fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem, FakeAlwaysCopy) {
+/// Replays `script` into a fresh `ClassMem` and a fresh oracle; with `merged_spans`,
+/// each submission's spans merged first, as the backend hands them.
+fn replay_once(
+    script: &Script,
+    cfg: Config,
+    watch: bool,
+    merged_spans: bool,
+) -> (ReplayReport, FakeClassMem, FakeAlwaysCopy) {
     let mut test = FakeClassMem::fake(cfg);
     test.os_mut().can_watch = watch;
     let mut oracle = FakeAlwaysCopy::fake();
@@ -87,11 +93,51 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
         &mut oracle,
         Checks {
             at_retire: true,
+            merged_spans,
             ..Checks::default()
         },
     )
     .unwrap();
-    assert!(report.agrees(), "{:#?}", report.divergences);
+    assert!(
+        report.agrees(),
+        "merged spans: {merged_spans}: {:#?}",
+        report.divergences
+    );
+    (report, test, oracle)
+}
+
+/// Classes over `backings` as disjoint runs of one class each.
+fn classes(m: &FakeClassMem) -> Vec<(PhysSpan, Class)> {
+    let mut out: Vec<(PhysSpan, Class)> = Vec::new();
+    for b in [Backing::Pages]
+        .into_iter()
+        .chain((0..64).map(Backing::Section))
+        .chain((0..256).map(Backing::Private))
+    {
+        let all = PhysSpan::new(b, Span::new(0, u64::MAX));
+        for (p, r) in m.ranges().book().records(all) {
+            match out.last_mut() {
+                Some((l, c)) if l.backing == p.backing && l.span.end == p.span.start && *c == r.class => {
+                    l.span.end = p.span.end;
+                }
+                _ => out.push((p, r.class)),
+            }
+        }
+    }
+    out
+}
+
+/// Replays `script` into a fresh `ClassMem` and a fresh oracle, and again with each
+/// submission's spans merged: both agree with the oracle, and `ClassMem` copies, lands
+/// and classes the same bytes either way.
+fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem, FakeAlwaysCopy) {
+    let (report, test, oracle) = replay_once(script, cfg, watch, false);
+    let (merged, test_m, _) = replay_once(script, cfg, watch, true);
+    assert_eq!(report.submissions, merged.submissions);
+    assert_eq!(report.refused_alike, merged.refused_alike);
+    let (a, b) = (test.stats(), test_m.stats());
+    assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out), "copied and landed");
+    assert_eq!(classes(&test), classes(&test_m), "classes");
     (report, test, oracle)
 }
 
