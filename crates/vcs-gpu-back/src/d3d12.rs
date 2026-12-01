@@ -1293,6 +1293,16 @@ impl Drop for SwapChain {
     }
 }
 
+/// The device's casting interface, if it makes resources castable to formats outside
+/// their family (`RelaxedFormatCastingSupported`, with enhanced barriers: such resources
+/// are made in the common layout, which both barrier models take).
+fn castable_device(device: &ID3D12Device) -> Option<ID3D12Device10> {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of its size.
+    let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok();
+    (ok && o.RelaxedFormatCastingSupported.as_bool() && o.EnhancedBarriersSupported.as_bool()).then(|| device.cast().ok()).flatten()
+}
+
 /// The host's copy of a title texture the card writes, in the common state (the graph
 /// declares title resources common; an enhanced host takes legacy-made resources only
 /// from there).
@@ -1326,19 +1336,62 @@ pub fn title_texture(
     };
     let tries = d.host_flag_tries();
     let mut refused = None;
+    // The console views a texture in any format of its size; the host, where it can, is
+    // told so at creation (otherwise views stay within the format's family).
+    let castable: Vec<DXGI_FORMAT> = match castable_device(device) {
+        Some(_) => vcs_desc::formats::castable_formats(desc.Format.0 as u32).into_iter().map(|f| DXGI_FORMAT(f as i32)).collect(),
+        None => Vec::new(),
+    };
     for (i, &flags) in tries.iter().enumerate() {
         desc.Flags = D3D12_RESOURCE_FLAGS(flags as i32);
         let mut out: Option<ID3D12Resource> = None;
-        // SAFETY: plain resource creation.
-        let made = unsafe {
-            device.CreateCommittedResource(
-                &raw const props,
-                D3D12_HEAP_FLAG_NONE,
-                &raw const desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &raw mut out,
-            )
+        let made = match castable_device(device).filter(|_| !castable.is_empty()) {
+            Some(d10) => {
+                let desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: desc.Dimension,
+                    Alignment: desc.Alignment,
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    DepthOrArraySize: desc.DepthOrArraySize,
+                    MipLevels: desc.MipLevels,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                    Layout: desc.Layout,
+                    Flags: desc.Flags,
+                    ..Default::default()
+                };
+                // SAFETY: plain resource creation; the castable list outlives the call.
+                let r = unsafe {
+                    d10.CreateCommittedResource3(
+                        &raw const props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &raw const desc1,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        None,
+                        None::<&ID3D12ProtectedResourceSession>,
+                        Some(&castable),
+                        &raw mut out,
+                    )
+                };
+                if let (Ok(()), Some(res)) = (&r, &out) {
+                    let flag = 1u8;
+                    let guid = vcs_desc::d3d12::CASTABLE;
+                    // SAFETY: one byte of private data on a resource of ours.
+                    let _ = unsafe { res.SetPrivateData(&raw const guid, 1, Some((&raw const flag).cast())) };
+                }
+                r
+            }
+            // SAFETY: plain resource creation.
+            None => unsafe {
+                device.CreateCommittedResource(
+                    &raw const props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &raw const desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &raw mut out,
+                )
+            },
         };
         match (made, out) {
             (Ok(()), Some(r)) => {

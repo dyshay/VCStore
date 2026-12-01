@@ -487,3 +487,51 @@ fn device_makes_copies_of_the_textures_the_card_writes() {
     host.released(ResourceId(1));
     assert!(host.resource(ResourceId(1)).is_none());
 }
+
+/// The host copies of title textures are made castable to every format of their size
+/// where the card allows it, as the console views them: an 8-bit single-channel view of
+/// an A8 copy and a 32-bit float view of an RGBA8 copy are taken (both refused by D3D12
+/// on copies made without castable formats), and the device lives.
+#[test]
+fn device_makes_title_texture_copies_castable_to_their_size() {
+    use vcs_desc::views::{HostDim, HostView};
+    use vcs_desc::Usage;
+    let Some(device) = device() else { return };
+    let Some(_) = castable_device(&device) else {
+        eprintln!("no relaxed format casting on this card: nothing to check");
+        return;
+    };
+    // SAFETY: plain heap creation.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() })
+    }
+    .expect("heap");
+    // SAFETY: a heap of ours.
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    for (format, view) in [(65u32, 61u32), (28, 41), (10, 16)] {
+        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0x1 };
+        let tex = title_texture(&device, &d).expect("made");
+        assert!(vcs_desc::d3d12::facts(&tex).castable, "format {format}");
+        let h = HostView {
+            usage: Usage::Srv,
+            format: view,
+            dim: HostDim::Tex2d,
+            mapping: 0x1688,
+            first_mip: 0,
+            mips: 1,
+            first_layer: 0,
+            layers: 1,
+            plane: 0,
+            min_lod: 0.0,
+            first_element: 0,
+            elements: 0,
+            stride: 0,
+        };
+        vcs_desc::d3d12::checked_view(&device, &tex, &h, at).unwrap_or_else(|e| panic!("{format} as {view}: {e:?}"));
+        // SAFETY: a device of ours.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok(), "{format} as {view}");
+    }
+    // Depth keeps its family: not castable, and made as before.
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 45, sample_count: 1, flags: 0x2 };
+    assert!(!vcs_desc::d3d12::facts(&title_texture(&device, &d).expect("made")).castable);
+}

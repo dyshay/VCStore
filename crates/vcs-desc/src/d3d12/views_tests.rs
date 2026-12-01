@@ -658,10 +658,10 @@ fn a_sampler_written_by_the_title_path_samples_on_the_card() {
 }
 
 /// The ninth boot's removed device: the title's 8-bit single-channel view of a texture
-/// the host made as A8. A view D3D12 refuses must never be made: the slot reads null, is
-/// counted, and the device lives.
+/// the host made as A8 was made as an R8 view, which D3D12 refuses. It is made as an A8
+/// view now (the card's channel read from alpha), and the device lives.
 #[test]
-fn an_r8_view_of_an_a8_texture_never_removes_the_device() {
+fn an_r8_view_of_an_a8_texture_is_made_as_a8() {
     let Some((device, _one)) = device() else {
         return;
     };
@@ -699,6 +699,6 @@ fn an_r8_view_of_an_a8_texture_never_removes_the_device() {
     // SAFETY: a device of ours.
     let alive = unsafe { device.GetDeviceRemovedReason() }.is_ok();
     assert!(alive, "the device was removed");
-    assert_eq!(heap.counters().no_view, 1, "{:?}", heap.counters());
-    assert!(crate::d3d12::refusals().iter().any(|(why, _)| why.contains("family")), "{:?}", crate::d3d12::refusals());
+    assert_eq!(heap.counters().no_view, 0, "{:?}", heap.counters());
+    assert_eq!(heap.counters().direct_views, 1, "{:?}", heap.counters());
 }

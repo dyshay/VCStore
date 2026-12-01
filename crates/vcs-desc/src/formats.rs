@@ -374,7 +374,8 @@ pub const fn typed(format: u32) -> u32 {
 }
 
 /// A host format that reads what a GPU format stores, and which host channel holds each
-/// of the GPU's X..W (`channel[k]` for the GPU's channel k).
+/// of the GPU's X..W (`channel[k]` for the GPU's channel k; 4 and 5: the constant zero
+/// and one, for channels the host format lacks).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HostFormat {
     /// The DXGI format.
@@ -385,6 +386,9 @@ pub struct HostFormat {
 
 const IN_ORDER: [u8; 4] = [0, 1, 2, 3];
 const SWAP_RB: [u8; 4] = [2, 1, 0, 3];
+/// The card's single channel read from the host's alpha; its absent channels as the card
+/// reads them, zero and (the fourth) one (component-mapping codes 4 and 5).
+const A8_AS_R8: [u8; 4] = [3, 4, 4, 5];
 
 /// The host format that reads the bytes of GPU format `format`. `resource` is the host
 /// resource's own format when known: a host texture made blue-first takes a blue-first
@@ -413,6 +417,14 @@ pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
         channel: SWAP_RB,
     };
     Some(match format {
+        // A host texture made as A8 holds the card's one 8-bit channel in alpha: a view
+        // of it as A8 reads it there, red to blue read zero and the fourth channel one,
+        // as the card's single-channel format reads (always a legal view, castable or
+        // not).
+        g::R8_UNORM if resource == Some(d::A8_UNORM) => HostFormat {
+            format: d::A8_UNORM,
+            channel: A8_AS_R8,
+        },
         g::RGBA8_UNORM if blue_first => swapped(d::B8G8R8A8_UNORM),
         g::RGBA8_SRGB if blue_first => swapped(d::B8G8R8A8_UNORM_SRGB),
         g::R8_UNORM => in_order(d::R8_UNORM),
@@ -547,6 +559,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A host texture made as A8 is read as A8 for the card's single-channel view: the
+    /// byte from alpha, the others the card's zero and one; never a view outside A8's
+    /// family.
+    #[test]
+    fn a_single_channel_view_of_an_a8_texture_reads_its_alpha() {
+        let h = host_format(gpu::R8_UNORM, Some(dxgi::A8_UNORM)).expect("a host format");
+        assert_eq!((h.format, h.channel), (dxgi::A8_UNORM, A8_AS_R8));
+        assert_eq!(host_format(gpu::R8_UNORM, Some(dxgi::R8_UNORM)).map(|h| h.format), Some(dxgi::R8_UNORM));
+        assert_eq!(family(dxgi::A8_UNORM), dxgi::A8_UNORM);
+        assert!(castable_formats(dxgi::A8_UNORM).contains(&dxgi::R8_UNORM));
+        assert!(castable_formats(45).is_empty(), "depth keeps its family");
     }
 
     #[test]
