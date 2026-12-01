@@ -1,8 +1,8 @@
 //! `mem`: the title's memory, for `VCStore`.
 //!
-//! New code (design part 1, "Memory model"); `VIctory` is a reference for behaviour only.
+//! New code; `VIctory` is a reference for behaviour only.
 //! It is the only crate that will watch title memory or copy it to and from the card.
-//! Milestone A, weeks 1-2, gives it:
+//! It has:
 //!
 //! 1. **The interface** ([`Mem`]) the HLE and the work graph call.
 //! 2. **"Always copy"** ([`AlwaysCopy`]): the first implementation and the oracle. The
@@ -13,7 +13,7 @@
 //! 4. **Traces** ([`trace`]) of the interface calls, with no title bytes, and a **replay**
 //!    ([`replay`]) that checks a `mem` against the oracle.
 //!
-//! Weeks 3-4 add the class mechanisms, each replayed against the oracle:
+//! And the class mechanisms, each replayed against the oracle:
 //!
 //! 5. **Classes over time** ([`ranges`]): explicit transitions per epoch.
 //! 6. **`ClassMem`** ([`classed`]): C→G cold blocks (armed, asked once more, cold),
@@ -83,7 +83,7 @@
 //!   segment's last write here; values the GPU fills with a timestamp need no landing of
 //!   a title value but must still land.
 //! - **The upload heap and labels landed early**: the upload heap only for ranges the
-//!   census proves unaliased and never CPU-read (part 1, R5); label→fence is cut from A.
+//!   census proves unaliased and never CPU-read; label→fence is cut from A.
 //! - **Soft and lazy views** (`use_soft_views`, `use_lazy_views`, `SoftViews`,
 //!   `soft_view_guards`) and `titlewrite::import`: they exist to make guarded views
 //!   writable by the kernel; with no guards there is nothing to open. They return with
@@ -95,7 +95,7 @@
 //!   to `gpu-back`; footprints come over with the resource side.
 //! - **Process placement and mirrors** (`place_process`, `cpu_mirror_files`,
 //!   `title_memory_by_range`): host process policy, not the memory model.
-//! - **Several queues**: one in-order fence timeline for now (part 2, 6.2); per-queue
+//! - **Several queues**: one in-order fence timeline for now; per-queue
 //!   fences come with the graph.
 //! - **The game's [`CardMemory`]**: D3D12 buffers with a readback after each submission
 //!   (the core runs with the CPU-side card of `vcstore` until then).

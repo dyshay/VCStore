@@ -1,7 +1,7 @@
 //! The class model as data: six classes, a record per physical range per epoch, explicit
 //! transitions and per-class counters. No mechanism yet (no guard, no watch, no upload
 //! heap): the "always copy" mode records classes and counts copies under them so each
-//! class's mechanism can later be replayed against it (milestone A weeks 3-4).
+//! class's mechanism can later be replayed against it.
 //!
 //! Why physical ranges: a class says how the bytes travel between CPU and card, and the
 //! bytes are the same through every view. The census found 2 to 12 views per pool block;
@@ -61,8 +61,7 @@ impl Class {
     ///   console makes fence write-back memory: G→C;
     /// - memory the GPU only reads is C→G: hot if the CPU writes it write-combined (the
     ///   usual choice for buffers streamed every frame), else cold;
-    /// - anything else goes to S, the class that is right for any content (part 1:
-    ///   "S: unknown").
+    /// - anything else goes to S, the class that is right for any content.
     #[must_use]
     pub const fn initial(attrs: Attrs) -> Self {
         let gpu_reads_only = matches!(attrs.gpu, GpuAccess::Read);
@@ -144,7 +143,7 @@ pub struct Transition {
 /// Whether a range may go from `from` to `to` for `cause`.
 ///
 /// The rules that make the model safe whatever the mechanisms do:
-/// - a write the graph could not name only ever leads to S (part 1, safety rule);
+/// - a write the graph could not name only ever leads to S (the safety rule);
 /// - a CPU access moves G out of "card only" (to a class the CPU may touch) and may make
 ///   C→G ranges hot, cold or S, but never makes a range card-only or interpreted;
 /// - a named GPU write may make a range G, G→C or S;

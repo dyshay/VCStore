@@ -1,6 +1,5 @@
 //! Indirect execution: the record layout a command signature gives, the title memory it
-//! reads, the host layout it maps to, and the check of records on the CPU (design part
-//! 2, 5.4).
+//! reads, the host layout it maps to, and the check of records on the CPU.
 //!
 //! A record is the signature's arguments one after the other, each of a fixed size,
 //! and records follow each other at the signature's stride. The console adds argument

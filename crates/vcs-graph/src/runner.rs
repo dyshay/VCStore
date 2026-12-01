@@ -1,5 +1,5 @@
 //! Runs the graph: workers translate segments, the submitting thread only
-//! puts them in order (design part 2, 4.4).
+//! puts them in order.
 //!
 //! The title's calls come a few at a time ([`Runner::push`]): one execute,
 //! a kickoff of a list still being recorded, a signal. Each push builds a
@@ -55,11 +55,11 @@ pub struct Config {
     pub hang: Option<Duration>,
     /// Whether a memory wait the graph can follow write by write becomes an
     /// ordering edge from the label that meets it (or is met at build time)
-    /// instead of going the CPU path. Design part 2, 4.5 cuts this from
+    /// instead of going the CPU path. The design cuts this from
     /// milestone A, so it is measured behind a switch:
     /// `VCSTORE_LABEL_FENCE=1` turns it on; off by default. Off, every wait
     /// goes the CPU path and [`Counters::waits_evaluable`] counts those the
-    /// graph could have followed (open question 3).
+    /// graph could have followed (counted).
     pub label_fence: bool,
 }
 
@@ -74,7 +74,7 @@ impl Default for Config {
     }
 }
 
-/// Counters for the bench (design part 2, 4.7), since the last report.
+/// Counters for the bench, since the last report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     pub nodes: u32,

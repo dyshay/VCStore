@@ -1,5 +1,5 @@
 //! `desc`: the console's descriptors, which live in title memory, on the host's
-//! shader-visible view heap (design part 2, section 5).
+//! shader-visible view heap.
 //!
 //! New code; `VIctory`'s descriptor heaps (`descriptor.rs`, `descriptor/host.rs`) are a
 //! reference for behaviour and figures only.

@@ -1,6 +1,6 @@
 //! Resource states: what a segment needs and leaves (worked out on the
 //! workers), and the stitch lists the submitting thread puts between
-//! segments (design part 2, 4.3).
+//! segments.
 //!
 //! The order of a shared resource's segments is the order in which they
 //! are submitted, which respects every edge of the graph and every memory

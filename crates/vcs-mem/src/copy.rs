@@ -1,5 +1,5 @@
 //! "Always copy": milestone A's first `mem`, and the oracle every later class is checked
-//! against (part 1, safety rule; part 2, 6.2).
+//! against .
 //!
 //! - Every range a submission reads or writes is copied from title memory to the card
 //!   when it is submitted. Written ranges are copied too: a submission may write only part

@@ -24,7 +24,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// `writes` are bytes the commands name; `unnamed` are ranges a shader may write at
 /// addresses it computes (a read-write view from a root argument or a descriptor table),
-/// which `mem`'s safety rule makes class S and lands in full (design part 1, item 3).
+/// which `mem`'s safety rule makes class S and lands in full.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemUse {
     pub reads: Vec<Span>,

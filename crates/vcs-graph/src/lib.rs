@@ -1,4 +1,4 @@
-//! The work graph of `VCStore` (design part 2, section 4): the title's
+//! The work graph of `VCStore`: the title's
 //! command lists, cut into segments at their memory waits, ordered across
 //! queues, translated on workers and submitted in order by a thread that
 //! does nothing else. Independent of D3D12: the host side is the

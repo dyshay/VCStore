@@ -4,7 +4,7 @@
 //!
 //! 1. **The run's frame**: crash log, the console model, the title's manifest, storage
 //!    and drives (`G:` the package, `T:` temporary files).
-//! 2. **`mem`** ([`memory`]): "always copy" (design part 2, 6.2: the first build is the
+//! 2. **`mem`** ([`memory`]): "always copy" (the first build is the
 //!    oracle) on the title's own pages, or `ClassMem` with the Windows guards when
 //!    `VCSTORE_MEM_CLASSES=1` (a path being measured: off by default). It sits behind the
 //!    shared front, installed in the HLE's seam and as the fault handler's sink, and
@@ -52,7 +52,7 @@ use crate::waits::{self, CpuWaits};
 type RamCard = FakeCard;
 
 /// `VCSTORE_MEM_CLASSES=1`: `mem`'s class mechanisms with the Windows guards instead of
-/// "always copy". A path being measured (design part 2, 6.2 weeks 3-4 on a run): off by
+/// "always copy". A path being measured: off by
 /// default.
 fn classes_asked() -> bool {
     std::env::var_os("VCSTORE_MEM_CLASSES").is_some_and(|v| v == "1")

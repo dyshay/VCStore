@@ -510,7 +510,7 @@ impl Access {
 /// flushes and invalidations, metadata decompression, fast-clear
 /// elimination, waits for the display to release a resource. They are
 /// recorded, counted per frame, and handed to the translator, which may
-/// need a real pass for some (design part 2, 4.3 item 5).
+/// need a real pass for some.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ConsoleActions(pub u32);
 

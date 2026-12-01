@@ -2,7 +2,7 @@
 //!
 //! Each run is one table, contiguous as a host descriptor table must be. Runs are
 //! given out in order and freed in order, each when the fence of the **last**
-//! submission that used it has passed (design part 2, 5.3: lifetime by fence, not by
+//! submission that used it has passed (lifetime by fence, not by
 //! list). A run reused by a later submission ([`Ring::touch`]) lives until that one's
 //! fence: runs behind it wait for it too, which costs space, never correctness.
 //!

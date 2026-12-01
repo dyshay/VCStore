@@ -8,7 +8,7 @@
 //! the hooks (descriptor ring, tests). A label lands at its own queue's fence, not at
 //! the end of a frame and not behind other queues: labels and fences the title polls in
 //! memory are landed early, which is what lets a title thread that spins on one see it
-//! while another queue waits for that thread (design part 2, 4.5).
+//! while another queue waits for that thread.
 //!
 //! With nothing placed it sleeps on a condition variable; with work in flight it waits on
 //! the fences themselves, 2 ms at a time so that a submission placed meanwhile, behind

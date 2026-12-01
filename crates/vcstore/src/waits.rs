@@ -1,12 +1,12 @@
 //! The work graph's memory waits, met on the CPU (`vcs_graph::MemoryWaits`).
 //!
-//! Milestone A sends every memory wait the CPU path (design part 2, 4.5: label→fence is cut
+//! Milestone A sends every memory wait the CPU path (label→fence is cut
 //! from A): the graph knows no value ahead ([`MemoryWaits::known_value`] is `None`), and a
 //! wait is met when the title's memory holds a value that meets it. A thread looks at the
 //! waits pending every millisecond, and at once when it is poked (a label landed); a wait
 //! met when it is asked for is met at once, on the asking thread.
 //!
-//! Open question 4 of part 2 (how often, with what latency) is measured from the counters.
+//! How often and with what latency is measured from the counters.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};

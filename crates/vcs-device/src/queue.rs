@@ -4,7 +4,7 @@
 //! front ([`crate::front::StreamFront`]) in the order the title makes them.
 //!
 //! - `ExecuteCommandLists`: each list's stream is decoded by `gpu-front` into the work
-//!   graph's commands (on the title's thread for now; design part 2, 4.3 moves it to the
+//!   graph's commands (on the title's thread for now; The design moves it to the
 //!   workers).
 //! - `Signal`: the graph's signal, with the address of the fence's value, which the back
 //!   end writes when the queue passes it.

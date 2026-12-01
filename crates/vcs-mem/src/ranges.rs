@@ -1,9 +1,9 @@
 //! Range classes over time: what moves a physical range from one class to another.
 //!
 //! [`ClassBook`] keeps the classes as data; this module is the policy that changes them,
-//! one explicit transition per thing seen, stamped with the epoch (part 1, item 1:
-//! "mapping, creating a resource, a protection the title asks for, or an observed access
-//! can each change the class, explicitly").
+//! one explicit transition per thing seen, stamped with the epoch: mapping, creating a resource,
+//! a protection the title asks for, or an observed access can each change the class,
+//! explicitly.
 //!
 //! The census is why it is a policy over time and not a class fixed at allocation: 7,273
 //! blocks changed class 42,892 times in 10 minutes (about 71 a second, up to 4,943 a
@@ -49,7 +49,7 @@ pub enum Seen {
     /// The card wrote it.
     GpuWrote {
         /// The graph named the bytes (an explicit target). An unnamed write only leads to
-        /// S (part 1, safety rule).
+        /// S (the safety rule).
         named: bool,
         /// No CPU write was seen on it for the policy's quiet time.
         cpu_quiet: bool,

@@ -1,6 +1,6 @@
 //! `vcs_graph::Queues` on a [`Host`]: what the submitting thread does.
 //!
-//! It only puts things in order (design part 2, 4.4). Per title queue: a host queue, a
+//! It only puts things in order. Per title queue: a host queue, a
 //! progress fence for the graph's cross-queue waits, and the host queue's own fence,
 //! signalled after every `ExecuteCommandLists` (the fence per submission). For a segment:
 //!
@@ -76,7 +76,7 @@ impl Default for BackendConfig {
     }
 }
 
-/// What the submitting thread did, for the bench (design part 2, 4.7).
+/// What the submitting thread did, for the bench.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackendCounters {
     /// `ExecuteCommandLists` calls and the lists in them.

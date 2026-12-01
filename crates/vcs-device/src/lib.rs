@@ -1,5 +1,5 @@
 //! `vcs-device`: the console's Direct3D device layer, the part of `gpu-front` the title
-//! holds (design part 1, "gpu-front"; part 2, section 4).
+//! holds.
 //!
 //! New code for `VCStore`. Object layouts, interface ids and the places of methods in the
 //! console's tables follow `VIctory` (`crates/victory-gpu/src` at 3126bff1, GPL-3.0), as

@@ -1,4 +1,4 @@
-//! Presentation behind a trait (design part 2, 4.6).
+//! Presentation behind a trait.
 //!
 //! The console presents several planes with scaling; the graph's present node has the
 //! [`Encoder`](crate::Encoder) compose them, back to front, into the presenter's output

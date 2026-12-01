@@ -22,7 +22,7 @@ use crate::words::{Put, Short, Take};
 /// `writes` are bytes the work names (a copy's destination, a render target's
 /// resource); `unnamed` are ranges a shader may write at addresses it computes (a
 /// read-write view picked from a root argument or a descriptor table): `mem`'s safety
-/// rule makes those class S and lands them in full (design part 1, item 3).
+/// rule makes those class S and lands them in full.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Footprint {
     pub reads: Vec<Span>,

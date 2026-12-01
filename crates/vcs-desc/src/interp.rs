@@ -1,9 +1,9 @@
 //! The "Interpreted" memory class, as `desc` needs it from `mem`.
 //!
 //! Descriptor heaps live in title memory and the title writes them with plain stores
-//! and copies. They are class **Interpreted** (design part 1, "Memory model"): no host
+//! and copies. They are class **Interpreted**: no host
 //! copy of them goes to the card; `desc` reads them and checks them at each submission,
-//! and only the ranges written since the last one (design part 2, 5.3: no scan of
+//! and only the ranges written since the last one (no scan of
 //! 400,000 slots).
 //!
 //! In `vcs-mem` a range becomes Interpreted when the title describes it as descriptors

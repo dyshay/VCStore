@@ -1,5 +1,5 @@
 //! Frame pacing: the title's frame count, frames in flight, frame tokens, present
-//! intervals (design part 2, 4.6).
+//! intervals.
 //!
 //! The console paces by frame events the title waits for; the HLE emulates them, and so
 //! waits on our side. The rule: obey the title's pacing, and add no wait beyond what

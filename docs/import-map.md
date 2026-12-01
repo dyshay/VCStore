@@ -339,7 +339,7 @@ VIctory's `HostList`, `execute`, `settle`), `Descriptors` (view-heap limit probe
 `seam::fake::OwnQueue` (a queue of its own, each run waited for). The device itself is
 handed over with `host::install`.
 
-**Translation key** (design part 2, 3.4): `shader_cache::translation_key(program,
+**Translation key**: `shader_cache::translation_key(program,
 &Settings)` is the only key function; `Settings::gather(env, HostFacts)` the only way to
 build settings. It keys every switch the translator reads (its build script's registry)
 except those listed as changing no output (`NOT_OUTPUT`, VIctory's list), plus VIctory's

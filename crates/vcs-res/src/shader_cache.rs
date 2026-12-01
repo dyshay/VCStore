@@ -876,7 +876,7 @@ mod tests {
         Settings::gather(&|name| env.get(name).cloned(), probed_with(1_000_000))
     }
 
-    /// The design's test (part 2, 3.4): for the same launcher, the preload
+    /// The design's test: for the same launcher, the preload
     /// and the game compute the same key for every program, through the one
     /// key function.
     #[test]

@@ -1,4 +1,4 @@
-//! The title's command lists as a stream of calls (design part 2, 4.3).
+//! The title's command lists as a stream of calls.
 //!
 //! On the console a list call writes a few words into the list's memory and the card
 //! reads them when the list runs. `VCStore` keeps the console's put limits at zero, so

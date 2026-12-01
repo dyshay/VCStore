@@ -1,6 +1,6 @@
 //! The replay driver: feeds a trace into a `mem` under test and into the "always copy"
-//! oracle, both on fake sides, and reports where they differ (part 1, step 3; milestone A
-//! weeks 3-4: each class "passes the replay against the oracle").
+//! oracle, both on fake sides, and reports where they differ: each class must pass the
+//! replay against the oracle.
 //!
 //! The trace holds no bytes, so the replay makes them: a CPU write, a kernel write or a
 //! GPU write puts [`pattern`](crate::card::pattern) bytes seeded by the record's place in

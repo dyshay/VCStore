@@ -1,4 +1,4 @@
-//! A trace of `mem`'s interface calls, for the replay prototype (part 1, step 3).
+//! A trace of `mem`'s interface calls, for the replay.
 //!
 //! A trace says what was called, on which addresses and sizes, and when; **never what the
 //! bytes were** (`docs/asset-policy.md`: no title data). Label values are left out for the
@@ -853,8 +853,7 @@ impl fmt::Display for Record {
 
 /// A [`Mem`] that writes every call it forwards to a trace.
 ///
-/// The HLE uses it as its `mem` to record a run (milestone A weeks 1-2: "a trace
-/// recorded"). Calls are recorded whether they succeed or not: the replay checks the
+/// The HLE uses it as its `mem` to record a run. Calls are recorded whether they succeed or not: the replay checks the
 /// implementation under test refuses the same calls.
 #[derive(Debug)]
 pub struct Recorder<M, W: Write> {

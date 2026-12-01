@@ -10,7 +10,7 @@
 //! shadow at 0x544 (setting a pipeline copies its packet there before the limit check).
 //!
 //! **Methods** only append their arguments to the list's stream (`gpu-front`'s
-//! [`stream`]), as design part 2, 4.3 asks; the queue decodes it at submission
+//! [`stream`]), by design; the queue decodes it at submission
 //! ([`built`]). Methods with nothing to record on the host (markers, hints, debug state)
 //! do nothing; the others the stream does not carry yet log their table offset once
 //! (`vcs-res`'s missing slots), so a run shows what to write next.

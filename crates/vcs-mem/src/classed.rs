@@ -1,4 +1,4 @@
-//! `ClassMem`: the `mem` whose classes have mechanisms (milestone A weeks 3-4), each
+//! `ClassMem`: the `mem` whose classes have mechanisms, each
 //! replayed against the "always copy" oracle ([`crate::copy`]).
 //!
 //! It keeps, for every physical byte, whether the card's copy is known to equal the
@@ -20,7 +20,7 @@
 //! | **Interpreted** | The same machine as C→G cold ([`Config::interpreted_changed_only`]): only what a write was seen on since the last use is copied. `desc` asks the same bookkeeping which addresses were written since it last asked ([`ClassMem::interpreted_written`]) and reads them without a fault ([`ClassMem::read_unfaulting`]). |
 //! | **G→C** | Copied at every use (fences the CPU resets often are never guarded, part 1 item 4). |
 //!
-//! **Safety rule** (part 1): a card write the graph cannot name
+//! **Safety rule**: a card write the graph cannot name
 //! ([`ClassMem::submit_with_unnamed`]) makes its range S, and lands after its fence in
 //! full, never left on the card.
 //!

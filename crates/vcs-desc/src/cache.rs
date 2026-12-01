@@ -2,7 +2,7 @@
 //!
 //! The key is the descriptor's words (in their canonical form: the decoded view encoded
 //! again, so unused bits do not split one view in two), the generation of the resource
-//! it names and its usage (design part 2, 5.3: the same words can need different host
+//! it names and its usage (the same words can need different host
 //! views). The map compares whole keys, never a hash alone, so two contents never share
 //! a slot.
 //!

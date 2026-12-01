@@ -1,4 +1,4 @@
-//! The work graph of one frame (design part 2, 4.2).
+//! The work graph of one frame.
 //!
 //! The unit is the **segment**: the commands of one list between two memory
 //! waits. Its identity is (submission, position in the submission, part),
@@ -81,7 +81,7 @@ pub enum CpuReason {
     /// No write of the graph meets it.
     NotMet,
     /// The graph could follow it (it would be `Met` or `Edge`), but
-    /// label->fence is off: counted for open question 3 of the design.
+    /// label->fence is off: counted, to decide whether to add it.
     Evaluable,
 }
 
@@ -608,7 +608,7 @@ impl Graph {
     /// Memory waits, in call order: each becomes an edge from the label
     /// that meets it when every write to its address that may come before
     /// it is known and in one order, and the value before the frame is
-    /// known; otherwise it goes the CPU path (design part 2, 4.5).
+    /// known; otherwise it goes the CPU path.
     fn resolve_waits(&mut self, known: &dyn KnownValues, label_fence: bool) {
         for w in 0..self.nodes.len() {
             let NodeKind::WaitMemory { wait, .. } = self.nodes[w].kind else {

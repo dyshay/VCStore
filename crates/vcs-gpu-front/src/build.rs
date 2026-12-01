@@ -1,4 +1,4 @@
-//! A list's call stream into the work graph's commands (design part 2, 4.2).
+//! A list's call stream into the work graph's commands.
 //!
 //! [`build`] reads one list's stream and gives `vcs_graph`'s commands, in order:
 //!

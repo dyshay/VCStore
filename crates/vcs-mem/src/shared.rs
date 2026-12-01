@@ -1,5 +1,5 @@
 //! The front many threads call at once: the HLE's threads, the submitting thread, the
-//! landing thread and the fault handler (design part 1, item 4).
+//! landing thread and the fault handler.
 //!
 //! [`Mem`] takes `&mut self`; [`SharedMem`] keeps it behind one lock, **the core**, and
 //! adds two ways in that never wait for it:

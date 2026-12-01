@@ -54,7 +54,7 @@ pub struct EncodeWork<'a> {
 pub trait Encoder<H: Host>: Send + Sync + 'static {
     /// Records one command, and adds to `memory` the title memory it reads and writes.
     fn encode(&self, host: &H, rec: &mut H::Recording, work: &EncodeWork<'_>, memory: &mut MemUse);
-    /// Console barrier actions with no host barrier (design part 2, 4.3 item 5): some may
+    /// Console barrier actions with no host barrier: some may
     /// need a pass. Default: nothing (they are counted by the graph).
     fn actions(&self, _host: &H, _rec: &mut H::Recording, _actions: ConsoleActions) {}
     /// What a command will read and write in title memory, known before it is recorded

@@ -1,5 +1,4 @@
-//! `gpu-back`: runs `vcs-graph`'s work graph on Direct3D 12 (design part 2, sections 4.3
-//! to 4.6).
+//! `gpu-back`: runs `vcs-graph`'s work graph on Direct3D 12.
 //!
 //! New code. `VIctory`'s `victory-gpu` (queues, fences, landing, presentation) is a
 //! reference for behaviour; the one file taken from it says so on its first line

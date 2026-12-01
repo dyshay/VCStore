@@ -1,4 +1,4 @@
-//! The title's view heaps on the host's visible heap (design part 2, 5.2 and 5.3).
+//! The title's view heaps on the host's visible heap.
 //!
 //! | Region | Holds |
 //! |---|---|
@@ -26,7 +26,7 @@
 //! - title slots at or past `T` that hold a view are counted
 //!   ([`Counters::beyond_direct`]): a shader indexing them by a computed value reads the
 //!   guard's null view (its index is clamped to `T`; `vcs_shader::emit::set_direct_bounds`),
-//!   never the ring, and only a census can say `T` is high enough (open question 1).
+//!   never the ring, and only a census can say `T` is high enough.
 //!
 //! **Resources placed again.** A direct slot's host view names a host resource. When the
 //! title places another resource at an address a direct slot's view names, the core bumps
@@ -46,7 +46,7 @@ use crate::ring::{Fence, Ring, RingError, RunId};
 /// Bytes of a slot of the console's view heap.
 pub const VIEW_SLOT_BYTES: u64 = 32;
 
-/// Frames a table made in the ring may be reused for (design part 2, 5.3).
+/// Frames a table made in the ring may be reused for.
 pub const RING_FRAMES: u64 = 3;
 
 /// Slots read from title memory at once.
@@ -70,8 +70,8 @@ impl Layout {
     /// NVIDIA's shader-visible view heap (resource binding tier 3 without a larger
     /// reported limit, and tiers 1-2).
     pub const NVIDIA_VIEWS: u32 = 1_000_000;
-    /// The direct region design part 2, 5.2 starts from: the highest title slot seen
-    /// in use was about 720,000. To be fixed by the census (open question 1).
+    /// The direct region starts from the highest title slot seen
+    /// in use was about 720,000. To be fixed by a census.
     pub const DIRECT_DEFAULT: u32 = 720_896;
 
     /// A heap of `views` views with a direct region of `direct` slots.

@@ -202,7 +202,7 @@ pub struct Label {
 
 /// What one submission does to title memory, as the graph declares it.
 ///
-/// A submission here is a segment of the graph (part 2, 4.2): the work of one list between
+/// A submission here is a segment of the graph: the work of one list between
 /// two waits. The graph makes this call when the segment is about to go to the card,
 /// **after its waits are met**, not when the title queued the list: a console list may
 /// wait on a fence that the CPU or a `DirectStorage` queue signals after the title's

@@ -3,7 +3,7 @@
 //! It answers two questions everything else asks: where an address's bytes live
 //! ([`AddressSpace::resolve`]) and at which addresses a physical range shows
 //! ([`AddressSpace::views_of`]). The second is how a GPU write lands "to every view of it"
-//! (part 1, G→C) and why classes are kept by physical range.
+//! and why classes are kept by physical range.
 //!
 //! The second question is asked for every block a guard or write-watch covers, and the
 //! census found tens of thousands of views at once, so it is answered from an index: per

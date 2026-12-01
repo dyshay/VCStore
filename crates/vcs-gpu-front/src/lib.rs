@@ -1,11 +1,10 @@
 //! `gpu-front`: the title's command lists into `vcs-graph`'s work graph, and the encoder
-//! that records the graph's segments as host commands (design part 1, "gpu-front"; part
-//! 2, section 4).
+//! that records the graph's segments as host commands.
 //!
 //! New code. `VIctory` keeps the console's put limits at zero so that every command
 //! reaches a list method as a call (its `victory-gpu/src/list.rs`); it has no decoder of
 //! command buffers. `VCStore` does the same, and its list methods only append their
-//! arguments to a stream ([`stream`]), as design part 2, 4.3 asks.
+//! arguments to a stream ([`stream`]), by design.
 //!
 //! - [`stream`]: the call stream a list's methods write, and its reader.
 //! - [`build`]: a stream into `vcs_graph`'s commands: works with the sub-resources they
