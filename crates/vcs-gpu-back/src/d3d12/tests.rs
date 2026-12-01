@@ -366,3 +366,26 @@ fn device_presents_on_a_window() {
     }
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
+
+/// Timestamp labels read the host's clocks: the GPU timestamp counter moves forward, and
+/// a high-priority compute queue is made as one.
+#[test]
+fn device_clocks_move_and_queue_priorities_are_kept() {
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    assert_eq!(host.clock(vcs_graph::TimeSource::Gpu), 0, "no queue yet: no reading");
+    let q = host
+        .create_queue(HostKind::Compute, crate::HostPriority::High)
+        .expect("queue");
+    assert_eq!(host.queue_priority(q), crate::HostPriority::High);
+    let (g0, s0) = (
+        host.clock(vcs_graph::TimeSource::Gpu),
+        host.clock(vcs_graph::TimeSource::System),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    let (g1, s1) = (
+        host.clock(vcs_graph::TimeSource::Gpu),
+        host.clock(vcs_graph::TimeSource::System),
+    );
+    assert!(g1 > g0 && s1 > s0, "gpu {g0} -> {g1}, system {s0} -> {s1}");
+}

@@ -94,12 +94,11 @@ impl FakeMemory {
     pub fn land(&self, label: &WriteLabel) {
         let mut m = lock(&self.inner);
         let before = m.values.get(&label.addr).copied().unwrap_or(0);
-        let after = match label.apply(before) {
-            Some(v) => v,
-            None => {
-                m.clock += 1000;
-                m.clock
-            }
+        let after = if let Some(v) = label.apply(before) {
+            v
+        } else {
+            m.clock += 1000;
+            m.clock
         };
         m.values.insert(label.addr, after);
         Self::wake(m);

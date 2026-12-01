@@ -42,56 +42,56 @@ fn four(at: u64) -> Span {
     Span::new(at, at + 4)
 }
 
-fn out_of_order<M: Mem + Harness>(m: &mut M) -> u64 {
-    setup(m);
-    let (a, b) = (BASE + 0x100, BASE + 0x200);
+fn out_of_order<M: Mem + Harness>(mem: &mut M) -> u64 {
+    setup(mem);
+    let (first, second) = (BASE + 0x100, BASE + 0x200);
     // Queue 1 submits first (it will wait for the CPU); queue 2 then writes a label.
-    m.submit(&label(1, a, 7)).unwrap();
-    m.submit(&label(2, b, 9)).unwrap();
-    assert!(m.in_flight(four(a)) && m.in_flight(four(b)));
+    mem.submit(&label(1, first, 7)).unwrap();
+    mem.submit(&label(2, second, 9)).unwrap();
+    assert!(mem.in_flight(four(first)) && mem.in_flight(four(second)));
     // Queue 2 passed its label: it lands although submission 1 has not finished.
-    m.retire_one(Fence(2)).unwrap();
+    mem.retire_one(Fence(2)).unwrap();
     assert!(
-        !m.in_flight(four(b)),
+        !mem.in_flight(four(second)),
         "the label of the queue that passed it landed"
     );
     assert!(
-        m.in_flight(four(a)),
+        mem.in_flight(four(first)),
         "the other queue's label waits for its queue"
     );
-    m.retire_one(Fence(1)).unwrap();
-    assert!(!m.in_flight(four(a)));
+    mem.retire_one(Fence(1)).unwrap();
+    assert!(!mem.in_flight(four(first)));
 
     // Both write one label; the later one finishes first: the earlier one's bytes
     // never land over it.
-    let c = BASE + 0x300;
-    m.submit(&label(3, c, 1)).unwrap();
-    m.submit(&label(4, c, 2)).unwrap();
-    m.retire_one(Fence(4)).unwrap();
-    assert!(!m.in_flight(four(c)));
-    let after_4 = m.cpu_digest(four(c)).unwrap();
-    m.retire_one(Fence(3)).unwrap();
+    let shared = BASE + 0x300;
+    mem.submit(&label(3, shared, 1)).unwrap();
+    mem.submit(&label(4, shared, 2)).unwrap();
+    mem.retire_one(Fence(4)).unwrap();
+    assert!(!mem.in_flight(four(shared)));
+    let after_4 = mem.cpu_digest(four(shared)).unwrap();
+    mem.retire_one(Fence(3)).unwrap();
     assert_eq!(
-        m.cpu_digest(four(c)).unwrap(),
+        mem.cpu_digest(four(shared)).unwrap(),
         after_4,
         "3 does not land over 4"
     );
 
     // Settling a range waits for its writers only, not for earlier submissions.
-    let d = BASE + 0x400;
-    m.submit(&label(5, a, 3)).unwrap();
-    m.submit(&label(6, d, 4)).unwrap();
-    m.settle(four(d)).unwrap();
-    assert!(!m.in_flight(four(d)));
+    let other = BASE + 0x400;
+    mem.submit(&label(5, first, 3)).unwrap();
+    mem.submit(&label(6, other, 4)).unwrap();
+    mem.settle(four(other)).unwrap();
+    assert!(!mem.in_flight(four(other)));
     assert!(
-        m.in_flight(four(a)),
+        mem.in_flight(four(first)),
         "5 is not waited for by a settle of 6's bytes"
     );
     // In-order retire still means everything up to it.
-    m.retire(Fence(6)).unwrap();
-    assert!(!m.in_flight(four(a)));
+    mem.retire(Fence(6)).unwrap();
+    assert!(!mem.in_flight(four(first)));
     assert_eq!(
-        m.retire_one(Fence(7)),
+        mem.retire_one(Fence(7)),
         Err(MemError::FenceNotSubmitted(Fence(7)))
     );
     after_4

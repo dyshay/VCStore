@@ -559,10 +559,11 @@ impl Host for FakeHost {
 #[derive(Default)]
 pub struct FakeEncoder;
 
-impl Encoder<FakeHost> for FakeEncoder {
-    fn encode(&self, _: &FakeHost, rec: &mut FakeRec, work: &EncodeWork<'_>, memory: &mut MemUse) {
-        rec.ops.push(FakeOp::Work(work.accesses.to_vec()));
-        if let [tag @ (1 | 2), lo, hi, len, ..] = *work.words {
+impl FakeEncoder {
+    /// What a command's words declare.
+    fn declared(words: &[u32]) -> MemUse {
+        let mut memory = MemUse::default();
+        if let [tag @ (1 | 2), lo, hi, len, ..] = *words {
             let addr = u64::from(lo) | (u64::from(hi) << 32);
             let span = Span::new(addr, addr + u64::from(len));
             if tag == 1 {
@@ -571,6 +572,20 @@ impl Encoder<FakeHost> for FakeEncoder {
                 memory.writes.push(span);
             }
         }
+        memory
+    }
+}
+
+impl Encoder<FakeHost> for FakeEncoder {
+    fn encode(&self, _: &FakeHost, rec: &mut FakeRec, work: &EncodeWork<'_>, memory: &mut MemUse) {
+        rec.ops.push(FakeOp::Work(work.accesses.to_vec()));
+        let d = Self::declared(work.words);
+        memory.reads.extend(d.reads);
+        memory.writes.extend(d.writes);
+    }
+
+    fn footprint(&self, work: &EncodeWork<'_>) -> Option<MemUse> {
+        Some(Self::declared(work.words))
     }
 
     fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane], _: &mut MemUse) {

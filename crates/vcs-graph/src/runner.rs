@@ -379,8 +379,10 @@ impl<T: Translator, Q: Queues<Buffer = T::Buffer>, M: MemoryWaits> Runner<T, Q, 
             left: n,
         };
         if n == 0 {
-            // Nothing to submit (an open list's empty kickoff, say).
+            // Nothing to submit (an open list's empty kickoff or close, say); a close
+            // still lets the work held behind its list go.
             self.complete(id, batch);
+            self.settle();
             return Ok(id);
         }
         self.batches.insert(id, batch);
@@ -680,10 +682,7 @@ impl<T: Translator, Q: Queues<Buffer = T::Buffer>, M: MemoryWaits> Runner<T, Q, 
         let mut moved = false;
         let queues: Vec<Queue> = self.fifo.keys().copied().collect();
         for q in queues {
-            loop {
-                let Some(&GSlot::Node(b, n)) = self.fifo.get(&q).and_then(VecDeque::front) else {
-                    break;
-                };
+            while let Some(&GSlot::Node(b, n)) = self.fifo.get(&q).and_then(VecDeque::front) {
                 let Some(mut batch) = self.batches.remove(&b) else {
                     break;
                 };

@@ -200,7 +200,7 @@ fn a_list_is_cut_at_its_waits_and_its_labels_follow_their_work() {
             compare: 3,
             reference: 1,
             mask: 0xFF,
-            flags: 1,
+            flags: 0,
         },
         Call::SetRootSignature {
             bind: Bind::Compute,
@@ -224,6 +224,7 @@ fn a_list_is_cut_at_its_waits_and_its_labels_follow_their_work() {
         op: LabelOp::Set,
         value: 1,
         timing: LabelTiming::BottomOfPipe,
+        sync: vcs_graph::SyncFlags::INVALIDATE,
     };
     assert!(matches!(g.list[0], Command::Work { .. }));
     assert_eq!(
@@ -242,6 +243,7 @@ fn a_list_is_cut_at_its_waits_and_its_labels_follow_their_work() {
             compare: Compare::Equal,
             reference: 1,
             mask: 0xFF,
+            engine: vcs_graph::WaitEngine::MicroEngine,
         })
     );
     assert_eq!(
@@ -268,7 +270,7 @@ fn a_list_is_cut_at_its_waits_and_its_labels_follow_their_work() {
 }
 
 #[test]
-fn clock_writes_are_opaque_and_each_timing_is_kept() {
+fn clock_writes_name_their_clock_and_each_timing_is_kept() {
     let o = objects();
     let s = stream_of(&[
         Call::WriteBottom {
@@ -307,9 +309,9 @@ fn clock_writes_are_opaque_and_each_timing_is_kept() {
             _ => None,
         })
         .collect();
-    assert_eq!(labels[0].op, LabelOp::Opaque);
+    assert_eq!(labels[0].op, LabelOp::Timestamp(vcs_graph::TimeSource::Gpu));
     assert_eq!(labels[0].width, Width::W64);
-    assert_eq!(labels[1].op, LabelOp::Opaque);
+    assert_eq!(labels[1].op, LabelOp::Timestamp(vcs_graph::TimeSource::System));
     assert_eq!(labels[1].timing, LabelTiming::TopOfPipe);
     assert_eq!((labels[2].op, labels[2].value), (LabelOp::Set, 3));
     assert_eq!(labels[3].timing, LabelTiming::EndOfStage);
@@ -325,19 +327,65 @@ fn clock_writes_are_opaque_and_each_timing_is_kept() {
 }
 
 #[test]
-fn an_unknown_comparison_is_counted_and_taken_as_met() {
+fn an_unknown_comparison_is_an_error_and_the_list_stops_on_a_wait_never_met() {
     let b = build(
-        &stream_of(&[Call::Wait32 {
-            addr: 0x1000,
-            compare: 0,
-            reference: 1,
-            mask: !0,
-            flags: 0,
-        }]),
+        &stream_of(&[
+            Call::Wait32 {
+                addr: 0x1000,
+                compare: 0,
+                reference: 1,
+                mask: !0,
+                flags: 0,
+            },
+            Call::WriteTop {
+                addr: 0x2010,
+                value: 3,
+                wide: false,
+                flags: 0,
+            },
+        ]),
         &objects(),
     );
-    assert_eq!(b.counters.unknown_compare, 1);
-    assert!(matches!(b.list[0], Command::WaitMemory(w) if w.compare == Compare::Always));
+    assert_eq!(b.counters.bad_waits, 1);
+    assert!(b.counters.damaged);
+    assert_eq!(b.list.len(), 1, "nothing after the bad wait");
+    assert!(matches!(b.list[0], Command::WaitMemory(w) if w.compare == Compare::Never));
+}
+
+#[test]
+fn waits_carry_their_engine_and_a_prefetch_wait_must_be_greater_or_equal() {
+    let wait = |compare, flags| Call::Wait64 {
+        addr: 0x1000,
+        compare,
+        reference: 1,
+        flags,
+    };
+    let b = build(
+        &stream_of(&[
+            wait(7, vcs_gpu_front::build::WAIT_ENGINE_PFP),
+            wait(3, vcs_gpu_front::build::WAIT_ENGINE_CE),
+            wait(3, 0),
+        ]),
+        &objects(),
+    );
+    let engines: Vec<_> = b
+        .list
+        .iter()
+        .filter_map(|c| match c {
+            Command::WaitMemory(w) => Some((w.engine, w.mask)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        engines,
+        [
+            (vcs_graph::WaitEngine::PrefetchParser, u64::MAX),
+            (vcs_graph::WaitEngine::ConstantEngine, u64::MAX),
+            (vcs_graph::WaitEngine::MicroEngine, u64::MAX),
+        ]
+    );
+    let bad = build(&stream_of(&[wait(3, vcs_gpu_front::build::WAIT_ENGINE_PFP)]), &objects());
+    assert_eq!(bad.counters.bad_waits, 1, "the prefetch parser waits for greater-or-equal only");
 }
 
 #[test]

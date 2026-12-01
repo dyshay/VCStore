@@ -47,12 +47,12 @@ fn an_open_list_runs_as_it_is_kicked_off_and_holds_the_work_behind_it() {
         );
 
         // A kickoff (submission 1): its segment and label go at once.
-        let mut k = Frame::new();
-        k.kickoff(
+        let mut kick = Frame::new();
+        kick.kickoff(
             l,
             list(vec![work(&[]), label(WriteLabel::set(A, Width::W32, 1))]),
         );
-        r.push(&k).unwrap();
+        r.push(&kick).unwrap();
         assert_eq!(segments_on(&r, Queue::GRAPHICS), [1]);
         assert_eq!(
             memory.value(A),
@@ -62,22 +62,22 @@ fn an_open_list_runs_as_it_is_kicked_off_and_holds_the_work_behind_it() {
         assert!(!r.idle());
 
         // Another kickoff with a wait the CPU meets later (submission 2).
-        let mut k = Frame::new();
-        k.kickoff(
+        let mut kick = Frame::new();
+        kick.kickoff(
             l,
             list(vec![
                 wait(WaitMemory::new(A, Width::W32, Compare::Equal, 2)),
                 work(&[]),
             ]),
         );
-        r.push(&k).unwrap();
+        r.push(&kick).unwrap();
         assert_eq!(segments_on(&r, Queue::GRAPHICS), [1]);
 
         // The close (submission 3): its commands wait behind the held
         // wait, and the work queued behind the list behind them.
-        let mut c = Frame::new();
-        c.close(l, list(vec![work(&[])]));
-        r.push(&c).unwrap();
+        let mut closing = Frame::new();
+        closing.close(l, list(vec![work(&[])]));
+        r.push(&closing).unwrap();
         assert!(r.open_lists().is_empty());
         assert_eq!(segments_on(&r, Queue::GRAPHICS), [1]);
         memory.cpu_write(A, 2);

@@ -82,7 +82,9 @@ struct Rig {
 impl Rig {
     fn new(device: ID3D12Device) -> Self {
         let host = D3d12Host::new(&device, false).expect("host");
-        let queue = host.create_queue(HostKind::Direct).expect("queue");
+        let queue = host
+            .create_queue(HostKind::Direct, vcs_gpu_back::HostPriority::Normal)
+            .expect("queue");
         Self { device, host, queue }
     }
 
@@ -347,4 +349,151 @@ fn a_draw_fills_its_render_target() {
     let pixels = read_texture(&rig, &rt, 16, 16);
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255]);
+}
+
+const CBV_TO_UAV: &str = r#"
+cbuffer K : register(b0) { uint4 v[16]; };
+RWByteAddressBuffer o : register(u0);
+[RootSignature("CBV(b0), UAV(u0)")]
+[numthreads(64, 1, 1)]
+void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, v[i / 4][i % 4] + 1); }
+"#;
+
+/// `mem`'s card space: the test's title-memory buffer, title address `BASE` at offset 0.
+struct CardBuffer(ID3D12Resource);
+
+impl vcs_gpu_back::d3d12::CardSpace for CardBuffer {
+    fn locate(&self, phys: vcs_mem::PhysSpan) -> Option<(ID3D12Resource, u64)> {
+        Some((self.0.clone(), phys.span.start))
+    }
+}
+
+/// A `mem` that stages `bytes` at title address `BASE` once, for the first submission
+/// that reads there.
+struct StageOnce {
+    bytes: Vec<u8>,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl vcs_gpu_back::MemBridge for StageOnce {
+    fn submit(&self, seq: u64, memory: &vcs_gpu_back::MemUse, _: &[vcs_graph::WriteLabel]) -> Vec<std::sync::Arc<vcs_mem::Staging>> {
+        let reads_base = memory.reads.iter().any(|s| s.start <= BASE && BASE < s.end);
+        if !reads_base || self.done.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut st = vcs_mem::Staging::new(vcs_mem::Fence(seq));
+        let to = vcs_mem::PhysSpan::new(vcs_mem::Backing::Section(1), vcs_mem::Span::new(0, self.bytes.len() as u64));
+        st.push(to, &self.bytes);
+        vec![std::sync::Arc::new(st)]
+    }
+
+    fn passed(&self, _: u64, _: &[vcs_graph::WriteLabel], _: &dyn Fn(vcs_graph::TimeSource) -> u64) {}
+}
+
+/// Title memory on the card in one segment: `mem`'s upload of the bytes the first
+/// dispatch reads as a constant buffer, that dispatch writing them (plus one) through a
+/// read-write view, and a second dispatch reading those as a constant buffer and writing
+/// further on. The upload runs in a call of its own before the segment; inside the
+/// segment, a barrier orders the write before the read of the same bytes. Both barrier
+/// models, the debug layer clean.
+fn upload_cbv_and_uav_in_one_segment(force_legacy: bool) {
+    use std::sync::Arc;
+
+    use vcs_gpu_back::{Backend, BackendConfig, Recorder};
+    use vcs_graph::fake::FakeMemory;
+    use vcs_graph::{Command, Config, Frame, List, Queue, Runner};
+    use vcs_mem::Span;
+
+    use crate::FrontEncoder;
+
+    let Some((device, _one)) = device() else { return };
+    let host = Arc::new(D3d12Host::new(&device, force_legacy).expect("host"));
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    host.set_card_space(Box::new(CardBuffer(memory.clone())));
+    let code = compile(CBV_TO_UAV, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        let p: ID3D12PipelineState = device.CreateComputePipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    let encoder = FrontEncoder::new(D3d12Commands::new(Objects {
+        memory: memory.clone(),
+        root: Some(root),
+        pipeline: Some(pipeline),
+    }));
+    let uploaded: Vec<u8> = (0..64u32).flat_map(|i| (i * 10).to_le_bytes()).collect();
+    let bridge = Arc::new(StageOnce {
+        bytes: uploaded,
+        done: std::sync::atomic::AtomicBool::new(false),
+    });
+    let backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
+    let waits = Arc::new(FakeMemory::default());
+    let mut runner = Runner::new(
+        Arc::new(Recorder::new(Arc::clone(&host), encoder)),
+        backend,
+        waits,
+        Config {
+            workers: 2,
+            watchdog: Duration::from_secs(2),
+            hang: Some(Duration::from_secs(10)),
+            label_fence: false,
+        },
+    );
+    let dispatch = |cbv: u64, uav: u64| {
+        let mut state = State::default();
+        for c in [
+            Call::SetRootSignature { bind: Bind::Compute, root: RootSigId(1) },
+            Call::SetPipeline(PipelineId(1)),
+            Call::SetRoot { bind: Bind::Compute, slot: 0, value: RootValue::Cbv(cbv) },
+            Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Uav(uav) },
+        ] {
+            state.apply(&c);
+        }
+        let footprint = Footprint {
+            reads: vec![Span::new(cbv, cbv + 256)],
+            writes: vec![Span::new(uav, uav + 256)],
+            unnamed: Vec::new(),
+        };
+        Command::Work {
+            words: Work::words(&state, Some(Bind::Compute), &Call::Dispatch { x: 1, y: 1, z: 1 }, &footprint),
+            accesses: Vec::new(),
+        }
+    };
+    let list: List = vec![dispatch(BASE, BASE + 0x200), dispatch(BASE + 0x200, BASE + 0x400)].into();
+    let mut frame = Frame::new();
+    frame.execute(Queue::GRAPHICS, &[list]);
+    let report = runner.run_frame(&frame);
+    assert!(report.stuck.is_none() && report.refused.is_none());
+    runner.queues_mut().flush_all();
+    let lander = runner.queues().lander();
+    assert!(lander.wait_landed(lander.last(), Duration::from_secs(10)), "the segment ran");
+    let c = runner.queues().counters();
+    assert_eq!(c.errors, 0, "{c:?}: {:?}", runner.queues().last_error());
+    assert_eq!(c.stagings, 1, "the upload");
+    assert_eq!(c.title_barriers, 1, "the write before the read of the same bytes");
+    let errors = host.debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+
+    let rig = Rig::new(device.clone());
+    let bytes = rig.read_buffer(&memory, 0x400, 256);
+    for i in 0..64u32 {
+        let v = u32::from_le_bytes(bytes[4 * i as usize..4 * i as usize + 4].try_into().unwrap());
+        assert_eq!(v, i * 10 + 2, "word {i}: uploaded, plus one in each dispatch");
+    }
+}
+
+#[test]
+fn an_upload_a_cbv_read_and_a_uav_write_share_title_memory_in_one_segment() {
+    upload_cbv_and_uav_in_one_segment(false);
+}
+
+#[test]
+fn an_upload_a_cbv_read_and_a_uav_write_share_title_memory_in_one_segment_legacy() {
+    upload_cbv_and_uav_in_one_segment(true);
 }

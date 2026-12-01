@@ -98,6 +98,9 @@ pub struct BackendCounters {
     pub labels: u64,
     /// Labels performed when they pass (set bits, clear bits, add, timestamps).
     pub late_labels: u64,
+    /// Barriers inside segments between a write of title memory and a later access of
+    /// those bytes ([`crate::barrier::title_memory_between`]).
+    pub title_barriers: u64,
     /// DMA operations with no host path, reported.
     pub unsupported_dma: u64,
     pub title_signals: u64,
@@ -577,6 +580,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
             self.counters.compositions += 1;
         }
         self.counters.illegal_internal += u64::from(buffer.illegal);
+        self.counters.title_barriers += u64::from(buffer.title_barriers);
         if !buffer.unsupported.is_empty() {
             self.counters.unsupported_dma += buffer.unsupported.len() as u64;
             for op in &buffer.unsupported {

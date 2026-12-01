@@ -17,6 +17,8 @@ flowchart LR
     HLE -- "command list calls" --> F["vcs-gpu-front<br/>decodes calls into works"]
     HLE -- "memory changes<br/>(allocations, files, DirectStorage)" --> M
     F --> G["vcs-graph<br/>segments between memory waits"]
+    HLE -- "queue calls: executes (lists run<br/>before they close), signals, waits" --> G
+    HLE -- "frame events, presents<br/>(tokens, period)" --> B
     G -- "each segment: reads, writes,<br/>unnamed writes" --> M["vcs-mem<br/>classes per range over time"]
     S["vcs-shader<br/>RDNA2 → DXIL"] --> R["vcs-res / vcs-pipeline<br/>pipelines, textures, samplers"]
     R --> B
@@ -24,7 +26,8 @@ flowchart LR
     G --> B["vcs-gpu-back<br/>Direct3D 12 queues, barriers,<br/>pacing, presentation"]
     M -- "staged uploads<br/>(only what changed)" --> B
     B --> C[("Graphics card")]
-    C -- "landings<br/>(only what the card changed)" --> M
+    C -- "landings, each queue's as it passes them<br/>(only what the card changed)" --> M
+    B -- "labels that set bits, add or read<br/>the clock: performed as they pass" --> M
 ```
 
 1. **Load.** `vcs-loader` maps the title's executable; `vcs-hle` answers its
@@ -43,8 +46,9 @@ flowchart LR
    `vcs-res` builds pipelines and detiles textures; `vcs-desc` maps the
    descriptors the title writes in its memory onto the host's view heap.
 5. **Card.** `vcs-gpu-back` runs the segments on Direct3D 12 queues, in
-   order, with the barriers they need, lands labels and fences as their
-   queue passes them, and presents frames.
+   order, with the barriers they need, lands labels and fences as their own
+   queue passes them (queues are ordered only by fences and labels, as on
+   the console), and presents frames in the title's token order.
 6. **Measure.** `bench` replays recorded traces against an "always copy"
    oracle and runs probes on the card.
 
@@ -56,10 +60,10 @@ flowchart LR
 | Console APIs (HLE) | `vcs-hle` | Taken from VIctory; every write into title memory goes through `vcs-mem`. |
 | Shader translator (RDNA2 to DXIL) | `vcs-shader` | Taken from VIctory: wave64 on 32-lane cards, DXIL writer. |
 | Textures, formats, pipelines | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Taken from VIctory; one translation key for preload and game. |
-| Memory model | `vcs-mem` | **New.** Six classes per address range over time, each checked against an "always copy" oracle on traces, and the title's recorded 10-minute trace replayed through both with no difference. Trace format v2 (unnamed card writes, aliases, reads racing the card). Lands only the bytes a card write changed; interpreted ranges copied where written, and told to `vcs-desc` (`interpreted_written`, a read that never faults); S a named card write leaves waits on the card for its first reader; hot ranges the card also writes stay hot. |
-| Work graph and submission | `vcs-graph` | **New.** Segments between memory waits, translated on worker threads; the submit thread only orders. |
-| Direct3D 12 back end | `vcs-gpu-back` | **New.** Runs the work graph on direct, compute and copy queues with a fence per submission; enhanced barriers (legacy fallback), lifted to the direct queue when a queue cannot make them; `vcs-mem`'s staged uploads before the segments that read them; labels landed as soon as their fence passes; frame pacing and a flip-model swap chain. Tested with fakes on the CPU and on the RTX 4090 and WARP (debug layer); records real commands through `vcs-gpu-front`'s encoder; unnamed card writes reach `mem` apart (class S). |
-| Command lists to the graph | `vcs-gpu-front` | **New.** List calls appended to a stream and decoded on the workers into segments: draws, dispatches, indirect execution (count capped at its maximum and 65,535; a CPU check of records, not yet called at submission), copies, fills, clears, memory waits, value writes (labels), cache actions. Each work carries its state and what it reads, writes and writes unnamed. Encoder for Direct3D 12 (dispatch, draw, indexed draw, indirect, copies, fill, clears); copies and fills inside title memory run as compute passes; tested with fakes on the CPU, and on the RTX 4090 and WARP (debug layer). |
+| Memory model | `vcs-mem` | **New.** Six classes per address range over time, each checked against an "always copy" oracle on traces, and the title's recorded 10-minute trace replayed through both with no difference. Trace format v2 (unnamed card writes, aliases, reads racing the card, submissions retired alone). A submission retires on its own queue (`retire_one`): what it wrote lands then, except bytes a later submission also wrote. Lands only the bytes a card write changed; interpreted ranges copied where written, and told to `vcs-desc` (`interpreted_written`, a read that never faults); S a named card write leaves waits on the card for its first reader; hot ranges the card also writes stay hot. |
+| Work graph and submission | `vcs-graph` | **New.** Segments between memory waits, translated on worker threads; the submit thread only orders. Calls taken a few at a time, so the title can wait on the CPU mid-frame; lists run before they are closed (kickoffs), later work held behind an open list. An unmet wait stays unmet (a watchdog logs and dumps what holds each queue); comparison codes outside 1-8 are refused. One graphics queue; compute queues on the console's pipe and slot; wait engines, flush flags, frame tokens and DMA operations carried, those with no host path reported. |
+| Direct3D 12 back end | `vcs-gpu-back` | **New.** Runs the work graph on direct, compute and copy queues with a fence per submission; enhanced barriers (legacy fallback), lifted to the direct queue when a queue cannot make them; `vcs-mem`'s staged uploads before the segments that read them; labels and title memory landed when their own queue passes them (no deadlock when an earlier queue waits for the CPU); set-bits, clear-bits and add labels performed on the value in memory and timestamps read from the host's GPU clock as they pass; compute queues the console runs ahead get the host's high priority; frames in flight from the title's period (0-3 ahead), at most two planes, presents in token order and "still drawing" for do-not-wait; title memory on the card in one state inside a list (shader access only, a barrier between a write and a later access of its bytes); frame pacing and a flip-model swap chain. Tested with fakes on the CPU and on the RTX 4090 and WARP (debug layer); records real commands through `vcs-gpu-front`'s encoder; unnamed card writes reach `mem` apart (class S). |
+| Command lists to the graph | `vcs-gpu-front` | **New.** List calls appended to a stream and decoded on the workers into segments: draws, dispatches, indirect execution (count capped at its maximum and 65,535; a CPU check of records, not yet called at submission), copies, fills, clears, memory waits (with their engine; a wait the console cannot run stops the list on a wait never met, counted), value writes (labels; clock readings name their clock), cache actions. Each work carries its state and what it reads, writes and writes unnamed. Encoder for Direct3D 12 (dispatch, draw, indexed draw, indirect, copies, fill, clears); copies and fills inside title memory run as compute passes; tested with fakes on the CPU, and on the RTX 4090 and WARP (debug layer). |
 | Descriptors | `vcs-desc` | **New.** Console descriptors on the host's capped view heap (NVIDIA: about 1,000,000 views); samplers. `vcs-mem`'s `ClassMem` answers what it asks of the Interpreted class; one fence type with `vcs-mem`. |
 | Measurement | `bench` | **New.** Probes on the card; `replay-trace` replays a recorded run through `vcs-mem` on the CPU. |
 
@@ -71,7 +75,7 @@ what "always copy" copies (139 GB against 2,436 GB; 505 GB before the
 follow-up) and land 46 % (373 GB against 815 GB; 661 GB before), with
 no difference, for twice the faults (603,000 against 302,000 in 606 s).
 
-**Next:** wire the HLE's list calls to `vcs-gpu-front`'s stream and the indirect check at submission; the Windows guards and write-watch, so the fault cost is
+**Next:** wire the HLE's list calls to `vcs-gpu-front`'s stream and the indirect check at submission, and its queue, frame-event and present calls to the graph's open lists and the pacer's tokens; host paths for LZ, JPEG and error-code DMA operations; the Windows guards and write-watch, so the fault cost is
 measured on the card; the HLE sets the descriptor and indirect-argument
 hints and calls `vcs-desc` with `ClassMem`; then the first boot of a
 title on VCStore.

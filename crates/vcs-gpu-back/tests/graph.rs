@@ -405,3 +405,37 @@ fn dma_operations_with_no_host_path_are_reported_by_the_backend() {
     w.runner.queues_mut().flush_all();
     assert_eq!(w.runner.queues().counters().unsupported_dma, 1);
 }
+
+fn write_mem(addr: u64, len: u32) -> Command {
+    Command::Work {
+        words: vec![2, addr as u32, (addr >> 32) as u32, len],
+        accesses: Vec::new(),
+    }
+}
+
+/// Title memory on the card has one state inside a list: a write is ordered before a
+/// later access of the same bytes by a barrier, and only then.
+#[test]
+fn title_memory_writes_are_ordered_before_later_accesses_of_their_bytes() {
+    for model in [BarrierModel::Enhanced, BarrierModel::Legacy] {
+        let mut w = world(model, false, 0);
+        let list: List = vec![
+            write_mem(0x100, 0x100),
+            // Overlaps the write: a barrier.
+            read_mem(0x180, 4, &[]),
+            // Nothing written since: none.
+            read_mem(0x900, 4, &[]),
+            write_mem(0x900, 4),
+            // Other bytes: none.
+            read_mem(0x2000, 4, &[]),
+            // The write before: a barrier.
+            write_mem(0x902, 2),
+        ]
+        .into();
+        let mut frame = Frame::new();
+        frame.execute(Queue::GRAPHICS, &[list]);
+        assert_eq!(w.run(&frame, 1), 0);
+        w.check();
+        assert_eq!(w.runner.queues().counters().title_barriers, 2, "{model:?}");
+    }
+}

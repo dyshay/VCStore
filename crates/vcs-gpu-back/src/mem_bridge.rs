@@ -184,17 +184,14 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
             writes: memory.writes.clone(),
             labels: Vec::new(),
         };
-        for l in labels {
-            let bytes = l.width.bytes();
-            match l.op {
-                LabelOp::Set => sub.labels.push(Label {
-                    at: l.addr,
-                    bytes: bytes as u8,
-                    value: l.width.cut(l.value),
-                }),
-                // Performed in title memory when it passes, not by the card.
-                _ => {}
-            }
+        // Labels that combine with the value there, and timestamps, are performed in title
+        // memory when they pass, not by the card.
+        for l in labels.iter().filter(|l| l.op == LabelOp::Set) {
+            sub.labels.push(Label {
+                at: l.addr,
+                bytes: l.width.bytes() as u8,
+                value: l.width.cut(l.value),
+            });
         }
         // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
         if let Err(e) = self.mem().submit_unnamed_writes(&sub, &memory.unnamed) {
@@ -286,7 +283,7 @@ mod tests {
             unnamed: vec![Span::new(0x10_2000, 0x10_3000)],
         };
         let _ = bridge.submit(3, &unnamed, &[]);
-        bridge.landed(3, &[]);
+        bridge.passed(3, &[], &|_| 0);
         assert_eq!(bridge.errors(), 0);
         assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
     }
