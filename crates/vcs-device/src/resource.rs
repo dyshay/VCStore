@@ -410,6 +410,32 @@ pub extern "system" fn create_at_address(
     make(desc, HeapProperties::default(), address, None, state, iid, out)
 }
 
+/// Bytes of the view description a raw view starts with: the standard shader-resource
+/// view's (format, dimension, component mapping, then its union of 24 bytes). The
+/// unordered-access one is shorter; the GPU address follows at this offset in both.
+pub const RAW_VIEW_LOCATION: usize = 40;
+
+/// Device methods `CreatePlacedRawShaderResourceViewX(resource desc, view desc, handle)`
+/// and `CreatePlacedRawUnorderedAccessViewX` (same arguments): a view of bytes at a GPU
+/// address the title owns, described by a resource description instead of a resource
+/// object. The console's view description is the standard one followed by that address
+/// ([`RAW_VIEW_LOCATION`]) and by console fields (image format, memory type, and for
+/// shader-resource views level-of-detail hints).
+///
+/// They write through the same path as views of resources: `heap`'s view methods, given
+/// the console's description and no resource. Seam for the encoder of the card's words
+/// (`heap`, `vcs-desc`): without a resource object, the encoder takes the resource
+/// description passed here and the address in the view description, which it does not
+/// read yet; until it does, the view is the null view every other such view is.
+pub extern "system" fn create_raw_srv(this: This, _resource: *const ResourceDesc, desc: *const u8, handle: u64) {
+    crate::heap::create_srv(this, std::ptr::null(), desc, handle);
+}
+
+/// [`create_raw_srv`]'s unordered-access twin (its counter address follows the view's).
+pub extern "system" fn create_raw_uav(this: This, _resource: *const ResourceDesc, desc: *const u8, handle: u64) {
+    crate::heap::create_uav(this, std::ptr::null(), std::ptr::null(), desc, handle);
+}
+
 /// Device method `GetResourceAllocationInfo(visible, count, descs)`, returned through
 /// the caller's room.
 pub extern "system" fn allocation_info(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc) -> *mut AllocationInfo {
@@ -549,6 +575,36 @@ mod tests {
         assert_eq!(hr, S_FALSE);
         let hr = create_committed3(std::ptr::null(), p, 0, std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r);
         assert_eq!(hr, E_INVALIDARG);
+    }
+
+    /// Raw views write their slot through the views' path (a null view until the encoder
+    /// reads the address), and the console's description puts the address after the
+    /// standard one.
+    #[test]
+    fn raw_views_write_their_slot_through_the_views_path() {
+        #[repr(C)]
+        struct RawSrv {
+            format: u32,
+            dimension: u32,
+            mapping: u32,
+            union: [u64; 3],
+            location: u64,
+            image_format: u32,
+            memory_type: u32,
+            warn_lod: f32,
+            perf: i32,
+        }
+        assert_eq!(std::mem::offset_of!(RawSrv, location), RAW_VIEW_LOCATION);
+        assert_eq!(size_of::<RawSrv>(), 64);
+        let d = buffer(256);
+        let v = RawSrv { format: 28, dimension: 4, mapping: 0x1688, union: [0; 3], location: 0x1_0000, image_format: 0, memory_type: 0, warn_lod: 0.0, perf: 0 };
+        let mut slot = [0xABu8; 64];
+        create_raw_srv(std::ptr::null(), &d, (&raw const v).cast(), slot.as_mut_ptr() as u64);
+        assert_eq!(slot[..32], [0; 32]);
+        assert_eq!(slot[32..], [0xAB; 32], "nothing past the slot");
+        slot = [0xAB; 64];
+        create_raw_uav(std::ptr::null(), &d, (&raw const v).cast(), slot.as_mut_ptr() as u64);
+        assert_eq!(slot[..32], [0; 32]);
     }
 
     #[test]
