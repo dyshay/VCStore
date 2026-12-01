@@ -253,9 +253,30 @@ pub struct DescHeap {
     moved: BTreeSet<u32>,
     frame: u64,
     counters: Counters,
+    /// Buffer slots of the direct region are raw views ([`direct_raw_asked`]).
+    direct_raw: bool,
+}
+
+/// `VCSTORE_DIRECT_RAW=1` (a path being measured: off by default): the direct region's
+/// buffer slots are raw views of their bytes, whatever their descriptor's format or
+/// stride. Translated shaders read a buffer they take from the heap as raw bytes (and,
+/// with `VCSTORE_PORT_CBV=1`, a constant buffer too), and a raw read through a typed or
+/// structured view reads nothing on the host; a typed read (a format load) through a raw
+/// view does not either, so which reads the title's buffers get is what is measured.
+#[must_use]
+pub fn direct_raw_asked() -> bool {
+    std::env::var_os("VCSTORE_DIRECT_RAW").is_some_and(|v| v == "1")
 }
 
 impl DescHeap {
+    /// Buffer slots of the direct region as raw views ([`direct_raw_asked`]).
+    pub fn set_direct_raw(&mut self, on: bool) {
+        if on != self.direct_raw {
+            self.direct_raw = on;
+            self.refresh_direct = true;
+        }
+    }
+
     /// A heap laid out as `layout` over `host`, whose staging slots the content cache
     /// takes. Writes the null slot.
     ///
@@ -284,6 +305,7 @@ impl DescHeap {
             moved: BTreeSet::new(),
             frame: 0,
             counters: Counters::default(),
+            direct_raw: false,
         }
     }
 
@@ -591,7 +613,8 @@ impl DescHeap {
             },
         );
         let generation = host.generation(&view);
-        let key = ViewKey::of(&view, generation, Usage::Srv).expect("not null");
+        let usage = if self.direct_raw && matches!(view, View::Buffer(_)) { Usage::SrvRaw } else { Usage::Srv };
+        let key = ViewKey::of(&view, generation, usage).expect("not null");
         if let Ok(staged) = self.cache.get(&key, &view, host) {
             host.copy(i, staged);
             self.counters.direct_views += 1;

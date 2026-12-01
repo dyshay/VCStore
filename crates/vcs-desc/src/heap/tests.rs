@@ -191,6 +191,21 @@ fn first_check_places_every_direct_slot() {
     assert_eq!(w.host.at(20), None);
 }
 
+/// With the direct region's buffer slots raw, a buffer slot is placed as a raw view and an
+/// image slot as before; turning it on makes the direct slots again.
+#[test]
+fn direct_buffer_slots_can_be_raw_views() {
+    let mut w = world(24, 32);
+    w.put(0, buffer(0x1000));
+    w.put(3, image(0x20_0000));
+    w.check();
+    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::Srv)));
+    w.heap.set_direct_raw(true);
+    w.check();
+    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::SrvRaw)));
+    assert_eq!(w.host.at(3), Some(expected(image(0x20_0000), Usage::Srv)));
+}
+
 #[test]
 fn only_written_pages_are_read_again() {
     // 4096 slots: two 64 KiB pages.

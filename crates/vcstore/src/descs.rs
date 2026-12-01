@@ -222,7 +222,10 @@ impl DescRun {
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
-        let heap = DescHeap::new(layout, &mut dhost);
+        let mut heap = DescHeap::new(layout, &mut dhost);
+        let raw = vcs_desc::heap::direct_raw_asked();
+        heap.set_direct_raw(raw);
+        tracing::info!(on = raw, "desc: the direct region's buffer slots as raw views (VCSTORE_DIRECT_RAW)");
         let visible = dhost.heap().clone();
         tracing::info!(views = layout.views(), direct = layout.direct(), staging = STAGING, "desc: the title's view heaps on the host");
         Ok(Arc::new(Self {
