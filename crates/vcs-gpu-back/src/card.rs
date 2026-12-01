@@ -55,6 +55,8 @@ pub const TILES_PER_HEAP: u32 = 1024;
 const WAIT: Duration = Duration::from_secs(10);
 /// Readback buffers kept for reuse.
 const POOL: usize = 32;
+/// Bytes a submission's writes may take to be copied out (twice that in readback).
+const MAX_COPIED_OUT: u64 = 256 << 20;
 
 /// What a card tile holds the card's copy of.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -119,6 +121,7 @@ struct State {
     pool: Vec<Readback>,
     said_misaligned: bool,
     said_full: bool,
+    said_unlanded: bool,
 }
 
 /// What the card side counted.
@@ -138,6 +141,8 @@ pub struct CardCounters {
     pub read_back: u64,
     /// Landings that found their copies not run in time.
     pub late: u64,
+    /// Bytes submissions wrote that were not copied out, so did not land.
+    pub unlanded: u64,
 }
 
 /// The card side shared by `mem` (through [`D3d12Card`]), the host ([`CardSpace`]) and
@@ -159,6 +164,7 @@ pub struct CardShared {
     remapped: AtomicU64,
     read_back: AtomicU64,
     late: AtomicU64,
+    unlanded: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; readback pointers are read only after the
@@ -246,6 +252,7 @@ impl CardShared {
             remapped: AtomicU64::new(0),
             read_back: AtomicU64::new(0),
             late: AtomicU64::new(0),
+            unlanded: AtomicU64::new(0),
         }))
     }
 
@@ -295,6 +302,7 @@ impl CardShared {
             remapped: r(&self.remapped),
             read_back: r(&self.read_back),
             late: r(&self.late),
+            unlanded: r(&self.unlanded),
         }
     }
 
@@ -722,9 +730,17 @@ impl CardMemory for D3d12Card {
             half += w.span.len().next_multiple_of(16);
         }
         let any = targets.iter().any(|t| !t.pieces.is_empty());
-        let back = if any { c.readback(&mut st, half * 2) } else { None };
+        let back = if any && half <= MAX_COPIED_OUT { c.readback(&mut st, half * 2) } else { None };
         if any && back.is_none() {
-            return Err(MemError::Card("no readback buffer for a submission's writes"));
+            // Nothing of it lands (its writes stay on the card): counted, said once.
+            c.unlanded.fetch_add(half, Ordering::Relaxed);
+            if !st.said_unlanded {
+                st.said_unlanded = true;
+                tracing::error!(bytes = half, "a submission's writes are not copied out (too large, or no readback memory): they do not land (counted)");
+            }
+            for t in &mut targets {
+                t.pieces.clear();
+            }
         }
         st.plans.insert(sub.fence.0, Plan { targets, labels: sub.labels.clone(), back, half, done: None });
         Ok(())

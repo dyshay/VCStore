@@ -311,6 +311,7 @@ impl FrameThread {
                                 misaligned = n.misaligned,
                                 remapped = n.remapped,
                                 late = n.late,
+                                unlanded_mib = n.unlanded >> 20,
                                 "card: title memory mapped"
                             );
                         }
