@@ -176,6 +176,22 @@ fn guard_fault(at: u64, access: Access) -> bool {
     }
 }
 
+/// Access violations the handler saw, by what came of them: a gap waited out, a
+/// read-only guard opened for a write, a no-access guard answered, an access made again
+/// (the page there again), passed on (not ours).
+static FAULTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The access violations since the last call: (gap waited out, read-only guard opened,
+/// no-access guard answered, made again, passed on).
+#[must_use]
+pub fn take_fault_counts() -> [u64; 5] {
+    std::array::from_fn(|i| FAULTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn counted(i: usize) {
+    FAULTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes a valid record for the exception.
     let record = unsafe { &*(*info).ExceptionRecord };
@@ -185,16 +201,21 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let access = Access::from_code(record.ExceptionInformation[0]);
     let at = record.ExceptionInformation[1];
     if matches!(gap::wait_out(at), Seen::Waited) {
+        counted(0);
         return CONTINUE_EXECUTION;
     }
+    let read_only = matches!(table::get(at as u64 & !(OS_PAGE - 1)), Entry::ReadOnly { .. });
     if guard_fault(at as u64, access) {
+        counted(if read_only { 1 } else { 2 });
         return CONTINUE_EXECUTION;
     }
     // A change of mapping, or a guard, may have ended between the fault and this look:
     // the page is there again, and the access is made again.
     if protection_now(at as u64).is_some_and(|p| allows(p, access)) {
+        counted(3);
         CONTINUE_EXECUTION
     } else {
+        counted(4);
         CONTINUE_SEARCH
     }
 }

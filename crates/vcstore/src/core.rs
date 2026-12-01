@@ -344,6 +344,15 @@ impl FrameThread {
                         if let Some(d) = &desc {
                             tracing::info!("desc: {}", d.line());
                         }
+                        // Where the title's main thread is (`VCSTORE_SAMPLE=1`), and the
+                        // access violations the fault handler saw.
+                        if let Some((samples, modules, pieces)) = vcs_hle::sample::take() {
+                            tracing::info!(samples, ?modules, ?pieces, "the title's main thread, sampled (module hits; most-hit 64 KiB pieces: module, offset, hits)");
+                        }
+                        let [gaps, opened, answered, again, passed] = vcs_mem::win::handler::take_fault_counts();
+                        if gaps + opened + answered + again + passed > 0 {
+                            tracing::info!(gaps, read_only_opened = opened, no_access_answered = answered, made_again = again, passed_on = passed, "access violations in the last 5 s");
+                        }
                         // Where the title's threads spend time in the device's methods.
                         let times = vcs_device::timing::take();
                         if !times.is_empty() {

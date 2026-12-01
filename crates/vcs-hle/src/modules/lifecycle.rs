@@ -827,6 +827,12 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
+    // The thread that makes the title's top-level window runs its main loop: sampled with
+    // `VCSTORE_SAMPLE=1`.
+    // SAFETY: a plain query on the window just made.
+    if unsafe { wm::GetParent(hwnd) }.is_null() {
+        crate::sample::main_thread_is_this_one();
+    }
     // SAFETY: a plain query on the window just made.
     note_created(&TITLE_WINDOW, hwnd as isize, unsafe { wm::GetParent(hwnd) }.is_null());
 }

@@ -41,6 +41,7 @@ pub mod awake;
 pub mod modules;
 mod registry;
 pub mod runtime;
+pub mod sample;
 pub mod trace;
 
 pub use host::HostPolicy;
