@@ -6,7 +6,8 @@
 //! the front ([`crate::registry::Registry`]) and declared to the work graph.
 //!
 //! Sizes: buffers take their width. **Textures take an estimate** (each mip's texels at
-//! the format's size, rounded to 64 KiB), not the console's tiled layout: a title that
+//! the format's size, rounded to the alignment the console's placement rules give them,
+//! [`placement`]), not the console's tiled layout: a title that
 //! places textures by the sizes it is told is given room, not the console's exact
 //! numbers. The console's layouts come with the detiling work in `vcs-res`.
 
@@ -77,12 +78,26 @@ pub struct HeapDesc {
 
 /// `D3D12_RESOURCE_ALLOCATION_INFO`.
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationInfo {
     pub size: u64,
     pub alignment: u64,
 }
 
+/// `D3D12_RESOURCE_ALLOCATION_INFO1`: where one resource of several goes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationInfo1 {
+    pub offset: u64,
+    pub alignment: u64,
+    pub size: u64,
+}
+
 const BUFFER: u32 = 1;
+const TEXTURE_3D: u32 = 4;
+/// Resource flags that rule out the small placement of single-sampled textures.
+const RENDER_TARGET: u32 = 0x1;
+const DEPTH_STENCIL: u32 = 0x2;
 /// The console's resource flag for buffers indirect execution reads.
 const ALLOW_INDIRECT_BUFFER: u32 = 0x2_0000;
 /// The resource state of indirect arguments.
@@ -90,40 +105,142 @@ const INDIRECT_ARGUMENT: u32 = 0x200;
 /// Heap type: read-back (CPU-cached; everything else write-combined).
 const READBACK: u32 = 3;
 
+/// The default placement alignment, and the multiple buffer sizes are rounded to.
 const PAGE: u64 = 64 << 10;
+/// The placement a single-sampled texture of at most a page may ask for.
+const SMALL: u64 = 4 << 10;
+/// The default placement alignment of multi-sampled textures, and the largest a
+/// multi-sampled texture may be to ask for a page instead.
+const MSAA: u64 = 4 << 20;
 
-/// Bytes per 4x4 block (block-compressed formats) or per texel, and whether blocks.
-fn texel_bytes(format: u32) -> (u64, bool) {
-    match format {
-        70..=72 | 79..=81 => (8, true),
-        73..=78 | 82..=84 | 94..=99 => (16, true),
-        1..=4 => (16, false),
-        5..=8 => (12, false),
-        9..=22 => (8, false),
-        48..=60 | 85..=86 => (2, false),
-        61..=65 => (1, false),
-        _ => (4, false),
-    }
+/// Bytes per element and the element's width and height in texels (4x4 blocks for
+/// block compression, 2x1 for the packed 4:2:2 formats), by DXGI format number;
+/// `None` for formats with no element (1-bit, video). The console adds 116/117 (10-bit
+/// float colour), 118-120 (16-bit depth with 8-bit stencil, two planes: 3 bytes a
+/// texel together), 189 (signed 10-bit colour), 190 (two 4-bit channels) and 191 (24/8
+/// colour).
+fn element(format: u32) -> Option<(u64, u64, u64)> {
+    Some(match format {
+        1..=4 => (16, 1, 1),
+        5..=8 => (12, 1, 1),
+        9..=22 => (8, 1, 1),
+        68 | 69 => (4, 2, 1),
+        23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, 1),
+        118..=120 => (3, 1, 1),
+        48..=59 | 85 | 86 | 115 => (2, 1, 1),
+        60..=65 | 190 => (1, 1, 1),
+        70..=72 | 79..=81 => (8, 4, 4),
+        73..=78 | 82..=84 | 94..=99 => (16, 4, 4),
+        _ => return None,
+    })
 }
 
-/// The bytes a resource takes (module documentation), rounded to 64 KiB.
+/// The mip levels a texture has: 0 asks for the whole chain, down to 1x1x1.
+fn mip_count(d: &ResourceDesc) -> u32 {
+    if d.mip_levels != 0 {
+        return u32::from(d.mip_levels);
+    }
+    let depth = if d.dimension == TEXTURE_3D { u64::from(d.depth_or_array_size) } else { 1 };
+    let largest = d.width.max(u64::from(d.height)).max(depth).max(1);
+    64 - largest.leading_zeros()
+}
+
+/// The bytes of a texture's texels (module documentation: an estimate, not the
+/// console's tiled layout), before any rounding; `None` on overflow. Formats with no
+/// element count 4 bytes a texel.
+fn texture_bytes(d: &ResourceDesc) -> Option<u64> {
+    let (bytes, bw, bh) = element(d.format).unwrap_or((4, 1, 1));
+    let (depth, layers) = if d.dimension == TEXTURE_3D {
+        (u64::from(d.depth_or_array_size.max(1)), 1)
+    } else {
+        (1, u64::from(d.depth_or_array_size.max(1)))
+    };
+    let mut total = 0u64;
+    for m in 0..mip_count(d).min(64) {
+        let w = (d.width >> m).max(1).div_ceil(bw);
+        let h = (u64::from(d.height) >> m).max(1).div_ceil(bh);
+        let z = (depth >> m).max(1);
+        total = total.checked_add(w.checked_mul(h)?.checked_mul(z)?.checked_mul(bytes)?)?;
+    }
+    total.checked_mul(layers)?.checked_mul(u64::from(d.sample_count.max(1)))
+}
+
+/// Where a resource may be placed: its size and alignment as the console's allocation
+/// info gives them, or `None` for a description it refuses.
+///
+/// - Buffers take their width rounded up to 64 KiB, at 64 KiB (or the larger
+///   power of two they ask for).
+/// - Textures are aligned at 64 KiB, 4 MiB when multi-sampled. A texture that asks
+///   for less (the small placements: 4 KiB single-sampled, 64 KiB multi-sampled) gets
+///   it when it is no larger than its default alignment and, single-sampled, is
+///   neither a render target nor a depth buffer; otherwise it gets the default.
+/// - A larger power of two asked for is kept; an alignment that is not a power of
+///   two is refused.
+/// - The size is rounded up to the alignment.
+#[must_use]
+pub fn placement(d: &ResourceDesc) -> Option<AllocationInfo> {
+    if d.alignment != 0 && !d.alignment.is_power_of_two() {
+        return None;
+    }
+    if d.dimension == BUFFER {
+        let alignment = d.alignment.max(PAGE);
+        let size = d.width.max(1).checked_next_multiple_of(PAGE)?.checked_next_multiple_of(alignment)?;
+        return Some(AllocationInfo { size, alignment });
+    }
+    if !(2..=TEXTURE_3D).contains(&d.dimension) || d.width == 0 || d.height == 0 {
+        return None;
+    }
+    let bytes = texture_bytes(d)?;
+    let multi = d.sample_count > 1;
+    let (small, default) = if multi { (PAGE, MSAA) } else { (SMALL, PAGE) };
+    let fits = bytes <= default && (multi || d.flags & (RENDER_TARGET | DEPTH_STENCIL) == 0);
+    let alignment = match d.alignment {
+        0 => default,
+        a if a < default => {
+            if fits {
+                a.max(small)
+            } else {
+                default
+            }
+        }
+        a => a,
+    };
+    Some(AllocationInfo { size: bytes.max(1).checked_next_multiple_of(alignment)?, alignment })
+}
+
+/// The bytes a resource takes: a buffer its width, a texture its [`placement`] size
+/// (64 KiB pages for descriptions [`placement`] refuses).
 #[must_use]
 pub fn size_of_resource(d: &ResourceDesc) -> u64 {
     if d.dimension == BUFFER {
         return d.width.max(1);
     }
-    let (bytes, blocks) = texel_bytes(d.format);
-    let mips = u32::from(d.mip_levels.max(1));
-    let layers = u64::from(d.depth_or_array_size.max(1));
-    let samples = u64::from(d.sample_count.max(1));
-    let mut total = 0u64;
-    for m in 0..mips {
-        let w = (d.width >> m).max(1);
-        let h = u64::from((d.height >> m).max(1));
-        let texels = if blocks { w.div_ceil(4) * h.div_ceil(4) } else { w * h };
-        total = total.saturating_add(texels * bytes * layers * samples);
+    placement(d).map_or_else(|| texture_bytes(d).unwrap_or(0).max(1).next_multiple_of(PAGE), |p| p.size)
+}
+
+/// Resources one after another as the fields of a C structure, as the console's
+/// allocation info lays them out: each at the next multiple of its alignment, the
+/// whole aligned at the largest and its size rounded up to it. `each` learns where
+/// each one goes. A description refused ([`placement`]) makes the whole size
+/// `u64::MAX` (the console's failure) and is told `u64::MAX` for its offset and size.
+fn place<'a>(descs: impl Iterator<Item = &'a ResourceDesc>, mut each: impl FnMut(usize, AllocationInfo1)) -> AllocationInfo {
+    let (mut end, mut alignment, mut refused) = (0u64, 1, false);
+    for (i, d) in descs.enumerate() {
+        let Some(p) = placement(d) else {
+            tracing::warn!(?d, "allocation info: a description refused");
+            refused = true;
+            each(i, AllocationInfo1 { offset: u64::MAX, alignment: 0, size: u64::MAX });
+            continue;
+        };
+        let offset = end.next_multiple_of(p.alignment);
+        each(i, AllocationInfo1 { offset, alignment: p.alignment, size: p.size });
+        end = offset.saturating_add(p.size);
+        alignment = alignment.max(p.alignment);
     }
-    total.next_multiple_of(PAGE)
+    if refused {
+        return AllocationInfo { size: u64::MAX, alignment: 0 };
+    }
+    AllocationInfo { size: end.next_multiple_of(alignment), alignment }
 }
 
 #[repr(C)]
@@ -444,20 +561,19 @@ pub extern "system" fn create_raw_uav(this: This, resource: *const ResourceDesc,
 }
 
 /// Device method `GetResourceAllocationInfo(visible, count, descs)`, returned through
-/// the caller's room.
+/// the caller's room (the first argument, before the device: the console's table is
+/// of plain function pointers). The node mask means nothing on one GPU.
 pub extern "system" fn allocation_info(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc) -> *mut AllocationInfo {
-    let mut size = 0u64;
-    let mut alignment = PAGE;
-    if !descs.is_null() {
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
         // SAFETY: the title passes `count` descriptions.
-        for d in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
-            alignment = alignment.max(d.alignment);
-            size = size.next_multiple_of(alignment) + size_of_resource(d).next_multiple_of(PAGE);
-        }
-    }
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let answer = place(descs.iter(), |_, _| ());
     if !out.is_null() {
         // SAFETY: the caller's room for the answer.
-        unsafe { out.write(AllocationInfo { size, alignment }) };
+        unsafe { out.write(answer) };
     }
     out
 }
@@ -551,6 +667,59 @@ mod tests {
         assert_eq!(size_of_resource(&tex), 256 * 256 * 4);
         let bc1 = ResourceDesc { format: 71, ..tex };
         assert_eq!(size_of_resource(&bc1), PAGE, "32 KiB of blocks, a page");
+        let chain = ResourceDesc { mip_levels: 0, ..tex };
+        assert_eq!(mip_count(&chain), 9, "0 mips: the whole chain");
+        let volume = ResourceDesc { dimension: TEXTURE_3D, width: 64, height: 64, depth_or_array_size: 16, mip_levels: 2, ..tex };
+        assert_eq!(texture_bytes(&volume), Some(64 * 64 * 16 * 4 + 32 * 32 * 8 * 4), "depth halves with each mip");
+    }
+
+    fn texture(width: u64, height: u32, samples: u32, alignment: u64, flags: u32) -> ResourceDesc {
+        ResourceDesc { dimension: 3, alignment, width, height, mip_levels: 1, format: 28, sample_count: samples, flags, ..buffer(0) }
+    }
+
+    fn info(descs: &[ResourceDesc]) -> AllocationInfo {
+        let mut out = AllocationInfo { size: 1, alignment: 1 };
+        let back = allocation_info(&mut out, std::ptr::null(), 0, descs.len() as u32, descs.as_ptr());
+        assert_eq!(back, &raw mut out, "the answer's room comes back");
+        out
+    }
+
+    /// The console's placement rules: buffers in 64 KiB pages, textures at 64 KiB or
+    /// 4 MiB multi-sampled, the small placements only for textures that fit them, a
+    /// larger alignment asked for kept, and the size a multiple of the alignment.
+    #[test]
+    fn allocation_info_follows_the_consoles_alignment_rules() {
+        let page = AllocationInfo { size: PAGE, alignment: PAGE };
+        assert_eq!(info(&[buffer(100)]), page, "buffers: their width in 64 KiB pages");
+        assert_eq!(info(&[buffer(PAGE + 1)]), AllocationInfo { size: 2 * PAGE, alignment: PAGE });
+        assert_eq!(info(&[ResourceDesc { alignment: SMALL, ..buffer(100) }]), page, "buffers never take the small placement");
+        assert_eq!(info(&[texture(16, 16, 1, 0, 0)]), page, "a small texture asking nothing: a page");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, 0)]), AllocationInfo { size: SMALL, alignment: SMALL }, "small placement");
+        assert_eq!(info(&[texture(64, 64, 1, SMALL, 0)]), AllocationInfo { size: 16 << 10, alignment: SMALL }, "16 KiB at 4 KiB");
+        assert_eq!(info(&[texture(256, 256, 1, SMALL, 0)]), AllocationInfo { size: 256 << 10, alignment: PAGE }, "too large for it: the default");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, RENDER_TARGET)]), page, "render targets never take it");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, DEPTH_STENCIL)]), page, "nor depth buffers");
+        let msaa = AllocationInfo { size: MSAA, alignment: MSAA };
+        assert_eq!(info(&[texture(64, 64, 4, 0, RENDER_TARGET)]), msaa, "multi-sampled: 4 MiB");
+        assert_eq!(info(&[texture(64, 64, 4, PAGE, RENDER_TARGET)]), page, "small multi-sampled placement: a page");
+        assert_eq!(info(&[texture(1024, 1024, 4, PAGE, RENDER_TARGET)]), AllocationInfo { size: 16 << 20, alignment: MSAA }, "16 MiB: too large for it");
+        assert_eq!(info(&[texture(16, 16, 1, MSAA, 0)]), AllocationInfo { size: MSAA, alignment: MSAA }, "a larger alignment is kept");
+        assert_eq!(info(&[texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "not a power of two: refused");
+        assert_eq!(info(&[texture(0, 16, 1, 0, 0)]).size, u64::MAX, "no texels: refused");
+        assert_eq!(info(&[]), AllocationInfo { size: 0, alignment: 1 }, "none: nothing to align");
+    }
+
+    /// Several descriptions are laid out as the fields of a C structure: two small
+    /// page-aligned resources and a small 4 MiB-aligned one take 12 MiB with the
+    /// latter in the middle and 8 MiB otherwise, always at 4 MiB.
+    #[test]
+    fn several_resources_are_laid_out_as_a_structure() {
+        let (a, big) = (buffer(100), texture(64, 64, 4, 0, RENDER_TARGET));
+        let mb = |n: u64| AllocationInfo { size: n << 20, alignment: MSAA };
+        assert_eq!(info(&[a, big, a]), mb(12));
+        assert_eq!(info(&[big, a, a]), mb(8));
+        assert_eq!(info(&[a, a, big]), mb(8));
+        assert_eq!(info(&[a, texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "one refused: the whole refused");
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
