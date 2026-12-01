@@ -1,0 +1,393 @@
+//! The interface `mem` gives to `hle` and to the work graph.
+//!
+//! It is drawn from the 105 paths by which `VIctory`'s HLE uses its GPU crate
+//! (`docs/import-map.md`), keeping what milestone A needs. The crate root lists which
+//! `VIctory` call each method stands for, and what is left for later.
+//!
+//! Every call names a range and what happens to it; `mem` decides what that costs. The
+//! HLE never asks whether a range is watched, guarded or copied: that is the class model's
+//! business, and changing it must not change a caller.
+
+use std::fmt;
+
+use crate::class::ClassCounters;
+use crate::range_map::Piece;
+use crate::span::{Addr, PhysSpan, Span};
+
+/// The number the HLE gives a section (physical memory the title maps with views).
+pub type SectionId = u64;
+
+/// A point on the card's timeline. Submissions carry increasing fences; a fence passed
+/// means every submission up to it has finished.
+///
+/// Milestone A submits in order on one timeline (part 2, 6.2: "a plain in-order
+/// submission"), so one number orders everything. Several queues come with the graph.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Fence(pub u64);
+
+impl Piece for Fence {}
+
+/// What the CPU may do through a view. The title sets it per view: two views of the same
+/// physical page can differ (one read-only, one read-write).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Protection(u8);
+
+impl Protection {
+    /// No access.
+    pub const NONE: Self = Self(0);
+    /// Reads.
+    pub const READ: Self = Self(1);
+    /// Writes.
+    pub const WRITE: Self = Self(2);
+    /// Code.
+    pub const EXECUTE: Self = Self(4);
+    /// Reads and writes.
+    pub const READ_WRITE: Self = Self(3);
+
+    /// From bits as [`bits`](Self::bits) gives them; unknown bits are dropped.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & 7)
+    }
+
+    /// The bits, for the trace.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether the CPU may read through the view.
+    #[must_use]
+    pub const fn can_read(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Whether the CPU may write through the view.
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        self.0 & 2 != 0
+    }
+}
+
+impl fmt::Debug for Protection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let r = if self.can_read() { 'r' } else { '-' };
+        let w = if self.can_write() { 'w' } else { '-' };
+        let x = if self.0 & 4 != 0 { 'x' } else { '-' };
+        write!(f, "{r}{w}{x}")
+    }
+}
+
+/// What the title said a range is for, when it said it (allocation attributes, the kind
+/// of resource placed there). Only a starting guess for the class: classes change with
+/// use.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum UseHint {
+    /// Nothing said.
+    #[default]
+    Unknown,
+    /// Constant buffers, dynamic rings.
+    Constants,
+    /// Plain buffers (vertices, indices, structured data).
+    Buffer,
+    /// Textures.
+    Texture,
+    /// Render or depth targets.
+    RenderTarget,
+    /// Descriptor heaps.
+    Descriptors,
+    /// Indirect arguments.
+    IndirectArgs,
+    /// Fences and labels the GPU writes and the CPU polls.
+    Labels,
+}
+
+impl UseHint {
+    /// Every hint, in trace order.
+    pub const ALL: [Self; 8] = [
+        Self::Unknown,
+        Self::Constants,
+        Self::Buffer,
+        Self::Texture,
+        Self::RenderTarget,
+        Self::Descriptors,
+        Self::IndirectArgs,
+        Self::Labels,
+    ];
+}
+
+/// What the GPU may do with a range (set per view, like the CPU's protection).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum GpuAccess {
+    /// The GPU does not use it.
+    #[default]
+    None,
+    /// The GPU reads it.
+    Read,
+    /// The GPU reads and writes it.
+    ReadWrite,
+}
+
+impl GpuAccess {
+    /// Every value, in trace order.
+    pub const ALL: [Self; 3] = [Self::None, Self::Read, Self::ReadWrite];
+}
+
+/// How the CPU's caches treat a range. On the console every mapping of the same physical
+/// pages must use the same caching, so this belongs to the pages, not to a view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum CpuCaching {
+    /// Cached (the usual case; reads are fast).
+    #[default]
+    Cached,
+    /// Write-combined: the CPU streams writes and rarely reads back (reads are slow).
+    WriteCombined,
+    /// Not cached.
+    Uncached,
+}
+
+impl CpuCaching {
+    /// Every value, in trace order.
+    pub const ALL: [Self; 3] = [Self::Cached, Self::WriteCombined, Self::Uncached];
+}
+
+/// Attributes of an allocation or of a range the title described (`VIctory`'s
+/// `title_memory_gpu_writable`, `_gpu_readonly`, `_write_combined`).
+///
+/// They follow what the console lets a title ask for: CPU caching, GPU access, whether the
+/// GPU may run commands from it (command buffers), whether the GPU's accesses are coherent
+/// with the CPU's caches, and whether the GPU bypasses its own caches. The last two
+/// together are how the console's fence write-back memory is made, so the CPU sees GPU
+/// writes there promptly: a strong sign of labels.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Attrs {
+    /// What the GPU may do.
+    pub gpu: GpuAccess,
+    /// The GPU may execute it (command buffers).
+    pub gpu_execute: bool,
+    /// The CPU's caching.
+    pub cpu: CpuCaching,
+    /// GPU accesses are coherent with the CPU's caches.
+    pub coherent: bool,
+    /// The GPU does not cache it.
+    pub gpu_uncached: bool,
+    /// What the title said it is for.
+    pub hint: UseHint,
+}
+
+impl Piece for Attrs {}
+
+/// A value the GPU writes into title memory at the end of a submission (a bottom-of-pipe
+/// write: a fence or label the title polls).
+///
+/// On the console a label is 4 bytes (4-aligned) or 8 bytes (8-aligned), and the value is
+/// one the title chose or a GPU or system clock reading. It is written once the work
+/// before it has finished executing, **but before that work's memory writes are sure to
+/// be visible**, unless the title asked for a cache write-back with it. So landing the data
+/// before the label, as `mem` does, is one of the outcomes the console allows (the
+/// strictest one), never a change of behaviour.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Label {
+    /// Where.
+    pub at: Addr,
+    /// 4 or 8.
+    pub bytes: u8,
+    /// The value written. It is a title value: the trace does not keep it.
+    pub value: u64,
+}
+
+/// What one submission does to title memory, as the graph declares it.
+///
+/// A submission here is a segment of the graph (part 2, 4.2): the work of one list between
+/// two waits. The graph makes this call when the segment is about to go to the card,
+/// **after its waits are met**, not when the title queued the list: a console list may
+/// wait on a fence that the CPU or a `DirectStorage` queue signals after the title's
+/// submit call, and what the segment reads is only right once that has happened.
+///
+/// `reads` and `writes` are what the submission's commands name. A write the graph cannot
+/// name (no explicit target) must not be hidden here: part 1's safety rule makes its
+/// range class S and lands it in full, which is for the graph to declare as a write over
+/// the whole range.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Submission {
+    /// Its point on the card's timeline; greater than every earlier submission's.
+    pub fence: Fence,
+    /// Ranges its commands read.
+    pub reads: Vec<Span>,
+    /// Ranges its commands write.
+    pub writes: Vec<Span>,
+    /// Values it writes at its end.
+    pub labels: Vec<Label>,
+}
+
+/// A kernel write in progress ([`Mem::kernel_write_begin`]); hand it back to
+/// [`Mem::kernel_write_end`] when the kernel is done.
+#[must_use = "a kernel write must be ended"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct KernelWrite {
+    id: u64,
+}
+
+impl KernelWrite {
+    /// A token with this number (for implementations of [`Mem`]).
+    pub const fn new(id: u64) -> Self {
+        Self { id }
+    }
+
+    /// Its number, for the trace.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// A range the CPU holds ([`Mem::lock`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LockId(pub u64);
+
+/// Why a call was refused.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum MemError {
+    /// Part of the range is not mapped.
+    Unmapped(Span),
+    /// The range overlaps one already reserved or mapped.
+    Overlap(Span),
+    /// No such section.
+    NoSection(SectionId),
+    /// The section exists already.
+    SectionExists(SectionId),
+    /// A view would pass the end of its section.
+    BeyondSection(SectionId),
+    /// A submission's fence is not after the last one.
+    FenceOrder {
+        /// The last fence submitted.
+        last: Fence,
+        /// The fence given.
+        got: Fence,
+    },
+    /// A fence no submission carried.
+    FenceNotSubmitted(Fence),
+    /// The range is locked by the CPU ([`Mem::lock`]).
+    Locked(Span),
+    /// A kernel-write or lock token `mem` did not give.
+    UnknownToken(u64),
+    /// A label is not 4 or 8 bytes, is not aligned to its size, or spans two views.
+    BadLabel(Addr),
+    /// Pages may only be mapped into a reserved range.
+    NotReserved(Span),
+    /// The card side failed.
+    Card(&'static str),
+}
+
+impl fmt::Display for MemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unmapped(s) => write!(f, "not mapped: {s:?}"),
+            Self::Overlap(s) => write!(f, "overlaps a range already there: {s:?}"),
+            Self::NoSection(id) => write!(f, "no section {id}"),
+            Self::SectionExists(id) => write!(f, "section {id} exists already"),
+            Self::BeyondSection(id) => write!(f, "view passes the end of section {id}"),
+            Self::FenceOrder { last, got } => write!(f, "fence {} is not after {}", got.0, last.0),
+            Self::FenceNotSubmitted(fence) => write!(f, "no submission carried fence {}", fence.0),
+            Self::Locked(s) => write!(f, "locked by the CPU: {s:?}"),
+            Self::UnknownToken(id) => write!(f, "unknown token {id}"),
+            Self::BadLabel(at) => write!(f, "bad label at {at:#x}"),
+            Self::NotReserved(s) => write!(f, "not reserved: {s:?}"),
+            Self::Card(what) => write!(f, "card: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for MemError {}
+
+/// The title's memory, as `hle` and the work graph see it.
+///
+/// Methods are grouped as in the crate documentation. Calls are made in the order things
+/// happen; `mem` takes `&mut self` and leaves sharing between threads to the layer that
+/// owns it (later: the HLE calls from many threads, the fault handler takes no lock the
+/// submitting thread holds, part 1, item 4).
+pub trait Mem {
+    // --- Address space and mappings -----------------------------------------------------
+
+    /// The title reserved `span` (no pages yet): a placeholder views may later fill.
+    fn reserve(&mut self, span: Span) -> Result<(), MemError>;
+    /// The title released `span`: its reservation and whatever was mapped there.
+    fn release(&mut self, span: Span) -> Result<(), MemError>;
+    /// The title created a section of `bytes` physical bytes.
+    fn section_created(&mut self, section: SectionId, bytes: u64) -> Result<(), MemError>;
+    /// The title closed the section's handle. Views already mapped stay valid.
+    fn section_gone(&mut self, section: SectionId) -> Result<(), MemError>;
+    /// The title mapped 64 KiB physical pages at `at`, one after the other, with `prot`.
+    ///
+    /// Console titles allocate physical pages by number, with no address, and map any
+    /// page at any page of a reserved range, as often as they like: this is how one page
+    /// shows at several addresses. Mapping over pages already mapped replaces them. The
+    /// range must be reserved.
+    fn map_pages(&mut self, at: Addr, pages: &[u64], prot: Protection) -> Result<(), MemError>;
+    /// The title freed these physical pages. They must be mapped nowhere.
+    fn pages_freed(&mut self, pages: &[u64]) -> Result<(), MemError>;
+    /// The title mapped `span` to the section's bytes from `offset`, with `prot`; this
+    /// replaces what was mapped there.
+    fn map_view(
+        &mut self,
+        span: Span,
+        section: SectionId,
+        offset: u64,
+        prot: Protection,
+    ) -> Result<(), MemError>;
+    /// The title unmapped `span` (its reservation stays). The physical bytes stay with
+    /// their pages or section.
+    fn unmap(&mut self, span: Span) -> Result<(), MemError>;
+    /// The title changed the protection of the views over `span`.
+    fn protect(&mut self, span: Span, prot: Protection) -> Result<(), MemError>;
+
+    // --- Allocations --------------------------------------------------------------------
+
+    /// The title committed private memory at `span` with these attributes.
+    fn allocate(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError>;
+    /// The title described `span` again (a resource placed there, a changed attribute).
+    fn set_attrs(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError>;
+    /// The title freed the private memory at `span`.
+    fn free(&mut self, span: Span) -> Result<(), MemError>;
+
+    // --- Kernel writes into title memory ------------------------------------------------
+
+    /// The kernel is about to write `span` (a file read, a `DirectStorage` request into a
+    /// title address). `mem` makes the range writable and lands GPU writes in flight over
+    /// it first, so they cannot later overwrite what the kernel wrote.
+    fn kernel_write_begin(&mut self, span: Span) -> Result<KernelWrite, MemError>;
+    /// The kernel finished the write begun with `write`; its bytes are in place.
+    fn kernel_write_end(&mut self, write: KernelWrite) -> Result<(), MemError>;
+    /// Bytes reached `span` with no [`kernel_write_begin`](Mem::kernel_write_begin)
+    /// before (`DirectStorage` writing physical pages through a view of its own). Any GPU
+    /// write in flight over it must not land afterwards.
+    fn kernel_wrote(&mut self, span: Span) -> Result<(), MemError>;
+    /// Bytes reached physical pages with no title address named (`DirectStorage` can
+    /// write to a list of physical pages instead of an address).
+    fn kernel_wrote_phys(&mut self, phys: PhysSpan) -> Result<(), MemError>;
+
+    // --- Ranges the CPU locks -----------------------------------------------------------
+
+    /// The HLE holds `span` (it is remapping it, or reading it as a whole): until
+    /// [`unlock`](Mem::unlock), `mem` neither lands GPU bytes into it nor lets a
+    /// submission touch it.
+    fn lock(&mut self, span: Span) -> Result<LockId, MemError>;
+    /// Ends a [`lock`](Mem::lock); landings held back by it happen now.
+    fn unlock(&mut self, lock: LockId) -> Result<(), MemError>;
+
+    // --- The GPU side -------------------------------------------------------------------
+
+    /// A submission is about to go to the card: what it reads must be there.
+    fn submit(&mut self, submission: &Submission) -> Result<(), MemError>;
+    /// The card passed `fence`: land what submissions up to it wrote, data before labels
+    /// (a title that sees a label may read the data it guards).
+    fn retire(&mut self, fence: Fence) -> Result<(), MemError>;
+    /// The CPU is about to read `span`: wait for and land every GPU write in flight over
+    /// it.
+    fn settle(&mut self, span: Span) -> Result<(), MemError>;
+
+    // --- Measuring ----------------------------------------------------------------------
+
+    /// Per-class counters since the start.
+    fn counters(&self) -> ClassCounters;
+}

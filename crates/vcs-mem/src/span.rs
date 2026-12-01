@@ -1,0 +1,141 @@
+//! Addresses, spans and physical spans.
+//!
+//! The title maps the same physical pages at several addresses (census: most pool blocks
+//! have 2 to 12 views), so `mem` names memory two ways: by the address a view shows it at
+//! ([`Span`] of [`Addr`]), and by where it lives ([`PhysSpan`]: a backing and offsets in
+//! it). Classes, the card's copy and GPU writes in flight are kept by physical span, so a
+//! write through one view is seen through every other.
+
+use std::fmt;
+
+/// A title virtual address. The console's CPU and GPU share one address space, so this
+/// is also the address a GPU command names.
+pub type Addr = u64;
+
+/// A half-open range `[start, end)`: addresses, or offsets in a backing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Span {
+    /// First byte.
+    pub start: u64,
+    /// One past the last byte.
+    pub end: u64,
+}
+
+impl Span {
+    /// `[start, end)`.
+    ///
+    /// # Panics
+    /// If `end < start`.
+    #[must_use]
+    pub const fn new(start: u64, end: u64) -> Self {
+        assert!(start <= end, "a span cannot end before it starts");
+        Self { start, end }
+    }
+
+    /// `[start, start + len)`, or `None` if it would pass the end of the address space.
+    #[must_use]
+    pub const fn at(start: u64, len: u64) -> Option<Self> {
+        match start.checked_add(len) {
+            Some(end) => Some(Self { start, end }),
+            None => None,
+        }
+    }
+
+    /// Bytes in the span.
+    #[must_use]
+    pub const fn len(self) -> u64 {
+        self.end - self.start
+    }
+
+    /// Whether it holds no byte.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    /// Whether the two share a byte.
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    /// Whether every byte of `other` is in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    /// The bytes both hold, if any.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end.min(other.end);
+        (start < end).then_some(Self { start, end })
+    }
+}
+
+impl fmt::Debug for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}..{:#x}", self.start, self.end)
+    }
+}
+
+/// The console's physical page: titles allocate and map memory by 64 KiB pages.
+pub const PAGE_64K: u64 = 0x1_0000;
+
+/// What holds physical pages.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Backing {
+    /// The title's physical pages, allocated by number and mapped anywhere: offset
+    /// `n * PAGE_64K` is page `n`. One backing for all, so two mappings of a page meet.
+    Pages,
+    /// A section the title created (physical memory it maps with views); the number is
+    /// the handle the HLE gave it.
+    Section(u64),
+    /// Private memory committed at one address (`mem` numbers these itself).
+    Private(u64),
+}
+
+/// A range of offsets inside one backing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PhysSpan {
+    /// Where the bytes live.
+    pub backing: Backing,
+    /// Offsets in it.
+    pub span: Span,
+}
+
+impl PhysSpan {
+    /// `span` in `backing`.
+    #[must_use]
+    pub const fn new(backing: Backing, span: Span) -> Self {
+        Self { backing, span }
+    }
+
+    /// Whether the two share a byte.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.backing == other.backing && self.span.overlaps(other.span)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_arithmetic() {
+        let a = Span::new(0x1000, 0x3000);
+        let b = Span::new(0x2000, 0x4000);
+        assert_eq!(a.len(), 0x2000);
+        assert!(a.overlaps(b) && b.overlaps(a));
+        assert_eq!(a.intersect(b), Some(Span::new(0x2000, 0x3000)));
+        assert!(
+            !a.overlaps(Span::new(0x3000, 0x3001)),
+            "half-open: end is outside"
+        );
+        assert!(a.contains(Span::new(0x1000, 0x1001)));
+        assert_eq!(Span::at(u64::MAX, 1), None);
+        assert!(Span::new(5, 5).is_empty());
+    }
+}
