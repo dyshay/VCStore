@@ -496,6 +496,43 @@ pub extern "system" fn create_committed3(
     committed(properties, desc, 0, castable, iid, out)
 }
 
+/// Device method `CreateCommittedResource1(heap properties, heap flags, desc, state,
+/// clear, protected session, iid, out)`: [`create_committed`] with a protected session,
+/// which means nothing here (content protection is not emulated).
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_committed1(
+    _: This,
+    properties: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc,
+    state: u32,
+    _clear: *const u8,
+    _protected: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    committed(properties, desc, state, Box::default(), iid, out)
+}
+
+/// Device method `CreateCommittedResource2(heap properties, heap flags, desc1, state,
+/// clear, protected session, iid, out)`: [`create_committed1`] for the newer description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_committed2(
+    _: This,
+    properties: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc1,
+    state: u32,
+    _clear: *const u8,
+    _protected: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let plain = unsafe { desc.as_ref() }.map(ResourceDesc1::plain);
+    committed(properties, plain.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), state, Box::default(), iid, out)
+}
+
 /// Device method `CreatePlacedResource(heap, offset, desc, state, clear, iid, out)`.
 pub extern "system" fn create_placed(
     _: This,
@@ -826,11 +863,13 @@ pub extern "system" fn copyable_footprints1(
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 4] {
+pub fn device_methods() -> [(usize, *const ()); 6] {
     [
         (0x130, copyable_footprints as *const ()),
+        (0x2e0, create_committed1 as *const ()),
         (0x2f8, allocation_info1 as *const ()),
         (0x360, allocation_info2 as *const ()),
+        (0x368, create_committed2 as *const ()),
         (0x380, copyable_footprints1 as *const ()),
     ]
 }
@@ -1087,6 +1126,27 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// The committed creations with a protected session take the description of their
+    /// version (the newer at its own layout) and make a resource of the heap type's
+    /// memory; a capability test makes nothing; no description is refused.
+    #[test]
+    fn committed_resources_with_a_session_are_made_from_their_descriptions() {
+        let props = HeapProperties { kind: READBACK, ..HeapProperties::default() };
+        let tex = texture(64, 64, 1, 0, 0);
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let mut r = null;
+        assert_eq!(create_committed1(null, &props, 0, &tex, 0, clear, null, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((resource(r).desc.width, resource(r).size, resource(r).owned), (64, PAGE, Some(MemType::GraphicsCacheable)));
+        assert_eq!(release(r), 0);
+        let d1 = ResourceDesc1 { mip_region: [8, 8, 1], ..desc1(texture(256, 128, 1, 0, 0)) };
+        assert_eq!(create_committed2(null, &props, 0, &d1, 0, clear, null, &RESOURCE_IIDS[1], &mut r), S_OK);
+        assert_eq!((resource(r).desc.width, resource(r).desc.height, resource(r).size), (256, 128, 128 << 10));
+        assert_eq!(heap_properties(r, &mut HeapProperties::default(), std::ptr::null_mut()), S_OK);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_committed2(null, &props, 0, &d1, 0, clear, null, &RESOURCE_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_committed2(null, &props, 0, std::ptr::null(), 0, clear, null, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
