@@ -656,3 +656,49 @@ fn a_sampler_written_by_the_title_path_samples_on_the_card() {
     let inside: Vec<u8> = got[4..].iter().map(|&f| unorm(f)).collect();
     assert_eq!(inside, texels[1], "texel (1, 0) inside");
 }
+
+/// The ninth boot's removed device: the title's 8-bit single-channel view of a texture
+/// the host made as A8. A view D3D12 refuses must never be made: the slot reads null, is
+/// counted, and the device lives.
+#[test]
+fn an_r8_view_of_an_a8_texture_never_removes_the_device() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let tex = committed(
+        &device,
+        &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        },
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let resources = Resources(vec![(
+        tex,
+        HostResource { address: TEXTURE_AT, bytes: 0, texture: Some(dxgi::A8_UNORM) },
+        1 << 16,
+    )]);
+    let mut host = D3d12Host::new(&device, PORTABLE_VIEWS, 64, ViewMaker { resolve: resources }).expect("heaps");
+    let layout = Layout::new(PORTABLE_VIEWS, Layout::DIRECT_DEFAULT).expect("layout");
+    let mut heap = DescHeap::new(layout, &mut host);
+    let mut title = FakeTitle::new();
+    title.map(VIEW_HEAP_AT..VIEW_HEAP_AT + 64 * 32);
+    let r = Resource { format: dxgi::R8_UNORM, ..texture_resource() };
+    let words = encode::view_words(&r, &ViewDesc::whole(&r)).expect("words");
+    title.write_words(VIEW_HEAP_AT + 5 * 32, &words);
+    let id = heap.register(TitleHeap { base: VIEW_HEAP_AT, slots: 64 });
+    heap.set_direct(Some(id));
+    heap.check_at_submission(&mut title, &mut host);
+    // SAFETY: a device of ours.
+    let alive = unsafe { device.GetDeviceRemovedReason() }.is_ok();
+    assert!(alive, "the device was removed");
+    assert_eq!(heap.counters().no_view, 1, "{:?}", heap.counters());
+    assert!(crate::d3d12::refusals().iter().any(|(why, _)| why.contains("family")), "{:?}", crate::d3d12::refusals());
+}

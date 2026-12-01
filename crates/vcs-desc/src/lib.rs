@@ -10,6 +10,8 @@
 //!   sampler description) to the card's words, as the device and the texture layout
 //!   library write them into title memory.
 //! - [`formats`]: host (DXGI) formats to the card's format numbers and back.
+//! - [`check`]: whether a host view is one D3D12 takes, before it is made (a refused
+//!   view removes the device under the debug layer).
 //! - [`views`]: decoded words to the host view that reads the same bytes (format,
 //!   dimension, ranges, component mapping), and samplers to the host's.
 //! - [`interp`]: what `desc` needs from `mem` for the "Interpreted" class: the ranges
@@ -50,6 +52,7 @@
 //!   staging views must live somewhere, and keying them by content costs nothing more.
 
 pub mod cache;
+pub mod check;
 pub mod decode;
 pub mod encode;
 pub mod formats;

@@ -286,6 +286,76 @@ pub fn gpu_format(format: u32) -> Option<GpuFormat> {
     })
 }
 
+/// The family of DXGI format `format`: its typeless member (formats with none are their
+/// own family). D3D12 makes a view of a resource in any fully typed format of the
+/// resource's family; other formats only from a resource made with them as castable
+/// formats.
+#[must_use]
+pub const fn family(format: u32) -> u32 {
+    match format {
+        1..=4 => 1,
+        5..=8 => 5,
+        9..=14 => 9,
+        15..=18 => 15,
+        19..=22 => 19,
+        23..=25 => 23,
+        27..=32 => 27,
+        33..=38 => 33,
+        39..=43 => 39,
+        44..=47 => 44,
+        48..=52 => 48,
+        53..=59 => 53,
+        60..=64 => 60,
+        70..=72 => 70,
+        73..=75 => 73,
+        76..=78 => 76,
+        79..=81 => 79,
+        82..=84 => 82,
+        87 | 90 | 91 => 90,
+        88 | 92 | 93 => 92,
+        94..=96 => 94,
+        97..=99 => 97,
+        f => f,
+    }
+}
+
+/// Whether DXGI format `format` is a family's typeless member (no view takes it, except
+/// raw buffers' `R32_TYPELESS`).
+#[must_use]
+pub const fn typeless(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97
+    )
+}
+
+/// Bits per element of the uncompressed colour formats a host copy of a title texture may
+/// be viewed as when the card allows casts across families (the console casts views to
+/// any format of the same size); 0 for the others (typeless, depth, block-compressed,
+/// shared-exponent, video and packed formats keep their family).
+#[must_use]
+pub const fn castable_bits(format: u32) -> u32 {
+    match format {
+        2..=4 => 128,
+        10..=14 | 16..=18 => 64,
+        24 | 25 | 26 | 28..=32 | 34..=38 | 41..=43 | 87 | 88 | 91 | 93 => 32,
+        49..=52 | 54 | 56..=59 | 85 | 86 | 115 => 16,
+        61..=65 => 8,
+        _ => 0,
+    }
+}
+
+/// The formats a host copy of a texture of `format` is made castable to: every format of
+/// [`castable_bits`]' size but its own (empty when it has none).
+#[must_use]
+pub fn castable_formats(format: u32) -> Vec<u32> {
+    let bits = castable_bits(format);
+    if bits == 0 {
+        return Vec::new();
+    }
+    (1..=115).filter(|&f| f != format && castable_bits(f) == bits).collect()
+}
+
 /// The typed format a view of a typeless format reads with when it names none (the
 /// texture layout library describes textures by their resource format, often typeless):
 /// the family's float or unsigned-normalised member; the format itself if typed.

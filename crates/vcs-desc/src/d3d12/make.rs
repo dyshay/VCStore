@@ -18,7 +18,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device, ID3D12Resource,
 };
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use crate::check::{ResourceFacts, check};
 
 use super::D3d12Maker;
 use crate::decode::{Sampler, View};
@@ -66,8 +72,7 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             .resolve(address)
             .ok_or(MakeError("no host resource holds the address"))?;
         let h = host_view(view, usage, &info)?;
-        create_view(device, &resource, &h, at);
-        Ok(())
+        checked_view(device, &resource, &h, at)
     }
 
     fn make_sampler(
@@ -299,7 +304,98 @@ pub fn uav_desc(h: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
-/// Makes host view `h` of `resource` at `at`, a slot of a view heap.
+/// The private data a host resource made castable to every format of its size carries
+/// (`vcs-gpu-back`'s copies of the title's textures): [`check`] then allows those formats.
+pub const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x7c5a_1e2b_93d4_4f0e_a6b1_0d3c_5e7f_9a21);
+
+/// What [`crate::check`] needs of `resource`.
+#[must_use]
+pub fn facts(resource: &ID3D12Resource) -> ResourceFacts {
+    // SAFETY: queries of the caller's resource; the private data is one byte if any.
+    let (d, castable) = unsafe {
+        let d = resource.GetDesc();
+        let mut size = 1u32;
+        let mut flag = 0u8;
+        let guid = CASTABLE;
+        let castable = resource.GetPrivateData(&raw const guid, &raw mut size, Some((&raw mut flag).cast())).is_ok() && flag == 1;
+        (d, castable)
+    };
+    ResourceFacts {
+        dimension: d.Dimension.0 as u32,
+        format: d.Format.0 as u32,
+        width: d.Width,
+        depth_or_array: u32::from(d.DepthOrArraySize),
+        mips: u32::from(d.MipLevels),
+        samples: d.SampleDesc.Count,
+        flags: d.Flags.0 as u32,
+        castable,
+    }
+}
+
+/// The card's `D3D12_FORMAT_SUPPORT1` bits for `format`, asked once per format.
+fn supports(device: &ID3D12Device, format: u32) -> u32 {
+    static KNOWN: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    *known.entry(format).or_insert_with(|| {
+        let mut f = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+        // SAFETY: a feature structure of its size.
+        let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
+        if ok { f.Support1.0 as u32 } else { 0 }
+    })
+}
+
+/// The views refused, by reason: how many, and the first, as asked; whether it was told
+/// ([`new_refusals`]).
+static REFUSED: Mutex<Vec<(&'static str, u64, String, bool)>> = Mutex::new(Vec::new());
+
+fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    match refused.iter_mut().find(|e| e.0 == why) {
+        Some(e) => e.1 += 1,
+        None => refused.push((why, 1, format!("resource {r:?}, view {h:?}"), false)),
+    }
+}
+
+/// The reasons views were first refused for since the last call, each with the first
+/// view refused for it (for the run's log; this crate logs nothing itself).
+pub fn new_refusals() -> Vec<String> {
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    refused
+        .iter_mut()
+        .filter(|e| !e.3)
+        .map(|e| {
+            e.3 = true;
+            format!("{}: {}", e.0, e.2)
+        })
+        .collect()
+}
+
+/// Views refused so far, by reason.
+pub fn refusals() -> Vec<(&'static str, u64)> {
+    REFUSED.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1)).collect()
+}
+
+/// [`create_view`] once [`crate::check`] says D3D12 takes the view.
+///
+/// # Errors
+/// The reason it does not (the view is not made).
+pub fn checked_view(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    h: &HostView,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Result<(), MakeError> {
+    let r = facts(resource);
+    if let Err(e) = check(&r, h, |f| supports(device, f)) {
+        note_refused(e.0, &r, h);
+        return Err(e);
+    }
+    create_view(device, resource, h, at);
+    Ok(())
+}
+
+/// Makes host view `h` of `resource` at `at`, a slot of a view heap, unchecked
+/// ([`checked_view`] checks it first).
 pub fn create_view(
     device: &ID3D12Device,
     resource: &ID3D12Resource,

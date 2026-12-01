@@ -10,7 +10,10 @@ mod make;
 #[cfg(test)]
 mod views_tests;
 
-pub use make::{Resolve, ViewMaker, create_view, sampler_desc, srv_desc, uav_desc};
+pub use make::{
+    CASTABLE, Resolve, ViewMaker, checked_view, create_view, facts, new_refusals, refusals,
+    sampler_desc, srv_desc, uav_desc,
+};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,

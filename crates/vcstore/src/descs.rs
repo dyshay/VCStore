@@ -292,6 +292,9 @@ impl DescRun {
         inner.heap.begin_frame(inner.checks);
         inner.heap.check_at_submission(&mut inner.title, &mut inner.host);
         inner.busy += start.elapsed();
+        for r in vcs_desc::d3d12::new_refusals() {
+            tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
+        }
     }
 
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables
@@ -305,7 +308,7 @@ impl DescRun {
         let inner = lock(&self.inner);
         let c = inner.heap.counters();
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -315,7 +318,8 @@ impl DescRun {
             c.direct_views,
             c.direct_nulls,
             c.no_view,
-            c.beyond_direct
+            c.beyond_direct,
+            vcs_desc::d3d12::refusals()
         )
     }
 }
