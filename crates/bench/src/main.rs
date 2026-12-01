@@ -9,10 +9,20 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
   Measures the card reading CPU-written constants in place against a copy
   per submission (design, probe #2). Defaults: 6000 draws, 128 MB, 5 %,
   300 frames after 30. --warp: a short run on WARP (CI-style check).
-  Output: %LOCALAPPDATA%\\vcstore\\runs\\probe-inplace-<time>\\";
+  Output: %LOCALAPPDATA%\\vcstore\\runs\\probe-inplace-<time>\\
+       bench replay-trace [TRACE] [--side FILE | --no-side] [--first N]
+                          [--quiet-epochs E] [--limit R] [--progress R]
+  Replays a recorded memory trace (TRACE, else %VCSTORE_TRACE%) through
+  ClassMem and the always-copy oracle, on the CPU, and prints what each
+  copied, landed and watched, and the first N differences (default 20).
+  The side file defaults to TRACE with `x` appended. The output holds
+  addresses: keep it out of the repository.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("replay-trace") {
+        return replay_trace(&args[1..]);
+    }
     if args.first().map(String::as_str) != Some("probe-inplace") {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -32,6 +42,26 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("bench probe-inplace: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn replay_trace(args: &[String]) -> ExitCode {
+    let options = match bench::replay_trace::Options::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("bench replay-trace: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match bench::replay_trace::run(&options) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("bench replay-trace: {e}");
             ExitCode::FAILURE
         }
     }

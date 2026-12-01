@@ -12,6 +12,7 @@ publish.workspace = true
 card = []
 
 [dependencies]
+vcs-mem.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

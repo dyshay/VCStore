@@ -4,6 +4,11 @@
 //! ([`AddressSpace::resolve`]) and at which addresses a physical range shows
 //! ([`AddressSpace::views_of`]). The second is how a GPU write lands "to every view of it"
 //! (part 1, G→C) and why classes are kept by physical range.
+//!
+//! The second question is asked for every block a guard or write-watch covers, and the
+//! census found tens of thousands of views at once, so it is answered from an index: per
+//! 64 KiB physical page, the views that show part of it. The index is redone around each
+//! change to the views (the pieces a change touches, and the neighbours it may merge with).
 
 use std::collections::HashMap;
 
@@ -48,6 +53,16 @@ pub struct AddressSpace {
     /// Live section handles and their sizes.
     sections: HashMap<SectionId, u64>,
     next_private: u64,
+    /// Per 64 KiB physical page, the first address of each piece of `views` that shows
+    /// part of it.
+    by_page: HashMap<(Backing, u64), Vec<Addr>>,
+    /// Pieces of `views` per backing.
+    shown: HashMap<Backing, u64>,
+}
+
+/// The 64 KiB pages a physical range touches.
+fn pages_of(phys: PhysSpan) -> std::ops::Range<u64> {
+    phys.span.start / PAGE_64K..phys.span.end.div_ceil(PAGE_64K)
 }
 
 impl AddressSpace {
@@ -55,6 +70,48 @@ impl AddressSpace {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Changes the views over `span` with `change`, keeping the index: the pieces around
+    /// `span` (those a change may split, replace or merge with) are taken out of it before
+    /// and put back after.
+    fn edit_views<R>(&mut self, span: Span, change: impl FnOnce(&mut RangeMap<Mapping>) -> R) -> R {
+        let around = Span::new(span.start.saturating_sub(1), span.end.saturating_add(1));
+        for (va, m) in self.views.whole(around) {
+            self.unindex(va, m);
+        }
+        let r = change(&mut self.views);
+        for (va, m) in self.views.whole(around) {
+            self.index(va, m);
+        }
+        r
+    }
+
+    fn index(&mut self, va: Span, m: Mapping) {
+        for page in pages_of(m.phys(va)) {
+            self.by_page
+                .entry((m.backing, page))
+                .or_default()
+                .push(va.start);
+        }
+        *self.shown.entry(m.backing).or_default() += 1;
+    }
+
+    fn unindex(&mut self, va: Span, m: Mapping) {
+        for page in pages_of(m.phys(va)) {
+            if let Some(list) = self.by_page.get_mut(&(m.backing, page)) {
+                list.retain(|&a| a != va.start);
+                if list.is_empty() {
+                    self.by_page.remove(&(m.backing, page));
+                }
+            }
+        }
+        if let Some(n) = self.shown.get_mut(&m.backing) {
+            *n -= 1;
+            if *n == 0 {
+                self.shown.remove(&m.backing);
+            }
+        }
     }
 
     /// Reserves `span`. A reservation may not overlap another.
@@ -87,10 +144,7 @@ impl AddressSpace {
         if self.sections.remove(&section).is_none() {
             return Err(MemError::NoSection(section));
         }
-        Ok(self
-            .views
-            .pieces()
-            .any(|(_, m)| m.backing == Backing::Section(section)))
+        Ok(self.is_shown(Backing::Section(section)))
     }
 
     /// Maps `span` to the section's bytes from `offset`, replacing what was mapped there.
@@ -108,14 +162,12 @@ impl AddressSpace {
         if offset.checked_add(span.len()).is_none_or(|end| end > bytes) {
             return Err(MemError::BeyondSection(section));
         }
-        self.views.insert(
-            span,
-            Mapping {
-                backing: Backing::Section(section),
-                offset,
-                prot,
-            },
-        );
+        let m = Mapping {
+            backing: Backing::Section(section),
+            offset,
+            prot,
+        };
+        self.edit_views(span, |views| views.insert(span, m));
         Ok(())
     }
 
@@ -144,17 +196,19 @@ impl AddressSpace {
         }) {
             return Err(MemError::NotReserved(span));
         }
-        for (i, &n) in pages.iter().enumerate() {
-            let va = at + i as u64 * PAGE_64K;
-            self.views.insert(
-                Span::new(va, va + PAGE_64K),
-                Mapping {
-                    backing: Backing::Pages,
-                    offset: n * PAGE_64K,
-                    prot,
-                },
-            );
-        }
+        self.edit_views(span, |views| {
+            for (i, &n) in pages.iter().enumerate() {
+                let va = at + i as u64 * PAGE_64K;
+                views.insert(
+                    Span::new(va, va + PAGE_64K),
+                    Mapping {
+                        backing: Backing::Pages,
+                        offset: n * PAGE_64K,
+                        prot,
+                    },
+                );
+            }
+        });
         Ok(())
     }
 
@@ -165,22 +219,19 @@ impl AddressSpace {
         }
         self.next_private += 1;
         let backing = Backing::Private(self.next_private);
-        self.views.insert(
-            span,
-            Mapping {
-                backing,
-                offset: 0,
-                prot,
-            },
-        );
+        let m = Mapping {
+            backing,
+            offset: 0,
+            prot,
+        };
+        self.edit_views(span, |views| views.insert(span, m));
         Ok(backing)
     }
 
     /// Unmaps whatever is mapped in `span` (a part of a view may be unmapped); returns
     /// what was removed.
     pub fn unmap(&mut self, span: Span) -> Vec<(Span, PhysSpan)> {
-        self.views
-            .remove(span)
+        self.edit_views(span, |views| views.remove(span))
             .into_iter()
             .map(|(va, m)| (va, m.phys(va)))
             .collect()
@@ -191,7 +242,7 @@ impl AddressSpace {
         if let Some(&gap) = self.views.gaps(span).first() {
             return Err(MemError::Unmapped(gap));
         }
-        self.views.update(span, |_, m| m.prot = prot);
+        self.edit_views(span, |views| views.update(span, |_, m| m.prot = prot));
         Ok(())
     }
 
@@ -220,33 +271,40 @@ impl AddressSpace {
         self.views.get(at).map(|(va, m)| (va, *m))
     }
 
-    /// Every address range that shows a part of `phys`, with the part it shows.
-    ///
-    /// A scan of all views: fine for the oracle and the tests. The classes' mechanism will
-    /// need an index from physical ranges to views (later).
+    /// Every address range that shows a part of `phys`, with the part it shows, in
+    /// address order. From the index; a range of more pages than the index holds is
+    /// answered by a scan of every view instead.
     #[must_use]
     pub fn views_of(&self, phys: PhysSpan) -> Vec<(Span, PhysSpan)> {
-        let mut out = Vec::new();
-        for (va, m) in self.views.pieces() {
-            if m.backing != phys.backing {
-                continue;
-            }
-            let shown = Span::new(m.offset, m.offset + va.len());
-            if let Some(both) = shown.intersect(phys.span) {
-                let at = va.start + (both.start - m.offset);
-                out.push((
-                    Span::new(at, at + both.len()),
-                    PhysSpan::new(m.backing, both),
-                ));
-            }
+        let pages = pages_of(phys);
+        if pages.end - pages.start > self.by_page.len() as u64 {
+            return self.views_of_scan(phys);
         }
-        out
+        let mut starts: Vec<Addr> = pages
+            .filter_map(|p| self.by_page.get(&(phys.backing, p)))
+            .flatten()
+            .copied()
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+            .into_iter()
+            .filter_map(|at| self.views.get(at).and_then(|(va, m)| shows(va, *m, phys)))
+            .collect()
+    }
+
+    /// [`views_of`](Self::views_of) by a scan of every view.
+    fn views_of_scan(&self, phys: PhysSpan) -> Vec<(Span, PhysSpan)> {
+        self.views
+            .pieces()
+            .filter_map(|(va, m)| shows(va, *m, phys))
+            .collect()
     }
 
     /// Whether some view shows a byte of `backing`.
     #[must_use]
     pub fn is_shown(&self, backing: Backing) -> bool {
-        self.views.pieces().any(|(_, m)| m.backing == backing)
+        self.shown.contains_key(&backing)
     }
 
     /// The size of a live section.
@@ -254,6 +312,20 @@ impl AddressSpace {
     pub fn section_bytes(&self, section: SectionId) -> Option<u64> {
         self.sections.get(&section).copied()
     }
+}
+
+/// The part of `phys` the view piece `va` (mapping `m`) shows, and where.
+fn shows(va: Span, m: Mapping, phys: PhysSpan) -> Option<(Span, PhysSpan)> {
+    if m.backing != phys.backing {
+        return None;
+    }
+    let shown = Span::new(m.offset, m.offset + va.len());
+    let both = shown.intersect(phys.span)?;
+    let at = va.start + (both.start - m.offset);
+    Some((
+        Span::new(at, at + both.len()),
+        PhysSpan::new(m.backing, both),
+    ))
 }
 
 #[cfg(test)]
@@ -348,6 +420,70 @@ mod tests {
         let removed = a.release(s(0, 0x10_0000));
         assert_eq!(removed.len(), 2);
         assert!(!a.is_shown(p));
+    }
+
+    /// The index answers as a scan of every view would, through random mappings,
+    /// unmappings and protection changes over pages and sections that alias.
+    #[test]
+    fn the_index_agrees_with_a_scan() {
+        const P: u64 = PAGE_64K;
+        let mut a = AddressSpace::new();
+        a.reserve(s(0, 0x100 * P)).unwrap();
+        a.section_created(1, 16 * P).unwrap();
+        a.section_created(2, 16 * P).unwrap();
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..3000 {
+            let at = next(0xf0) * P + if next(4) == 0 { next(P) & !0xfff } else { 0 };
+            let len = (next(6) + 1) * P / if next(3) == 0 { 4 } else { 1 };
+            let span = s(at, at + len);
+            let prot = if next(2) == 0 {
+                Protection::READ
+            } else {
+                Protection::READ_WRITE
+            };
+            match next(5) {
+                0 => {
+                    let pages: Vec<u64> = (0..=next(4)).map(|_| next(12)).collect();
+                    let _ = a.map_pages(at & !(P - 1), &pages, prot);
+                }
+                1 => {
+                    let sec = next(2) + 1;
+                    let _ = a.map_view(span, sec, next(8) * P, prot);
+                }
+                2 => {
+                    a.unmap(span);
+                }
+                3 => {
+                    if a.views.gaps(span).is_empty() {
+                        a.protect(span, prot).unwrap();
+                    }
+                }
+                _ => {
+                    if a.views.overlapping(span).is_empty() {
+                        a.commit_private(span, prot).unwrap();
+                    }
+                }
+            }
+            for backing in [Backing::Pages, Backing::Section(1), Backing::Section(2)] {
+                let n = next(16);
+                let phys = PhysSpan::new(backing, s(n * P + next(P), (n + 2) * P));
+                assert_eq!(a.views_of(phys), a.views_of_scan(phys), "round {round}");
+                assert_eq!(
+                    a.is_shown(backing),
+                    a.views.pieces().any(|(_, m)| m.backing == backing)
+                );
+            }
+        }
+        let indexed: usize = a.by_page.values().map(Vec::len).sum();
+        assert!(indexed > 0);
+        a.release(s(0, 0x100 * P));
+        assert!(a.by_page.is_empty() && a.shown.is_empty());
     }
 
     #[test]

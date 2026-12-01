@@ -14,6 +14,15 @@
 //! byte, the nanoseconds since the previous record and its fields, all integers as LEB128
 //! varints. A 10-minute trace of ~60,000 list calls a frame stays small because it holds
 //! submissions, not list calls.
+//!
+//! Version 2 adds records and changes none, so a version-1 file reads as it was written
+//! (the writer always writes version 2):
+//! - [`Event::SubmitUnnamed`]: a submission with card writes the graph cannot name (part
+//!   1's safety rule), kept apart from the writes it names;
+//! - [`Event::CpuAccess`]: a CPU access with the address it went through (the view: one
+//!   physical page shows at several addresses, and guards and write-watch are per view),
+//!   and, for a read, whether a card write in flight covered the bytes (a race the title
+//!   ran on the console too: the replay does not count it as a difference).
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -26,8 +35,11 @@ use crate::iface::{
 };
 use crate::span::{Addr, Backing, PhysSpan, Span};
 
-/// The header of a trace file.
-pub const MAGIC: [u8; 8] = *b"VCSMEM\x00\x01";
+/// The header of a trace file, as written now (version 2).
+pub const MAGIC: [u8; 8] = *b"VCSMEM\x00\x02";
+
+/// The header of a version-1 trace (read, never written).
+pub const MAGIC_V1: [u8; 8] = *b"VCSMEM\x00\x01";
 
 /// Largest count of spans or labels in one submission a reader accepts (a guard against
 /// a damaged file asking for gigabytes).
@@ -114,6 +126,41 @@ pub enum Event {
     PagesFreed(Vec<u64>),
     /// [`Mem::kernel_wrote_phys`].
     KernelWrotePhys(PhysSpan),
+    /// [`ClassMem::submit_with_unnamed`](crate::classed::ClassMem::submit_with_unnamed)
+    /// (version 2): a submission whose commands also write ranges the graph cannot name.
+    /// `unnamed` are the ranges such writes may reach; they are not in `sub.writes`. A
+    /// `mem` with no notion of unnamed writes takes them as declared writes.
+    SubmitUnnamed {
+        /// The submission, with its named writes.
+        sub: Submission,
+        /// What its unnamed writes may reach.
+        unnamed: Vec<Span>,
+    },
+    /// Observed (version 2): the title's CPU accessed memory.
+    CpuAccess(CpuAccess),
+}
+
+/// A CPU access as version 2 records it ([`Event::CpuAccess`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CpuAccess {
+    /// The bytes, at the address the recorder knows them by.
+    pub span: Span,
+    /// The address the CPU went through: the start of the same bytes in the view it used.
+    /// Equal to `span.start` when that is the view.
+    pub via: Addr,
+    /// A write (else a read).
+    pub write: bool,
+    /// A read made while a card write in flight covered some of the bytes: the title
+    /// raced the card, so what it read is not defined and is not compared.
+    pub racing: bool,
+}
+
+impl CpuAccess {
+    /// The range the CPU touched, in the view it went through.
+    #[must_use]
+    pub fn touched(&self) -> Span {
+        Span::at(self.via, self.span.len()).unwrap_or(self.span)
+    }
 }
 
 /// An event and when it happened.
@@ -175,9 +222,20 @@ mod tag {
     pub const MAP_PAGES: u8 = 21;
     pub const PAGES_FREED: u8 = 22;
     pub const KERNEL_WROTE_PHYS: u8 = 23;
+    /// Version 2 from here.
+    pub const FIRST_V2: u8 = 24;
+    pub const SUBMIT_UNNAMED: u8 = 24;
+    pub const CPU_ACCESS: u8 = 25;
 }
 
-fn put(out: &mut Vec<u8>, mut v: u64) {
+/// Bits of a [`CpuAccess`] record.
+mod access {
+    pub const WRITE: u8 = 1;
+    pub const RACING: u8 = 2;
+    pub const VIA: u8 = 4;
+}
+
+pub(crate) fn put(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let byte = (v & 0x7f) as u8;
         v >>= 7;
@@ -189,7 +247,7 @@ fn put(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-fn put_span(out: &mut Vec<u8>, s: Span) {
+pub(crate) fn put_span(out: &mut Vec<u8>, s: Span) {
     put(out, s.start);
     put(out, s.len());
 }
@@ -225,6 +283,21 @@ fn put_pages(out: &mut Vec<u8>, pages: &[u64]) {
     put(out, pages.len() as u64);
     for &n in pages {
         put(out, n);
+    }
+}
+
+fn put_submission(out: &mut Vec<u8>, sub: &Submission) {
+    put(out, sub.fence.0);
+    for list in [&sub.reads, &sub.writes] {
+        put(out, list.len() as u64);
+        for &s in list {
+            put_span(out, s);
+        }
+    }
+    put(out, sub.labels.len() as u64);
+    for l in &sub.labels {
+        put(out, l.at);
+        out.push(l.bytes);
     }
 }
 
@@ -306,17 +379,27 @@ fn encode(event: &Event, out: &mut Vec<u8>) {
         }
         Event::Submit(sub) => {
             out.push(tag::SUBMIT);
-            put(out, sub.fence.0);
-            for list in [&sub.reads, &sub.writes] {
-                put(out, list.len() as u64);
-                for &s in list {
-                    put_span(out, s);
-                }
+            put_submission(out, sub);
+        }
+        Event::SubmitUnnamed { sub, unnamed } => {
+            out.push(tag::SUBMIT_UNNAMED);
+            put_submission(out, sub);
+            put(out, unnamed.len() as u64);
+            for &s in unnamed {
+                put_span(out, s);
             }
-            put(out, sub.labels.len() as u64);
-            for l in &sub.labels {
-                put(out, l.at);
-                out.push(l.bytes);
+        }
+        Event::CpuAccess(a) => {
+            out.push(tag::CPU_ACCESS);
+            put_span(out, a.span);
+            let via = a.via != a.span.start;
+            out.push(
+                (u8::from(a.write) * access::WRITE)
+                    | (u8::from(a.racing) * access::RACING)
+                    | (u8::from(via) * access::VIA),
+            );
+            if via {
+                put(out, a.via);
             }
         }
         Event::Retire(f) => {
@@ -399,6 +482,7 @@ pub struct TraceReader<R: Read> {
     input: R,
     nanos: u64,
     failed: bool,
+    version: u8,
 }
 
 impl<R: Read> TraceReader<R> {
@@ -409,14 +493,23 @@ impl<R: Read> TraceReader<R> {
             io::ErrorKind::UnexpectedEof => TraceError::BadHeader,
             _ => TraceError::Io(e),
         })?;
-        if magic != MAGIC {
-            return Err(TraceError::BadHeader);
-        }
+        let version = match magic {
+            MAGIC_V1 => 1,
+            MAGIC => 2,
+            _ => return Err(TraceError::BadHeader),
+        };
         Ok(Self {
             input,
             nanos: 0,
             failed: false,
+            version,
         })
+    }
+
+    /// The file's version (1 or 2).
+    #[must_use]
+    pub const fn version(&self) -> u8 {
+        self.version
     }
 
     /// A byte, or `None` at the end of the input.
@@ -507,6 +600,36 @@ impl<R: Read> TraceReader<R> {
         Ok(n as usize)
     }
 
+    fn spans(&mut self) -> Result<Vec<Span>, TraceError> {
+        let n = self.list()?;
+        let mut out = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            out.push(self.span()?);
+        }
+        Ok(out)
+    }
+
+    fn submission(&mut self) -> Result<Submission, TraceError> {
+        let fence = Fence(self.var()?);
+        let reads = self.spans()?;
+        let writes = self.spans()?;
+        let n = self.list()?;
+        let mut labels = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            labels.push(Label {
+                at: self.var()?,
+                bytes: self.need()?,
+                value: 0,
+            });
+        }
+        Ok(Submission {
+            fence,
+            reads,
+            writes,
+            labels,
+        })
+    }
+
     fn event(&mut self, tag: u8) -> Result<Event, TraceError> {
         Ok(match tag {
             tag::RESERVE => Event::Reserve(self.span()?),
@@ -538,30 +661,32 @@ impl<R: Read> TraceReader<R> {
                 span: self.span()?,
             },
             tag::UNLOCK => Event::Unlock(self.var()?),
-            tag::SUBMIT => {
-                let fence = Fence(self.var()?);
-                let mut lists = [Vec::new(), Vec::new()];
-                for list in &mut lists {
-                    let n = self.list()?;
-                    for _ in 0..n {
-                        list.push(self.span()?);
-                    }
+            tag::SUBMIT => Event::Submit(self.submission()?),
+            t if t >= tag::FIRST_V2 && self.version < 2 => {
+                return Err(TraceError::Bad("a version-2 record in a version-1 trace"));
+            }
+            tag::SUBMIT_UNNAMED => Event::SubmitUnnamed {
+                sub: self.submission()?,
+                unnamed: self.spans()?,
+            },
+            tag::CPU_ACCESS => {
+                let span = self.span()?;
+                let bits = self.need()?;
+                let via = if bits & access::VIA != 0 {
+                    self.var()?
+                } else {
+                    span.start
+                };
+                if Span::at(via, span.len()).is_none() {
+                    return Err(TraceError::Bad(
+                        "access passes the end of the address space",
+                    ));
                 }
-                let n = self.list()?;
-                let mut labels = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    labels.push(Label {
-                        at: self.var()?,
-                        bytes: self.need()?,
-                        value: 0,
-                    });
-                }
-                let [reads, writes] = lists;
-                Event::Submit(Submission {
-                    fence,
-                    reads,
-                    writes,
-                    labels,
+                Event::CpuAccess(CpuAccess {
+                    span,
+                    via,
+                    write: bits & access::WRITE != 0,
+                    racing: bits & access::RACING != 0,
                 })
             }
             tag::RETIRE => Event::Retire(Fence(self.var()?)),
@@ -605,6 +730,39 @@ impl<R: Read> Iterator for TraceReader<R> {
             self.failed = true;
         }
         r
+    }
+}
+
+impl Event {
+    /// The record's kind, as a name (no field).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Reserve(_) => "reserve",
+            Self::Release(_) => "release",
+            Self::SectionCreated { .. } => "section",
+            Self::SectionGone(_) => "section-gone",
+            Self::MapView { .. } => "map",
+            Self::Unmap(_) => "unmap",
+            Self::Protect(..) => "protect",
+            Self::Allocate(..) => "allocate",
+            Self::SetAttrs(..) => "attrs",
+            Self::Free(_) => "free",
+            Self::KernelWriteBegin { .. } => "kernel-begin",
+            Self::KernelWriteEnd(_) => "kernel-end",
+            Self::KernelWrote(_) => "kernel-wrote",
+            Self::Lock { .. } => "lock",
+            Self::Unlock(_) => "unlock",
+            Self::Submit(_) => "submit",
+            Self::Retire(_) => "retire",
+            Self::Settle(_) => "settle",
+            Self::CpuWrite(_) | Self::CpuAccess(CpuAccess { write: true, .. }) => "cpu-write",
+            Self::CpuRead(_) | Self::CpuAccess(_) => "cpu-read",
+            Self::MapPages { .. } => "map-pages",
+            Self::PagesFreed(_) => "pages-freed",
+            Self::KernelWrotePhys(_) => "kernel-wrote-phys",
+            Self::SubmitUnnamed { .. } => "submit-unnamed",
+        }
     }
 }
 
@@ -659,6 +817,20 @@ impl fmt::Display for Event {
             Self::MapPages { at, pages, prot } => write!(f, "map-pages {at:#x} {pages:?} {prot:?}"),
             Self::PagesFreed(pages) => write!(f, "pages-freed {pages:?}"),
             Self::KernelWrotePhys(p) => write!(f, "kernel-wrote-phys {:?} {:?}", p.backing, p.span),
+            Self::SubmitUnnamed { sub, unnamed } => {
+                write!(f, "{} unnamed={unnamed:?}", Self::Submit(sub.clone()))
+            }
+            Self::CpuAccess(a) => {
+                let what = if a.write { "cpu-write" } else { "cpu-read" };
+                write!(f, "{what} {:?}", a.span)?;
+                if a.via != a.span.start {
+                    write!(f, " via {:#x}", a.via)?;
+                }
+                if a.racing {
+                    f.write_str(" racing")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -711,6 +883,24 @@ impl<M: Mem, W: Write> Recorder<M, W> {
     /// Notes that the title's CPU read `span`.
     pub fn cpu_read(&mut self, span: Span) {
         self.log(Event::CpuRead(span));
+    }
+
+    /// Notes a CPU access with what version 2 keeps (the view it went through, a read
+    /// racing the card).
+    pub fn cpu_access(&mut self, access: CpuAccess) {
+        self.log(Event::CpuAccess(access));
+    }
+
+    /// A submission with writes the graph cannot name (`unnamed`, kept apart in the
+    /// trace). The inner `mem` gets them as declared writes: [`Mem`] has no other way.
+    pub fn submit_unnamed(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        self.log(Event::SubmitUnnamed {
+            sub: sub.clone(),
+            unnamed: unnamed.to_vec(),
+        });
+        let mut all = sub.clone();
+        all.writes.extend_from_slice(unnamed);
+        self.inner.submit(&all)
     }
 
     /// Ends the trace: the first write error, if any, else the `mem` and the writer.
@@ -932,7 +1122,112 @@ mod tests {
             Event::PagesFreed(vec![3, 4]),
             Event::KernelWrotePhys(PhysSpan::new(Backing::Pages, s(0x7_0000, 0x7_0100))),
             Event::KernelWrotePhys(PhysSpan::new(Backing::Private(2), s(0, 8))),
+            Event::SubmitUnnamed {
+                sub: Submission {
+                    fence: Fence(12),
+                    reads: vec![s(0, 4)],
+                    writes: vec![],
+                    labels: vec![],
+                },
+                unnamed: vec![s(0x1000, 0x2000), s(0x8000, 0x9000)],
+            },
+            Event::CpuAccess(CpuAccess {
+                span: s(0x10, 0x20),
+                via: 0x10,
+                write: true,
+                racing: false,
+            }),
+            Event::CpuAccess(CpuAccess {
+                span: s(0x10, 0x20),
+                via: 0x7_0010,
+                write: false,
+                racing: true,
+            }),
         ]
+    }
+
+    /// Version-1 bytes, as the census recorder wrote them (its golden trace).
+    const GOLDEN_V1: &[u8] = &[
+        b'V', b'C', b'S', b'M', b'E', b'M', 0, 1, //
+        1, 5, 0x80, 0x80, 0x04, 0x80, 0x80, 0x08, // reserve +5 0x10000 len 0x20000
+        3, 1, 1, 0x80, 0x80, 0x08, // section +1 #1 0x20000
+        5, 0, 0x80, 0x80, 0x04, 0x80, 0x80, 0x04, 1, 0x80, 0x80, 0x04, 3, // view +0
+        16, 0xa6, 0x02, 2, 1, 0x80, 0x01, 0x80, 0x01, 0, 1, 0x10, 4, // submit +294
+        17, 0, 2, // retire
+    ];
+
+    #[test]
+    fn version_1_traces_still_read() {
+        let mut r = TraceReader::new(GOLDEN_V1).unwrap();
+        assert_eq!(r.version(), 1);
+        let back: Vec<Record> = r.by_ref().collect::<Result<_, _>>().unwrap();
+        assert_eq!(back.len(), 5);
+        assert_eq!(back[0].event, Event::Reserve(s(0x1_0000, 0x3_0000)));
+        assert_eq!(back[3].nanos, 300);
+        assert_eq!(
+            back[3].event,
+            Event::Submit(Submission {
+                fence: Fence(2),
+                reads: vec![s(0x80, 0x100)],
+                writes: vec![],
+                labels: vec![Label {
+                    at: 0x10,
+                    bytes: 4,
+                    value: 0
+                }],
+            })
+        );
+        assert_eq!(back[4].event, Event::Retire(Fence(2)));
+        // The same records written now carry the version-2 header and the same bytes.
+        let mut w = TraceWriter::new(Vec::new()).unwrap();
+        for r in &back {
+            w.write(r).unwrap();
+        }
+        let v2 = w.finish().unwrap();
+        assert_eq!(v2[..8], MAGIC);
+        assert_eq!(v2[8..], GOLDEN_V1[8..]);
+    }
+
+    #[test]
+    fn version_2_records_are_refused_in_a_version_1_trace() {
+        let mut w = TraceWriter::new(Vec::new()).unwrap();
+        w.write(&Record {
+            nanos: 1,
+            event: Event::CpuAccess(CpuAccess {
+                span: s(0, 0x1000),
+                via: 0,
+                write: true,
+                racing: false,
+            }),
+        })
+        .unwrap();
+        let mut bytes = w.finish().unwrap();
+        bytes[..8].copy_from_slice(&MAGIC_V1);
+        assert!(matches!(
+            TraceReader::new(bytes.as_slice()).unwrap().next(),
+            Some(Err(TraceError::Bad(_)))
+        ));
+        // An alias beyond the end of the address space is refused too.
+        let mut bad = MAGIC.to_vec();
+        bad.extend([tag::CPU_ACCESS, 0, 0, 0x10, access::VIA]);
+        bad.extend([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert!(matches!(
+            TraceReader::new(bad.as_slice()).unwrap().next(),
+            Some(Err(TraceError::Bad(_)))
+        ));
+    }
+
+    #[test]
+    fn an_access_names_the_view_it_went_through() {
+        let a = CpuAccess {
+            span: s(0x1000, 0x1100),
+            via: 0x9000,
+            write: false,
+            racing: true,
+        };
+        assert_eq!(a.touched(), s(0x9000, 0x9100));
+        let line = Event::CpuAccess(a).to_string();
+        assert!(line.ends_with("via 0x9000 racing"), "{line}");
     }
 
     #[test]
@@ -995,7 +1290,7 @@ mod tests {
     #[test]
     fn damaged_traces_are_refused() {
         assert!(matches!(
-            TraceReader::new(&b"VCSMEM\x00\x02"[..]),
+            TraceReader::new(&b"VCSMEM\x00\x03"[..]),
             Err(TraceError::BadHeader)
         ));
         assert!(matches!(

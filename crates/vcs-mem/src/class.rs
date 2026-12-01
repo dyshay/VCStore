@@ -188,6 +188,12 @@ pub struct Counter {
     pub copies_out: u64,
     /// Bytes copied, both ways.
     pub copied_bytes: u64,
+    /// Bytes copied to the card.
+    pub bytes_in: u64,
+    /// Bytes copied back from the card (landed).
+    pub bytes_out: u64,
+    /// Bytes watched: asked of write-watch, or put under a guard (each time).
+    pub watched: u64,
     /// Time spent copying it, both ways, in nanoseconds.
     pub nanos: u64,
 }
@@ -351,10 +357,16 @@ impl ClassBook {
         self.counters.get_mut(class).faults += 1;
     }
 
-    /// Counts a copy under each class it touched; time is shared by bytes. Bytes with no
-    /// record count as S, the class for what is not known.
-    fn note_copy(&mut self, phys: PhysSpan, nanos: u64, inward: bool) {
-        let total = phys.span.len().max(1);
+    /// `phys` was watched (asked of write-watch, or guarded), under each class in it.
+    pub fn note_watched(&mut self, phys: PhysSpan) {
+        for (class, bytes) in self.split(phys) {
+            self.counters.get_mut(class).watched += bytes;
+        }
+    }
+
+    /// The bytes of `phys` per class; bytes with no record count as S, the class for what
+    /// is not known.
+    fn split(&self, phys: PhysSpan) -> Vec<(Class, u64)> {
         let mut parts: Vec<(Class, u64)> = self
             .records(phys)
             .into_iter()
@@ -364,12 +376,20 @@ impl ClassBook {
         if known < phys.span.len() {
             parts.push((Class::S, phys.span.len() - known));
         }
-        for (class, bytes) in parts {
+        parts
+    }
+
+    /// Counts a copy under each class it touched; time is shared by bytes.
+    fn note_copy(&mut self, phys: PhysSpan, nanos: u64, inward: bool) {
+        let total = phys.span.len().max(1);
+        for (class, bytes) in self.split(phys) {
             let c = self.counters.get_mut(class);
             if inward {
                 c.copies_in += 1;
+                c.bytes_in += bytes;
             } else {
                 c.copies_out += 1;
+                c.bytes_out += bytes;
             }
             c.copied_bytes += bytes;
             c.nanos += (u128::from(nanos) * u128::from(bytes) / u128::from(total)) as u64;

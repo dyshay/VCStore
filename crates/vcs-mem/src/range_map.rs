@@ -99,6 +99,23 @@ impl<V: Piece> RangeMap<V> {
         out
     }
 
+    /// The pieces that overlap `span`, whole (not clipped to it), in order.
+    #[must_use]
+    pub fn whole(&self, span: Span) -> Vec<(Span, V)> {
+        if span.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(Span, V)> = self
+            .pieces
+            .range(..span.end)
+            .rev()
+            .take_while(|(_, (end, _))| *end > span.start)
+            .map(|(&start, (end, v))| (Span::new(start, *end), v.clone()))
+            .collect();
+        out.reverse();
+        out
+    }
+
     /// The parts of `span` no piece holds.
     #[must_use]
     pub fn gaps(&self, span: Span) -> Vec<Span> {
