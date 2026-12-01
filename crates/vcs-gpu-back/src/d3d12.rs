@@ -13,6 +13,8 @@
 //! - **Uploads**: a staging's slices are copied into an upload ring
 //!   ([`crate::ring`]) and from there into the card's copy of title memory, located by
 //!   [`CardSpace`] (`mem`'s card side; until it is installed, uploads are refused).
+//! - **Timers** for the bench ([`timing`]): time inside `ExecuteCommandLists`, and GPU
+//!   timestamps around each list once [`D3d12Host::time_lists`] asks for them.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -111,6 +113,8 @@ pub struct D3d12Rec {
     pub heaps_set: bool,
     list7: Option<ID3D12GraphicsCommandList7>,
     regions: Vec<u64>,
+    /// Its timestamps' first slot, when lists are timed.
+    stamp: Option<u32>,
 }
 
 /// A closed list.
@@ -154,6 +158,7 @@ pub struct D3d12Host {
     /// Host copies of title resources the title released, kept until every queue has
     /// passed the work executed before the release (work recorded on them may still run).
     released: Mutex<Vec<(ID3D12Resource, Marks)>>,
+    timers: timing::Timers,
 }
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
@@ -202,6 +207,7 @@ impl D3d12Host {
             card: RwLock::new(None),
             upload: Mutex::new(None),
             released: Mutex::new(Vec::new()),
+            timers: timing::Timers::default(),
         })
     }
 
@@ -710,6 +716,7 @@ impl Host for D3d12Host {
             }
         };
         self.bind_heap(kind, &list);
+        let stamp = self.timers.begin(&list, kind);
         let list7 = match self.model {
             BarrierModel::Enhanced => list.cast::<ID3D12GraphicsCommandList7>().ok(),
             BarrierModel::Legacy => None,
@@ -721,6 +728,7 @@ impl Host for D3d12Host {
             heaps_set: false,
             list7,
             regions: Vec::new(),
+            stamp,
         })
     }
 
@@ -787,6 +795,7 @@ impl Host for D3d12Host {
     }
 
     fn close(&self, rec: D3d12Rec) -> Result<D3d12List, HostError> {
+        self.timers.end(&rec.list, rec.kind, rec.stamp);
         // SAFETY: an open list of ours.
         unsafe { rec.list.Close() }.map_err(failed("ID3D12GraphicsCommandList::Close"))?;
         Ok(D3d12List {
@@ -806,11 +815,13 @@ impl Host for D3d12Host {
         let value = {
             let mut v = lock(&q.value);
             *v += 1;
+            let since = std::time::Instant::now();
             // SAFETY: closed lists of ours, then a signal of the queue's fence.
             unsafe {
                 q.queue.ExecuteCommandLists(&raw);
                 q.queue.Signal(&q.fence, *v).map_err(failed("Signal"))?;
             }
+            self.timers.executed(since);
             *v
         };
         if lists.iter().any(|l| !l.regions.is_empty())
@@ -1516,3 +1527,6 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
 
 #[cfg(test)]
 mod tests;
+mod timing;
+
+pub use timing::ListTime;
