@@ -105,6 +105,8 @@ pub enum Cause {
     UnnamedGpuWrite,
     /// Asked for by a test or a policy.
     Explicit,
+    /// No write was seen for the number of epochs the policy waits (C→G cold blocks).
+    Quiet,
 }
 
 /// A count of submissions: the clock records are kept by.
@@ -146,6 +148,7 @@ pub struct Transition {
 /// - a CPU access moves G out of "card only" (to a class the CPU may touch) and may make
 ///   C→G ranges hot, cold or S, but never makes a range card-only or interpreted;
 /// - a named GPU write may make a range G, G→C or S;
+/// - a range found unwritten for a while may become C→G cold, from S or C→G hot only;
 /// - what the title says (allocation, mapping, attributes, protection) or an explicit
 ///   request may set any class.
 #[must_use]
@@ -160,6 +163,10 @@ pub const fn allowed(from: Class, to: Class, cause: Cause) -> bool {
             Class::GtoC | Class::Interpreted => matches!(to, Class::S),
         },
         Cause::GpuWrite => matches!(to, Class::G | Class::GtoC | Class::S),
+        Cause::Quiet => {
+            matches!(to, Class::ColdCtoG)
+                && matches!(from, Class::S | Class::HotCtoG | Class::ColdCtoG)
+        }
         Cause::Allocated
         | Cause::Mapped
         | Cause::Attributes

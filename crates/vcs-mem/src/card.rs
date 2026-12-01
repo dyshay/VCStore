@@ -9,6 +9,7 @@
 //! patterns made from a seed ([`pattern`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::iface::{Fence, MemError};
 use crate::span::{Addr, Backing, PhysSpan};
@@ -26,6 +27,60 @@ pub struct CardSubmission {
     pub labels: Vec<(PhysSpan, u64)>,
 }
 
+/// The bytes copied to the card for one submission, owned by it.
+///
+/// `mem` snapshots what a submission needs into a staging of its own and keeps it until
+/// that submission's fence passes: the card's copy runs on the queue, later than the
+/// snapshot, so the next submission can be prepared (and the CPU can write the same
+/// ranges again) while this one is in flight. There is no CPU-side buffer per card copy
+/// that two submissions share: a new staging is made per submission and never written
+/// once handed over (it is behind an [`Arc`]).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Staging {
+    /// The submission that owns it.
+    pub fence: Fence,
+    slices: Vec<(PhysSpan, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl Staging {
+    /// An empty staging for submission `fence`.
+    #[must_use]
+    pub const fn new(fence: Fence) -> Self {
+        Self {
+            fence,
+            slices: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Adds `bytes`, to go to `to` on the card.
+    pub fn push(&mut self, to: PhysSpan, bytes: &[u8]) {
+        self.slices.push((to, self.bytes.len()));
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Each slice and its bytes, in the order pushed.
+    pub fn slices(&self) -> impl Iterator<Item = (PhysSpan, &[u8])> + '_ {
+        self.slices.iter().map(|&(to, at)| {
+            let len = to.span.len() as usize;
+            (to, &self.bytes[at..at + len])
+        })
+    }
+
+    /// Bytes held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether it holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
 /// The card's copy of title memory.
 ///
 /// The card keeps one copy per physical range, so two views of one page are one copy
@@ -33,6 +88,16 @@ pub struct CardSubmission {
 pub trait CardMemory {
     /// Puts `bytes` at `to` on the card, ordered before the next [`execute`](Self::execute).
     fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError>;
+    /// Copies a submission's staging to the card, ordered before the next
+    /// [`execute`](Self::execute). The card may read the staging until that submission's
+    /// fence passes (in the game: a copy recorded on the queue, from an upload buffer the
+    /// staging owns). By default, one [`upload`](Self::upload) per slice.
+    fn upload_staged(&mut self, staging: &Arc<Staging>) -> Result<(), MemError> {
+        for (to, bytes) in staging.slices() {
+            self.upload(to, bytes)?;
+        }
+        Ok(())
+    }
     /// Runs a submission. What it writes and its labels must be readable afterwards with
     /// [`read_back`](Self::read_back) as they were at its end (in the game: a copy to a
     /// readback buffer recorded right after it), because a later upload may change the
@@ -45,6 +110,10 @@ pub trait CardMemory {
     fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
     /// `mem` has landed what submission `fence` wrote; its readback space may be reused.
     fn release(&mut self, fence: Fence);
+    /// The card's current bytes at `from`; every submission that wrote them has passed.
+    /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
+    /// a readback buffer made when they are needed, not after every submission).
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
 }
 
 /// The title's side.
@@ -280,6 +349,11 @@ impl CardMemory for FakeCard {
 
     fn release(&mut self, fence: Fence) {
         self.snapshots.remove(&fence);
+    }
+
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.pages.read(from, out);
+        Ok(())
     }
 }
 

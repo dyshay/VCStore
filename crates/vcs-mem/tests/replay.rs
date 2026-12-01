@@ -129,6 +129,22 @@ fn a_recorded_trace_replays_against_the_oracle() {
     assert_eq!(report.refused_alike, 1);
 }
 
+#[test]
+fn whole_memories_compare_at_every_retire() {
+    let bytes = record();
+    let report = vcs_mem::replay_with(
+        TraceReader::new(bytes.as_slice()).unwrap(),
+        &mut FakeAlwaysCopy::fake(),
+        &mut FakeAlwaysCopy::fake(),
+        vcs_mem::Checks { at_retire: true },
+    )
+    .unwrap();
+    assert!(report.agrees(), "{:#?}", report.divergences);
+    // 13 submissions, 6 frames of 2 retires, 6 settles + 6 CPU reads + 6 more settles,
+    // and 12 whole-memory checks.
+    assert!(report.compared >= 24 + 12, "{report:?}");
+}
+
 /// A `mem` that never lands GPU writes: retire and settle do nothing.
 struct NeverLands(FakeAlwaysCopy);
 
