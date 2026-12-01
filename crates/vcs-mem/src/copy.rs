@@ -315,6 +315,25 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     }
 }
 
+/// Physical ranges with each byte once: overlapping or touching ranges of a backing
+/// joined, in order. A submission's works name one range many times (every dispatch
+/// writing one buffer): the card copies out and compares each byte once, not once per
+/// work.
+fn merged(spans: impl Iterator<Item = PhysSpan>) -> Vec<PhysSpan> {
+    let mut v: Vec<PhysSpan> = spans.filter(|p| !p.span.is_empty()).collect();
+    v.sort_by_key(|p| (p.backing, p.span.start));
+    let mut out: Vec<PhysSpan> = Vec::with_capacity(v.len());
+    for p in v {
+        match out.last_mut() {
+            Some(last) if last.backing == p.backing && p.span.start <= last.span.end => {
+                last.span.end = last.span.end.max(p.span.end);
+            }
+            _ => out.push(p),
+        }
+    }
+    out
+}
+
 impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
@@ -573,7 +592,7 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         let card_sub = CardSubmission {
             fence: sub.fence,
             reads: reads.iter().map(|r| r.1).collect(),
-            writes: writes.iter().map(|w| w.1).collect(),
+            writes: merged(writes.iter().map(|w| w.1)),
             labels: labels.clone(),
         };
         self.card.execute(&card_sub)?;
@@ -780,6 +799,28 @@ mod tests {
             0x100,
             "the second copy in skipped the bytes in flight"
         );
+    }
+
+    /// Works of one submission name one range many times; the card is given each byte
+    /// once (overlapping or touching ranges of a backing joined), so a buffer written by
+    /// every dispatch of a segment is copied out once, not once per dispatch.
+    #[test]
+    fn a_submission_s_writes_reach_the_card_each_byte_once() {
+        let p = |b, a, e| PhysSpan::new(Backing::Section(b), s(a, e));
+        let got = super::merged(
+            [p(1, 0x100, 0x200), p(2, 0, 0x10), p(1, 0x100, 0x200), p(1, 0x180, 0x280), p(1, 0x280, 0x300), p(1, 0x400, 0x500), p(1, 0x50, 0x50)]
+                .into_iter(),
+        );
+        assert_eq!(got, vec![p(1, 0x100, 0x300), p(1, 0x400, 0x500), p(2, 0, 0x10)]);
+
+        let mut m = two_views();
+        let w = s(A, A + 0x100);
+        m.submit(&sub(1, &[w], &[w, w, s(A + 0x80, A + 0x180), w])).unwrap();
+        m.retire(Fence(1)).unwrap();
+        let mut b = [0; 2];
+        m.title().pages.read(PhysSpan::new(Backing::Section(SEC), s(0xff, 0x101)), &mut b);
+        assert_eq!(b, [pattern(1, Backing::Section(SEC), 0xff), pattern(1, Backing::Section(SEC), 0x100)]);
+        assert_eq!(m.stats().bytes_out, 0x180, "each byte landed once");
     }
 
     #[test]
