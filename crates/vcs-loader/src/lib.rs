@@ -41,6 +41,8 @@ mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
+mod monitor_wait;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;

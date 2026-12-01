@@ -25,8 +25,8 @@
 //!
 //! | Instruction | Encoding | APM | Emulation |
 //! |---|---|---|---|
-//! | `MONITORX` | `0F 01 FA` | vol. 3, ch. 3 "MONITORX" | no-op |
-//! | `MWAITX`   | `0F 01 FB` | vol. 3, ch. 3 "MWAITX"   | one `PAUSE` (an early wake-up) |
+//! | `MONITORX` | `0F 01 FA` | vol. 3, ch. 3 "MONITORX" | arms a per-thread monitor on the line at rAX ([`monitor_wait`]) |
+//! | `MWAITX`   | `0F 01 FB` | vol. 3, ch. 3 "MWAITX"   | waits for the line to change, the timer, or an early end ([`monitor_wait`]) |
 //! | `CLZERO`   | `0F 01 FC` | vol. 3, ch. 3 "CLZERO"   | zeroes the 64-byte line at rAX; a whole clearing loop in one exception ([`ClzeroLoop`]) |
 //! | `EXTRQ`    | `66 0F 78 /0 ib ib`, `66 0F 79 /r` | vol. 4, "EXTRQ" | exact |
 //! | `INSERTQ`  | `F2 0F 78 /r ib ib`, `F2 0F 79 /r` | vol. 4, "INSERTQ" | exact |
@@ -46,6 +46,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::monitor_wait;
 
 /// What a vectored exception handler returns when it does not handle the exception
 /// (`EXCEPTION_CONTINUE_SEARCH`).
@@ -104,7 +106,12 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
 /// An instruction this module emulates, with its operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Insn {
-    Monitorx,
+    /// `addr32`: the address is `EAX`; `fs_gs`: an FS/GS override moves it by a segment base
+    /// the CONTEXT does not hold, so nothing is armed (the wait after it then does not wait).
+    Monitorx {
+        addr32: bool,
+        fs_gs: bool,
+    },
     Mwaitx,
     /// `addr32`: a `67` prefix, so the address is `EAX` instead of `RAX`.
     Clzero {
@@ -199,7 +206,7 @@ fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Decoded> {
                 return None;
             }
             match next()? {
-                0xfa => Insn::Monitorx,
+                0xfa => Insn::Monitorx { addr32, fs_gs },
                 0xfb => Insn::Mwaitx,
                 // An FS/GS override would move the address by a segment base the CONTEXT does
                 // not hold: declined.
@@ -254,16 +261,24 @@ fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Decoded> {
 fn execute(insn: Insn, context: &mut CONTEXT) -> bool {
     match insn {
         // APM vol. 3, "MONITORX": arms the address-range monitor at rAX for a following
-        // MWAITX. With MWAITX below waking at once there is nothing to arm, so a no-op.
-        Insn::Monitorx => true,
-        // APM vol. 3, "MWAITX": waits until a write to the monitored range, an interrupt, the
-        // optional timer (ECX[1], EBX) or another implementation-specific event. The manual
-        // lets it end early for such events, and code around it re-checks its condition in a
-        // loop, so returning at once is a valid MWAITX. One PAUSE keeps a spinning caller from
-        // hammering the shared cache line; sleeping here would hold the handler (and the
-        // thread) for a time the title did not ask for.
+        // MWAITX (see `monitor_wait`).
+        Insn::Monitorx { addr32, fs_gs } => {
+            let addr = if addr32 {
+                context.Rax & 0xffff_ffff
+            } else {
+                context.Rax
+            };
+            if fs_gs {
+                monitor_wait::monitor(addr, |_| false);
+            } else {
+                monitor_wait::monitor(addr, readable);
+            }
+            true
+        }
+        // APM vol. 3, "MWAITX": waits until a store to the monitored line, the optional timer
+        // (ECX[1], EBX) or an early end the manual allows (see `monitor_wait`).
         Insn::Mwaitx => {
-            std::hint::spin_loop();
+            monitor_wait::mwaitx(context.Rcx as u32, context.Rbx as u32, readable);
             true
         }
         Insn::Clzero { addr32 } => {
@@ -619,6 +634,11 @@ fn allows_read(protect: u32) -> bool {
     protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && protect & 0xff != 0
 }
 
+/// Whether the page holding `addr` can be read now without an exception.
+fn readable(addr: u64) -> bool {
+    page_protection(addr).protect.is_some_and(allows_read)
+}
+
 /// If the page holding `addr` can be written now without an exception: the end of the range
 /// that answer covers (past `addr`'s page at least).
 fn writable_from(addr: u64) -> Option<u64> {
@@ -760,7 +780,16 @@ mod tests {
     #[test]
     fn decodes_the_group7_forms() {
         let d = |c: &[u8]| decode_bytes(c).map(|d| (d.insn, d.len));
-        assert_eq!(d(&[0x0f, 0x01, 0xfa]), Some((Insn::Monitorx, 3)));
+        assert_eq!(
+            d(&[0x0f, 0x01, 0xfa]),
+            Some((
+                Insn::Monitorx {
+                    addr32: false,
+                    fs_gs: false
+                },
+                3
+            ))
+        );
         assert_eq!(d(&[0x0f, 0x01, 0xfb]), Some((Insn::Mwaitx, 3)));
         assert_eq!(
             d(&[0x0f, 0x01, 0xfc]),
@@ -1125,6 +1154,24 @@ mod tests {
         assert_eq!(run(&[0x0f, 0x01, 0xfb], &mut c), Some(3));
         assert_eq!((c.Rax, c.Rcx, c.Rbx, c.EFlags), (0x1234, 2, 1000, 0x246));
         assert_eq!((xmm(&mut c)[0].Low, xmm(&mut c)[0].High), (1, 2));
+    }
+
+    #[test]
+    fn mwaitx_after_monitorx_waits_for_its_timer() {
+        let mem = Pages::new(1);
+        let mut c = context();
+        c.Rax = mem.addr(200);
+        assert_eq!(run(&[0x0f, 0x01, 0xfa], &mut c), Some(3));
+        // Timer on, 30 million counts (several milliseconds on any host's counter).
+        c.Rcx = 2;
+        c.Rbx = 30_000_000;
+        // SAFETY: RDTSC has no side effects.
+        let t = unsafe { std::arch::x86_64::_rdtsc() };
+        assert_eq!(run(&[0x0f, 0x01, 0xfb], &mut c), Some(3));
+        // SAFETY: as above.
+        let took = unsafe { std::arch::x86_64::_rdtsc() } - t;
+        // Ended by the timer or by the cap (2 ms), whichever first: it waited.
+        assert!(took > 1_000_000, "{took}");
     }
 
     #[repr(align(64))]
