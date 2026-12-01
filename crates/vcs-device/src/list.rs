@@ -39,8 +39,10 @@ pub const ALLOCATOR_IIDS: [Iid; 4] = [
 ];
 
 /// `ID3D12CommandList`, `ID3D12GraphicsCommandList` .. `8`, the DMA list, and the
-/// device child, object and unknown interfaces.
-pub const LIST_IIDS: [Iid; 13] = [
+/// device child, object and unknown interfaces. The console's ids of versions 4, 5 and
+/// 6 differ from the PC's (both are answered; the list is the newest version itself,
+/// its table the console's newest).
+pub const LIST_IIDS: [Iid; 16] = [
     guid(0x7116_d91c, 0xe7e4, 0x47ce, [0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5]),
     guid(0x5b16_0d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]),
     guid(0x5531_03fb, 0x1fe7, 0x4557, [0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c, 0xa7]),
@@ -54,6 +56,9 @@ pub const LIST_IIDS: [Iid; 13] = [
     guid(0x30bc_77b9, 0x8379, 0x4b25, [0x95, 0xde, 0xb8, 0x58, 0x8c, 0x42, 0x27, 0x5d]),
     guid(0x905d_b94b, 0xa00c, 0x4140, [0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57]),
     guid(0xc4fe_c28f, 0x7966, 0x4e95, [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8]),
+    guid(0x8754_318e, 0xd3a9, 0x4541, [0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74]),
+    guid(0x5505_0859, 0x4024, 0x474c, [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74]),
+    guid(0xc382_7890, 0x4024, 0x474c, [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74]),
 ];
 
 /// Bytes of upload space an allocator takes at a time (`AllocateFromCommandAllocatorX`).
@@ -905,6 +910,22 @@ mod tests {
         assert!(rest(l).expect("open").1.is_empty(), "nothing twice");
         assert_eq!(call::<extern "system" fn(This) -> HRESULT>(l, 0x48)(l), S_OK);
         assert!(matches!(submitted(l, Queue::GRAPHICS), Submitted::Closed(_)));
+    }
+
+    /// The title asks a list for the console's later versions (4, 5, 6) by their
+    /// console ids: the list itself answers, a new reference to the same object.
+    #[test]
+    fn lists_answer_to_the_consoles_later_versions() {
+        let l = new_list(0);
+        let query = call::<extern "system" fn(This, *const Iid, *mut This) -> HRESULT>(l, 0);
+        for iid in &LIST_IIDS[13..] {
+            let mut out = std::ptr::null();
+            assert_eq!(query(l, iid, &mut out), S_OK);
+            assert_eq!(out, l);
+        }
+        // Version 6, by the console's id.
+        let six = guid(0xc382_7890, 0x4024, 0x474c, [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74]);
+        assert!(LIST_IIDS.contains(&six));
     }
 
     /// Copy lists are DMA lists: their copy and 64-bit write sit at the DMA table's places.
