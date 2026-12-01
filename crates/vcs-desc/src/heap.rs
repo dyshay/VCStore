@@ -305,6 +305,12 @@ impl DescHeap {
         self.cache.counters()
     }
 
+    /// The words of slot `index` of heap `heap` as the last check read them.
+    #[must_use]
+    pub fn slot_words(&self, heap: HeapId, index: u32) -> Option<[u32; 8]> {
+        self.heaps.get(heap.0 as usize)?.as_ref()?.shadow.get(index as usize).copied()
+    }
+
     /// Slots the ring holds now.
     #[must_use]
     pub fn ring_used(&self) -> u32 {

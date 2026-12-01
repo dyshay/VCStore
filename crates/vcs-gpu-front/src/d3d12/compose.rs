@@ -260,6 +260,10 @@ struct Account {
     compositions: u64,
     /// Read-backs of a plane and of the output, read some compositions later.
     probes: Vec<Probe>,
+    /// Resources presented as planes so far.
+    planes: std::collections::BTreeSet<u32>,
+    /// Pipelines looked at ([`Composition::first_look`]).
+    looked: std::collections::BTreeSet<u32>,
 }
 
 /// A copy of a texture's first subresource into a read-back buffer, recorded in a
@@ -376,7 +380,17 @@ impl Default for Composition {
 impl Composition {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0, probes: Vec::new() }))
+        Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0, probes: Vec::new(), planes: std::collections::BTreeSet::new(), looked: std::collections::BTreeSet::new() }))
+    }
+
+    /// Whether `resource` was presented as a plane.
+    pub fn is_plane(&self, resource: u32) -> bool {
+        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planes.contains(&resource)
+    }
+
+    /// Whether pipeline `serial` is looked at for the first time (then never again).
+    pub fn first_look(&self, serial: u32) -> bool {
+        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).looked.insert(serial)
     }
 
     /// A recorded work wrote colour target `resource` (`what`: the work and the host copy
@@ -469,6 +483,9 @@ impl Composition {
         let wrote = std::mem::take(&mut a.wrote);
         let n = a.compositions;
         a.compositions += 1;
+        for p in planes {
+            a.planes.insert(p.sub.resource.0);
+        }
         // Probes recorded long enough ago are read now.
         let due: Vec<Probe> = {
             let (now, later): (Vec<Probe>, Vec<Probe>) = std::mem::take(&mut a.probes).into_iter().partition(|p| p.due <= n);

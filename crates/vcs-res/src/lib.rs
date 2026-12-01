@@ -94,7 +94,7 @@ pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
 
 #[cfg(windows)]
 pub use pipeline::{
-    HostAsk, HostLayout, LayoutStage, LayoutView, LayoutWord, WordKind, host_binding_of, host_pipeline_of,
+    Described, HostAsk, HostLayout, LayoutStage, LayoutView, LayoutWord, WordKind, describe_of, host_binding_of, host_pipeline_of,
 };
 
 /// The name [`LayoutView::own`] gives the buffer of [`pair_misses_address`].

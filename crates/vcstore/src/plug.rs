@@ -170,7 +170,42 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
     }
 }
 
+/// Where the translated shaders of the pipelines looked at are saved (the run folder's
+/// `shaders`, set when the device starts; never in the repository).
+pub static SHADER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 impl HostObjects for TitleObjects {
+    fn describe(&self, pipeline: PipelineId, args: &[(u32, vcs_gpu_front::stream::RootValue)]) {
+        use vcs_gpu_front::stream::RootValue;
+        let d = vcs_res::describe_of(pipeline.0);
+        let stages: Vec<String> = d.as_ref().map(|d| d.stages.iter().map(|(stage, hash, dxil, used)| format!("{stage} {hash} ({} bytes of DXIL), uses {used}", dxil.len())).collect()).unwrap_or_default();
+        tracing::info!(
+            pipeline = pipeline.0,
+            state = d.as_ref().map_or("unknown", |d| d.state.as_str()),
+            ?stages,
+            ?args,
+            "a draw into a presented texture: its pipeline as the host made it (blend, sample mask, rasterizer, depth, ..., targets) and its root arguments"
+        );
+        if let (Some(d), Some(dir)) = (&d, SHADER_DIR.get()) {
+            let _ = std::fs::create_dir_all(dir);
+            for (stage, hash, dxil, _) in &d.stages {
+                let path = dir.join(format!("pipeline-{}-{stage}-{hash}.dxil", pipeline.0));
+                if let Err(e) = std::fs::write(&path, dxil) {
+                    tracing::warn!(%e, path = %path.display(), "a translated shader not saved");
+                }
+            }
+        }
+        if let Some(desc) = &self.desc {
+            for (slot, v) in args {
+                if let RootValue::Table(handle) = v {
+                    for line in desc.describe_table(*handle, 16) {
+                        tracing::info!(pipeline = pipeline.0, slot, "table slot: {line}");
+                    }
+                }
+            }
+        }
+    }
+
     fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
         let l = match vcs_res::host_binding_of(id.0) {
             vcs_res::HostAsk::Ready(l) => l,

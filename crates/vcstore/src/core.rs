@@ -208,6 +208,7 @@ impl Gpu {
         let queue = backend
             .host_queue(Queue::GRAPHICS)
             .map_err(|e| anyhow::anyhow!("the graphics queue: {e}"))?;
+        let _ = crate::plug::SHADER_DIR.set(folder.path().join("shaders"));
         // The chain is made on the title's window at the first present after it exists.
         let (captures, sink) = match crate::capture::Captures::start(Arc::clone(&host), folder.path()) {
             Ok((c, sink)) => (Some(c), Some(sink)),

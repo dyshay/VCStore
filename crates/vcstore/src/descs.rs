@@ -320,6 +320,41 @@ impl DescRun {
         lock(&self.inner).heap.retire(vcs_desc::Fence(seq));
     }
 
+    /// The `n` slots of the direct heap from descriptor table `handle`, as the last check
+    /// read them: each decoded, with the title resource holding its address (kind, number)
+    /// and whether the host has a copy of it. For a log line, once.
+    pub fn describe_table(&self, handle: u64, n: u32) -> Vec<String> {
+        let Some((base, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
+            return vec!["no direct heap".to_owned()];
+        };
+        let inner = lock(&self.inner);
+        let Some(&(id, slots)) = inner.heaps.get(&base) else {
+            return vec!["the direct heap is not registered".to_owned()];
+        };
+        let Some(first) = handle.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else {
+            return vec![format!("a table below the heap: {handle:#x}")];
+        };
+        (0..u64::from(n))
+            .map(|k| first + k)
+            .take_while(|&i| i < u64::from(slots))
+            .map(|i| {
+                let Some(words) = inner.heap.slot_words(id, i as u32) else {
+                    return format!("slot {i}: not read");
+                };
+                let view = vcs_desc::decode_view(words);
+                let address = match &view {
+                    Ok(vcs_desc::View::Image(v)) => Some(v.address),
+                    Ok(vcs_desc::View::Buffer(b)) => Some(b.address),
+                    _ => None,
+                };
+                let holder = address.and_then(|a| vcs_device::layer().registry.resource_at(a)).map(|(r, info)| {
+                    (r.0, format!("{:?}", info.kind), info.span.start == address.unwrap_or(0), self.host.resource(r).is_some())
+                });
+                format!("slot {i}: {view:?}; title resource (number, kind, at its start, host copy): {holder:?}")
+            })
+            .collect()
+    }
+
     /// The debug layer's new kinds of error since the last call (with their text) and the
     /// count of each kind ([`D3d12Host::debug_report`]).
     pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {

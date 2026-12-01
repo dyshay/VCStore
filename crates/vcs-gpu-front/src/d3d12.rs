@@ -80,6 +80,10 @@ pub trait HostObjects: Send + Sync + 'static {
     fn table_offset(&self, _handle: u64) -> Result<u32, Skip> {
         Err(Skip::Missing("the title's view heap on the host"))
     }
+    /// Says, once per pipeline, what the host made of `pipeline` and what the root
+    /// arguments `args` of a draw into a presented texture name (a look at a present
+    /// that shows nothing). Default: nothing.
+    fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)]) {}
 }
 
 /// The reason a work is skipped when title memory is not on the card.
@@ -796,6 +800,15 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             _ => Vec::new(),
         };
         wrote.dedup_by_key(|w| w.0);
+        // A draw into a presented texture: its pipeline and arguments, once.
+        if let Some(p) = work.state.pipeline
+            && matches!(work.op, Call::Draw { .. } | Call::DrawIndexed { .. })
+            && wrote.iter().any(|w| self.composition.is_plane(w.0))
+            && self.composition.first_look(p.0)
+        {
+            let args: Vec<(u32, RootValue)> = work.state.root_args(Bind::Graphics).iter().map(|(k, v)| (*k, v.clone())).collect();
+            self.objects.describe(p, &args);
+        }
         for (r, what) in wrote {
             let copy = host.resource(vcs_graph::ResourceId(r)).map_or(0, |c| c.as_raw() as usize);
             self.composition.wrote(r, format!("{what}, host copy {copy:#x}"));
