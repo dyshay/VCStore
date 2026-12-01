@@ -222,10 +222,7 @@ impl DescRun {
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
-        let mut heap = DescHeap::new(layout, &mut dhost);
-        let raw = vcs_desc::heap::direct_raw_asked();
-        heap.set_direct_raw(raw);
-        tracing::info!(on = raw, "desc: the direct region's buffer slots as raw views (VCSTORE_DIRECT_RAW)");
+        let heap = DescHeap::new(layout, &mut dhost);
         let visible = dhost.heap().clone();
         tracing::info!(views = layout.views(), direct = layout.direct(), staging = STAGING, "desc: the title's view heaps on the host");
         Ok(Arc::new(Self {
@@ -323,41 +320,6 @@ impl DescRun {
         lock(&self.inner).heap.retire(vcs_desc::Fence(seq));
     }
 
-    /// The `n` slots of the direct heap from descriptor table `handle`, as the last check
-    /// read them: each decoded, with the title resource holding its address (kind, number)
-    /// and whether the host has a copy of it. For a log line, once.
-    pub fn describe_table(&self, handle: u64, n: u32) -> Vec<String> {
-        let Some((base, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
-            return vec!["no direct heap".to_owned()];
-        };
-        let inner = lock(&self.inner);
-        let Some(&(id, slots)) = inner.heaps.get(&base) else {
-            return vec!["the direct heap is not registered".to_owned()];
-        };
-        let Some(first) = handle.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else {
-            return vec![format!("a table below the heap: {handle:#x}")];
-        };
-        (0..u64::from(n))
-            .map(|k| first + k)
-            .take_while(|&i| i < u64::from(slots))
-            .map(|i| {
-                let Some(words) = inner.heap.slot_words(id, i as u32) else {
-                    return format!("slot {i}: not read");
-                };
-                let view = vcs_desc::decode_view(words);
-                let address = match &view {
-                    Ok(vcs_desc::View::Image(v)) => Some(v.address),
-                    Ok(vcs_desc::View::Buffer(b)) => Some(b.address),
-                    _ => None,
-                };
-                let holder = address.and_then(|a| vcs_device::layer().registry.resource_at(a)).map(|(r, info)| {
-                    (r.0, format!("{:?}", info.kind), info.span.start == address.unwrap_or(0), self.host.resource(r).is_some())
-                });
-                format!("slot {i}: {view:?}; title resource (number, kind, at its start, host copy): {holder:?}")
-            })
-            .collect()
-    }
-
     /// The direct heap's slot at title address `at` is written through by a shader: it is
     /// made a read-write view from the next check on, and the texture it names, if the
     /// host fills a copy of it from title memory, is written on the card from now on (no
@@ -392,32 +354,6 @@ impl DescRun {
             }
             _ => {}
         }
-    }
-
-    /// The buffers the first `n` slots of the direct heap from table `handle` name: (what,
-    /// title address, bytes), for a read-back.
-    pub fn table_bytes(&self, handle: u64, n: u32) -> Vec<(String, u64, u64)> {
-        let Some((base, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
-            return Vec::new();
-        };
-        let inner = lock(&self.inner);
-        let Some(&(id, slots)) = inner.heaps.get(&base) else { return Vec::new() };
-        let Some(first) = handle.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else {
-            return Vec::new();
-        };
-        (first..(first + u64::from(n)).min(u64::from(slots)))
-            .filter_map(|i| {
-                let words = inner.heap.slot_words(id, i as u32)?;
-                match vcs_desc::decode_view(words) {
-                    Ok(vcs_desc::View::Buffer(b)) => Some((
-                        format!("table slot {} (buffer: stride {}, records {}, format {})", i - first, b.stride, b.records, b.format),
-                        b.address,
-                        b.bytes(),
-                    )),
-                    _ => None,
-                }
-            })
-            .collect()
     }
 
     /// The debug layer's new kinds of error since the last call (with their text) and the

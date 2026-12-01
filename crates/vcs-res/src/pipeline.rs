@@ -603,40 +603,6 @@ pub fn host_pipeline_of(
     made
 }
 
-/// A title pipeline as the host makes it, for a log line and a look at its shaders:
-/// its graphics state as the host takes it (blend, rasterizer, depth, targets...), and
-/// each stage's name, hash, translated DXIL container and the resources it uses.
-#[cfg(windows)]
-pub struct Described {
-    pub state: String,
-    pub stages: Vec<(&'static str, String, Vec<u8>, String)>,
-}
-
-/// [`Described`] for the title pipeline whose packet carries `serial`, once its host
-/// pipeline is made (`None` before, or for an unknown serial).
-#[cfg(windows)]
-#[must_use]
-pub fn describe_of(serial: u32) -> Option<Described> {
-    let this = {
-        let serials = serials();
-        let this = *serials.get(&serial)? as This;
-        object::add_ref_alive(this).then_some(this)?
-    };
-    let pending = &pipeline(this).host;
-    let state = pending.graphics.as_ref().map_or_else(|| "compute".to_owned(), |g| g.describe());
-    let stages = make::ready(pending).map(|h| {
-        h.stages
-            .iter()
-            .map(|s| {
-                let t = s.translated();
-                (s.shader.stage, s.shader.hash.clone(), t.host.dxil.clone(), format!("{:?}", t.used))
-            })
-            .collect()
-    });
-    release(this);
-    Some(Described { state, stages: stages.unwrap_or_default() })
-}
-
 /// What [`host_binding_of`] finds for a serial.
 #[cfg(windows)]
 pub enum HostAsk {

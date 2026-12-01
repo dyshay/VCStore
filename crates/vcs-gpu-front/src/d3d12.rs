@@ -80,10 +80,6 @@ pub trait HostObjects: Send + Sync + 'static {
     fn table_offset(&self, _handle: u64) -> Result<u32, Skip> {
         Err(Skip::Missing("the title's view heap on the host"))
     }
-    /// Says, once per pipeline, what the host made of `pipeline` and what the root
-    /// arguments `args` of a draw into a presented texture name (a look at a present
-    /// that shows nothing). Default: nothing.
-    fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)], _why: &'static str) {}
     /// The descriptor at title address `at` (a slot of the title's view heap) is written
     /// through by a shader: its host view must take writes. Default: nothing.
     fn writable(&self, _at: u64) {}
@@ -97,11 +93,6 @@ pub trait HostObjects: Send + Sync + 'static {
     /// title's heap holds them now: what a work reads there must be on the card. Default:
     /// none.
     fn table_spans(&self, _args: &[(u32, RootValue)]) -> Vec<vcs_mem::Span> {
-        Vec::new()
-    }
-    /// The buffers the descriptor tables of `args` name, to read back: (what, title
-    /// address, bytes). Default: none.
-    fn table_bytes(&self, _args: &[(u32, RootValue)]) -> Vec<(String, u64, u64)> {
         Vec::new()
     }
 }
@@ -819,97 +810,8 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         self.objects.table_spans(&args)
     }
 
-    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, accesses: &[Access]) -> Result<(), Skip> {
-        // The first draw of a pipeline into a presented texture is measured on the card
-        // (`probe`) and described (`HostObjects::describe`), once.
-        let looking = matches!(work.op, Call::Draw { .. } | Call::DrawIndexed { .. })
-            && work.state.pipeline.is_some_and(|p| {
-                work.state.colors.iter().any(|c| self.composition.is_plane(c.sub.resource.0)) && self.composition.first_look(p.0)
-            });
-        let query = if looking { probe::begin(host, rec) } else { None };
-        let recorded = self.record_work(host, rec, work);
-        // A copy or fill into the title bytes of a resource the host keeps a copy of: the
-        // copy does not see it (said for the first 32 resources).
-        if recorded.is_ok() && matches!(work.op, Call::CopyMemory { .. } | Call::FillMemory { .. }) {
-            static SAID: std::sync::Mutex<std::collections::BTreeSet<u32>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-            for a in accesses.iter().filter(|a| a.state == vcs_graph::State::COPY_DEST) {
-                let r = a.sub.resource;
-                if host.resource(r).is_some() {
-                    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if said.len() < 32 && said.insert(r.0) {
-                        tracing::info!(resource = r.0, op = ?work.op, list = ?rec.kind, "a copy or fill into the title bytes of a texture the host keeps a copy of: its copy does not see it");
-                    }
-                }
-            }
-        }
-        if let Some(heap) = query {
-            let args: Vec<(u32, RootValue)> = work.state.root_args(Bind::Graphics).iter().map(|(k, v)| (*k, v.clone())).collect();
-            let mut bytes: Vec<(String, u64, u64)> = work
-                .state
-                .vertex
-                .iter()
-                .map(|(slot, v)| (format!("vertex buffer {slot} (stride {}, {} bytes)", v.stride, v.bytes), v.addr, u64::from(v.bytes)))
-                .collect();
-            if let Some(ib) = work.state.index {
-                bytes.push((format!("index buffer (format {}, {} bytes)", ib.format, ib.bytes), ib.addr, u64::from(ib.bytes)));
-            }
-            bytes.extend(self.objects.table_bytes(&args));
-            let pipeline = work.state.pipeline.map_or(0, |p| p.0);
-            if let Some(p) = probe::end(host, rec, &self.objects, heap, &bytes, pipeline, self.composition.later()) {
-                self.composition.add_draw_probe(p);
-            }
-            self.objects.describe(PipelineId(pipeline), &args, "a draw into a presented texture");
-        } else if let (Some(p), Some(bind)) = (work.state.pipeline, work.bind)
-            && self.composition.first_use(p.0)
-        {
-            // Every pipeline's first work, once (what a run's works are made of).
-            let args: Vec<(u32, RootValue)> = work.state.root_args(bind).iter().map(|(k, v)| (*k, v.clone())).collect();
-            self.objects.describe(p, &args, if bind == Bind::Compute { "a pipeline's first dispatch" } else { "a pipeline's first draw" });
-        }
-        recorded?;
-        // The colour targets it wrote, for the composition's account of its planes: the
-        // work's kind, the host copy it wrote (as the composition finds it by number) and,
-        // for a clear, its colour.
-        let mut wrote: Vec<(u32, String)> = match work.op {
-            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } => work
-                .state
-                .colors
-                .iter()
-                .map(|c| {
-                    (
-                        c.sub.resource.0,
-                        format!(
-                            "{} into sub {} as format {}, pipeline {:?}, viewport {:?}, scissor {:?} ({} set)",
-                            crate::encode::kind(&work.op),
-                            c.sub.index,
-                            c.format,
-                            work.state.pipeline,
-                            work.state.viewports.first().map(|v| (v.x, v.y, v.width, v.height)),
-                            work.state.scissors.first().map(|r| (r.left, r.top, r.right, r.bottom)),
-                            work.state.scissors.len()
-                        ),
-                    )
-                })
-                .collect(),
-            Call::ClearTarget { view, color } => vec![(view.sub.resource.0, format!("clear of sub {} to {color:?}", view.sub.index))],
-            Call::CopyResource { dst, .. } => vec![(dst.0, "a copy of a whole resource".to_owned())],
-            Call::CopyBuffer { dst, .. } => vec![(dst.0, "a buffer copy".to_owned())],
-            // A copy or fill of title memory over a texture writes its title bytes on the
-            // card, not its host copy.
-            Call::CopyMemory { .. } | Call::FillMemory { .. } => accesses
-                .iter()
-                .filter(|a| a.state == vcs_graph::State::COPY_DEST)
-                .map(|a| (a.sub.resource.0, format!("{} into its title bytes (not its host copy)", crate::encode::kind(&work.op))))
-                .collect(),
-            _ => Vec::new(),
-        };
-        wrote.dedup_by_key(|w| w.0);
-
-        for (r, what) in wrote {
-            let copy = host.resource(vcs_graph::ResourceId(r)).map_or(0, |c| c.as_raw() as usize);
-            self.composition.wrote(r, format!("{what}, host copy {copy:#x}"));
-        }
-        Ok(())
+    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+        self.record_work(host, rec, work)
     }
 
     fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
@@ -1099,7 +1001,6 @@ impl<O: HostObjects> D3d12Commands<O> {
 }
 
 pub mod compose;
-pub mod probe;
 
 #[cfg(test)]
 mod tests;

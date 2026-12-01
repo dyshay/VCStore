@@ -211,10 +211,6 @@ fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
         .collect()
 }
 
-/// Where the translated shaders of the pipelines looked at are saved (the run folder's
-/// `shaders`, set when the device starts; never in the repository).
-pub static SHADER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
 impl HostObjects for TitleObjects {
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
         table_buffers_from(at, 1).into_iter().next()
@@ -234,47 +230,6 @@ impl HostObjects for TitleObjects {
             .flat_map(table_buffers)
             .collect()
     }
-    fn table_bytes(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<(String, u64, u64)> {
-        let Some(desc) = &self.desc else { return Vec::new() };
-        args.iter()
-            .filter_map(|(slot, v)| match v {
-                vcs_gpu_front::stream::RootValue::Table(h) => Some((*slot, *h)),
-                _ => None,
-            })
-            .flat_map(|(slot, h)| desc.table_bytes(h, 8).into_iter().map(move |(what, a, n)| (format!("root slot {slot}, {what}"), a, n)))
-            .collect()
-    }
-    fn describe(&self, pipeline: PipelineId, args: &[(u32, vcs_gpu_front::stream::RootValue)], why: &'static str) {
-        use vcs_gpu_front::stream::RootValue;
-        let d = vcs_res::describe_of(pipeline.0);
-        let stages: Vec<String> = d.as_ref().map(|d| d.stages.iter().map(|(stage, hash, dxil, used)| format!("{stage} {hash} ({} bytes of DXIL), uses {used}", dxil.len())).collect()).unwrap_or_default();
-        tracing::info!(
-            pipeline = pipeline.0,
-            state = d.as_ref().map_or("unknown", |d| d.state.as_str()),
-            ?stages,
-            ?args,
-            "{why}: its pipeline as the host made it (blend, sample mask, rasterizer, depth, ..., targets; the stages' uses) and its root arguments"
-        );
-        if let (Some(d), Some(dir)) = (&d, SHADER_DIR.get()) {
-            let _ = std::fs::create_dir_all(dir);
-            for (stage, hash, dxil, _) in &d.stages {
-                let path = dir.join(format!("pipeline-{}-{stage}-{hash}.dxil", pipeline.0));
-                if let Err(e) = std::fs::write(&path, dxil) {
-                    tracing::warn!(%e, path = %path.display(), "a translated shader not saved");
-                }
-            }
-        }
-        if let Some(desc) = &self.desc {
-            for (slot, v) in args {
-                if let RootValue::Table(handle) = v {
-                    for line in desc.describe_table(*handle, 8) {
-                        tracing::info!(pipeline = pipeline.0, slot, "table slot: {line}");
-                    }
-                }
-            }
-        }
-    }
-
     fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
         let l = match vcs_res::host_binding_of(id.0) {
             vcs_res::HostAsk::Ready(l) => l,
