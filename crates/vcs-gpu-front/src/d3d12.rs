@@ -233,11 +233,63 @@ fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
     }
 }
 
+/// Shader-visible heaps of this module's own, for lists the host opened without the
+/// title's: a view heap and a sampler heap of one null slot each. A root signature
+/// whose shaders index the heaps directly (every translated pipeline's) may only be set
+/// once a view heap and a sampler heap are bound; until `desc` fills the host's view
+/// heap with the title's descriptors, these stand in (a shader that reads them reads
+/// nulls).
+struct OwnHeaps {
+    views: ID3D12DescriptorHeap,
+    samplers: ID3D12DescriptorHeap,
+}
+
+fn own_heaps(device: &ID3D12Device) -> Result<OwnHeaps, String> {
+    let heap = |kind| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain object creation.
+        unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const desc) }.map_err(|e| e.to_string())
+    };
+    let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
+    let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?;
+    let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    let sampler = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    // SAFETY: the first slot of each heap of ours; a null view needs no resource.
+    unsafe {
+        device.CreateShaderResourceView(None, Some(&raw const null), views.GetCPUDescriptorHandleForHeapStart());
+        device.CreateSampler(&raw const sampler, samplers.GetCPUDescriptorHandleForHeapStart());
+    }
+    Ok(OwnHeaps { views, samplers })
+}
+
 /// Records works on a [`D3d12Host`].
 pub struct D3d12Commands<O> {
     objects: O,
     views: Mutex<Option<Views>>,
     kernels: OnceLock<Option<Kernels>>,
+    heaps: OnceLock<Option<OwnHeaps>>,
 }
 
 impl<O: HostObjects> D3d12Commands<O> {
@@ -246,7 +298,31 @@ impl<O: HostObjects> D3d12Commands<O> {
             objects,
             views: Mutex::new(None),
             kernels: OnceLock::new(),
+            heaps: OnceLock::new(),
         }
+    }
+
+    /// Binds a view heap and a sampler heap on `rec`, once per list, before any root
+    /// signature of a draw or dispatch is set (module [`OwnHeaps`]): the host's view heap
+    /// when it has one, else ours, with our sampler heap.
+    fn heaps(&self, host: &D3d12Host, rec: &mut D3d12Rec) -> Result<(), Skip> {
+        if rec.heaps_set || rec.kind == HostKind::Copy {
+            return Ok(());
+        }
+        let own = self
+            .heaps
+            .get_or_init(|| {
+                own_heaps(host.device())
+                    .inspect_err(|e| tracing::error!(error = %e, "no shader-visible heaps of our own"))
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(Skip::Unsupported("shader-visible heaps"))?;
+        let views = host.view_heap().unwrap_or_else(|| own.views.clone());
+        // SAFETY: an open list of ours; the heaps live as long as the host and we do.
+        unsafe { rec.list.SetDescriptorHeaps(&[Some(views), Some(own.samplers.clone())]) };
+        rec.heaps_set = true;
+        Ok(())
     }
 
     fn kernels(&self, host: &D3d12Host) -> Result<&Kernels, Skip> {
@@ -679,6 +755,13 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     #[allow(clippy::too_many_lines)]
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+        if matches!(
+            work.op,
+            Call::Dispatch { .. } | Call::DispatchX { .. } | Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }
+        ) {
+            // Heaps before root signatures (those of translated pipelines index them).
+            self.heaps(host, rec)?;
+        }
         let list = &rec.list.clone();
         let o = &self.objects;
         let state = &work.state;

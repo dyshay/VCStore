@@ -106,6 +106,9 @@ pub struct D3d12Rec {
     pub list: ID3D12GraphicsCommandList,
     pub alloc: ID3D12CommandAllocator,
     pub kind: HostKind,
+    /// Whether an encoder has bound its pair of shader-visible heaps (views and
+    /// samplers) on this list; false when the list is opened.
+    pub heaps_set: bool,
     list7: Option<ID3D12GraphicsCommandList7>,
     regions: Vec<u64>,
 }
@@ -235,6 +238,12 @@ impl D3d12Host {
     /// direct and compute list opened from now on.
     pub fn set_view_heap(&self, heap: Option<ID3D12DescriptorHeap>) {
         *write(&self.view_heap) = heap;
+    }
+
+    /// The shader-visible view heap lists are opened with, if one is set.
+    #[must_use]
+    pub fn view_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        read(&self.view_heap).clone()
     }
 
     /// `mem`'s card side, for uploads.
@@ -709,6 +718,7 @@ impl Host for D3d12Host {
             list,
             alloc,
             kind,
+            heaps_set: false,
             list7,
             regions: Vec::new(),
         })
