@@ -64,10 +64,15 @@ pub mod signature;
 /// the console's newest device interface lays them out.
 #[cfg(windows)]
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 9] {
+pub fn device_methods() -> [(usize, *const ()); 14] {
     [
         (0x50, pipeline::create_graphics as *const ()),
+        (0x1b8, pipeline::create_derived_graphics as *const ()),
+        (0x1c0, pipeline::serialize::<16> as *const ()),
         (0x1e0, pipeline::create_graphics_x as *const ()),
+        (0x1f8, pipeline::create_derived_compute as *const ()),
+        (0x210, pipeline::serialize::<4> as *const ()),
+        (0x298, pipeline::create_library as *const ()),
         (0x58, pipeline::create_compute as *const ()),
         (0x80, root::create as *const ()),
         (0x148, signature::create as *const ()),

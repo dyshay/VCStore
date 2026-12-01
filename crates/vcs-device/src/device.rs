@@ -119,7 +119,8 @@ struct FeatureLevels {
 }
 
 /// `CheckFeatureSupport(feature, data, size)`: options, architecture, feature levels,
-/// format support (every use, for now), multisampling (1, 2, 4, 8 samples); other
+/// format support (every use, for now), multisampling (1, 2, 4, 8 samples), shader
+/// cache (none); other
 /// queries are refused and the first of each logged.
 extern "system" fn check_feature_support(_: This, feature: u32, data: *mut c_void, size: u32) -> HRESULT {
     let words = |n: usize| -> Option<&mut [u32]> {
@@ -162,6 +163,15 @@ extern "system" fn check_feature_support(_: This, feature: u32, data: *mut c_voi
         4 => match words(4) {
             Some(w) => {
                 w[3] = u32::from(matches!(w[1], 1 | 2 | 4 | 8));
+                S_OK
+            }
+            None => E_INVALIDARG,
+        },
+        // Shader cache: no pipeline library (`CreatePipelineLibrary` is
+        // unsupported), no cache of the title's own.
+        19 => match words(1) {
+            Some(w) => {
+                w[0] = 0;
                 S_OK
             }
             None => E_INVALIDARG,
@@ -524,6 +534,27 @@ mod tests {
         assert_eq!(props(1, 3), p(3, 1));
         assert_eq!(props(1, 4), HeapProperties::default());
         assert!(get(std::ptr::null_mut(), this(), 1, 1).is_null());
+    }
+
+    /// The shader-cache query says no pipeline library, as
+    /// `CreatePipelineLibrary` answers.
+    #[test]
+    fn the_shader_cache_query_reports_no_library() {
+        let mut flags = 0xFFu32;
+        assert_eq!(check_feature_support(std::ptr::null(), 19, (&raw mut flags).cast(), 4), S_OK);
+        assert_eq!(flags, 0);
+        assert_eq!(check_feature_support(std::ptr::null(), 19, (&raw mut flags).cast(), 8), E_INVALIDARG);
+    }
+
+    /// Every pipeline creation the console's device has is answered by the
+    /// resource side (none is left to the missing-method stub).
+    #[test]
+    fn pipeline_creation_slots_are_answered() {
+        let methods = vcs_res::device_methods();
+        for slot in [0x50, 0x58, 0x80, 0x1b8, 0x1c0, 0x1c8, 0x1e0, 0x1f0, 0x1f8, 0x210, 0x218, 0x298, 0x2b0] {
+            assert!(slot == 0x1c8 || methods.iter().any(|m| m.0 == slot), "{slot:#x}");
+            assert_ne!(at(slot), object::missing_table::<{ object::DEVICE }, 160>()[slot / 8], "{slot:#x}");
+        }
     }
 
     #[test]

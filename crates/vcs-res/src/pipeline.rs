@@ -554,8 +554,18 @@ struct Pipeline {
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
+    /// The pipeline it was derived from, held while it lives (null: none).
+    source: This,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if !self.source.is_null() {
+            release(self.source);
+        }
+    }
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -776,6 +786,7 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
+        source: std::ptr::null(),
     });
     let address = std::ptr::from_ref(&*pipeline) as u64;
     pipeline.packet = packet(address, kinds);
@@ -1324,6 +1335,140 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         iid,
         out,
     )
+}
+
+/// `DXGI_ERROR_UNSUPPORTED`.
+pub(crate) const UNSUPPORTED: HRESULT = 0x887A_0004_u32 as i32;
+
+/// One description of `CreateDerivedGraphicsPipelineStateX`: a type, then the
+/// largest of its kinds (a blend description), 332 bytes in all.
+const DERIVED_GRAPHICS_SIZE: usize = 4 + 328;
+/// One of `CreateDerivedComputePipelineStateX`: a type, then shader limits.
+const DERIVED_COMPUTE_SIZE: usize = 4 + 24;
+
+/// Device method 0x1b8 `CreateDerivedGraphicsPipelineStateX(source, count,
+/// descriptions, iid, out)`: a graphics pipeline with the source's shaders
+/// and state, the depth-stencil (type 0), rasterizer (1), blend (2) or
+/// sample mask (3) of the descriptions in place of the source's. Types 4 to
+/// 7 (pixel shader and depth-stencil options, shader limits, tessellation
+/// parameters) change nothing a translated shader computes and are taken as
+/// the extended descriptions are ([`Extensions`]). As on the console, the
+/// shaders are not translated again (the source's are shared) and the new
+/// pipeline holds a reference to its source while it lives. A source that is
+/// not a graphics pipeline of ours, a count without descriptions or a type
+/// past 7 is a bad argument.
+pub(crate) extern "system" fn create_derived_graphics(
+    _: This,
+    source: This,
+    count: u32,
+    descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    if source.is_null() || (count > 0 && descs.is_null()) {
+        return E_INVALIDARG;
+    }
+    let src = pipeline(source);
+    let Some(mut state) = src.host.graphics.as_deref().cloned() else {
+        return E_INVALIDARG;
+    };
+    /// A subobject as [`host::GraphicsState::read`] takes it.
+    #[repr(C, align(8))]
+    struct Sub<T>(u32, T);
+    for i in 0..count as usize {
+        // SAFETY: the title passes `count` descriptions.
+        let at = unsafe { descs.add(i * DERIVED_GRAPHICS_SIZE) };
+        // SAFETY: as above: a type, then its data at +4.
+        let (kind, data) = unsafe { (at.cast::<u32>().read_unaligned(), at.add(4)) };
+        use windows::Win32::Graphics::Direct3D12::{D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_RASTERIZER_DESC};
+        // SAFETY (each): the description's data, of its type's kind.
+        unsafe {
+            match kind {
+                0 => state.read(11, std::ptr::from_ref(&Sub(11, data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned())).cast()),
+                1 => state.read(10, std::ptr::from_ref(&Sub(10, data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned())).cast()),
+                2 => state.read(8, std::ptr::from_ref(&Sub(8, data.cast::<D3D12_BLEND_DESC>().read_unaligned())).cast()),
+                3 => state.read(9, std::ptr::from_ref(&Sub(9, data.cast::<u32>().read_unaligned())).cast()),
+                4..=7 => {}
+                _ => return E_INVALIDARG,
+            }
+        }
+    }
+    derived(source, src.shaders.clone(), Some(Box::new(state)), iid, out)
+}
+
+/// Device method 0x1f8 `CreateDerivedComputePipelineStateX(source, count,
+/// descriptions, iid, out)`: the source compute pipeline under other shader
+/// limits (type 0, the only one), which change nothing a translated shader
+/// computes: the same shaders, a pipeline of its own holding its source.
+pub(crate) extern "system" fn create_derived_compute(
+    _: This,
+    source: This,
+    count: u32,
+    descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    if source.is_null() || (count > 0 && descs.is_null()) {
+        return E_INVALIDARG;
+    }
+    let src = pipeline(source);
+    if src.host.graphics.is_some() || !src.shaders.iter().any(|s| s.stage == "compute") {
+        return E_INVALIDARG;
+    }
+    for i in 0..count as usize {
+        // SAFETY: the title passes `count` descriptions.
+        if unsafe { descs.add(i * DERIVED_COMPUTE_SIZE).cast::<u32>().read_unaligned() } != 0 {
+            return E_INVALIDARG;
+        }
+    }
+    derived(source, src.shaders.clone(), None, iid, out)
+}
+
+/// A pipeline of `shaders` and `graphics` that holds `source` while it lives.
+fn derived(source: This, shaders: Vec<Arc<Shader>>, graphics: Option<Box<host::GraphicsState>>, iid: *const Iid, out: *mut This) -> HRESULT {
+    let hr = hand_out(shaders, graphics, None, iid, out);
+    // SAFETY: the title's out pointer, written on success.
+    if hr == object::S_OK && let Some(&made) = unsafe { out.as_ref() } && !made.is_null() {
+        object::add_ref(source);
+        // SAFETY: the pipeline just made, which no other thread has yet.
+        unsafe { (*made.cast_mut().cast::<Pipeline>()).source = source };
+    }
+    hr
+}
+
+/// Device methods 0x1c0 `SerializeGraphicsPipelineStateX(pipeline, flags,
+/// out)` and 0x210 `SerializeComputePipelineStateX`: the console serializes
+/// pipelines only in offline tools and on development kits run with debug
+/// and instrumentation flags, never in a title as shipped; refused as
+/// unsupported, with every blob of the answer (`WORDS` pointers) null.
+pub(crate) extern "system" fn serialize<const WORDS: usize>(_: This, _: This, _: u32, out: *mut *mut std::ffi::c_void) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title asked to serialize a pipeline: unsupported, as on a retail console (logged once)"));
+    if !out.is_null() {
+        // SAFETY: the title's answer: `WORDS` blob pointers.
+        unsafe { std::ptr::write_bytes(out, 0, WORDS) };
+    }
+    UNSUPPORTED
+}
+
+/// Device method 0x298 `CreatePipelineLibrary(blob, size, iid, out)`: the
+/// device reports no pipeline library (the shader-cache feature query says
+/// so), and the console's answer then is always "unsupported", with `out`
+/// null. Our own library of host pipelines (`library`) is not the title's.
+pub(crate) extern "system" fn create_library(_: This, _: *const u8, _: usize, _: *const Iid, out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    UNSUPPORTED
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -2081,6 +2226,86 @@ mod tests {
         let mut d = std::ptr::null();
         assert_eq!(create_compute_x(std::ptr::null(), &cs, 2, bad.as_ptr(), &PIPELINE_IIDS[0], &mut d), E_INVALIDARG);
         assert!(d.is_null());
+    }
+
+    /// A derived graphics pipeline shares its source's shaders, takes the
+    /// descriptions' depth-stencil, rasterizer, blend and sample mask in
+    /// place of the source's, keeps the rest, has a packet and serial of its
+    /// own, and holds its source while it lives.
+    #[test]
+    fn derived_graphics_pipelines_change_only_what_they_name() {
+        let (vs, ps) = ([8u8, 1], [8u8, 2]);
+        let (desc, _elements) = plain_desc(&vs, &ps, c"POSITION");
+        let mut src = std::ptr::null();
+        assert_eq!(create_graphics(std::ptr::null(), (&raw const desc).cast(), &PIPELINE_IIDS[0], &mut src), S_OK);
+        // Two descriptions: depth off (type 0), sample mask 0x3 (type 3).
+        let mut descs = vec![0u8; 2 * DERIVED_GRAPHICS_SIZE];
+        let depth = D3D12_DEPTH_STENCIL_DESC { DepthEnable: false.into(), DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS, ..Default::default() };
+        // SAFETY: plain data, copied as bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const depth).cast::<u8>(), size_of::<D3D12_DEPTH_STENCIL_DESC>()) };
+        descs[4..4 + bytes.len()].copy_from_slice(bytes);
+        descs[DERIVED_GRAPHICS_SIZE..DERIVED_GRAPHICS_SIZE + 4].copy_from_slice(&3u32.to_le_bytes());
+        descs[DERIVED_GRAPHICS_SIZE + 4..DERIVED_GRAPHICS_SIZE + 8].copy_from_slice(&3u32.to_le_bytes());
+        let mut d = std::ptr::null();
+        assert_eq!(create_derived_graphics(std::ptr::null(), src, 2, descs.as_ptr(), &PIPELINE_IIDS[0], &mut d), S_OK);
+        let (s, g) = (pipeline(src), pipeline(d));
+        assert!(Arc::ptr_eq(&s.shaders[0], &g.shaders[0]) && Arc::ptr_eq(&s.shaders[1], &g.shaders[1]));
+        let (sg, dg) = (s.host.graphics.as_deref().unwrap(), g.host.graphics.as_deref().unwrap());
+        assert!(sg.depth.DepthEnable.as_bool() && !dg.depth.DepthEnable.as_bool());
+        assert_eq!((sg.sample_mask, dg.sample_mask), (0xF, 3));
+        assert_eq!(sg.rasterizer.CullMode, dg.rasterizer.CullMode);
+        assert_eq!(sg.targets.RTFormats[0], dg.targets.RTFormats[0]);
+        assert_ne!(s.packet[5], g.packet[5], "a serial of its own");
+        // The source lives while the derived pipeline does.
+        assert_eq!(release_pipeline(src), 1);
+        assert!(object::is_alive(src));
+        assert_eq!(release_pipeline(d), 0);
+        // A type past 7, a count without descriptions, a compute source.
+        let mut src2 = std::ptr::null();
+        assert_eq!(create_graphics(std::ptr::null(), (&raw const desc).cast(), &PIPELINE_IIDS[0], &mut src2), S_OK);
+        let mut bad = vec![0u8; DERIVED_GRAPHICS_SIZE];
+        bad[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut e = std::ptr::dangling();
+        assert_eq!(create_derived_graphics(std::ptr::null(), src2, 1, bad.as_ptr(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
+        assert!(e.is_null());
+        assert_eq!(create_derived_graphics(std::ptr::null(), src2, 1, std::ptr::null(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
+        assert_eq!(create_derived_compute(std::ptr::null(), src2, 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
+        assert_eq!(release_pipeline(src2), 0);
+    }
+
+    /// A derived compute pipeline: the same shader under other limits; a
+    /// type other than shader limits, or a graphics source, is refused.
+    #[test]
+    fn derived_compute_pipelines_share_their_shader() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let cs = ComputeHead { root: std::ptr::null(), stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+        let mut src = std::ptr::null();
+        assert_eq!(create_compute(std::ptr::null(), &cs, &PIPELINE_IIDS[0], &mut src), S_OK);
+        let limits = [0u8; DERIVED_COMPUTE_SIZE];
+        let mut d = std::ptr::null();
+        assert_eq!(create_derived_compute(std::ptr::null(), src, 1, limits.as_ptr(), &PIPELINE_IIDS[0], &mut d), S_OK);
+        assert!(Arc::ptr_eq(&pipeline(src).shaders[0], &pipeline(d).shaders[0]));
+        assert_eq!(pipeline(src).packet[4], pipeline(d).packet[4], "the same wave32 and compute bits");
+        let mut bad = limits;
+        bad[0] = 1;
+        let mut e = std::ptr::null();
+        assert_eq!(create_derived_compute(std::ptr::null(), src, 1, bad.as_ptr(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
+        assert_eq!(create_derived_graphics(std::ptr::null(), src, 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
+        assert_eq!(release_pipeline(d), 0);
+        assert_eq!(release_pipeline(src), 0);
+    }
+
+    /// Serializing is refused with every blob null; the title's pipeline
+    /// library is unsupported, with `out` null.
+    #[test]
+    fn serializing_and_libraries_are_unsupported() {
+        let mut blobs = [std::ptr::dangling_mut::<std::ffi::c_void>(); 16];
+        assert_eq!(serialize::<16>(std::ptr::null(), std::ptr::null(), 0, blobs.as_mut_ptr()), UNSUPPORTED);
+        assert!(blobs.iter().all(|b| b.is_null()));
+        let mut lib = std::ptr::dangling();
+        assert_eq!(create_library(std::ptr::null(), std::ptr::null(), 0, &PIPELINE_IIDS[0], &mut lib), UNSUPPORTED);
+        assert!(lib.is_null());
     }
 
     /// A stream with the console's own subobjects (25 to 29) and the later
