@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::guards::{Access, allows, protect, protection_now};
+use super::guards::{Access, allows, protect, protection_of};
 use crate::card::TitleMemory;
 use crate::guard::OS_PAGE;
 use crate::iface::MemError;
@@ -77,7 +77,9 @@ impl TitleMemory for ProcessTitle {
         let end = at + bytes.len() as u64;
         let mut page = at & !(OS_PAGE - 1);
         while page < end {
-            let Some(was) = protection_now(page) else {
+            // From the table where it knows (no question to the OS, whose cost grows with
+            // the allocation).
+            let Some(was) = protection_of(page) else {
                 return Err(unmapped(at, bytes.len()));
             };
             let from = page.max(at);
@@ -112,6 +114,7 @@ mod tests {
 
     use super::*;
     use crate::span::Backing;
+    use crate::win::guards::protection_now;
 
     #[test]
     fn reads_fail_instead_of_faulting_and_writes_reach_closed_pages() {

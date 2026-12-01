@@ -3436,11 +3436,27 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
     let cpu = protect & HOST_PROTECTION;
+    // Under a guard of `mem`'s the host reports the guard's protection as the old one:
+    // the title is told its own.
+    let own = vcs_mem::win::own_protection(address as u64);
     let ok = if cpu != 0 {
         // SAFETY: the title's own arguments, without the console's bits.
-        unsafe { VirtualProtect(address, size, cpu, old) }
+        let ok = unsafe { VirtualProtect(address, size, cpu, old) };
+        if ok != 0
+            && !old.is_null()
+            && let Some(own) = own
+        {
+            // SAFETY: checked non-null; the title's out pointer.
+            unsafe { *old = own };
+        }
+        ok
     } else {
-        if !old.is_null() {
+        if !old.is_null()
+            && let Some(own) = own
+        {
+            // SAFETY: checked non-null; the protection it had stays.
+            unsafe { *old = own };
+        } else if !old.is_null() {
             // SAFETY: plain data the query fills in.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: our own process and a sized structure.

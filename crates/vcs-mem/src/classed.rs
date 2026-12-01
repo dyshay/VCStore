@@ -1132,12 +1132,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
     }
 
-    /// Before unmapping `span`: lift our guards from its views.
+    /// Before unmapping `span`: lift our guards from its views, and let the OS side forget
+    /// what it keeps of them.
     fn unguard(&mut self, pieces: &[(Span, PhysSpan)]) {
         for &(va, phys) in pieces {
             if keys_of(phys).any(|k| self.blocks.get(&k).is_some_and(|b| b.guard != Guard::Open)) {
                 self.os.set_guard(va, Guard::Open);
             }
+            self.os.forget(va);
         }
     }
 

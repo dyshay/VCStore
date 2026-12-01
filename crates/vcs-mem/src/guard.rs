@@ -50,6 +50,10 @@ impl Guard {
 pub trait Guards {
     /// Puts `guard` over the addresses `va` (one view; `mem` calls it for each).
     fn set_guard(&mut self, va: Span, guard: Guard);
+    /// `va` is about to show other memory, or none (unmapped, released, decommitted or
+    /// mapped over), and its guards are lifted: what the OS side keeps of its pages (their
+    /// own protection) goes.
+    fn forget(&mut self, _va: Span) {}
     /// Starts write-watch on `va`; `false` where the OS cannot watch it.
     fn start_watch(&mut self, va: Span) -> bool;
     /// Stops write-watch on `va` (it is unmapped).

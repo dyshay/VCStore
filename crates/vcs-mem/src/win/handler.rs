@@ -8,7 +8,12 @@
 //! 2. **A read-only guard, on a write the page's own protection allows**: the handler
 //!    gives the page its own protection back itself (from the lock-free table), notes the
 //!    fault in [`SharedMem`]'s ring and makes the access again. No lock is taken: the
-//!    submitting thread may hold `mem`'s core meanwhile.
+//!    submitting thread may hold `mem`'s core meanwhile. With
+//!    `VCSTORE_FAULT_OPENS_BLOCK=1` (off by default, being measured) it opens the rest of
+//!    the guard too (the block's other pages in the same 64 KiB, as far as the table says
+//!    they are one guard), so a write across the block faults once instead of once per
+//!    page; the core opens the block on its other views when it takes the ring, as it
+//!    does without the switch.
 //! 3. **A no-access guard** (bytes left on the card): only `mem`'s core can land them, so
 //!    the handler waits for it ([`SharedMem::fault_now`]); its holders never wait for a
 //!    title thread. A thread that holds the core itself is not made to wait for it.
@@ -16,6 +21,7 @@
 //!    fault and this look), the access is made again; otherwise the fault is the title's
 //!    own and goes to the next handler (the loader's crash report).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -26,21 +32,39 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use super::gap::{self, Seen};
 use super::guards::{Access, allows, protect, protection_now};
 use super::table::{self, Entry};
+use crate::PAGE_64K;
 use crate::guard::OS_PAGE;
 use crate::shared::{SharedMem, held_here};
 
 const CONTINUE_EXECUTION: i32 = -1;
 const CONTINUE_SEARCH: i32 = 0;
+/// Pages of a 64 KiB block.
+const BLOCK_PAGES: usize = (PAGE_64K / OS_PAGE) as usize;
 
 static SINK: OnceLock<Arc<SharedMem>> = OnceLock::new();
+/// A write fault on a read-only guard opens the whole guard (`VCSTORE_FAULT_OPENS_BLOCK`).
+static OPENS_BLOCK: AtomicBool = AtomicBool::new(false);
 
-/// Installs the handler, once.
+/// Installs the handler, once, and reads `VCSTORE_FAULT_OPENS_BLOCK` (on when set and not
+/// `0`).
 pub fn install() {
     static INSTALL: Once = Once::new();
-    // SAFETY: a handler that reads the exception record, the lock-free table, and waits.
-    INSTALL.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(handler));
+    INSTALL.call_once(|| {
+        let on = std::env::var_os("VCSTORE_FAULT_OPENS_BLOCK").is_some_and(|v| v != "0");
+        OPENS_BLOCK.store(on, Ordering::Relaxed);
+        // SAFETY: a handler that reads the exception record, the lock-free table, and
+        // waits.
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(handler));
+        }
     });
+}
+
+/// Sets what `VCSTORE_FAULT_OPENS_BLOCK` set, for a measurement of both in one process
+/// (`bench probe-faults`).
+pub fn set_opens_block(on: bool) {
+    install();
+    OPENS_BLOCK.store(on, Ordering::Relaxed);
 }
 
 /// The front that guard faults go to; once. False if one was set.
@@ -49,22 +73,91 @@ pub fn set_sink(shared: Arc<SharedMem>) -> bool {
     SINK.set(shared).is_ok()
 }
 
+/// Takes the read-only page at `page` for opening if the table still says so: its own
+/// protection and whether it is its guard's first page.
+fn claim(page: u64) -> Option<(u32, bool)> {
+    match table::get(page) {
+        Entry::ReadOnly { own, head } if table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) => {
+            Some((own, head))
+        }
+        _ => None,
+    }
+}
+
+/// Opens the pages claimed, `(page, own protection)` in address order, one
+/// `VirtualProtect` per run of pages alike; then notes them open.
+fn open_claimed(claimed: &[(u64, u32)]) {
+    let mut i = 0;
+    while i < claimed.len() {
+        let (at, own) = claimed[i];
+        let mut n = 1;
+        while i + n < claimed.len() && claimed[i + n].1 == own {
+            n += 1;
+        }
+        protect(at, n as u64 * OS_PAGE, own);
+        i += n;
+    }
+    for &(page, own) in claimed {
+        table::set(page, Entry::Open(own));
+    }
+}
+
+/// Opens `page` (claimed, own protection `own`, its guard's first page if `head`) and,
+/// with [`OPENS_BLOCK`], the rest of its guard in the same 64 KiB. No allocation.
+fn open_guard(page: u64, own: u32, head: bool) {
+    if !OPENS_BLOCK.load(Ordering::Relaxed) {
+        open_claimed(&[(page, own)]);
+        return;
+    }
+    let window = page & !(PAGE_64K - 1);
+    let mut claimed = [(0u64, 0u32); BLOCK_PAGES];
+    // Pages before, back to the guard's first page.
+    let mut n = 0;
+    if !head {
+        let mut p = page;
+        while p > window {
+            p -= OS_PAGE;
+            let Some((o, h)) = claim(p) else { break };
+            claimed[n] = (p, o);
+            n += 1;
+            if h {
+                break;
+            }
+        }
+    }
+    claimed[..n].reverse();
+    claimed[n] = (page, own);
+    n += 1;
+    // Pages after, up to the next guard's first page.
+    let mut p = page + OS_PAGE;
+    while p < window + PAGE_64K {
+        match table::get(p) {
+            Entry::ReadOnly { head: false, .. } => {}
+            _ => break,
+        }
+        let Some((o, _)) = claim(p) else { break };
+        claimed[n] = (p, o);
+        n += 1;
+        p += OS_PAGE;
+    }
+    open_claimed(&claimed[..n]);
+}
+
 /// What a guard of ours says of a fault at `at`: whether it was ours and is answered.
 fn guard_fault(at: u64, access: Access) -> bool {
     let page = at & !(OS_PAGE - 1);
     loop {
         match table::get(page) {
-            Entry::Free => return false,
+            Entry::Free | Entry::Open(_) => return false,
             Entry::Opening(_) => std::thread::yield_now(),
-            Entry::ReadOnly(own) => {
+            Entry::ReadOnly { own, head } => {
                 if access != Access::Write || !allows(own, Access::Write) {
                     return false;
                 }
-                if !table::replace(page, Entry::ReadOnly(own), Entry::Opening(own)) {
+                if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
                 }
-                protect(page, OS_PAGE, own);
-                table::set(page, Entry::Free);
+                open_guard(page, own, head);
                 if let Some(sink) = SINK.get()
                     && !sink.fault_seen(at, true)
                     && !held_here()

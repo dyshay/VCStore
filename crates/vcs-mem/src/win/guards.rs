@@ -6,10 +6,18 @@
 //!   can [`Guards::set_guard`] with [`Guard::Open`]. A read-only guard keeps the page's
 //!   caching and execute rights and takes only its write right; a no-access guard takes
 //!   everything.
-//! - **The title changing a protection** (the HLE's `VirtualProtect` on a guarded page)
-//!   replaces our guard with the title's protection. The HLE then calls
-//!   [`title_protected`], which keeps the new protection as the page's own and puts the
-//!   guard back on top.
+//! - **The own protection stays known while the page is open** ([`Entry::Open`]), so a
+//!   guard put back is one `VirtualProtect` per run of pages alike, with no question to
+//!   the OS. `VirtualQuery` walks the pages after the one asked about to report the
+//!   region's size, so its cost grows with the allocation (about 200 µs a page in a
+//!   256 MB one, `docs/faults-2026-12-01.md`): the OS is asked only about pages the table
+//!   knows nothing of, once per region of pages alike. What is kept is forgotten when the
+//!   page may show other memory ([`Guards::forget`], from `mem` when it unmaps).
+//! - **The title changing a protection** (the HLE's `VirtualProtect`) replaces our guard
+//!   with the title's protection. The HLE then calls [`title_protected`], which keeps the
+//!   new protection as the page's own (open pages too) and puts the guard back on top.
+//!   Before its call it asks [`own_protection`] for the old protection to report to the
+//!   title: the OS reports our guard's.
 //! - **Write-watch** works only on memory allocated with it, and only through the
 //!   address it was allocated at; [`Guards::start_watch`] asks the OS once and says
 //!   whether it watches there. [`Guards::take_written`] resets what it reports.
@@ -103,21 +111,85 @@ const fn guarded(own: u32, guard: Guard) -> u32 {
     }
 }
 
-const fn entry(own: u32, guard: Guard) -> Entry {
+const fn entry(own: u32, guard: Guard, head: bool) -> Entry {
     match guard {
-        Guard::Open => Entry::Free,
-        Guard::ReadOnly => Entry::ReadOnly(own),
+        Guard::Open => Entry::Open(own),
+        Guard::ReadOnly => Entry::ReadOnly { own, head },
         Guard::NoAccess => Entry::NoAccess(own),
     }
 }
 
-/// The protection of the committed page at `at` now; `None` if it is not committed.
-pub(super) fn protection_now(at: u64) -> Option<u32> {
+/// The protection on a page now, as its entry says; `None` where it does not say.
+const fn on_page(e: Entry) -> Option<u32> {
+    match e {
+        Entry::Open(own) => Some(own),
+        Entry::ReadOnly { own, .. } => Some(without_write(own)),
+        Entry::NoAccess(_) => Some(PAGE_NOACCESS),
+        Entry::Free | Entry::Opening(_) => None,
+    }
+}
+
+/// The entry of `page` once no fault handler is opening it (that takes a few µs).
+fn settled(page: u64) -> Entry {
+    loop {
+        match table::get(page) {
+            Entry::Opening(_) => std::thread::yield_now(),
+            e => return e,
+        }
+    }
+}
+
+/// The protection of the page at `at` now (`None` if it is not committed), and the end of
+/// the pages from it that are alike: one `VirtualQuery`.
+fn region_now(at: u64) -> (Option<u32>, u64) {
+    let next = (at & !(OS_PAGE - 1)) + OS_PAGE;
     // SAFETY: plain data the query fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of its size; any address may be asked about.
     let n = unsafe { VirtualQuery(at as *const c_void, &raw mut info, size_of_val(&info)) };
-    (n != 0 && info.State == MEM_COMMIT).then_some(info.Protect)
+    if n == 0 {
+        return (None, next);
+    }
+    let end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+    ((info.State == MEM_COMMIT).then_some(info.Protect), end.max(next))
+}
+
+/// The protection of the committed page at `at` now; `None` if it is not committed.
+pub(super) fn protection_now(at: u64) -> Option<u32> {
+    region_now(at).0
+}
+
+/// The protection now of pages walked upwards, asking the OS once per region of pages
+/// alike.
+#[derive(Default)]
+struct Asked(Option<(Option<u32>, u64)>);
+
+impl Asked {
+    fn at(&mut self, page: u64) -> Option<u32> {
+        match self.0 {
+            Some((p, end)) if page < end => p,
+            _ => {
+                let r = region_now(page);
+                self.0 = Some(r);
+                r.0
+            }
+        }
+    }
+}
+
+/// The protection of the page at `at` now: from the table where it says, else from the
+/// OS. `None` if it is not committed.
+pub(super) fn protection_of(at: u64) -> Option<u32> {
+    on_page(settled(at & !(OS_PAGE - 1))).or_else(|| protection_now(at))
+}
+
+/// The page's own protection at `at` if a guard of ours is over it: the old protection the
+/// title's `VirtualProtect` there reports, in place of our guard's (which the OS reports).
+/// `None` where no guard of ours is.
+#[must_use]
+pub fn own_protection(at: u64) -> Option<u32> {
+    let e = table::get(at & !(OS_PAGE - 1));
+    if e.guarded() { e.own() } else { None }
 }
 
 /// Gives `[at, at + len)` the protection `protect`; whether the OS did.
@@ -151,13 +223,17 @@ impl Runs {
         self.0.push((page, 1, protect));
     }
 
-    /// Protects each run; the pages the OS refused.
+    /// Protects each run; the pages the OS refused. A run the OS refuses whole (it may
+    /// reach over two allocations) is tried again page by page.
     fn apply(self) -> u64 {
-        self.0
-            .into_iter()
-            .filter(|&(at, n, p)| !protect(at, n * OS_PAGE, p))
-            .map(|(_, n, _)| n)
-            .sum()
+        let mut refused = 0;
+        for (at, n, p) in self.0 {
+            if protect(at, n * OS_PAGE, p) {
+                continue;
+            }
+            refused += (0..n).filter(|i| n == 1 || !protect(at + i * OS_PAGE, OS_PAGE, p)).count() as u64;
+        }
+        refused
     }
 }
 
@@ -181,31 +257,45 @@ impl Guards for WinGuards {
     fn set_guard(&mut self, va: Span, guard: Guard) {
         self.guard_calls += 1;
         let mut runs = Runs::default();
+        let mut asked = Asked::default();
+        let mut opened = Vec::new();
+        let mut head = true;
         for page in pages(va) {
-            let now = table::get(page);
-            match (guard, now.own()) {
-                (Guard::Open, None) => {}
-                (Guard::Open, Some(own)) => {
-                    // Back to its own protection first, then forgotten: a fault in between
-                    // finds the guard and opens the page itself.
-                    runs.push(page, own);
-                }
-                (_, own) => {
-                    let Some(own) = own.or_else(|| protection_now(page)) else {
-                        continue;
-                    };
-                    // Noted before the protection changes, so a fault right after it is
-                    // known as ours.
-                    table::set(page, entry(own, guard));
-                    runs.push(page, guarded(own, guard));
-                }
+            let now = settled(page);
+            let own = match now.own() {
+                Some(own) => own,
+                // Nothing of ours there: nothing to lift.
+                None if guard == Guard::Open => continue,
+                // Never seen: its protection now is its own.
+                None => match asked.at(page) {
+                    Some(own) => own,
+                    None => continue,
+                },
+            };
+            let want = guarded(own, guard);
+            if guard == Guard::Open {
+                // Back to its own protection first, then noted open: a fault in between
+                // finds the guard and opens the page itself.
+                opened.push((page, own));
+            } else {
+                // Noted before the protection changes, so a fault right after it is known
+                // as ours.
+                table::set(page, entry(own, guard, head));
+                head = false;
+            }
+            if on_page(now) != Some(want) {
+                runs.push(page, want);
             }
         }
         self.refused_pages += runs.apply();
-        if guard == Guard::Open {
-            for page in pages(va) {
-                table::set(page, Entry::Free);
-            }
+        for (page, own) in opened {
+            table::set(page, Entry::Open(own));
+        }
+    }
+
+    fn forget(&mut self, va: Span) {
+        for page in pages(va) {
+            table::forget_open(page);
         }
     }
 
@@ -273,23 +363,34 @@ impl Guards for WinGuards {
 }
 
 /// The title changed the protection of `[at, at + len)` (the HLE, after its own
-/// `VirtualProtect`): guarded pages keep the new protection as their own and get the
-/// guard back on top.
+/// `VirtualProtect`): the pages the table knows keep the new protection as their own,
+/// and guarded ones get the guard back on top. The OS is asked once per region of pages
+/// alike (after the title's call, usually one).
 pub fn title_protected(at: u64, len: u64) {
     let Some(va) = Span::at(at, len) else { return };
     let mut runs = Runs::default();
+    let mut asked = Asked::default();
     for page in pages(va) {
-        let guard = match table::get(page) {
-            Entry::Free | Entry::Opening(_) => continue,
-            Entry::ReadOnly(_) => Guard::ReadOnly,
-            Entry::NoAccess(_) => Guard::NoAccess,
-        };
-        let Some(own) = protection_now(page) else {
+        let now = settled(page);
+        if now == Entry::Free {
+            continue;
+        }
+        let Some(own) = asked.at(page) else {
             table::set(page, Entry::Free);
             continue;
         };
-        table::set(page, entry(own, guard));
-        runs.push(page, guarded(own, guard));
+        match now {
+            Entry::Open(_) => table::set(page, Entry::Open(own)),
+            Entry::ReadOnly { head, .. } => {
+                table::set(page, Entry::ReadOnly { own, head });
+                runs.push(page, guarded(own, Guard::ReadOnly));
+            }
+            Entry::NoAccess(_) => {
+                table::set(page, Entry::NoAccess(own));
+                runs.push(page, guarded(own, Guard::NoAccess));
+            }
+            Entry::Free | Entry::Opening(_) => {}
+        }
     }
     runs.apply();
 }
@@ -313,5 +414,210 @@ mod tests {
         assert!(!allows(PAGE_READWRITE, Access::Execute));
         assert_eq!(Access::from_code(1), Access::Write);
         assert_eq!(Access::from_code(8), Access::Execute);
+    }
+
+    // The tests below use fresh pages of their own and forget them before they are freed
+    // (the table is the process's; the OS may give the same addresses to the next test).
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        VirtualAlloc, VirtualFree,
+    };
+
+    const PAGE: u64 = OS_PAGE;
+    const BLOCK: u64 = 16 * PAGE;
+
+    fn alloc(len: u64) -> u64 {
+        // SAFETY: fresh pages of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        at as u64
+    }
+
+    fn free(os: &mut WinGuards, at: u64, len: u64) {
+        os.set_guard(Span::new(at, at + len), Guard::Open);
+        os.forget(Span::new(at, at + len));
+        // SAFETY: pages from `alloc`.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// The title's own `VirtualProtect` and the HLE's calls around it: the old protection
+    /// it reports.
+    fn title_protects(at: u64, len: u64, to: u32) -> u32 {
+        let ours = own_protection(at);
+        let mut old = 0;
+        // SAFETY: our own committed pages.
+        assert_ne!(unsafe { VirtualProtect(at as *const c_void, len as usize, to, &raw mut old) }, 0);
+        title_protected(at, len);
+        ours.unwrap_or(old)
+    }
+
+    fn now(at: u64) -> u32 {
+        protection_now(at).unwrap()
+    }
+
+    #[test]
+    fn a_guard_goes_back_on_from_the_table_while_open() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        os.set_guard(block, Guard::ReadOnly);
+        assert_eq!(table::get(base), Entry::ReadOnly { own: PAGE_READWRITE, head: true });
+        assert_eq!(table::get(base + PAGE), Entry::ReadOnly { own: PAGE_READWRITE, head: false });
+        assert_eq!(now(base + 5 * PAGE), PAGE_READONLY);
+        os.set_guard(block, Guard::Open);
+        assert_eq!(table::get(base + 5 * PAGE), Entry::Open(PAGE_READWRITE), "kept while open");
+        assert_eq!(now(base + 5 * PAGE), PAGE_READWRITE);
+
+        // Behind the table's back (never the title's way): the guard put back follows the
+        // table, not the OS, so it was not asked.
+        assert!(protect(base + 7 * PAGE, PAGE, PAGE_EXECUTE_READWRITE));
+        os.set_guard(block, Guard::ReadOnly);
+        assert_eq!(now(base + 7 * PAGE), PAGE_READONLY, "from the table");
+        os.set_guard(block, Guard::Open);
+
+        // Forgotten (the page may show other memory): the OS is asked again.
+        os.forget(block);
+        assert_eq!(table::get(base + 7 * PAGE), Entry::Free);
+        assert!(protect(base + 7 * PAGE, PAGE, PAGE_EXECUTE_READWRITE));
+        os.set_guard(block, Guard::ReadOnly);
+        assert_eq!(now(base + 7 * PAGE), PAGE_EXECUTE_READ, "asked");
+        assert_eq!(now(base + 6 * PAGE), PAGE_READONLY);
+        os.set_guard(block, Guard::Open);
+        assert_eq!(now(base + 7 * PAGE), PAGE_EXECUTE_READWRITE);
+        free(&mut os, base, BLOCK);
+    }
+
+    #[test]
+    fn the_title_changes_a_protection_while_the_block_is_open() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        os.set_guard(block, Guard::ReadOnly);
+        os.set_guard(block, Guard::Open);
+        // Open: the title's call reports what the OS has, its own.
+        assert_eq!(title_protects(base + 2 * PAGE, 2 * PAGE, PAGE_READONLY), PAGE_READWRITE);
+        assert_eq!(title_protects(base + 9 * PAGE, PAGE, PAGE_EXECUTE_READWRITE), PAGE_READWRITE);
+        assert_eq!(table::get(base + 3 * PAGE), Entry::Open(PAGE_READONLY));
+        assert_eq!(table::get(base + 9 * PAGE), Entry::Open(PAGE_EXECUTE_READWRITE));
+
+        os.set_guard(block, Guard::ReadOnly);
+        assert_eq!(now(base + 2 * PAGE), PAGE_READONLY);
+        assert_eq!(now(base + 9 * PAGE), PAGE_EXECUTE_READ);
+        assert_eq!(now(base + 10 * PAGE), PAGE_READONLY);
+        // Guarded: the title's call reports its own protection, not our guard's.
+        assert_eq!(title_protects(base + 10 * PAGE, PAGE, PAGE_EXECUTE_READ), PAGE_READWRITE);
+        assert_eq!(table::get(base + 10 * PAGE), Entry::ReadOnly { own: PAGE_EXECUTE_READ, head: false });
+        assert_eq!(title_protects(base + 9 * PAGE, PAGE, PAGE_READWRITE), PAGE_EXECUTE_READWRITE);
+        assert_eq!(now(base + 9 * PAGE), PAGE_READONLY, "the guard back on top");
+
+        os.set_guard(block, Guard::Open);
+        let wanted = [
+            PAGE_READWRITE, PAGE_READWRITE, PAGE_READONLY, PAGE_READONLY, PAGE_READWRITE,
+            PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE,
+            PAGE_EXECUTE_READ, PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE, PAGE_READWRITE,
+            PAGE_READWRITE,
+        ];
+        for (i, &w) in wanted.iter().enumerate() {
+            assert_eq!(now(base + i as u64 * PAGE), w, "page {i}");
+            assert_eq!(table::get(base + i as u64 * PAGE), Entry::Open(w), "page {i}");
+        }
+        free(&mut os, base, BLOCK);
+    }
+
+    #[test]
+    fn nested_guards_keep_the_own_protection() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        assert!(protect(base + 4 * PAGE, 4 * PAGE, PAGE_EXECUTE_READWRITE));
+        let block = Span::new(base, base + BLOCK);
+        for (guard, page0, page4) in [
+            (Guard::ReadOnly, PAGE_READONLY, PAGE_EXECUTE_READ),
+            (Guard::NoAccess, PAGE_NOACCESS, PAGE_NOACCESS),
+            (Guard::ReadOnly, PAGE_READONLY, PAGE_EXECUTE_READ),
+            (Guard::NoAccess, PAGE_NOACCESS, PAGE_NOACCESS),
+            (Guard::Open, PAGE_READWRITE, PAGE_EXECUTE_READWRITE),
+            (Guard::NoAccess, PAGE_NOACCESS, PAGE_NOACCESS),
+            (Guard::Open, PAGE_READWRITE, PAGE_EXECUTE_READWRITE),
+        ] {
+            os.set_guard(block, guard);
+            assert_eq!((now(base), now(base + 4 * PAGE)), (page0, page4), "{guard:?}");
+            assert_eq!(table::get(base + 4 * PAGE).own(), Some(PAGE_EXECUTE_READWRITE));
+        }
+        // Guards over part of the block, inside a guard over all of it.
+        os.set_guard(block, Guard::ReadOnly);
+        os.set_guard(Span::new(base + 2 * PAGE, base + 6 * PAGE), Guard::NoAccess);
+        assert_eq!(table::get(base + 2 * PAGE), Entry::NoAccess(PAGE_READWRITE));
+        os.set_guard(Span::new(base + 2 * PAGE, base + 6 * PAGE), Guard::ReadOnly);
+        assert_eq!(table::get(base + 2 * PAGE), Entry::ReadOnly { own: PAGE_READWRITE, head: true });
+        assert_eq!(now(base + 5 * PAGE), PAGE_EXECUTE_READ);
+        os.set_guard(block, Guard::Open);
+        assert_eq!((now(base + 3 * PAGE), now(base + 5 * PAGE)), (PAGE_READWRITE, PAGE_EXECUTE_READWRITE));
+        assert_eq!(os.refused_pages, 0);
+        free(&mut os, base, BLOCK);
+    }
+
+    #[test]
+    fn views_of_a_section_are_guarded_each_with_their_own_protection() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                file: *mut c_void,
+                attributes: *const c_void,
+                protect: u32,
+                high: u32,
+                low: u32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const SEC_COMMIT: u32 = 0x800_0000;
+        const FILE_MAP_ALL_ACCESS: u32 = 0xf_001f;
+        // SAFETY: an anonymous pagefile-backed section of one block.
+        let section =
+            unsafe { CreateFileMappingW(-1isize as *mut c_void, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, BLOCK as u32, std::ptr::null()) };
+        assert!(!section.is_null());
+        // SAFETY: two views of the whole section.
+        let views = [(); 2].map(|()| unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK as usize) }.Value as u64);
+        assert!(views.iter().all(|&v| v != 0));
+        let mut os = WinGuards::default();
+        for &v in &views {
+            os.set_guard(Span::new(v, v + BLOCK), Guard::ReadOnly);
+        }
+        // The title makes one page of the second view read-only, through that view.
+        assert_eq!(title_protects(views[1] + PAGE, PAGE, PAGE_READONLY), PAGE_READWRITE);
+        for &v in &views {
+            os.set_guard(Span::new(v, v + BLOCK), Guard::Open);
+        }
+        assert_eq!((now(views[0] + PAGE), now(views[1] + PAGE)), (PAGE_READWRITE, PAGE_READONLY));
+        // The title opens it again while the block is open.
+        assert_eq!(title_protects(views[1] + PAGE, PAGE, PAGE_READWRITE), PAGE_READONLY);
+        for &v in &views {
+            os.set_guard(Span::new(v, v + BLOCK), Guard::NoAccess);
+            assert_eq!(now(v + PAGE), PAGE_NOACCESS);
+            os.set_guard(Span::new(v, v + BLOCK), Guard::Open);
+            assert_eq!(now(v + PAGE), PAGE_READWRITE);
+            os.forget(Span::new(v, v + BLOCK));
+            // SAFETY: a view from above.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as *mut c_void }) };
+        }
+        // SAFETY: the section from above.
+        unsafe { CloseHandle(section) };
+    }
+
+    #[test]
+    fn a_run_the_os_refuses_is_tried_page_by_page() {
+        let mut os = WinGuards::default();
+        let base = alloc(2 * BLOCK);
+        os.set_guard(Span::new(base, base + 2 * BLOCK), Guard::ReadOnly);
+        // SAFETY: decommits the first block of our own pages (still reserved).
+        unsafe { VirtualFree(base as *mut c_void, BLOCK as usize, MEM_DECOMMIT) };
+        // One run of 32 pages, which the OS refuses whole: the committed half is opened.
+        os.set_guard(Span::new(base, base + 2 * BLOCK), Guard::Open);
+        assert_eq!(os.refused_pages, 16, "the decommitted pages, and only those");
+        assert_eq!(now(base + BLOCK), PAGE_READWRITE);
+        os.forget(Span::new(base, base + 2 * BLOCK));
+        // SAFETY: the reservation from above.
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }
 }

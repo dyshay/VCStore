@@ -8,7 +8,8 @@
 //! - [`gap`]: a change of mapping under way, for the handler (the HLE opens them).
 //! - [`title::ProcessTitle`]: [`TitleMemory`](crate::TitleMemory) on the process's own
 //!   pages, with copies that fail instead of faulting.
-//! - [`table`]: the guard of each page, read by the handler with no lock.
+//! - [`table`]: the guard of each page, and its own protection while it is open, read by
+//!   the handler with no lock.
 
 pub mod gap;
 pub mod guards;
@@ -17,8 +18,8 @@ pub mod table;
 pub mod title;
 
 pub use gap::Gap;
-pub use guards::{WinGuards, title_protected};
-pub use handler::set_sink;
+pub use guards::{WinGuards, own_protection, title_protected};
+pub use handler::{set_opens_block, set_sink};
 pub use title::ProcessTitle;
 
 #[cfg(test)]
@@ -28,8 +29,8 @@ mod tests {
     use std::time::Duration;
 
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree,
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
     };
 
     use super::*;
@@ -88,9 +89,18 @@ mod tests {
         }
     }
 
+    /// Taken by the tests that fault on a guard: the handler's switch and its sink are the
+    /// process's.
+    static FAULTING: Mutex<()> = Mutex::new(());
+
+    fn faulting() -> std::sync::MutexGuard<'static, ()> {
+        FAULTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The only test that sets the process-wide sink.
     #[test]
     fn a_write_on_a_read_only_guard_is_opened_with_the_core_held_elsewhere() {
+        let _one = faulting();
         let faults = Faults::default();
         let shared = SharedMem::new(Box::new(faults.clone()));
         assert!(set_sink(Arc::clone(&shared)));
@@ -138,7 +148,45 @@ mod tests {
         assert_eq!(guards::protection_now(base + 0x2000), Some(0x02));
         os.set_guard(Span::new(base, base + 0x3000), Guard::Open);
         assert_eq!(guards::protection_now(base + 0x2000), Some(PAGE_READWRITE));
+        assert_eq!(table::get(base + 0x2000), table::Entry::Open(PAGE_READWRITE), "kept while open");
+        os.forget(Span::new(base, base + 0x3000));
         assert_eq!(table::get(base + 0x2000), table::Entry::Free);
+        free(base);
+    }
+
+    #[test]
+    fn a_write_fault_opens_the_rest_of_its_guard_with_the_switch() {
+        let _one = faulting();
+        set_opens_block(true);
+        // A block's two halves guarded by two calls (two guards in one 64 KiB), and a
+        // page of the first the title made read-only.
+        let base = alloc(0x1_0000, false);
+        let mut os = WinGuards::new();
+        assert!(guards::protect(base + 0x2000, 0x1000, PAGE_READONLY));
+        os.set_guard(Span::new(base, base + 0x8000), Guard::ReadOnly);
+        os.set_guard(Span::new(base + 0x8000, base + 0x1_0000), Guard::ReadOnly);
+        let write = |at: u64| {
+            // SAFETY: our own committed page, guarded read-only: the write faults and the
+            // handler opens it.
+            unsafe { (at as *mut u32).write_volatile(1) };
+        };
+        write(base + 0x5010);
+        let protection = |page: u64| guards::protection_now(base + page * 0x1000).unwrap();
+        let first: Vec<u32> = (0..8).map(protection).collect();
+        assert_eq!(first, [4, 4, 2, 4, 4, 4, 4, 4], "the first guard, open, each page as its own");
+        assert!((8..16).all(|p| protection(p) == PAGE_READONLY), "the second guard stays");
+        assert_eq!(table::get(base + 0x2000), table::Entry::Open(PAGE_READONLY));
+        write(base + 0xf000);
+        assert!((8..16).all(|p| protection(p) == PAGE_READWRITE));
+        set_opens_block(false);
+
+        // Without the switch, only the page written.
+        os.set_guard(Span::new(base, base + 0x1_0000), Guard::ReadOnly);
+        write(base + 0x5010);
+        assert_eq!(protection(5), PAGE_READWRITE);
+        assert_eq!((protection(4), protection(6)), (PAGE_READONLY, PAGE_READONLY));
+        os.set_guard(Span::new(base, base + 0x1_0000), Guard::Open);
+        os.forget(Span::new(base, base + 0x1_0000));
         free(base);
     }
 

@@ -9,7 +9,8 @@
 //! - **Read-only guard** (the cold machine and interpreted ranges): the handler opens the
 //!   one 4 KiB page written, with no lock, and notes the fault in the ring; the core opens
 //!   the rest of the block when it next drains the ring. A write over the whole block
-//!   before that drain faults once per page.
+//!   before that drain faults once per page. With `VCSTORE_FAULT_OPENS_BLOCK` (set here
+//!   through `set_opens_block` for its own cases) the handler opens the whole block.
 //! - **No-access guard** (S left on the card): the handler waits for the core, which
 //!   opens the whole 64 KiB block; the rest of the block is then written without a fault.
 //!
@@ -22,7 +23,7 @@ use std::sync::{Arc, Barrier, OnceLock};
 use std::time::Instant;
 
 use vcs_mem::guard::{Guard, Guards, OS_PAGE};
-use vcs_mem::win::{WinGuards, set_sink};
+use vcs_mem::win::{WinGuards, set_opens_block, set_sink};
 use vcs_mem::{
     Addr, Attrs, ClassCounters, Fence, KernelWrite, LockId, Mem, MemError, PAGE_64K, PhysSpan,
     Protection, SectionId, SharedMem, Span, Submission,
@@ -167,18 +168,24 @@ fn line(out: &mut String, name: &str, v: &mut [f64], per: f64) {
 
 /// Memory to fault in: plain private commit, or a view of a pagefile-backed section
 /// (how pages and sections are held).
-enum Arena {
+struct Arena {
+    kind: ArenaKind,
+    len: usize,
+}
+
+enum ArenaKind {
     Private(Block),
     Section(Section),
 }
 
 impl Arena {
     fn new(len: usize, section: bool) -> Result<Self, String> {
-        let a = if section {
-            Self::Section(Section::new(len).map_err(|e| e.to_string())?)
+        let kind = if section {
+            ArenaKind::Section(Section::new(len).map_err(|e| e.to_string())?)
         } else {
-            Self::Private(Block::new(len).map_err(|e| e.to_string())?)
+            ArenaKind::Private(Block::new(len).map_err(|e| e.to_string())?)
         };
+        let a = Self { kind, len };
         // Resident and written before anything is guarded (the title's memory is in use).
         let p = a.ptr();
         for off in (0..len).step_by(PAGE) {
@@ -189,9 +196,9 @@ impl Arena {
     }
 
     fn ptr(&self) -> *mut u8 {
-        match self {
-            Self::Private(b) => b.ptr(),
-            Self::Section(s) => s.ptr(),
+        match &self.kind {
+            ArenaKind::Private(b) => b.ptr(),
+            ArenaKind::Section(s) => s.ptr(),
         }
     }
 }
@@ -206,19 +213,23 @@ enum Kind {
     NoAccessOne,
     /// No-access guard; a write in each of the 16 pages: one fault.
     NoAccessWhole,
+    /// Read-only guard, the handler opening the whole block; one write; one fault.
+    BlockOne,
+    /// The same; a write in each of the 16 pages: one fault.
+    BlockWhole,
 }
 
 impl Kind {
     const fn guard(self) -> Guard {
         match self {
-            Self::ReadOnlyOne | Self::ReadOnlyWhole => Guard::ReadOnly,
+            Self::ReadOnlyOne | Self::ReadOnlyWhole | Self::BlockOne | Self::BlockWhole => Guard::ReadOnly,
             Self::NoAccessOne | Self::NoAccessWhole => Guard::NoAccess,
         }
     }
     const fn writes(self) -> usize {
         match self {
-            Self::ReadOnlyOne | Self::NoAccessOne => 1,
-            Self::ReadOnlyWhole | Self::NoAccessWhole => PAGES_PER_BLOCK,
+            Self::ReadOnlyOne | Self::NoAccessOne | Self::BlockOne => 1,
+            Self::ReadOnlyWhole | Self::NoAccessWhole | Self::BlockWhole => PAGES_PER_BLOCK,
         }
     }
     const fn faults(self) -> usize {
@@ -233,7 +244,23 @@ impl Kind {
             Self::ReadOnlyWhole => "read-only 4 KiB opened, block written",
             Self::NoAccessOne => "no-access 64 KiB opened, 1 write",
             Self::NoAccessWhole => "no-access 64 KiB opened, block written",
+            Self::BlockOne => "read-only 64 KiB opened, 1 write",
+            Self::BlockWhole => "read-only 64 KiB opened, block written",
         }
+    }
+    const fn opens_block(self) -> bool {
+        matches!(self, Self::BlockOne | Self::BlockWhole)
+    }
+}
+
+/// Lets `WinGuards` forget the arenas' pages before they are freed (the OS may give the
+/// addresses to the next ones).
+fn forget(arenas: &[Arena]) {
+    let mut os = WinGuards::new();
+    for a in arenas {
+        let at = a.ptr() as u64;
+        os.set_guard(Span::new(at, at + a.len as u64), Guard::Open);
+        os.forget(Span::new(at, at + a.len as u64));
     }
 }
 
@@ -246,6 +273,7 @@ fn faults(kind: Kind, threads: usize, samples: usize, section: bool) -> Result<V
         2000
     };
     let per_thread = (ring_blocks / threads).clamp(1, 2000);
+    set_opens_block(kind.opens_block());
     let rounds = samples.div_ceil(per_thread * threads);
     let arenas: Vec<Arena> = (0..threads)
         .map(|_| Arena::new(per_thread * BLOCK, section))
@@ -293,6 +321,8 @@ fn faults(kind: Kind, threads: usize, samples: usize, section: bool) -> Result<V
             .flat_map(|h| h.join().unwrap_or_default())
             .collect::<Vec<f64>>()
     });
+    set_opens_block(false);
+    forget(&arenas);
     drop(arenas);
     Ok(times)
 }
@@ -318,11 +348,26 @@ fn rearm(out: &mut String, samples: usize) -> Result<(), String> {
     };
     let open_all = |os: &mut WinGuards| os.set_guard(Span::new(base as u64, (base + 2 * N * BLOCK) as u64), Guard::Open);
 
-    // One block at a time, through WinGuards. A block whose pages the table has no
-    // entry for asks the OS for each page's own protection (`VirtualQuery`), whose cost
-    // grows with the pages alike after it in the allocation: here 256 MB.
+    // One block at a time, through WinGuards. The first guard of a block the table
+    // knows nothing of asks the OS for its pages' protection (`VirtualQuery`, once per
+    // region of pages alike), whose cost grows with the pages alike after it in the
+    // allocation: here 256 MB. A guard put back on a block opened since (the class
+    // mechanisms' re-arm) takes the protection from the table.
+    let all = Span::new(base as u64, (base + 2 * N * BLOCK) as u64);
+    let mut first = Vec::new();
+    while first.len() < samples.min(N) {
+        os.forget(all);
+        dirty(0, N, 2);
+        for b in (0..2 * N).step_by(2) {
+            let t = Instant::now();
+            os.set_guard(span(b), Guard::ReadOnly);
+            first.push(us(t));
+        }
+        open_all(&mut os);
+    }
+    line(out, "set_guard(ReadOnly), first guard, one block", &mut first, 1.0);
     let mut one = Vec::new();
-    while one.len() < samples.min(N) {
+    while one.len() < samples {
         dirty(0, N, 2);
         for b in (0..2 * N).step_by(2) {
             let t = Instant::now();
@@ -331,7 +376,7 @@ fn rearm(out: &mut String, samples: usize) -> Result<(), String> {
         }
         open_all(&mut os);
     }
-    line(out, "WinGuards::set_guard(ReadOnly), one block", &mut one, 1.0);
+    line(out, "set_guard(ReadOnly), re-arm (opened before), one block", &mut one, 1.0);
 
     // One VirtualProtect over one block, no table.
     let mut raw = Vec::new();
@@ -363,7 +408,7 @@ fn rearm(out: &mut String, samples: usize) -> Result<(), String> {
     }
     line(out, "VirtualQuery alone, one page (256 MB region)", &mut query, 1.0);
 
-    // set_guard on blocks that are each their own 64 KiB allocation.
+    // set_guard on blocks that are each their own 64 KiB allocation (re-arms).
     let own: Vec<Arena> = (0..N).map(|_| Arena::new(BLOCK, false)).collect::<Result<_, _>>()?;
     let mut small = Vec::new();
     while small.len() < samples {
@@ -379,6 +424,7 @@ fn rearm(out: &mut String, samples: usize) -> Result<(), String> {
             os.set_guard(Span::new(at, at + PAGE_64K), Guard::Open);
         }
     }
+    forget(&own);
     drop(own);
     line(out, "set_guard(ReadOnly), block its own allocation", &mut small, 1.0);
 
@@ -402,6 +448,7 @@ fn rearm(out: &mut String, samples: usize) -> Result<(), String> {
     }
     line(out, "1,000 blocks apart, a set_guard each", &mut apart, 1000.0);
     line(out, "1,000 blocks side by side, one set_guard", &mut together, 1000.0);
+    forget(std::slice::from_ref(&arena));
     Ok(())
 }
 
@@ -545,12 +592,19 @@ pub fn run(o: &Options) -> Result<String, String> {
 
     for threads in [1usize, 8, 16] {
         let _ = writeln!(out, "\n[{}] faults, {threads} thread(s) at once", if threads == 1 { 1 } else { 2 });
-        for kind in [Kind::ReadOnlyOne, Kind::ReadOnlyWhole, Kind::NoAccessOne, Kind::NoAccessWhole] {
+        for kind in [
+            Kind::ReadOnlyOne,
+            Kind::ReadOnlyWhole,
+            Kind::BlockOne,
+            Kind::BlockWhole,
+            Kind::NoAccessOne,
+            Kind::NoAccessWhole,
+        ] {
             let mut v = faults(kind, threads, o.samples, false)?;
             line(&mut out, kind.name(), &mut v, kind.faults() as f64);
         }
         if threads == 1 {
-            for kind in [Kind::ReadOnlyOne, Kind::NoAccessOne] {
+            for kind in [Kind::ReadOnlyOne, Kind::BlockWhole, Kind::NoAccessOne] {
                 let mut v = faults(kind, 1, o.samples, true)?;
                 line(&mut out, &format!("{} (section view)", kind.name()), &mut v, 1.0);
             }
@@ -587,7 +641,14 @@ mod tests {
     #[test]
     fn faults_go_through_the_real_handler_and_open_what_they_should() {
         shared().unwrap();
-        for kind in [Kind::ReadOnlyOne, Kind::ReadOnlyWhole, Kind::NoAccessOne, Kind::NoAccessWhole] {
+        for kind in [
+            Kind::ReadOnlyOne,
+            Kind::ReadOnlyWhole,
+            Kind::BlockOne,
+            Kind::BlockWhole,
+            Kind::NoAccessOne,
+            Kind::NoAccessWhole,
+        ] {
             let v = faults(kind, 2, 40, false).unwrap();
             assert!(v.len() >= 40);
         }
