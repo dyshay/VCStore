@@ -379,6 +379,20 @@ pub trait Mem {
 
     /// A submission is about to go to the card: what it reads must be there.
     fn submit(&mut self, submission: &Submission) -> Result<(), MemError>;
+    /// [`submit`](Mem::submit), with writes the graph cannot name: `unnamed` are the ranges
+    /// such a write may reach (a read-write view a shader picks from a heap, at an address
+    /// it computes). Part 1's safety rule makes them class S, landed in full. By default
+    /// they are declared writes, which is what a `mem` with no notion of them must take
+    /// them as; never dropped.
+    fn submit_unnamed_writes(
+        &mut self,
+        submission: &Submission,
+        unnamed: &[Span],
+    ) -> Result<(), MemError> {
+        let mut all = submission.clone();
+        all.writes.extend_from_slice(unnamed);
+        self.submit(&all)
+    }
     /// The card passed `fence`: land what submissions up to it wrote, data before labels
     /// (a title that sees a label may read the data it guards).
     fn retire(&mut self, fence: Fence) -> Result<(), MemError>;

@@ -892,15 +892,13 @@ impl<M: Mem, W: Write> Recorder<M, W> {
     }
 
     /// A submission with writes the graph cannot name (`unnamed`, kept apart in the
-    /// trace). The inner `mem` gets them as declared writes: [`Mem`] has no other way.
+    /// trace). The inner `mem` gets them through [`Mem::submit_unnamed_writes`].
     pub fn submit_unnamed(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
         self.log(Event::SubmitUnnamed {
             sub: sub.clone(),
             unnamed: unnamed.to_vec(),
         });
-        let mut all = sub.clone();
-        all.writes.extend_from_slice(unnamed);
-        self.inner.submit(&all)
+        self.inner.submit_unnamed_writes(sub, unnamed)
     }
 
     /// Ends the trace: the first write error, if any, else the `mem` and the writer.
@@ -923,6 +921,10 @@ impl<M: Mem, W: Write> Recorder<M, W> {
 }
 
 impl<M: Mem, W: Write> Mem for Recorder<M, W> {
+    fn submit_unnamed_writes(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        self.submit_unnamed(sub, unnamed)
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.log(Event::Reserve(span));
         self.inner.reserve(span)

@@ -230,7 +230,9 @@ impl D3d12Host {
         *write(&self.card) = Some(card);
     }
 
-    fn resource(&self, id: ResourceId) -> Option<ID3D12Resource> {
+    /// The host resource registered for a title resource (encoders record commands on it).
+    #[must_use]
+    pub fn resource(&self, id: ResourceId) -> Option<ID3D12Resource> {
         read(&self.resources).get(&id).map(|(r, _)| r.clone())
     }
 

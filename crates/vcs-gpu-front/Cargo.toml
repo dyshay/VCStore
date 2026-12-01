@@ -1,0 +1,27 @@
+[package]
+name = "vcs-gpu-front"
+description = "The title's command lists as a stream of calls, decoded into the work graph's segments (what each reads and writes), and the encoder that records them as Direct3D 12 commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Everything but `d3d12` runs on the CPU with fakes. Only `d3d12` needs `windows`.
+[dependencies]
+tracing.workspace = true
+vcs-graph.workspace = true
+vcs-gpu-back.workspace = true
+vcs-mem.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

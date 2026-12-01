@@ -1,0 +1,720 @@
+//! [`HostCommands`] on Direct3D 12: dispatches, draws (indexed or not), indirect
+//! execution, copies, fills and clears, recorded into the segment's list.
+//!
+//! What the host has made for the title's objects comes through [`HostObjects`]: the
+//! pipeline states, root and command signatures (the resource side), where title memory
+//! lies on the card (`mem`'s card side), and the host handle of a descriptor table
+//! (`desc`). Title resources the graph tracks are `vcs_gpu_back::d3d12::D3d12Host`'s
+//! registered resources: their transitions are already recorded before a work runs.
+//!
+//! Render-target and depth views are made at recording into heaps of this module that
+//! the shader never sees: Direct3D 12 reads such views when the command is recorded,
+//! so a slot may be used again by the next recording once the call has returned (the
+//! heap's lock is held over the call).
+//!
+//! **Copies and fills inside title memory** run as small compute passes over root
+//! read-write views ([`KERNELS`]) on direct and compute lists. Title memory on the card
+//! is one buffer (`mem`'s card side), and a copy within one buffer cannot be a host copy:
+//! the buffer would have to be a copy source and a copy destination at once. As read-write
+//! views, both ends stay in one state. A barrier between unordered accesses follows each
+//! pass, so the next work sees its bytes. Copy lists, which run no shader, copy with the
+//! host's copy when the two ends lie in different buffers, and refuse otherwise (counted).
+
+use std::sync::Mutex;
+
+use vcs_gpu_back::d3d12::{D3d12Host, D3d12Rec};
+use vcs_graph::Access;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+// The D3D12 namespace is used by many names here.
+#[allow(clippy::wildcard_imports)]
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+use windows::core::Interface;
+
+use std::sync::OnceLock;
+
+use vcs_gpu_back::{BarrierModel, Host, HostBarrier, HostKind};
+use vcs_gpu_back::barrier::{Access as BAccess, Sync as BSync};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::core::PCSTR;
+
+use crate::encode::{HostCommands, Skip};
+use crate::stream::{Bind, Call, DepthView, PipelineId, RootSigId, RootValue, SignatureId, TargetView};
+use crate::work::{State, Work};
+
+/// The host objects made for the title's, and where title memory lies on the card.
+pub trait HostObjects: Send + Sync + 'static {
+    fn pipeline(&self, id: PipelineId) -> Option<ID3D12PipelineState>;
+    fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature>;
+    fn command_signature(&self, id: SignatureId) -> Option<ID3D12CommandSignature>;
+    /// The card's copy of title bytes `[addr, addr + len)`: a buffer and the offset of
+    /// `addr` in it. One range lies within one buffer.
+    fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)>;
+    /// The host GPU address of the card's copy of title address `addr`.
+    fn gpu_address(&self, addr: u64) -> Option<u64>;
+    /// The host handle of the title's descriptor table `handle`, bound at root `slot`.
+    fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE>;
+}
+
+/// Render-target views in a heap of this module.
+pub const TARGET_VIEWS: u32 = 1024;
+/// Depth views likewise.
+pub const DEPTH_VIEWS: u32 = 256;
+/// Bytes a fill may write (with immediate writes, one per 32-bit word).
+pub const FILL_MAX: u64 = 64 * 1024;
+
+struct ViewHeap {
+    /// Kept alive: the handles point into it.
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    count: u32,
+    next: u32,
+}
+
+impl ViewHeap {
+    fn new(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32) -> Result<Self, Skip> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: count,
+            ..Default::default()
+        };
+        // SAFETY: plain object creation; the start and increment are read from it.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&raw const desc)
+                .map_err(|_| Skip::Unsupported("a target view heap"))?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = device.GetDescriptorHandleIncrementSize(kind) as usize;
+            Ok(Self {
+                _heap: heap,
+                start,
+                step,
+                count,
+                next: 0,
+            })
+        }
+    }
+
+    fn take(&mut self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let i = self.next;
+        self.next = (self.next + 1) % self.count;
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + i as usize * self.step,
+        }
+    }
+}
+
+struct Views {
+    rtv: ViewHeap,
+    dsv: ViewHeap,
+}
+
+/// The compute passes that copy and fill title memory: `words` 32-bit words, one per
+/// thread, between two root read-write views (the fill writes `value` and binds its
+/// destination twice).
+pub const KERNELS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), UAV(u1)"
+cbuffer K : register(b0) { uint words; uint value; };
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer src : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void copy(uint3 i : SV_DispatchThreadID) { if (i.x < words) dst.Store(i.x * 4, src.Load(i.x * 4)); }
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void fill(uint3 i : SV_DispatchThreadID) { if (i.x < words) dst.Store(i.x * 4, value); }
+"#;
+
+/// Words one pass moves at most (65,535 groups of 64).
+const PASS_WORDS: u64 = 65_535 * 64;
+
+struct Kernels {
+    root: ID3D12RootSignature,
+    copy: ID3D12PipelineState,
+    fill: ID3D12PipelineState,
+}
+
+/// HLSL compiled with the system's shader compiler (`d3dcompiler_47`).
+pub fn compile(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
+    let entry = format!("{entry}\0");
+    let target = format!("{target}\0");
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let r = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            0,
+            0,
+            &raw mut code,
+            Some(&raw mut errors),
+        )
+    };
+    let bytes = |b: &ID3DBlob| {
+        // SAFETY: a blob's own bytes.
+        unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec() }
+    };
+    match (r, code) {
+        (Ok(()), Some(c)) => Ok(bytes(&c)),
+        _ => Err(errors.map_or_else(|| "no message".into(), |e| String::from_utf8_lossy(&bytes(&e)).into_owned())),
+    }
+}
+
+fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
+    let copy = compile(KERNELS, "copy", "cs_5_1")?;
+    let fill = compile(KERNELS, "fill", "cs_5_1")?;
+    // SAFETY: plain object creation from the shaders' own root signature.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &copy).map_err(|e| e.to_string())?;
+        let pso = |code: &[u8]| -> Result<ID3D12PipelineState, String> {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&raw const desc).map_err(|e| e.to_string())
+        };
+        Ok(Kernels {
+            copy: pso(&copy)?,
+            fill: pso(&fill)?,
+            root,
+        })
+    }
+}
+
+/// Records works on a [`D3d12Host`].
+pub struct D3d12Commands<O> {
+    objects: O,
+    views: Mutex<Option<Views>>,
+    kernels: OnceLock<Option<Kernels>>,
+}
+
+impl<O: HostObjects> D3d12Commands<O> {
+    pub const fn new(objects: O) -> Self {
+        Self {
+            objects,
+            views: Mutex::new(None),
+            kernels: OnceLock::new(),
+        }
+    }
+
+    fn kernels(&self, host: &D3d12Host) -> Result<&Kernels, Skip> {
+        self.kernels
+            .get_or_init(|| {
+                kernels(host.device())
+                    .inspect_err(|e| tracing::error!(error = %e, "the copy and fill passes did not build"))
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(Skip::Unsupported("the copy and fill passes"))
+    }
+
+    /// A pass of `kernel` over `words` words from `dst` (and `src`), in chunks a dispatch
+    /// can hold, each followed by a barrier between unordered accesses.
+    fn pass(
+        &self,
+        host: &D3d12Host,
+        rec: &mut D3d12Rec,
+        fill: Option<u32>,
+        dst: u64,
+        src: u64,
+        words: u64,
+    ) -> Result<(), Skip> {
+        let kernels = self.kernels(host)?;
+        let o = &self.objects;
+        let mut done = 0;
+        while done < words {
+            let count = (words - done).min(PASS_WORDS);
+            let to = o.gpu_address(dst + 4 * done).ok_or(Skip::Missing("title memory on the card"))?;
+            let from = o.gpu_address(src + 4 * done).ok_or(Skip::Missing("title memory on the card"))?;
+            let constants = [count as u32, fill.unwrap_or(0)];
+            // SAFETY: an open list; our own root signature and pipelines, alive with us.
+            unsafe {
+                let list = &rec.list;
+                list.SetComputeRootSignature(&kernels.root);
+                list.SetPipelineState(if fill.is_some() { &kernels.fill } else { &kernels.copy });
+                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, to);
+                list.SetComputeRootUnorderedAccessView(2, from);
+                list.Dispatch(count.div_ceil(64) as u32, 1, 1);
+            }
+            let barrier = match host.model() {
+                BarrierModel::Legacy => HostBarrier::Uav,
+                BarrierModel::Enhanced => HostBarrier::Global {
+                    sync_before: BSync::COMPUTE_SHADING,
+                    sync_after: BSync::ALL,
+                    access_before: BAccess::UNORDERED_ACCESS,
+                    access_after: BAccess::COMMON,
+                },
+            };
+            host.barriers(rec, &[barrier]);
+            done += count;
+        }
+        Ok(())
+    }
+
+    pub const fn objects(&self) -> &O {
+        &self.objects
+    }
+
+    fn views<'a>(
+        &'a self,
+        host: &D3d12Host,
+    ) -> Result<std::sync::MutexGuard<'a, Option<Views>>, Skip> {
+        let mut v = self.views.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if v.is_none() {
+            let d = host.device();
+            *v = Some(Views {
+                rtv: ViewHeap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_VIEWS)?,
+                dsv: ViewHeap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, DEPTH_VIEWS)?,
+            });
+        }
+        Ok(v)
+    }
+
+    fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind) -> Result<(), Skip> {
+        let o = &self.objects;
+        let root = state
+            .root_signature(bind)
+            .ok_or(Skip::Missing("root signature"))?;
+        let root = o.root_signature(root).ok_or(Skip::Missing("root signature"))?;
+        let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline"))?;
+        let pipeline = o.pipeline(pipeline).ok_or(Skip::Missing("pipeline"))?;
+        let compute = bind == Bind::Compute;
+        // SAFETY: an open list of ours; objects the host keeps alive until the list has
+        // run (the resource side holds them for the title's lifetime of the object).
+        unsafe {
+            if compute {
+                list.SetComputeRootSignature(&root);
+            } else {
+                list.SetGraphicsRootSignature(&root);
+            }
+            list.SetPipelineState(&pipeline);
+        }
+        for (slot, value) in state.root_args(bind) {
+            let slot = *slot;
+            let va = |a: u64| o.gpu_address(a).ok_or(Skip::Missing("title memory on the card"));
+            // SAFETY: as above; constants are read during the call.
+            unsafe {
+                match value {
+                    RootValue::Constants { offset, values } => {
+                        let (n, p) = (values.len() as u32, values.as_ptr().cast());
+                        if compute {
+                            list.SetComputeRoot32BitConstants(slot, n, p, *offset);
+                        } else {
+                            list.SetGraphicsRoot32BitConstants(slot, n, p, *offset);
+                        }
+                    }
+                    RootValue::Cbv(a) => {
+                        let a = va(*a)?;
+                        if compute {
+                            list.SetComputeRootConstantBufferView(slot, a);
+                        } else {
+                            list.SetGraphicsRootConstantBufferView(slot, a);
+                        }
+                    }
+                    RootValue::Srv(a) => {
+                        let a = va(*a)?;
+                        if compute {
+                            list.SetComputeRootShaderResourceView(slot, a);
+                        } else {
+                            list.SetGraphicsRootShaderResourceView(slot, a);
+                        }
+                    }
+                    RootValue::Uav(a) => {
+                        let a = va(*a)?;
+                        if compute {
+                            list.SetComputeRootUnorderedAccessView(slot, a);
+                        } else {
+                            list.SetGraphicsRootUnorderedAccessView(slot, a);
+                        }
+                    }
+                    RootValue::Table(h) => {
+                        let t = o
+                            .table(bind, slot, *h)
+                            .ok_or(Skip::Missing("descriptor table"))?;
+                        if compute {
+                            list.SetComputeRootDescriptorTable(slot, t);
+                        } else {
+                            list.SetGraphicsRootDescriptorTable(slot, t);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Graphics state, targets included; `then` records the draw while the target heap
+    /// is held.
+    fn graphics(
+        &self,
+        host: &D3d12Host,
+        list: &ID3D12GraphicsCommandList,
+        state: &State,
+        indexed: bool,
+        then: impl FnOnce(),
+    ) -> Result<(), Skip> {
+        self.roots(list, state, Bind::Graphics)?;
+        let o = &self.objects;
+        let va = |a: u64| o.gpu_address(a).ok_or(Skip::Missing("title memory on the card"));
+        let ib = match (indexed, state.index) {
+            (false, _) => None,
+            (true, None) => return Err(Skip::Missing("index buffer")),
+            (true, Some(ib)) => Some(D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: va(ib.addr)?,
+                SizeInBytes: ib.bytes,
+                Format: DXGI_FORMAT(ib.format as i32),
+            }),
+        };
+        let mut vbs = Vec::new();
+        for (slot, v) in &state.vertex {
+            vbs.push((
+                *slot,
+                D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: va(v.addr)?,
+                    SizeInBytes: v.bytes,
+                    StrideInBytes: v.stride,
+                },
+            ));
+        }
+        let viewports: Vec<D3D12_VIEWPORT> = state
+            .viewports
+            .iter()
+            .map(|v| D3D12_VIEWPORT {
+                TopLeftX: v.x,
+                TopLeftY: v.y,
+                Width: v.width,
+                Height: v.height,
+                MinDepth: v.min_depth,
+                MaxDepth: v.max_depth,
+            })
+            .collect();
+        let scissors: Vec<RECT> = state
+            .scissors
+            .iter()
+            .map(|s| RECT {
+                left: s.left,
+                top: s.top,
+                right: s.right,
+                bottom: s.bottom,
+            })
+            .collect();
+        let mut guard = self.views(host)?;
+        let views = guard.as_mut().expect("made above");
+        let mut colors = Vec::with_capacity(state.colors.len());
+        for c in &state.colors {
+            colors.push(target_view(host, &mut views.rtv, c)?);
+        }
+        let depth = match state.depth {
+            Some(d) => Some(depth_view(host, &mut views.dsv, &d)?),
+            None => None,
+        };
+        // SAFETY: an open list of ours; the views were written just now and are read by
+        // this call, under the heap's lock; arrays outlive the calls.
+        unsafe {
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(state.topology as i32));
+            if let Some(ib) = &ib {
+                list.IASetIndexBuffer(Some(std::ptr::from_ref(ib)));
+            }
+            for (slot, v) in &vbs {
+                list.IASetVertexBuffers(*slot, Some(std::slice::from_ref(v)));
+            }
+            if !viewports.is_empty() {
+                list.RSSetViewports(&viewports);
+            }
+            if !scissors.is_empty() {
+                list.RSSetScissorRects(&scissors);
+            }
+            list.OMSetStencilRef(state.stencil_ref);
+            list.OMSetBlendFactor(Some(&state.blend));
+            list.OMSetRenderTargets(
+                colors.len() as u32,
+                (!colors.is_empty()).then_some(colors.as_ptr()),
+                false,
+                depth.as_ref().map(std::ptr::from_ref),
+            );
+        }
+        then();
+        drop(guard);
+        Ok(())
+    }
+}
+
+fn unknown(what: &'static str) -> impl Fn(windows::core::Error) -> Skip {
+    move |_| Skip::Unsupported(what)
+}
+
+/// The array slice and mip of sub-resource `sub` of a texture of `mips` mips.
+const fn mip_slice(sub: u32, mips: u32) -> (u32, u32) {
+    let mips = if mips == 0 { 1 } else { mips };
+    (sub % mips, sub / mips)
+}
+
+fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE, Skip> {
+    let res = host
+        .resource(view.sub.resource)
+        .ok_or(Skip::Missing("render target"))?;
+    // SAFETY: a live resource of the host's.
+    let d = unsafe { res.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err(Skip::Unsupported("a render target that is not a 2-D texture"));
+    }
+    let (mip, slice) = mip_slice(view.sub.index, u32::from(d.MipLevels));
+    let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(view.format as i32) };
+    let desc = if d.SampleDesc.Count > 1 {
+        D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                    FirstArraySlice: slice,
+                    ArraySize: 1,
+                },
+            },
+        }
+    } else {
+        D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: mip,
+                    FirstArraySlice: slice,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                },
+            },
+        }
+    };
+    let at = heap.take();
+    // SAFETY: a slot of our heap, written under its lock.
+    unsafe { host.device().CreateRenderTargetView(&res, Some(&raw const desc), at) };
+    Ok(at)
+}
+
+fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE, Skip> {
+    let res = host
+        .resource(view.view.sub.resource)
+        .ok_or(Skip::Missing("depth target"))?;
+    // SAFETY: a live resource of the host's.
+    let d = unsafe { res.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 {
+        return Err(Skip::Unsupported("a depth target that is not a single-sampled 2-D texture"));
+    }
+    let (mip, slice) = mip_slice(view.view.sub.index, u32::from(d.MipLevels));
+    let format = if view.view.format == 0 || view.view.format == DXGI_FORMAT_UNKNOWN.0 as u32 {
+        d.Format
+    } else {
+        DXGI_FORMAT(view.view.format as i32)
+    };
+    let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+        Flags: if view.read_only {
+            D3D12_DSV_FLAG_READ_ONLY_DEPTH
+        } else {
+            D3D12_DSV_FLAG_NONE
+        },
+        Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                MipSlice: mip,
+                FirstArraySlice: slice,
+                ArraySize: 1,
+            },
+        },
+    };
+    let at = heap.take();
+    // SAFETY: a slot of our heap, written under its lock.
+    unsafe { host.device().CreateDepthStencilView(&res, Some(&raw const desc), at) };
+    Ok(at)
+}
+
+impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
+    #[allow(clippy::too_many_lines)]
+    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+        let list = &rec.list.clone();
+        let o = &self.objects;
+        let state = &work.state;
+        let shaders = rec.kind != HostKind::Copy;
+        match work.op {
+            Call::Dispatch { x, y, z } | Call::DispatchX { x, y, z, .. } => {
+                if [x, y, z].iter().any(|&n| n > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+                    return Err(Skip::Unsupported("more groups in one dimension than the host runs"));
+                }
+                self.roots(list, state, Bind::Compute)?;
+                // SAFETY: an open list with its compute state set just now.
+                unsafe { list.Dispatch(x, y, z) };
+            }
+            Call::Draw {
+                vertices,
+                instances,
+                first_vertex,
+                first_instance,
+            } => {
+                // SAFETY: as above, with the graphics state set by `graphics`.
+                self.graphics(host, list, state, false, || unsafe {
+                    list.DrawInstanced(vertices, instances, first_vertex, first_instance);
+                })?;
+            }
+            Call::DrawIndexed {
+                indices,
+                instances,
+                first_index,
+                base_vertex,
+                first_instance,
+            } => {
+                // SAFETY: as above.
+                self.graphics(host, list, state, true, || unsafe {
+                    list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
+                })?;
+            }
+            Call::ExecuteIndirect {
+                signature,
+                max,
+                args,
+                count,
+            } => {
+                let sig = o
+                    .command_signature(signature)
+                    .ok_or(Skip::Missing("command signature"))?;
+                let (a, a_off) = o.locate(args, 4).ok_or(Skip::Missing("indirect arguments on the card"))?;
+                let c = match count {
+                    Some(c) => Some(o.locate(c, 4).ok_or(Skip::Missing("indirect count on the card"))?),
+                    None => None,
+                };
+                // SAFETY: an open list; objects alive until it has run.
+                let run = || unsafe {
+                    list.ExecuteIndirect(
+                        &sig,
+                        crate::indirect::command_count(max, None),
+                        &a,
+                        a_off,
+                        c.as_ref().map(|(r, _)| r),
+                        c.as_ref().map_or(0, |(_, off)| *off),
+                    );
+                };
+                match work.bind {
+                    Some(Bind::Compute) => {
+                        self.roots(list, state, Bind::Compute)?;
+                        run();
+                    }
+                    Some(Bind::Graphics) => {
+                        let indexed = state.index.is_some();
+                        self.graphics(host, list, state, indexed, run)?;
+                    }
+                    None => return Err(Skip::Unsupported("an indirect signature with no draw or dispatch")),
+                }
+            }
+            Call::CopyBuffer {
+                dst,
+                dst_offset,
+                src,
+                src_offset,
+                bytes,
+            } => {
+                let d = host.resource(dst).ok_or(Skip::Missing("copy destination"))?;
+                let s = host.resource(src).ok_or(Skip::Missing("copy source"))?;
+                // SAFETY: an open list; resources the host keeps.
+                unsafe { list.CopyBufferRegion(&d, dst_offset, &s, src_offset, bytes) };
+            }
+            Call::CopyResource { dst, src } => {
+                let d = host.resource(dst).ok_or(Skip::Missing("copy destination"))?;
+                let s = host.resource(src).ok_or(Skip::Missing("copy source"))?;
+                // SAFETY: as above.
+                unsafe { list.CopyResource(&d, &s) };
+            }
+            Call::CopyMemory { dst, src, bytes } => {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                let (d, d_off) = o.locate(dst, bytes).ok_or(Skip::Missing("title memory on the card"))?;
+                let (s, s_off) = o.locate(src, bytes).ok_or(Skip::Missing("title memory on the card"))?;
+                let words = [dst, src, bytes].iter().all(|v| v.is_multiple_of(4));
+                if shaders && words {
+                    if dst < src + bytes && src < dst + bytes {
+                        return Err(Skip::Unsupported("a copy whose ends overlap"));
+                    }
+                    self.pass(host, rec, None, dst, src, bytes / 4)?;
+                } else if d == s {
+                    return Err(Skip::Unsupported("a copy within one buffer on a list that runs no shader, or not in whole words"));
+                } else {
+                    // SAFETY: as above.
+                    unsafe { list.CopyBufferRegion(&d, d_off, &s, s_off, bytes) };
+                }
+            }
+            Call::FillMemory { dst, bytes, value } => {
+                if bytes > FILL_MAX {
+                    return Err(Skip::Unsupported("a fill larger than immediate writes cover"));
+                }
+                if !bytes.is_multiple_of(4) || !dst.is_multiple_of(4) {
+                    return Err(Skip::Unsupported("a fill not made of whole 32-bit words"));
+                }
+                if shaders {
+                    self.pass(host, rec, Some(value), dst, dst, bytes / 4)?;
+                    return Ok(());
+                }
+                let base = o.gpu_address(dst).ok_or(Skip::Missing("title memory on the card"))?;
+                let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..bytes / 4)
+                    .map(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                        Dest: base + 4 * i,
+                        Value: value,
+                    })
+                    .collect();
+                let l2: ID3D12GraphicsCommandList2 = list.cast().map_err(unknown("immediate writes"))?;
+                // SAFETY: an open list; `params` outlives the call.
+                unsafe { l2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), None) };
+            }
+            Call::ClearTarget { view, color } => {
+                let mut guard = self.views(host)?;
+                let views = guard.as_mut().expect("made above");
+                let at = target_view(host, &mut views.rtv, &view)?;
+                // SAFETY: an open list; the view was written just now, under the lock.
+                unsafe { list.ClearRenderTargetView(at, &color, None) };
+            }
+            Call::ClearDepth {
+                view,
+                flags,
+                depth,
+                stencil,
+            } => {
+                let mut guard = self.views(host)?;
+                let views = guard.as_mut().expect("made above");
+                let at = depth_view(
+                    host,
+                    &mut views.dsv,
+                    &DepthView {
+                        view,
+                        read_only: false,
+                    },
+                )?;
+                let mut f = D3D12_CLEAR_FLAGS(0);
+                if flags & crate::stream::CLEAR_DEPTH != 0 {
+                    f |= D3D12_CLEAR_FLAG_DEPTH;
+                }
+                if flags & crate::stream::CLEAR_STENCIL != 0 {
+                    f |= D3D12_CLEAR_FLAG_STENCIL;
+                }
+                // SAFETY: as above.
+                unsafe { list.ClearDepthStencilView(at, f, depth, stencil, None) };
+            }
+            _ => return Err(Skip::Unsupported("not a work")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

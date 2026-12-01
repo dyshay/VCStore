@@ -538,6 +538,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcs-gpu-front"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "vcs-gpu-back",
+ "vcs-graph",
+ "vcs-mem",
+ "windows",
+]
+
+[[package]]
 name = "vcs-graph"
 version = "0.1.0"
 
