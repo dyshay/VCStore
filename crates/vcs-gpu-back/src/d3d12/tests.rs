@@ -564,8 +564,10 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
     .expect("heap");
     // SAFETY: a heap of ours.
     let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-    for (format, view) in [(65u32, 61u32), (28, 41), (10, 16)] {
-        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0x1, layout: 0, address: 0 };
+    // The last: a 32-bit unsigned texture written as unordered access, read as shared-
+    // exponent colour.
+    for (format, view, flags) in [(65u32, 61u32, 0x1), (28, 41, 0x1), (10, 16, 0x1), (42, 67, 0x4)] {
+        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags, layout: 0, address: 0 };
         let tex = title_texture(&device, &d).expect("made");
         assert!(vcs_desc::d3d12::facts(&tex).castable, "format {format}");
         let h = HostView {
@@ -590,6 +592,8 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
     // Depth keeps its family: not castable, and made as before.
     let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 45, sample_count: 1, flags: 0x2, layout: 0, address: 0 };
     assert!(!vcs_desc::d3d12::facts(&title_texture(&device, &d).expect("made")).castable);
+    let errors = D3d12Host::new(&device, false).expect("host").debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
 }
 
 /// Render-target and depth views are checked as D3D12 checks them before they are made:

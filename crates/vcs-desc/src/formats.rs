@@ -331,14 +331,15 @@ pub const fn typeless(format: u32) -> bool {
 
 /// Bits per element of the uncompressed colour formats a host copy of a title texture may
 /// be viewed as when the card allows casts across families (the console casts views to
-/// any format of the same size); 0 for the others (typeless, depth, block-compressed,
-/// shared-exponent, video and packed formats keep their family).
+/// any format of the same size; the shared-exponent colour among the 32-bit ones, which
+/// the RTX 4090 takes); 0 for the others (typeless, depth, block-compressed, video and
+/// packed formats keep their family).
 #[must_use]
 pub const fn castable_bits(format: u32) -> u32 {
     match format {
         2..=4 => 128,
         10..=14 | 16..=18 => 64,
-        24 | 25 | 26 | 28..=32 | 34..=38 | 41..=43 | 87 | 88 | 91 | 93 => 32,
+        24 | 25 | 26 | 28..=32 | 34..=38 | 41..=43 | 67 | 87 | 88 | 91 | 93 => 32,
         49..=52 | 54 | 56..=59 | 85 | 86 | 115 => 16,
         61..=65 => 8,
         _ => 0,
