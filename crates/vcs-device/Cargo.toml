@@ -19,7 +19,7 @@ vcs-gpu-back.workspace = true
 vcs-desc.workspace = true
 vcs-formats.workspace = true
 vcs-res.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Performance"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Performance"] }
 
 [lints]
 workspace = true

@@ -249,11 +249,16 @@ struct Heap {
     desc: HeapDesc,
     address: u64,
     kind: MemType,
+    /// The alignment (log2) its memory was taken at, or `None` when the memory is the
+    /// title's own (a heap opened on an existing allocation).
+    owned: Option<u32>,
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        memory::free_as(ObjectType::Resource, self.address, self.kind, 16, false, self.desc.size);
+        if let Some(align_log2) = self.owned {
+            memory::free_as(ObjectType::Resource, self.address, self.kind, align_log2, false, self.desc.size);
+        }
     }
 }
 
@@ -266,14 +271,32 @@ const fn mem_type(heap_kind: u32) -> MemType {
     if heap_kind == READBACK { MemType::GraphicsCacheable } else { MemType::GraphicsWriteCombined }
 }
 
-/// Device method `CreateHeap(desc, iid, out)`.
+/// The alignment (log2) of a heap's memory: the one its description asks for, 64 KiB
+/// when it asks none (4 MiB is the other the console takes, for multi-sampled
+/// resources); `None` when that is not a power of two.
+fn heap_alignment(desc: &HeapDesc) -> Option<u32> {
+    let alignment = desc.alignment.max(PAGE);
+    alignment.is_power_of_two().then(|| alignment.trailing_zeros())
+}
+
+/// Device method `CreateHeap(desc, iid, out)`: memory of the heap type's memory type, asked
+/// of the allocator at the alignment the description gives (the resources placed in it
+/// are aligned from its start; the allocator's attributes hold at most 512 KiB, larger
+/// blocks come in 2 MiB pages).
 pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let Some(align_log2) = heap_alignment(&desc) else {
+        return E_INVALIDARG;
+    };
+    if out.is_null() && object::is(iid, &HEAP_IIDS) {
+        // Asked only whether creation would succeed: nothing is made.
+        return S_FALSE;
+    }
     let kind = mem_type(desc.properties.kind);
-    let Some(address) = memory::alloc_as(ObjectType::Resource, desc.size, kind, 16, false) else {
+    let Some(address) = memory::alloc_as(ObjectType::Resource, desc.size, kind, align_log2, false) else {
         return E_OUTOFMEMORY;
     };
     let h = Box::new(Heap {
@@ -281,6 +304,56 @@ pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const I
         desc,
         address,
         kind,
+        owned: Some(align_log2),
+    });
+    object::hand_out(HEAP, h, iid, &HEAP_IIDS, out)
+}
+
+/// Device method `CreateHeap1(desc, protected session, iid, out)`: [`create_heap`] with a
+/// protected session, which means nothing here (content protection is not emulated).
+pub extern "system" fn create_heap1(this: This, desc: *const HeapDesc, _protected: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    create_heap(this, desc, iid, out)
+}
+
+/// The whole allocation `address` lies in, as the host's (and so the title's) memory
+/// query gives it: its base and the bytes of all its regions; `None` for an address no
+/// allocation holds.
+fn allocation_around(address: u64) -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let query = |at: u64| {
+        // SAFETY: an all-zero structure is valid; the query only reads the address map.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of any address is safe; it writes at most the structure.
+        let n = unsafe { VirtualQuery(at as *const std::ffi::c_void, &raw mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0 && info.State != MEM_FREE).then_some(info)
+    };
+    let first = query(address)?;
+    let base = first.AllocationBase as u64;
+    let mut end = base;
+    while let Some(info) = query(end).filter(|i| i.AllocationBase as u64 == base) {
+        end = info.BaseAddress as u64 + info.RegionSize as u64;
+    }
+    (end > base).then_some((base, end - base))
+}
+
+/// Device method `OpenExistingHeapFromAddress(address, iid, out)`: a heap over the whole
+/// allocation the title made that `address` lies in, in system memory the CPU reaches
+/// (custom properties: write-back pages, the system pool); placed resources lie in it as
+/// in any heap. Its memory stays the title's.
+pub extern "system" fn open_heap_at(_: This, address: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    const CUSTOM: u32 = 4;
+    const WRITE_BACK: u32 = 3;
+    const SYSTEM_POOL: u32 = 1;
+    let Some((base, size)) = (!address.is_null()).then(|| allocation_around(address as u64)).flatten() else {
+        return E_INVALIDARG;
+    };
+    let properties = HeapProperties { kind: CUSTOM, cpu_page: WRITE_BACK, pool: SYSTEM_POOL, creation_nodes: 1, visible_nodes: 1 };
+    let h = Box::new(Heap {
+        object: Object::new(&HEAP_FUNCTIONS),
+        desc: HeapDesc { size, properties, alignment: PAGE, flags: 0 },
+        address: base,
+        kind: MemType::GraphicsCacheable,
+        owned: None,
     });
     object::hand_out(HEAP, h, iid, &HEAP_IIDS, out)
 }
@@ -943,7 +1016,7 @@ pub extern "system" fn copyable_footprints1(
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 12] {
+pub fn device_methods() -> [(usize, *const ()); 14] {
     [
         (0x130, copyable_footprints as *const ()),
         (0x160, create_at_address as *const ()),
@@ -952,7 +1025,9 @@ pub fn device_methods() -> [(usize, *const ()); 12] {
         (0x370, create_placed1 as *const ()),
         (0x400, create_placed2 as *const ()),
         (0x430, create_component_placed2 as *const ()),
+        (0x2b8, open_heap_at as *const ()),
         (0x2e0, create_committed1 as *const ()),
+        (0x2e8, create_heap1 as *const ()),
         (0x2f8, allocation_info1 as *const ()),
         (0x360, allocation_info2 as *const ()),
         (0x368, create_committed2 as *const ()),
@@ -1212,6 +1287,58 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// Heaps take the alignment their description asks (64 KiB when none, 4 MiB for
+    /// multi-sampled resources), refuse one that is not a power of two, answer a
+    /// capability test without making anything, and the newer creation is the same.
+    #[test]
+    fn heaps_take_the_alignment_they_ask_for() {
+        let hd = |alignment| HeapDesc { size: 1 << 20, properties: HeapProperties::default(), alignment, flags: 0 };
+        assert_eq!(heap_alignment(&hd(0)), Some(16));
+        assert_eq!(heap_alignment(&hd(PAGE)), Some(16));
+        assert_eq!(heap_alignment(&hd(MSAA)), Some(22));
+        assert_eq!(heap_alignment(&hd(3 << 16)), None);
+        let null: This = std::ptr::null();
+        let mut h = null;
+        assert_eq!(create_heap(null, &hd(3 << 16), &HEAP_IIDS[0], &mut h), E_INVALIDARG);
+        assert_eq!(create_heap(null, &hd(0), &HEAP_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_heap1(null, &hd(MSAA), null, &HEAP_IIDS[1], &mut h), S_OK);
+        assert_eq!(heap(h).owned, Some(22), "given back at the alignment it was taken at");
+        let mut back = hd(0);
+        heap_desc(h, &mut back);
+        assert_eq!((back.size, back.alignment), (1 << 20, MSAA));
+        assert_eq!(heap_release(h), 0);
+    }
+
+    /// A heap opened on an allocation the title made covers all of it from its base,
+    /// whatever address inside it is given, in CPU-reachable system memory, and leaves
+    /// the memory to the title; an address no allocation holds is refused.
+    #[test]
+    fn heaps_opened_on_an_allocation_cover_it_and_leave_it_to_the_title() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = 3 * PAGE as usize;
+        // SAFETY: a fresh reservation of our own, committed, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let null: This = std::ptr::null();
+        let mut h = null;
+        // SAFETY: inside the allocation.
+        let inside = unsafe { at.cast::<u8>().add(PAGE as usize + 8) };
+        assert_eq!(open_heap_at(null, inside, &HEAP_IIDS[0], &mut h), S_OK);
+        assert_eq!((heap_address(h), heap(h).desc.size, heap(h).owned), (at as u64, len as u64, None));
+        assert_eq!((heap(h).desc.properties.kind, heap(h).desc.properties.cpu_page), (4, 3));
+        let mut r = null;
+        let d = buffer(100);
+        assert_eq!(create_placed(null, h, PAGE, &d, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), at as u64 + PAGE);
+        assert_eq!(release(r), 0);
+        assert_eq!(heap_release(h), 0);
+        // SAFETY: the allocation is still the test's: writing to it shows it was not freed.
+        unsafe { inside.write(7) };
+        assert_eq!(open_heap_at(null, std::ptr::null(), &HEAP_IIDS[0], &mut h), E_INVALIDARG);
+        // SAFETY: our reservation, released once.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
     }
 
     /// The newer placed creations lie in their heap at their offset, from the newer
