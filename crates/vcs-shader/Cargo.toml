@@ -1,0 +1,62 @@
+# Taken from VIctory (GPL-3.0), crates/victory-shader/Cargo.toml at 3126bff1, adapted for VCStore.
+[package]
+name = "vcs-shader"
+description = "Xbox shader containers (DXBC/DXIL + precompiled GFX10) to host shaders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+[features]
+# Host D3D12 pipeline checks (`emit::host`).
+host = ["dep:windows"]
+# Debugging switches (emitted-module dumps and the like).
+diagnostics = []
+
+[[bench]]
+name = "guard_runs"
+harness = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+# Relaxed lints for code taken from VIctory, until it is tidied for the workspace's
+# pedantic set (see the root Cargo.toml).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+# Tuple-heavy signatures and indexed loops in the translator, as in VIctory.
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
