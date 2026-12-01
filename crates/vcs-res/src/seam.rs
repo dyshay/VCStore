@@ -62,19 +62,27 @@ impl HostList {
     }
 }
 
-/// The host's shader-visible view heap.
+/// The host's shader-visible heaps.
 ///
 /// VIctory: `descriptor/host.rs`'s `probe_view_limit` created the host's
 /// shader-visible heap once, read the card's limit (NVIDIA: about
 /// 1,000,000 views) and told the translator (`vcs_shader::emit`'s view heap
-/// limit), so that indices past it read the null slot.
+/// limit) as a side effect, so that indices past it read the null slot.
 ///
 /// VCStore needs: the same fact, probed once at start with the device, before
-/// any translation or translation key ([`crate::shader_cache::Settings`]).
-/// `desc` implements it.
+/// any translation or translation key, and **returned**: the limit and the
+/// direct regions `desc` lays out below it enter the translation key
+/// explicitly ([`crate::shader_cache::HostFacts`]), and the translator is
+/// told from the facts ([`crate::shader_cache::HostFacts::apply`]), the same
+/// way in a preload child that has no device. `desc` implements it
+/// (`vcs_desc::d3d12::probe_view_limit`, then `vcs_desc::HostHeaps::over`).
 pub trait Descriptors: Send + Sync {
-    /// Tells the translator the host's view heap limit, once.
-    fn probe_view_limit(&self) {}
+    /// The host's heaps: the view heap's size (its null slot) and the direct
+    /// regions of the view and sampler heaps. Called once. Default: `None`,
+    /// no limit known (translations clamp nothing; a run without `desc`).
+    fn probe_view_limit(&self) -> Option<vcs_desc::HostHeaps> {
+        None
+    }
 }
 
 /// The title's frame count.

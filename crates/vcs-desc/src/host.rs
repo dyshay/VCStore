@@ -1,19 +1,21 @@
 //! The host side `desc` drives, behind one trait so the model runs on the CPU.
 //!
-//! Two heaps:
+//! Three heaps:
 //!
 //! - the **shader-visible view heap**, capped by the card (NVIDIA: 1,000,000 views; its
 //!   last slot is kept null, and translated shaders read it for any index at or past
 //!   it);
 //! - a **staging heap**, CPU-only, where views are made once and copied from: the
-//!   content cache ([`crate::cache`]) owns its slots.
+//!   content cache ([`crate::cache`]) owns its slots;
+//! - the **shader-visible sampler heap**, 2,048 samplers on every host
+//!   ([`crate::samplers`]), where samplers are made in place.
 //!
 //! Making a host view from a console description needs the resource side (which host
 //! resource an address names, its format, the colour twin of a depth surface read as a
 //! UAV), so [`Host::make`] is where the resource side plugs in. On the card it is
 //! [`crate::d3d12::D3d12Host`]; in tests, [`FakeHost`].
 
-use crate::decode::View;
+use crate::decode::{Sampler, View};
 
 /// A slot of the shader-visible view heap.
 pub type HostSlot = u32;
@@ -66,6 +68,14 @@ pub trait Host {
     }
     /// Makes the host view of `view` used as `usage` into staging slot `into`.
     fn make(&mut self, view: &View, usage: Usage, into: Staged) -> Result<(), MakeError>;
+    /// Samplers the shader-visible sampler heap holds (0: none).
+    fn samplers(&self) -> u32 {
+        0
+    }
+    /// Makes `sampler` at `slot` of the shader-visible sampler heap.
+    fn make_sampler(&mut self, _slot: HostSlot, _sampler: &Sampler) -> Result<(), MakeError> {
+        Err(MakeError("no sampler heap"))
+    }
 }
 
 /// What a fake slot holds.
@@ -94,6 +104,12 @@ pub struct FakeHost {
     pub generation: u32,
     /// [`Host::make`] fails for views at this address.
     pub refuse_address: Option<u64>,
+    /// The sampler heap ([`crate::samplers::HOST_SAMPLERS`] slots): what each holds.
+    pub sampler_slots: Vec<Option<Sampler>>,
+    /// Samplers made.
+    pub samplers_made: u64,
+    /// [`Host::make_sampler`] fails for samplers with this LOD bias.
+    pub refuse_lod_bias: Option<i16>,
 }
 
 impl FakeHost {
@@ -107,6 +123,9 @@ impl FakeHost {
             copies: 0,
             generation: 0,
             refuse_address: None,
+            sampler_slots: vec![None; crate::samplers::HOST_SAMPLERS as usize],
+            samplers_made: 0,
+            refuse_lod_bias: None,
         }
     }
 
@@ -163,6 +182,19 @@ impl Host for FakeHost {
             generation: self.generation,
         });
         self.made += 1;
+        Ok(())
+    }
+
+    fn samplers(&self) -> u32 {
+        self.sampler_slots.len() as u32
+    }
+
+    fn make_sampler(&mut self, slot: HostSlot, sampler: &Sampler) -> Result<(), MakeError> {
+        if self.refuse_lod_bias == Some(sampler.lod_bias) {
+            return Err(MakeError("refused by the test"));
+        }
+        self.sampler_slots[slot as usize] = Some(*sampler);
+        self.samplers_made += 1;
         Ok(())
     }
 }

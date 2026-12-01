@@ -270,7 +270,9 @@ fork-join over helpers: that work moves to the workers or to `mem`.
 | Region | Holds |
 |---|---|
 | **Direct** `[0, T)` | Title slots that shaders index by a computed value, at their own index |
-| **Ring** `[T, 1,000,000)` | Tables made per frame, three frames deep |
+| **Guard** `T` | A null view: an index a shader computes is clamped to T, so it can never read the ring |
+| **Ring** `[T + 1, null)` | Tables made per frame, three frames deep |
+| **Null** (last slot) | The null view other out-of-range indices read |
 
 **The ring is too small at T = 720,896**: it leaves 279,104 views, about
 93,000 per frame over three frames, while VIctory exhausted 262,144 (with
