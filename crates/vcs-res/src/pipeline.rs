@@ -1,8 +1,8 @@
 // Taken from VIctory (GPL-3.0), crates/victory-gpu/src/pipeline.rs at 3126bff1, adapted for VCStore.
 //! Pipeline states. Both descriptions start as on PC: the root signature,
-//! then the shader stages (five for graphics, one for compute); streams
-//! carry the rest of the graphics state as subobjects of the standard
-//! types.
+//! then the shader stages (five for graphics, one for compute), then the
+//! rest of the graphics state; streams carry it as subobjects of the
+//! standard types and the console's own.
 //!
 //! Host pipelines are made on a pipeline's first draw, not at creation:
 //! The title creates some 60,000 pipelines in its first 20
@@ -10,9 +10,9 @@
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
 //!
-//! shortcut: only vertex plus pixel pipelines from streams and compute
-//! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only.
+//! shortcut: only vertex or mesh plus pixel pipelines and compute pipelines
+//! get host pipelines; tessellation and geometry stages keep their
+//! containers only.
 //!
 //! **The packet.** Every console pipeline object holds, right after its
 //! header (offset 0x10), the 8-dword command packet that sets it. The
@@ -920,31 +920,108 @@ fn packet_kinds(shaders: &[Arc<Shader>]) -> PacketKinds {
     kinds
 }
 
-/// Device method.
+/// Device method 0x50 `CreateGraphicsPipelineState(desc, iid, out)`: the
+/// stages and the graphics state of the plain description.
 pub(crate) extern "system" fn create_graphics(
     _: This,
     desc: *const GraphicsHead,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(desc) = (unsafe { desc.as_ref() }) else {
+    graphics(desc, Extensions::NONE, iid, out)
+}
+
+/// Device method 0x1e0 `CreateGraphicsPipelineStateX(desc, extension count,
+/// extensions, iid, out)`: the plain description plus the console's
+/// extended descriptions ([`Extensions`]).
+pub(crate) extern "system" fn create_graphics_x(
+    _: This,
+    desc: *const GraphicsHead,
+    count: u32,
+    extensions: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let Some(extensions) = Extensions::graphics(count, extensions) else {
         return E_INVALIDARG;
     };
-    let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
+    graphics(desc, extensions, iid, out)
+}
+
+fn graphics(desc: *const GraphicsHead, extensions: Extensions, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(head) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if extensions.depth_stencil {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("graphics pipelines with the console's depth-stencil options: made without them (logged once)"));
+    }
+    let stages = GRAPHICS_STAGES.iter().zip(&head.stages);
     let shaders: Vec<_> = stages.filter_map(|(s, c)| copy(s, c)).collect();
     #[cfg(windows)]
     let trace = loose_trace::begin(loose_trace::Operation::Graphics)
-        .map(|event| loose_trace::Created::new(event, desc.root as usize, &shaders));
+        .map(|event| loose_trace::Created::new(event, head.root as usize, &shaders));
+    // SAFETY: the description is the whole plain graphics description, of
+    // which `GraphicsHead` is the start.
+    #[cfg(windows)]
+    let state = unsafe {
+        host::GraphicsState::from_desc(&*desc.cast::<windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC>())
+    };
     hand_out(
         shaders,
         #[cfg(windows)]
-        None,
+        Some(Box::new(state)),
         #[cfg(windows)]
         trace,
         iid,
         out,
     )
+}
+
+/// The console's extended descriptions of `CreateGraphicsPipelineStateX` and
+/// `CreateComputePipelineStateX`: each a type, then the largest of its kinds
+/// (graphics: 64 bytes in all, compute: 28). What they set is how the
+/// console's hardware schedules the pipeline's waves (shader limits,
+/// tessellation parameters), the order of its depth test and pixel shader
+/// (pixel shader options) and stencil settings beyond the host's description
+/// (per-face masks and reference values, colour writes on depth failure);
+/// none of them changes what a translated shader computes.
+/// shortcut: the host pipeline is made without them; the depth-stencil
+/// options are counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Extensions {
+    /// Depth-stencil options asked for (graphics type 1).
+    depth_stencil: bool,
+}
+
+impl Extensions {
+    const NONE: Extensions = Extensions { depth_stencil: false };
+    const GRAPHICS_SIZE: usize = 64;
+    const COMPUTE_SIZE: usize = 28;
+
+    /// The extended graphics descriptions; `None` (a bad argument) for a count
+    /// with no array or a type the console does not have (0-3).
+    fn graphics(count: u32, at: *const u8) -> Option<Extensions> {
+        let types = Self::types(count, at, Self::GRAPHICS_SIZE)?;
+        types.iter().all(|&t| t <= 3).then(|| Extensions { depth_stencil: types.contains(&1) })
+    }
+
+    /// The extended compute descriptions (only shader limits, type 0).
+    fn compute(count: u32, at: *const u8) -> Option<Extensions> {
+        Self::types(count, at, Self::COMPUTE_SIZE)?.iter().all(|&t| t == 0).then_some(Self::NONE)
+    }
+
+    fn types(count: u32, at: *const u8, size: usize) -> Option<Vec<u32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes `count` descriptions of `size` bytes.
+        Some((0..count as usize).map(|i| unsafe { at.add(i * size).cast::<u32>().read_unaligned() }).collect())
+    }
 }
 
 /// Device method.
@@ -981,18 +1058,21 @@ fn compute(desc: *const ComputeHead, iid: *const Iid, out: *mut This, _extended:
     )
 }
 
-/// Device method 0x1f0: the plain compute description plus console
-/// extensions `(desc, extension count, extensions, iid, out)`.
-/// shortcut: the extensions (console shader settings) are ignored, as is
-/// the rest of the description.
+/// Device method 0x1f0 `CreateComputePipelineStateX(desc, extension count,
+/// extensions, iid, out)`: the plain compute description plus the console's
+/// extended descriptions (shader limits only, [`Extensions`]). The console's
+/// `CreateComputePipelineState` is inlined to this with no extension.
 pub(crate) extern "system" fn create_compute_x(
     _: This,
     desc: *const ComputeHead,
-    _extensions: u32,
-    _extended: *const u8,
+    count: u32,
+    extensions: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if Extensions::compute(count, extensions).is_none() {
+        return E_INVALIDARG;
+    }
     compute(desc, iid, out, true)
 }
 
@@ -1254,10 +1334,18 @@ pub(crate) struct StreamDesc {
     stream: *const u8,
 }
 
-/// A subobject type's size (type included), and the stage it is if it is a
-/// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// A subobject type's size (type included, padded to 8 bytes), and the stage
+/// it is if it is a shader. The console numbers amplification and mesh
+/// shaders 23 and 24 (PC: 24 and 25), its own subobjects 25 to 29 (pixel
+/// shader options, depth-stencil options, graphics shader limits,
+/// tessellation parameters, compute shader limits) and the later standard
+/// ones from 100 (depth-stencil 2, rasterizer 1 and 2).
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_DEPTH_STENCIL_DESC2, D3D12_RASTERIZER_DESC1, D3D12_RASTERIZER_DESC2};
+    /// A subobject of 32-bit fields: the type, then `T` at +4.
+    const fn sized<T>() -> usize {
+        (4 + size_of::<T>()).next_multiple_of(8)
+    }
     let stage = |name| Some((24, Some(name)));
     match kind {
         1 => stage("vertex"),
@@ -1278,6 +1366,19 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        // Pixel shader options: 8 words.
+        25 => Some((40, None)),
+        // Depth-stencil options: 4 words and 6 bytes.
+        26 => Some((32, None)),
+        // Graphics shader limits: 15 words.
+        27 => Some((64, None)),
+        // Tessellation parameters: 3 words.
+        28 => Some((16, None)),
+        // Compute shader limits: 6 words.
+        29 => Some((32, None)),
+        100 => Some((sized::<D3D12_DEPTH_STENCIL_DESC2>(), None)),
+        101 => Some((sized::<D3D12_RASTERIZER_DESC1>(), None)),
+        102 => Some((sized::<D3D12_RASTERIZER_DESC2>(), None)),
         _ => None,
     }
 }
@@ -1343,7 +1444,7 @@ pub(crate) extern "system" fn create_stream(
             unsafe {
                 graphics.read(kind, desc.stream.add(at))
             };
-            has_depth_stencil |= matches!(kind, 11 | 21);
+            has_depth_stencil |= matches!(kind, 11 | 21 | 100);
         }
         at += size;
     }
@@ -1508,6 +1609,8 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
 
     #[cfg(windows)]
     fn program(words: &[u32]) -> vcs_shader::NativeProgram {
@@ -1866,32 +1969,46 @@ mod tests {
         println!("{checked} serialized pipelines read back");
     }
 
+    /// A plain graphics description with a vertex and a pixel stage, as the
+    /// title fills one: one `R8G8B8A8_UNORM` target, `D32_FLOAT` depth,
+    /// triangles, one input element.
+    fn plain_desc(vs: &[u8], ps: &[u8], semantic: &std::ffi::CStr) -> (D3D12_GRAPHICS_PIPELINE_STATE_DESC, Box<[D3D12_INPUT_ELEMENT_DESC; 1]>) {
+        let elements = Box::new([D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(semantic.as_ptr().cast()),
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            ..Default::default()
+        }]);
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            SampleMask: 0xF,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: 1 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
+        desc.DepthStencilState.DepthEnable = true.into();
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        desc.BlendState.RenderTarget[0].BlendEnable = true.into();
+        (desc, elements)
+    }
+
+    fn release_pipeline(p: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(p, 0x10)(p)
+    }
+
     #[test]
     fn pipelines_keep_their_shaders() {
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
-        let none = || Bytecode {
-            code: std::ptr::null(),
-            size: 0,
-        };
-        let desc = GraphicsHead {
-            root: std::ptr::null(),
-            stages: [
-                Bytecode {
-                    code: vs.as_ptr(),
-                    size: vs.len(),
-                },
-                Bytecode {
-                    code: ps.as_ptr(),
-                    size: ps.len(),
-                },
-                none(),
-                none(),
-                none(),
-            ],
-        };
+        let (desc, _elements) = plain_desc(&vs, &ps, c"POSITION");
+        let desc: *const GraphicsHead = (&raw const desc).cast();
         let mut p = std::ptr::null();
         assert_eq!(
-            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
         assert_eq!(
@@ -1900,12 +2017,126 @@ mod tests {
         );
         // A second pipeline with the same pixel shader shares its container.
         let mut q = std::ptr::null();
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
+        create_graphics(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut q);
         assert!(Arc::ptr_eq(
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
         ));
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+        assert_eq!(release_pipeline(p), 0);
+        assert_eq!(release_pipeline(q), 0);
+    }
+
+    /// The plain description's graphics state reaches the host pipeline's
+    /// description, as a stream's does (it was dropped: such pipelines got
+    /// no host pipeline).
+    #[test]
+    fn plain_descriptions_carry_their_graphics_state() {
+        let (vs, ps) = ([5u8, 1], [5u8, 2]);
+        let (desc, elements) = plain_desc(&vs, &ps, c"TEXCOORD");
+        let mut p = std::ptr::null();
+        assert_eq!(create_graphics(std::ptr::null(), (&raw const desc).cast(), &PIPELINE_IIDS[0], &mut p), S_OK);
+        drop(elements);
+        let g = pipeline(p).host.graphics.as_deref().expect("graphics state");
+        assert_eq!(g.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        assert_eq!((g.targets.NumRenderTargets, g.targets.RTFormats[0]), (1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        let (again, _e) = plain_desc(&vs, &ps, c"TEXCOORD");
+        // SAFETY: a whole description.
+        let fresh = unsafe { host::GraphicsState::from_desc(&again) };
+        assert_eq!(g.describe(), fresh.describe());
+        let text = g.describe();
+        assert!(text.contains("TEXCOORD"), "{text}");
+        assert_eq!(release_pipeline(p), 0);
+    }
+
+    /// `CreateGraphicsPipelineStateX` takes the console's extended
+    /// descriptions (types 0 to 3, 64 bytes each) and refuses a count without
+    /// an array or a type it does not have; `CreateComputePipelineStateX`
+    /// takes shader limits only (28 bytes each).
+    #[test]
+    fn extended_descriptions_are_checked() {
+        let (vs, ps) = ([6u8, 1], [6u8, 2]);
+        let (desc, _elements) = plain_desc(&vs, &ps, c"POSITION");
+        let desc: *const GraphicsHead = (&raw const desc).cast();
+        let mut ext = [0u8; 128];
+        ext[64..68].copy_from_slice(&1u32.to_le_bytes());
+        let mut p = std::ptr::null();
+        assert_eq!(create_graphics_x(std::ptr::null(), desc, 2, ext.as_ptr(), &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p).len(), 2);
+        assert_eq!(release_pipeline(p), 0);
+        let mut q = std::ptr::null();
+        assert_eq!(create_graphics_x(std::ptr::null(), desc, 1, std::ptr::null(), &PIPELINE_IIDS[0], &mut q), E_INVALIDARG);
+        ext[64..68].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(create_graphics_x(std::ptr::null(), desc, 2, ext.as_ptr(), &PIPELINE_IIDS[0], &mut q), E_INVALIDARG);
+        assert!(q.is_null());
+
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let cs = ComputeHead { root: std::ptr::null(), stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+        let limits = [0u8; 56];
+        let mut c = std::ptr::null();
+        assert_eq!(create_compute_x(std::ptr::null(), &cs, 2, limits.as_ptr(), &PIPELINE_IIDS[0], &mut c), S_OK);
+        assert_eq!(release_pipeline(c), 0);
+        let mut bad = limits;
+        bad[28] = 1;
+        let mut d = std::ptr::null();
+        assert_eq!(create_compute_x(std::ptr::null(), &cs, 2, bad.as_ptr(), &PIPELINE_IIDS[0], &mut d), E_INVALIDARG);
+        assert!(d.is_null());
+    }
+
+    /// A stream with the console's own subobjects (25 to 29) and the later
+    /// standard ones (100 to 102) is read to its end: the render target
+    /// formats after them are kept (reading stopped at the first of them),
+    /// and depth-stencil 2 and rasterizer 2 give their state.
+    #[test]
+    fn streams_read_past_the_consoles_own_subobjects() {
+        fn sub(stream: &mut Vec<u8>, kind: u32, size: usize, fill: impl Fn(&mut [u8])) {
+            let mut s = vec![0u8; size];
+            s[..4].copy_from_slice(&kind.to_le_bytes());
+            fill(&mut s);
+            stream.extend(s);
+        }
+        fn word(s: &mut [u8], at: usize, v: u32) {
+            s[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let vs = [7u8; 3];
+        let mut stream = Vec::new();
+        sub(&mut stream, 1, 24, |s| {
+            s[8..16].copy_from_slice(&(vs.as_ptr() as u64).to_le_bytes());
+            s[16..24].copy_from_slice(&(vs.len() as u64).to_le_bytes());
+        });
+        for (kind, size) in [(25, 40), (26, 32), (27, 64), (28, 16), (29, 32)] {
+            sub(&mut stream, kind, size, |_| {});
+        }
+        // Depth-stencil 2 (from +4): depth on, func GREATER (5), stencil on,
+        // front masks 0x12 and 0x34, depth bounds on.
+        sub(&mut stream, 100, 64, |s| {
+            word(s, 4, 1);
+            word(s, 8, 1);
+            word(s, 12, 5);
+            word(s, 16, 1);
+            s[4 + 32] = 0x12;
+            s[4 + 33] = 0x34;
+            word(s, 4 + 56, 1);
+        });
+        // Rasterizer 2 (from +4): solid (3), cull front (2), depth bias 3.6.
+        sub(&mut stream, 102, 48, |s| {
+            word(s, 4, 3);
+            word(s, 8, 2);
+            s[16..20].copy_from_slice(&3.6f32.to_le_bytes());
+        });
+        sub(&mut stream, 15, 40, |s| {
+            word(s, 4, DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32);
+            word(s, 36, 1);
+        });
+        let g = read_stream_graphics(&stream);
+        assert_eq!((g.targets.NumRenderTargets, g.targets.RTFormats[0]), (1, DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(g.depth.DepthEnable.as_bool() && g.depth.StencilEnable.as_bool() && g.depth_bounds);
+        assert_eq!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER);
+        assert_eq!((g.depth.StencilReadMask, g.depth.StencilWriteMask), (0x12, 0x34));
+        assert_eq!((g.rasterizer.CullMode, g.rasterizer.DepthBias), (D3D12_CULL_MODE_FRONT, 4));
+        assert_eq!(subobject(100).map(|s| s.0), Some(64));
+        assert_eq!(subobject(101).map(|s| s.0), Some(48));
+        assert_eq!(subobject(102).map(|s| s.0), Some(48));
     }
 
     /// The stream layout the title builds: root

@@ -286,9 +286,102 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::format::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
+                // Depth-stencil 2: the front face's masks stand for both
+                // faces (the host's description has one pair).
+                100 => {
+                    let d = data.cast::<D3D12_DEPTH_STENCIL_DESC2>().read_unaligned();
+                    let op = |f: D3D12_DEPTH_STENCILOP_DESC1| D3D12_DEPTH_STENCILOP_DESC {
+                        StencilFailOp: f.StencilFailOp,
+                        StencilDepthFailOp: f.StencilDepthFailOp,
+                        StencilPassOp: f.StencilPassOp,
+                        StencilFunc: f.StencilFunc,
+                    };
+                    self.depth_bounds = d.DepthBoundsTestEnable.as_bool();
+                    self.depth = D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: d.DepthEnable,
+                        DepthWriteMask: d.DepthWriteMask,
+                        DepthFunc: d.DepthFunc,
+                        StencilEnable: d.StencilEnable,
+                        StencilReadMask: d.FrontFace.StencilReadMask,
+                        StencilWriteMask: d.FrontFace.StencilWriteMask,
+                        FrontFace: op(d.FrontFace),
+                        BackFace: op(d.BackFace),
+                    };
+                }
+                // Rasterizer 1 and 2: the depth bias as a float.
+                101 => {
+                    let r = data.cast::<D3D12_RASTERIZER_DESC1>().read_unaligned();
+                    self.rasterizer = D3D12_RASTERIZER_DESC {
+                        FillMode: r.FillMode,
+                        CullMode: r.CullMode,
+                        FrontCounterClockwise: r.FrontCounterClockwise,
+                        DepthBias: r.DepthBias.round() as i32,
+                        DepthBiasClamp: r.DepthBiasClamp,
+                        SlopeScaledDepthBias: r.SlopeScaledDepthBias,
+                        DepthClipEnable: r.DepthClipEnable,
+                        MultisampleEnable: r.MultisampleEnable,
+                        AntialiasedLineEnable: r.AntialiasedLineEnable,
+                        ForcedSampleCount: r.ForcedSampleCount,
+                        ConservativeRaster: r.ConservativeRaster,
+                    };
+                }
+                102 => {
+                    let r = data.cast::<D3D12_RASTERIZER_DESC2>().read_unaligned();
+                    self.rasterizer = D3D12_RASTERIZER_DESC {
+                        FillMode: r.FillMode,
+                        CullMode: r.CullMode,
+                        FrontCounterClockwise: r.FrontCounterClockwise,
+                        DepthBias: r.DepthBias.round() as i32,
+                        DepthBiasClamp: r.DepthBiasClamp,
+                        SlopeScaledDepthBias: r.SlopeScaledDepthBias,
+                        DepthClipEnable: r.DepthClipEnable,
+                        MultisampleEnable: false.into(),
+                        AntialiasedLineEnable: false.into(),
+                        ForcedSampleCount: r.ForcedSampleCount,
+                        ConservativeRaster: r.ConservativeRaster,
+                    };
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The state of a plain graphics description, as the stream subobjects
+    /// it stands for would give it: blend, sample mask, rasterizer, depth
+    /// and stencil, input layout, strip cut, topology, render target and
+    /// depth formats, samples.
+    ///
+    /// # Safety
+    /// `d` is the title's description; its input layout names its elements.
+    pub(crate) unsafe fn from_desc(d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> GraphicsState {
+        /// A subobject as a stream lays it out: the type, then its data
+        /// (at +4, or +8 when it holds pointers).
+        #[repr(C, align(8))]
+        struct Sub<T>(u32, T);
+        let mut g = GraphicsState::default();
+        let mut take = |kind: u32, at: *const u8| {
+            // SAFETY: `at` is a whole subobject of type `kind`.
+            unsafe { g.read(kind, at) }
+        };
+        take(8, std::ptr::from_ref(&Sub(8, d.BlendState)).cast());
+        take(9, std::ptr::from_ref(&Sub(9, d.SampleMask)).cast());
+        take(10, std::ptr::from_ref(&Sub(10, d.RasterizerState)).cast());
+        take(11, std::ptr::from_ref(&Sub(11, d.DepthStencilState)).cast());
+        let layout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: d.InputLayout.pInputElementDescs,
+            NumElements: d.InputLayout.NumElements,
+        };
+        take(12, std::ptr::from_ref(&Sub(12, layout)).cast());
+        take(13, std::ptr::from_ref(&Sub(13, d.IBStripCutValue)).cast());
+        take(14, std::ptr::from_ref(&Sub(14, d.PrimitiveTopologyType)).cast());
+        let targets = D3D12_RT_FORMAT_ARRAY {
+            RTFormats: d.RTVFormats,
+            NumRenderTargets: d.NumRenderTargets,
+        };
+        take(15, std::ptr::from_ref(&Sub(15, targets)).cast());
+        take(16, std::ptr::from_ref(&Sub(16, d.DSVFormat)).cast());
+        take(17, std::ptr::from_ref(&Sub(17, d.SampleDesc)).cast());
+        g
     }
 
     /// A stream with neither a depth-stencil subobject nor a depth format
