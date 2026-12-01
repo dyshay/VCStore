@@ -182,8 +182,13 @@ const TABLE_VIEW_BYTES: u64 = 16 << 20;
 /// after `desc`'s last check), each cut to the title resource that holds it (none: not
 /// taken). Images are the textures' host copies; nulls and invalid slots show nothing.
 fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
+    table_buffers_from(handle, TABLE_SLOTS)
+}
+
+/// [`table_buffers`] of `slots` slots from `handle`.
+fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
     use vcs_mem::TitleMemory;
-    let bytes = (TABLE_SLOTS * vcs_desc::heap::VIEW_SLOT_BYTES) as usize;
+    let bytes = (slots * vcs_desc::heap::VIEW_SLOT_BYTES) as usize;
     let mut raw = vec![0u8; bytes];
     let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
     if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_err() {
@@ -211,6 +216,10 @@ fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
 pub static SHADER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 impl HostObjects for TitleObjects {
+    fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
+        table_buffers_from(at, 1).into_iter().next()
+    }
+
     fn writable(&self, at: u64) {
         if let Some(desc) = &self.desc {
             desc.writable(at);

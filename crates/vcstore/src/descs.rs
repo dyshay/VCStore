@@ -374,11 +374,23 @@ impl DescRun {
         }
         let words = inner.direct.and_then(|b| inner.heaps.get(&b)).and_then(|&(id, _)| inner.heap.slot_words(id, i as u32));
         drop(inner);
-        if let Some(Ok(vcs_desc::View::Image(v))) = words.map(vcs_desc::decode_view)
-            && let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address)
-        {
-            self.host.written_on_card(r);
-            tracing::info!(slot = i, resource = r.0, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
+        match words.map(vcs_desc::decode_view) {
+            Some(Ok(vcs_desc::View::Image(v))) => {
+                if let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address) {
+                    self.host.written_on_card(r);
+                    tracing::info!(slot = i, resource = r.0, width = v.width, height = v.height, format = v.format, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
+                }
+            }
+            Some(Ok(vcs_desc::View::Buffer(b))) => {
+                // Said for the first 64: what a program writes as bytes (its title memory
+                // lands after the work, as unnamed writes).
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    let holder = vcs_device::layer().registry.resource_at(b.address).map(|(r, info)| (r.0, format!("{:?}", info.kind)));
+                    tracing::info!(slot = i, address = format_args!("{:#x}", b.address), bytes = b.bytes(), ?holder, "desc: a buffer slot a shader writes through: a raw read-write view");
+                }
+            }
+            _ => {}
         }
     }
 

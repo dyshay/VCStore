@@ -53,6 +53,13 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Title memory `work` may write that its words do not name: the buffers of the
+    /// descriptor-table entries its programs write through. They are unnamed writes
+    /// (landed in full). Default: none.
+    fn table_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
+
     /// Records the composition of `planes` into the presenter's output. Default:
     /// nothing (composition is the resource side's).
     fn compose(&self, _host: &H, _rec: &mut H::Recording, _queue: Queue, _planes: &[Plane]) {}
@@ -219,6 +226,9 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                 self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
                 memory.unnamed.extend_from_slice(&w.memory.unnamed);
+                let written = self.commands.table_writes(&w);
+                memory.reads.extend_from_slice(&written);
+                memory.unnamed.extend(written);
             }
             Err(skip) => {
                 // A work not recorded writes nothing: declaring its writes would land the

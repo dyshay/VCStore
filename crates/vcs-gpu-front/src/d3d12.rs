@@ -87,6 +87,12 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The descriptor at title address `at` (a slot of the title's view heap) is written
     /// through by a shader: its host view must take writes. Default: nothing.
     fn writable(&self, _at: u64) {}
+    /// The title memory of the buffer view at title address `at` (a slot of the title's
+    /// view heap), as the heap holds it now; `None` for an image, a null or an invalid
+    /// slot. Default: none.
+    fn buffer_at(&self, _at: u64) -> Option<vcs_mem::Span> {
+        None
+    }
     /// The title memory the buffer views of the descriptor tables in `args` show, as the
     /// title's heap holds them now: what a work reads there must be on the card. Default:
     /// none.
@@ -783,6 +789,21 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 }
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
+    fn table_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return Vec::new() };
+        let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p) else { return Vec::new() };
+        let args = work.state.root_args(bind);
+        binding
+            .stages
+            .iter()
+            .flat_map(|s| s.table_uavs.iter())
+            .filter_map(|&(slot, entry)| match args.get(&slot) {
+                Some(RootValue::Table(handle)) => self.objects.buffer_at(handle + u64::from(entry) * 32),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn table_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
         let Some(bind) = work.bind else { return Vec::new() };
         let args: Vec<(u32, RootValue)> = work

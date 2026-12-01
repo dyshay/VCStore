@@ -253,6 +253,21 @@ fn what_descriptor_tables_show_reaches_mem_as_reads() {
     );
 }
 
+/// What a work's programs write through its descriptor tables reaches `mem` as unnamed
+/// writes (landed in full), read too (its bytes around the writes keep the title's).
+#[test]
+fn what_programs_write_through_tables_reaches_mem_as_unnamed_writes() {
+    let commands = FakeCommands {
+        table_writes: Some(|w| if w.bind.is_some() { vec![Span::new(0x7100_0000, 0x7100_0200)] } else { Vec::new() }),
+        ..FakeCommands::default()
+    };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    let s = Span::new(0x7100_0000, 0x7100_0200);
+    assert!(submitted.iter().any(|x| x.1.unnamed.contains(&s) && x.1.reads.contains(&s)));
+}
+
 #[test]
 fn a_work_the_host_cannot_record_declares_its_reads_only() {
     let commands = FakeCommands {
