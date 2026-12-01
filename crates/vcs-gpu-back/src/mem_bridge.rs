@@ -741,7 +741,7 @@ mod tests {
             merged.passed(seq, &labels, &|_| 0);
         }
         assert_eq!(found.mem().peek_all(), merged.mem().peek_all());
-        assert!(card_bytes(&found) == card_bytes(&merged));
+        assert!(card_bytes(&found) == card_bytes(&merged), "card at the end");
         assert_eq!(classes(&found), classes(&merged));
         let (a, b) = (found.mem().stats(), merged.mem().stats());
         assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out));
