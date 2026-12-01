@@ -511,6 +511,10 @@ name = "vcs-formats"
 version = "0.1.0"
 
 [[package]]
+name = "vcs-graph"
+version = "0.1.0"
+
+[[package]]
 name = "vcs-loader"
 version = "0.1.0"
 dependencies = [
