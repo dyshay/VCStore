@@ -172,9 +172,9 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 v.format = h.format;
                 v.mapping = mapping(b.swizzle, h.channel);
                 v.stride = 0;
-            } else if b.stride != 0 && !b.raw_range() {
+            } else if b.stride != 0 && !b.raw_range() && offset.is_multiple_of(u64::from(b.stride)) {
                 v.stride = u32::from(b.stride);
-            } else {
+            } else if offset.is_multiple_of(4) {
                 // Raw words a typed usage reads: the host sees bytes.
                 v.format = dxgi::R32_TYPELESS;
                 v.usage = if usage == Usage::Uav {
@@ -182,9 +182,15 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 } else {
                     Usage::SrvRaw
                 };
+                // A structured buffer whose start is not a whole number of its records into
+                // the host resource (the host counts a structured view's start in
+                // records) is viewed raw too: translated shaders read structured buffers
+                // as bytes.
                 v.first_element = offset / 4;
                 v.elements = (bytes / 4) as u32;
                 return Ok(v);
+            } else {
+                return Err(MakeError("raw buffer not 4-byte aligned"));
             }
             let element = u64::from(if v.stride != 0 {
                 v.stride
@@ -523,6 +529,15 @@ mod tests {
         assert_eq!(
             (h.format, h.stride, h.first_element, h.elements),
             (0, 24, 3, 10)
+        );
+        // In a host resource that starts 4 bytes before the title's, its records do not
+        // start a whole number of records in: it is viewed raw, from its first byte.
+        let view = decode_view(encode::view_words(&r, &structured).unwrap()).unwrap();
+        let shifted = HostResource { address: r.address - 4, bytes: 0, texture: None };
+        let h = host_view(&view, Usage::Srv, &shifted).unwrap();
+        assert_eq!(
+            (h.usage, h.format, h.stride, h.first_element, h.elements),
+            (Usage::SrvRaw, dxgi::R32_TYPELESS, 0, (3 * 24 + 4) / 4, 10 * 24 / 4)
         );
 
         let typed = ViewDesc {
