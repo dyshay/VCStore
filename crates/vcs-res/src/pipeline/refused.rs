@@ -370,6 +370,10 @@ mod tests {
 
     use super::*;
 
+    /// The two tests below read the process-wide `retried` count before and
+    /// after a retry; run in parallel, one saw the other's retry.
+    static RETRY_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn synthetic_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
@@ -385,6 +389,7 @@ mod tests {
 
     #[test]
     fn deferred_compile_is_not_recorded_and_does_not_invoke_retry() {
+        let _serial = RETRY_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         crate::memguard::take_deferred();
         let shaders = [synthetic_shader("compute", "synthetic_deferred_refused_01")];
         forget_for_test(&shaders);
@@ -414,6 +419,7 @@ mod tests {
 
     #[test]
     fn non_deferred_failure_is_recorded_and_retry_runs_when_enabled() {
+        let _serial = RETRY_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         crate::memguard::take_deferred();
         let shaders = [synthetic_shader("compute", "synthetic_real_refused_01")];
         forget_for_test(&shaders);
