@@ -394,6 +394,15 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
     unsafe {
         device.GetCopyableFootprints(&raw const d, 0, n, 0, Some(feet.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&raw mut total));
     }
+    // The total the host gives ends at the last subresource's last row's bytes, not its
+    // pitch: the detiling writes whole pitches, so the buffer runs to the last one's end.
+    let end = feet
+        .iter()
+        .zip(&rows)
+        .map(|(f, &r)| f.Offset + u64::from(f.Footprint.RowPitch) * u64::from(r) * u64::from(f.Footprint.Depth))
+        .max()
+        .unwrap_or(0);
+    let total = total.max(end);
     let upload = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
     let mut p = std::ptr::null_mut();
     // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.

@@ -750,3 +750,33 @@ fn device_makes_and_fills_a_texture_for_an_image_view_with_no_resource() {
     assert_eq!(host.fill_counters().fills, 1);
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
+
+/// A copy whose last subresource is narrower than a row pitch (a 1 x 1 texture, mips of
+/// a small one) is filled: the upload buffer runs to the last subresource's last pitch,
+/// past the total the host gives (which ends at its last row's bytes).
+#[test]
+fn device_fills_tiny_textures_and_their_mips() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    use vcs_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let mut keep = Vec::new();
+    for (id, width, mips) in [(1u32, 1u32, 1u16), (2, 4, 3)] {
+        let mut t = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width, height: width, depth_or_array: 1, mips: u32::from(mips), format: 28, samples: 1, swizzle: Swizzle::SW_4KB_S }).expect("layout");
+        t.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+        let memory = vec![0x5Au8; t.size as usize + 0x1_0000];
+        let skip = (memory.as_ptr() as usize).next_multiple_of(0x1_0000) - memory.as_ptr() as usize;
+        let address = memory.as_ptr() as u64 + skip as u64;
+        let desc = TitleResourceDesc { dimension: 3, width: u64::from(width), height: width, depth_or_array_size: 1, mip_levels: mips, format: 28, sample_count: 1, flags: 0, layout: 0x105, address };
+        host.created(ResourceId(id), &desc).expect("told");
+        host.read_only_copy(ResourceId(id)).expect("made");
+        keep.push(memory);
+    }
+    host.before_segment(q);
+    let c = host.fill_counters();
+    assert_eq!((c.fills, c.unsupported), (2, 0), "{c:?} {:?}", host.fill_reasons());
+    let fence = host.queue_fence(q);
+    assert!(host.wait_cpu(&[(fence, host.executed(q))], Duration::from_secs(10)).unwrap());
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
