@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_MWA_NO_WINDOW_CHANGES,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -1123,7 +1124,9 @@ impl SwapChain {
     /// Buffers in the chain.
     pub const BUFFERS: u32 = 3;
 
-    /// A chain on `hwnd` presenting on `queue`, and its output texture.
+    /// A chain on `hwnd` presenting on `queue`, and its output texture. `hwnd` may be a
+    /// window of another thread (the title's): the chain's buffers keep `width` x
+    /// `height` whatever the window's size, and are stretched to it.
     pub fn new(
         host: &D3d12Host,
         queue: HostQueueId,
@@ -1169,6 +1172,12 @@ impl SwapChain {
                 .map_err(failed("CreateSwapChainForHwnd"))?
                 .cast::<IDXGISwapChain3>()
                 .map_err(failed("IDXGISwapChain3"))?;
+            // The window is the title's, run by its thread: DXGI's own Alt+Enter (exclusive
+            // full screen) and its watch of the window's messages are not taken. Alt+Enter
+            // is the window procedure's borderless switch; a resized window is stretched to.
+            if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES) {
+                tracing::warn!(%e, "MakeWindowAssociation: DXGI keeps its Alt+Enter on the window");
+            }
             chain
                 .SetMaximumFrameLatency(crate::pacing::MAX_AHEAD as u32)
                 .map_err(failed("SetMaximumFrameLatency"))?;
@@ -1215,6 +1224,11 @@ impl SwapChain {
     /// Frames to capture (`None`: none).
     pub fn set_capture(&mut self, sink: Option<Box<dyn CaptureSink>>) {
         self.capture = sink;
+    }
+
+    /// Takes the frames-to-capture sink back (for the chain made after this one).
+    pub fn take_capture(&mut self) -> Option<Box<dyn CaptureSink>> {
+        self.capture.take()
     }
 
     /// Records a copy of the output (in the copy-source state) into a new read-back
