@@ -757,12 +757,12 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 }
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
-    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, accesses: &[Access]) -> Result<(), Skip> {
         self.record_work(host, rec, work)?;
         // The colour targets it wrote, for the composition's account of its planes: the
         // work's kind, the host copy it wrote (as the composition finds it by number) and,
         // for a clear, its colour.
-        let wrote: Vec<(u32, String)> = match work.op {
+        let mut wrote: Vec<(u32, String)> = match work.op {
             Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } => work
                 .state
                 .colors
@@ -772,8 +772,16 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             Call::ClearTarget { view, color } => vec![(view.sub.resource.0, format!("clear of sub {} to {color:?}", view.sub.index))],
             Call::CopyResource { dst, .. } => vec![(dst.0, "a copy of a whole resource".to_owned())],
             Call::CopyBuffer { dst, .. } => vec![(dst.0, "a buffer copy".to_owned())],
+            // A copy or fill of title memory over a texture writes its title bytes on the
+            // card, not its host copy.
+            Call::CopyMemory { .. } | Call::FillMemory { .. } => accesses
+                .iter()
+                .filter(|a| a.state == vcs_graph::State::COPY_DEST)
+                .map(|a| (a.sub.resource.0, format!("{} into its title bytes (not its host copy)", crate::encode::kind(&work.op))))
+                .collect(),
             _ => Vec::new(),
         };
+        wrote.dedup_by_key(|w| w.0);
         for (r, what) in wrote {
             let copy = host.resource(vcs_graph::ResourceId(r)).map_or(0, |c| c.as_raw() as usize);
             self.composition.wrote(r, format!("{what}, host copy {copy:#x}"));
