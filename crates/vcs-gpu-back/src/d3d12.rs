@@ -366,6 +366,13 @@ impl D3d12Host {
         self.read_only.counters()
     }
 
+    /// The read-only textures' copies not filled, by reason: how many, and the first's
+    /// description.
+    #[must_use]
+    pub fn fill_reasons(&self) -> Vec<(&'static str, u64, String)> {
+        self.read_only.reasons()
+    }
+
     /// `mem`'s card side, for uploads.
     pub fn set_card_space(&self, card: Box<dyn CardSpace>) {
         *write(&self.card) = Some(card);

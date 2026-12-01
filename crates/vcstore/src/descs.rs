@@ -315,7 +315,7 @@ impl DescRun {
         let inner = lock(&self.inner);
         let c = inner.heap.counters();
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; read-only textures {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; read-only textures {:?}, not filled {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -328,7 +328,8 @@ impl DescRun {
             c.beyond_direct,
             vcs_desc::d3d12::refusals(),
             vcs_desc::d3d12::unmade(),
-            self.host.fill_counters()
+            self.host.fill_counters(),
+            self.host.fill_reasons()
         )
     }
 }

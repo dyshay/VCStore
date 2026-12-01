@@ -82,6 +82,25 @@ struct State {
     /// value.
     uploads: Vec<(ID3D12Resource, ID3D12Fence, u64)>,
     counters: FillCounters,
+    /// Copies not filled, by reason: how many, and the first's description.
+    reasons: Vec<(&'static str, u64, String)>,
+    /// Copies whose bytes changed lately: checked at every submission, outside the turn,
+    /// until [`HOT`] checks find them unchanged (a texture the title writes every frame,
+    /// as a video's).
+    hot: HashMap<ResourceId, u8>,
+}
+
+/// Submissions a changed texture is checked at, unchanged, before it leaves the hot set.
+pub const HOT: u8 = 16;
+
+impl State {
+    fn unsupported(&mut self, why: &'static str, d: &TitleResourceDesc) {
+        self.counters.unsupported += 1;
+        match self.reasons.iter_mut().find(|r| r.0 == why) {
+            Some(r) => r.1 += 1,
+            None => self.reasons.push((why, 1, format!("{d:?}"))),
+        }
+    }
 }
 
 /// The textures the card only reads, and their host copies (module documentation).
@@ -108,21 +127,27 @@ pub fn digest(bytes: &[u8]) -> u64 {
 }
 
 /// The console layout of `d`, if the host copy can be filled from it: one data plane of a
-/// format the host keeps as it is, single-sampled, addressable.
-fn layout(d: &TitleResourceDesc) -> Option<Texture> {
+/// format the host keeps as it is, single-sampled, addressable; else why not.
+fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
     let dimension = match d.dimension {
         2 => Dimension::Tex1d,
         3 => Dimension::Tex2d,
         4 => Dimension::Tex3d,
-        _ => return None,
+        _ => return Err("not a texture"),
     };
-    if crate::resources::host_format(d.format) != d.format || d.sample_count > 1 || d.address == 0 {
-        return None;
+    if crate::resources::host_format(d.format) != d.format {
+        return Err("a format the host stands in for with another");
     }
-    let swizzle = layout_swizzle(dimension, d.layout, d.flags)?;
+    if d.sample_count > 1 {
+        return Err("multisampled");
+    }
+    if d.address == 0 {
+        return Err("no title address");
+    }
+    let swizzle = layout_swizzle(dimension, d.layout, d.flags).ok_or("a layout with no swizzle mode")?;
     let mut t = Texture::new(&TextureDesc {
         dimension,
-        width: u32::try_from(d.width).ok()?,
+        width: u32::try_from(d.width).map_err(|_| "too wide")?,
         height: d.height.max(1),
         depth_or_array: u32::from(d.depth_or_array_size.max(1)),
         mips: u32::from(d.mip_levels),
@@ -130,12 +155,15 @@ fn layout(d: &TitleResourceDesc) -> Option<Texture> {
         samples: 1,
         swizzle,
     })
-    .ok()?;
+    .map_err(|e| match e {
+        vcs_formats::texture::Error::Unsupported => "a swizzle mode the layouts do not address",
+        _ => "a description the layouts refuse (format, size or mode)",
+    })?;
     if t.planes.len() != 1 {
-        return None;
+        return Err("depth with stencil");
     }
     t.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
-    t.planes[0].layout.addressable().then_some(t)
+    if t.planes[0].layout.addressable() { Ok(t) } else { Err("a swizzle mode the detiling does not address") }
 }
 
 impl ReadOnly {
@@ -155,6 +183,11 @@ impl ReadOnly {
     /// What the fills did.
     pub fn counters(&self) -> FillCounters {
         lock(&self.0).counters
+    }
+
+    /// Copies not filled, by reason: how many, and the first's description.
+    pub fn reasons(&self) -> Vec<(&'static str, u64, String)> {
+        lock(&self.0).reasons.clone()
     }
 
     /// The description of a texture the card only reads, whose copy is not made yet.
@@ -197,6 +230,31 @@ impl ReadOnly {
                 todo.push((id, t, bytes, d, false));
             }
         }
+        // The hot ones, every time.
+        let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
+        for id in hot {
+            let Some(old) = st.entries.get(&id).and_then(|e| e.digest) else {
+                st.hot.remove(&id);
+                continue;
+            };
+            if todo.iter().any(|t| t.0 == id) {
+                continue;
+            }
+            if let Some((t, bytes, d)) = read(&mut st, id) {
+                if d == old {
+                    let left = st.hot.get_mut(&id).map_or(0, |n| {
+                        *n = n.saturating_sub(1);
+                        *n
+                    });
+                    if left == 0 {
+                        st.hot.remove(&id);
+                    }
+                } else {
+                    st.hot.insert(id, HOT);
+                    todo.push((id, t, bytes, d, true));
+                }
+            }
+        }
         let mut checked = 0u64;
         let n = st.order.len();
         for _ in 0..n {
@@ -213,6 +271,7 @@ impl ReadOnly {
             if let Some((t, bytes, d)) = read(&mut st, id) {
                 checked += bytes.len() as u64;
                 if d != old {
+                    st.hot.insert(id, HOT);
                     todo.push((id, t, bytes, d, true));
                 }
             }
@@ -230,8 +289,8 @@ impl ReadOnly {
         let mut any = false;
         for (id, t, bytes, d, again) in todo {
             let Some(res) = host.resource(id) else { continue };
-            if let Some(upload) = record(host, &mut rec, id, &res, &t, &bytes) {
-                {
+            match record(host, &mut rec, id, &res, &t, &bytes) {
+                Ok(upload) => {
                     any = true;
                     st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
                     if let Some(e) = st.entries.get_mut(&id) {
@@ -241,11 +300,15 @@ impl ReadOnly {
                     st.counters.bytes += bytes.len() as u64;
                     st.counters.refills += u64::from(again);
                 }
-            } else {
-                if let Some(e) = st.entries.get_mut(&id) {
-                    e.skip = true;
+                Err(why) => {
+                    if let Some(e) = st.entries.get_mut(&id) {
+                        e.skip = true;
+                    }
+                    let desc = st.entries.get(&id).map(|e| e.desc);
+                    if let Some(desc) = desc {
+                        st.unsupported(why, &desc);
+                    }
                 }
-                st.counters.unsupported += 1;
             }
         }
         let Ok(list) = host.close(rec) else { return };
@@ -264,10 +327,14 @@ impl ReadOnly {
 /// be filled or its bytes cannot be read now.
 fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     let e = st.entries.get_mut(&id)?;
-    let Some(t) = layout(&e.desc) else {
-        e.skip = true;
-        st.counters.unsupported += 1;
-        return None;
+    let t = match layout(&e.desc) {
+        Ok(t) => t,
+        Err(why) => {
+            e.skip = true;
+            let desc = e.desc;
+            st.unsupported(why, &desc);
+            return None;
+        }
     };
     let mut bytes = vec![0u8; usize::try_from(t.size).ok()?];
     let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
@@ -280,14 +347,14 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
 }
 
 /// Records the fill of `res` from `bytes` (laid out as `t`); the upload buffer it reads.
-fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3D12Resource, texture: &Texture, bytes: &[u8]) -> Option<ID3D12Resource> {
+fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3D12Resource, texture: &Texture, bytes: &[u8]) -> Result<ID3D12Resource, &'static str> {
     let device = host.device();
     // SAFETY: a resource of ours.
     let d = unsafe { res.GetDesc() };
     let layout = &texture.planes[0].layout;
     let mips = u32::from(d.MipLevels.max(1));
     if layout.mips.len() as u32 != mips {
-        return None;
+        return Err("a mip count other than the host copy's");
     }
     let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
     let n = mips * slices;
@@ -298,20 +365,21 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
     unsafe {
         device.GetCopyableFootprints(&raw const d, 0, n, 0, Some(feet.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&raw mut total));
     }
-    let upload = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).ok()?;
+    let upload = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
     let mut p = std::ptr::null_mut();
     // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.
-    unsafe { upload.Map(0, None, Some(&raw mut p)) }.ok()?;
+    unsafe { upload.Map(0, None, Some(&raw mut p)) }.map_err(|_| "no upload buffer")?;
     // SAFETY: the mapping is `total` bytes long.
-    let out = unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), usize::try_from(total).ok()?) };
+    let out = unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), usize::try_from(total).map_err(|_| "too large")?) };
     for i in 0..n {
         let (mip, slice) = (i % mips, i / mips);
         let f = feet[i as usize];
         let pitch = f.Footprint.RowPitch as usize;
         let depth_pitch = pitch * rows[i as usize] as usize;
-        let at = usize::try_from(f.Offset).ok()?;
+        let at = usize::try_from(f.Offset).map_err(|_| "too large")?;
         let len = depth_pitch * f.Footprint.Depth as usize;
-        layout.detile(bytes, mip, slice, out.get_mut(at..at + len)?, pitch, depth_pitch).ok()?;
+        let to = out.get_mut(at..at + len).ok_or("a host footprint past the upload")?;
+        layout.detile(bytes, mip, slice, to, pitch, depth_pitch).map_err(|_| "a subresource the detiling refuses")?;
     }
     let barrier = |before: bool| match host.model() {
         BarrierModel::Legacy => HostBarrier::Transition {
@@ -349,5 +417,5 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
         unsafe { rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None) };
     }
     host.barriers(rec, &[barrier(false)]);
-    Some(upload)
+    Ok(upload)
 }
