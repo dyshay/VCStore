@@ -83,11 +83,12 @@ no difference, for twice the faults (603,000 against 302,000 in 606 s).
 On the CPU (`docs/faults-2026-12-01.md`, `bench probe-faults`), one fault
 through `vcs-mem`'s Windows guards costs 1.5 to 2.0 µs (p99 under 130 µs
 with 16 threads faulting at once), against the 33 to 48 µs at which the
-copies saved would pay for it; but re-arming a block costs 3.1 ms, because
-`set_guard` asks `VirtualQuery` for each page, against 0.8 µs for the
-`VirtualProtect` alone.
+copies saved would pay for it. Re-arming a block costs 1.0 µs (3.1 ms
+before the guard table kept each page's own protection while it is open);
+with `VCSTORE_FAULT_OPENS_BLOCK` (off, being measured) a block written in
+full faults once, for 6.3 µs instead of 23.5 µs.
 
-**Next:** re-arm guards without `VirtualQuery` (the page's own protection kept while it is open), then copy blocks that fault at most uses; the first boot of a title on VCStore (`vcstore run`), which should reach its first frames with nothing drawn; then the resource side's host pipelines and root signatures, `mem`'s card side on Direct3D 12 and `vcs-desc`'s tables behind the encoder, image and sampler descriptors, and the console's texture layouts.
+**Next:** measure `VCSTORE_FAULT_OPENS_BLOCK` in a run of the title, then copy blocks that fault at most uses; the first boot of a title on VCStore (`vcstore run`), which should reach its first frames with nothing drawn; then the resource side's host pipelines and root signatures, `mem`'s card side on Direct3D 12 and `vcs-desc`'s tables behind the encoder, image and sampler descriptors, and the console's texture layouts.
 
 **Cards:** NVIDIA first (RTX 4090 for measurements); correctness checked on
 WARP and by AMD testers. Hardware ray tracing and DLSS come after
