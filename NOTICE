@@ -1,0 +1,103 @@
+VCStore
+Copyright (C) 2026 the VCStore contributors
+Licence: GNU General Public License, version 3 or later (see LICENSE).
+
+=====================================================================
+Code taken from VIctory
+=====================================================================
+
+The crates under crates/ (vcs-core, vcs-pe, vcs-loader, vcs-formats,
+vcs-shader), tests/fixtures/hle-probe, vcstore.example.toml (VIctory's
+victory.example.toml), and the
+workspace settings in Cargo.toml, rust-toolchain.toml and rustfmt.toml are
+taken from VIctory (GPL-3.0-or-later), at commit
+3126bff1555b668f78034e4438c8354130f39493, and adapted for VCStore. Every
+such file names its origin on its first line.
+
+Crates were renamed victory-<name> -> vcs-<name>; module structure is kept.
+The program's names were changed too: VICTORY_* switches -> VCSTORE_*,
+%LOCALAPPDATA%\victory -> %LOCALAPPDATA%\vcstore, victory.toml -> vcstore.toml.
+Not taken (see docs/import-map.md): VIctory's GPL-2.0-only module
+console_insn*.rs, files holding data derived from one title (places,
+digests, shader hashes and names), and the BCPack binary tables.
+
+VIctory authors, as named in the git history of the taken paths
+(commit authors and Co-authored-by trailers; AI assistants left out):
+
+  0xkn0wh3r3, 101Leafy, 1mosce, 73N1X, 9hvn9yt2vk-netizen, Abdellah K.,
+  adhd-speed, Advait Palve, adwen-007, AlanQiang0418, alessiodeia,
+  Alilou92, AnoHunted, artor410, AscilCH, aventureroestelar-source,
+  Babu Akhil, BackseatDrivers-Unbound, ballsimulation, banaanpapa,
+  Barbital11111, BastienRdz, BlueKaiman, Bruno Magalhães, Cannnabis,
+  Capt-Speed, cccw, codec_d, compaccount1-coder, CowboyBingus, cxccxc,
+  dakisback2, Damokles2, Dathinel, Davide, derkoch1337, Diego,
+  Diego Casares, DueTonight, Duff, dys, dyshay, EatCodeSleep2, egehan9129,
+  Elijah Rosen, Enzo Souza Duarte, erax4193, Erwan Leboucher, ESAT,
+  EspressU, Exorion, FIocker, fromrivertothesea, fuzeofficial, fxceless,
+  Gauss999, Gaussian, ghptc, grosterr, Henrique Bueno, heromike405-arch,
+  icdmkg2, ifBars, illuminatedfellow, invismann, IronMan, ismailchaka1,
+  James, JARVIX, jaschinski97-ops, Jeremy Ruiz, JoeY54, joeypercia,
+  KelvinSilvaDev, Kikoarl, KoLolX3, krofty, Kyle Soderlund, L-696,
+  lameloball2813-ui, Leslie-d-a, LF2000 Builder, local, Local engineering,
+  lordon1a, Louis Faust, Luiz Gustavo Benicio Neves, Luiz Neves,
+  Luiz Otavio Mello de Campos, Lyrnc, Machad3x, Maledetto, Manley.B,
+  Manuel Pérez, Marvis, masteraapjes, Melow-code, mgunes1311-lab,
+  Michael Strassburger, mikan123pro, mikey, mint17, Mit1123, mizzied,
+  MMaddoux, Nazzgy, nidea1, nino-exe, Noname0202, notquiteog, nyxctura,
+  Ondra97, Pedro Castro, Pedro Fortunato, pes7, Peter Großmann, Pietro,
+  psttt432454, PsyloZ, qlfu, quaternion, r4., raffclar, readmet3xt-lab,
+  regiumlepidi, RVZO6, Saitken91, Santiago Quiceno Puerta, Sebastian,
+  Shawn, simbaui4life, Starchaser1024, Stas Darevskiy, steven-seagull27,
+  tedin7, Tex, TG0000, tharun-37, Togicx, trustno1-coder, uiliannn,
+  Vanthys, VI Personal, Victorywillbeours222, VIREX, Vladimir, vvzxcvv,
+  Vyacheslav Venglovsky, Walking Sim Game, whoalin1, wike1701, Wiktorxd-1,
+  wish131400, xiepeixuan, xss3009, Yaekai, Yoshi-233, yujqitm, yumaste,
+  Yumaste, 李雨峰, 给伊莉雅补魔
+
+Code that VIctory itself credits to other VIctory forks, kept with its
+credit lines in the files: fxceless/victory-fork, Leslie-d-a's
+VIctory-NVIDIA-HWRT (original work by dakisback2), rorodev6's
+victory-nvidia-megafork, powplusplus and desplmfao.
+
+=====================================================================
+Third-party material inside the taken code
+=====================================================================
+
+- crates/vcs-formats/src/texture.rs: follows AMD's address library
+  (addrlib) as shipped in Mesa. Copyright (C) 2007-2026 Advanced Micro
+  Devices, Inc. MIT licence, reproduced in the file.
+- crates/vcs-shader/src/gfx10/opcodes.rs: GFX10 opcode names generated
+  from Mesa's src/amd/compiler/aco_opcodes.py (mesa-22.3.0). MIT licence,
+  reproduced in the file.
+- crates/vcs-formats/src/xma.rs and xma/tables.rs: the frame decoder
+  follows FFmpeg's wmaprodec.c, and the tables are converted from FFmpeg's
+  libavcodec/wmaprodata.h (LGPL-2.1-or-later, used under GPL-3.0-or-later).
+- crates/vcs-formats/src/bcpack_bc2_tables.rs and the BC2 reconstruction in
+  bcpack.rs: from Xbox2Windows, revision
+  d049001ab9a906588f47868277b77e9a00e27053, MIT licence:
+  Copyright (c) 2026 Xbox2Windows contributors.
+- The BCPack lane scheduling in bcpack.rs: a port of Microsoft's
+  silicon-rans (mdu_minirans.v, revision 2f6827d), MIT licence:
+  Copyright (c) Microsoft Corporation; adapted via Xbox2Windows and Mandy
+  (ProjectLeonida/mandy, GPL-3.0-or-later).
+
+The MIT licence text, as it applies to the two MIT items above:
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the
+  following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  USE OR OTHER DEALINGS IN THE SOFTWARE.

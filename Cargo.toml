@@ -1,17 +1,44 @@
+# Workspace layout and lint settings for the vcs-* crates taken from VIctory (GPL-3.0),
+# Cargo.toml at 3126bff1, adapted for VCStore.
 [workspace]
 resolver = "3"
-members = ["crates/bench"]
+members = ["crates/*"]
+# Fixtures are standalone crates built on demand by integration tests.
+exclude = ["tests/fixtures"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-# Same version as VIctory's tree, so the two can share a lock later.
-windows = "0.62.2"
+# Internal crates
+vcs-core = { path = "crates/vcs-core" }
+vcs-pe = { path = "crates/vcs-pe" }
+vcs-loader = { path = "crates/vcs-loader" }
+vcs-shader = { path = "crates/vcs-shader" }
+vcs-formats = { path = "crates/vcs-formats" }
 
+# External crates (same versions as VIctory's tree, so the two share a lock)
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.61.2"
+windows = "0.62.2"
+blake3 = "1.8.7"
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+tempfile = "3.27.0"
+
+# The strict set, for new code. The vcs-* crates taken from VIctory do not inherit it
+# yet: each carries its own relaxed [lints] table (clippy::all plus the style allowances
+# VIctory had) until it is tidied to pass pedantic.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
@@ -30,5 +57,11 @@ module_name_repetitions = "allow"
 similar_names = "allow"
 too_many_lines = "allow"
 
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths; keep them fast in debug builds.
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1
