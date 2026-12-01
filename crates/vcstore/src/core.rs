@@ -343,6 +343,17 @@ impl FrameThread {
                         if let Some(d) = &desc {
                             tracing::info!("desc: {}", d.line());
                         }
+                        // The debug layer's errors (with `--debug-layer`): each new kind
+                        // with its text, then the counts of the last 5 s.
+                        if let Some(d) = &desc {
+                            let (new, counts) = d.debug_report();
+                            for m in new {
+                                tracing::warn!("debug layer: {m}");
+                            }
+                            if !counts.is_empty() {
+                                tracing::info!(?counts, "debug layer: errors in the last 5 s by message id");
+                            }
+                        }
                     }
                 }
             })

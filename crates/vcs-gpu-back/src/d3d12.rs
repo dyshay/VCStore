@@ -224,6 +224,8 @@ pub struct D3d12Host {
     read_only: fill::ReadOnly,
     /// Host textures for image views made from memory, by description.
     view_textures: Mutex<HashMap<ViewTextureKey, ResourceId>>,
+    /// Debug-layer message kinds reported so far ([`Self::debug_report`]).
+    debug_seen: Mutex<std::collections::HashSet<i32>>,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
@@ -285,6 +287,7 @@ impl D3d12Host {
             timers: timing::Timers::default(),
             read_only: fill::ReadOnly::default(),
             view_textures: Mutex::new(HashMap::new()),
+            debug_seen: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -623,6 +626,47 @@ impl D3d12Host {
             unsafe { list7.Barrier(&groups) };
         }
         drop(held);
+    }
+
+    /// The debug layer's error and corruption messages since the last call, taken off its
+    /// queue (which is cleared): each kind of message not seen before in the run with its
+    /// text, and how many of each kind came. Empty without the debug layer.
+    pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {
+        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut seen = lock(&self.debug_seen);
+        let mut new = Vec::new();
+        let mut counts: Vec<(i32, u64)> = Vec::new();
+        // SAFETY: the message queue of our device; each message is read into a buffer of
+        // the size the first call gives; cleared once read.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                if queue.GetMessage(i, None, &raw mut len).is_err() || len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(msg), &raw mut len).is_err() {
+                    continue;
+                }
+                let m = &*msg;
+                if m.Severity != D3D12_MESSAGE_SEVERITY_ERROR && m.Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                    continue;
+                }
+                let id = m.ID.0;
+                match counts.iter_mut().find(|c| c.0 == id) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((id, 1)),
+                }
+                if seen.insert(id) {
+                    new.push(format!("{id}: {}", windows::core::PCSTR(m.pDescription).to_string().unwrap_or_default()));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        (new, counts)
     }
 
     /// The device's debug messages of error severity, if its debug layer is on.

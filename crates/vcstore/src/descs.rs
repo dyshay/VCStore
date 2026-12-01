@@ -320,6 +320,12 @@ impl DescRun {
         lock(&self.inner).heap.retire(vcs_desc::Fence(seq));
     }
 
+    /// The debug layer's new kinds of error since the last call (with their text) and the
+    /// count of each kind ([`D3d12Host::debug_report`]).
+    pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {
+        self.host.debug_report()
+    }
+
     /// For the 5-second line.
     pub fn line(&self) -> String {
         let inner = lock(&self.inner);
