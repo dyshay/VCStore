@@ -55,6 +55,7 @@ use crate::mem_bridge::{MemBridge, MemUse, lock};
 use crate::pacing::{DEFAULT_PERIOD, Frames, Pacing};
 use crate::present::{PresentOutcome, Presenter};
 use crate::record::Recorded;
+use vcs_mem::Staging;
 
 /// Settings of the backend.
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +96,9 @@ pub struct BackendCounters {
     /// Stagings copied before segments, and their bytes.
     pub stagings: u64,
     pub staged_bytes: u64,
+    /// Calls the stagings' copies ran in (more than one per segment when a staging is
+    /// larger than the host's upload space).
+    pub upload_calls: u64,
     pub labels: u64,
     /// Labels performed when they pass (set bits, clear bits, add, timestamps).
     pub late_labels: u64,
@@ -471,6 +475,56 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         self.counters.lifted_barriers += lifted.len() as u64;
     }
 
+    /// Copies `stagings` to the card on `queue`, in calls of their own (a call's
+    /// boundary makes them visible to what follows). A staging larger than the host's
+    /// upload space streams through it: each full list is run, and the next one goes on
+    /// where it stopped. What was recorded runs even if a later piece failed, so the
+    /// upload space it holds is freed once it has run.
+    fn upload(&mut self, queue: Queue, kind: HostKind, stagings: &[Arc<Staging>]) {
+        let Some(mut rec) = (match self.host.open(kind) {
+            Ok(r) => Some(r),
+            Err(e) => self.note(Err(e)),
+        }) else {
+            return;
+        };
+        for st in stagings {
+            self.counters.stagings += 1;
+            self.counters.staged_bytes += st.len() as u64;
+            let mut from = 0;
+            loop {
+                match self.host.upload(&mut rec, st, from) {
+                    Ok(None) => break,
+                    Ok(Some(at)) => {
+                        self.counters.upload_calls += 1;
+                        let list = self.host.close(rec);
+                        if let Some(list) = self.note(list) {
+                            self.flush(queue);
+                            self.run(queue, vec![list], &[]);
+                        }
+                        rec = match self.host.open(kind) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                self.note::<()>(Err(e));
+                                return;
+                            }
+                        };
+                        from = at;
+                    }
+                    Err(e) => {
+                        self.note::<()>(Err(e));
+                        break;
+                    }
+                }
+            }
+        }
+        let list = self.host.close(rec);
+        if let Some(list) = self.note(list) {
+            self.counters.upload_calls += 1;
+            self.flush(queue);
+            self.run(queue, vec![list], &[]);
+        }
+    }
+
     /// A submission with no list: it stands behind the last work of `queue`.
     fn submit_label(&mut self, queue: Queue, label: WriteLabel) {
         self.flush(queue);
@@ -538,22 +592,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         }
         let reads_back = self.host.card_reads_back(seq);
         if !stagings.is_empty() {
-            let rec = self.host.open(kind);
-            if let Some(mut rec) = self.note(rec) {
-                let mut ok = true;
-                for st in &stagings {
-                    self.counters.stagings += 1;
-                    self.counters.staged_bytes += st.len() as u64;
-                    let r = self.host.upload(&mut rec, st);
-                    ok &= self.note(r).is_some();
-                }
-                let list = self.host.close(rec);
-                if let (true, Some(list)) = (ok, self.note(list)) {
-                    // Copies in a call of their own: its boundary makes them visible.
-                    self.flush(queue);
-                    self.run(queue, vec![list], &[]);
-                }
-            }
+            self.upload(queue, kind, &stagings);
         }
         // What the submission writes, as it is before it runs: a call of its own after
         // the uploads (the copies read what they wrote).

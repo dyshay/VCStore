@@ -295,7 +295,7 @@ fn device_uploads_a_staging_into_the_card_space() {
     // Twice: the second reuses a recycled list and ring space.
     for _ in 0..2 {
         let mut rec = host.open(HostKind::Direct).expect("open");
-        host.upload(&mut rec, &st).expect("upload");
+        assert_eq!(host.upload(&mut rec, &st, 0).expect("upload"), None);
         let list = host.close(rec).expect("close");
         host.execute(q, vec![list]).expect("execute");
         // The read back in a call of its own, as the backend runs uploads: the card
@@ -317,6 +317,60 @@ fn device_uploads_a_staging_into_the_card_space() {
     // SAFETY: 4096 bytes of the mapped readback buffer.
     let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 4096) };
     assert_eq!(got, &bytes[..]);
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// A staging four times the upload ring streams through it: the host stops when the ring
+/// holds only this list's copies, the list runs, and the next one goes on from there;
+/// every byte reaches the card.
+#[test]
+fn device_streams_a_staging_larger_than_the_upload_ring() {
+    let Some(device) = device() else { return };
+    let ring = 1 << 16;
+    let host = D3d12Host::new(&device, false).expect("host").with_upload_ring(ring);
+    let len = 4 * ring as usize;
+    let card = super::buffer(&device, len as u64 + 256, D3D12_HEAP_TYPE_DEFAULT).expect("card");
+    let back = super::buffer(&device, len as u64, D3D12_HEAP_TYPE_READBACK).expect("readback");
+    host.set_card_space(Box::new(OneBuffer(card.clone())));
+    let q = host
+        .create_queue(HostKind::Direct, crate::HostPriority::Normal)
+        .expect("queue");
+    let bytes: Vec<u8> = (0..len as u32).map(|i| (i * 13 + i / 251) as u8).collect();
+    let mut st = Staging::new(vcs_mem::Fence(1));
+    // Two slices, the second the larger.
+    let cut = len / 3;
+    st.push(PhysSpan::new(Backing::Section(1), Span::new(256, 256 + cut as u64)), &bytes[..cut]);
+    st.push(PhysSpan::new(Backing::Section(1), Span::new(256 + cut as u64, 256 + len as u64)), &bytes[cut..]);
+    let st = Arc::new(st);
+    let mut from = 0;
+    let mut calls = 0;
+    loop {
+        let mut rec = host.open(HostKind::Direct).expect("open");
+        let next = host.upload(&mut rec, &st, from).expect("upload");
+        let list = host.close(rec).expect("close");
+        host.execute(q, vec![list]).expect("execute");
+        calls += 1;
+        match next {
+            Some(at) => {
+                assert!(at > from, "each call moves on");
+                from = at;
+            }
+            None => break,
+        }
+    }
+    assert!(calls >= 4, "a ring of a quarter of the staging: {calls} calls");
+    let rec = host.open(HostKind::Direct).expect("open");
+    // SAFETY: buffers of ours.
+    unsafe { rec.list.CopyBufferRegion(&back, 0, &card, 256, len as u64) };
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a readback buffer of ours, after its copy finished.
+    unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+    // SAFETY: `len` bytes of the mapped readback buffer.
+    let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
+    assert!(got == &bytes[..], "every byte reached the card");
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 

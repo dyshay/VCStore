@@ -193,6 +193,10 @@ struct Upload {
 /// Bytes of the upload ring. Probe #2 read 12.5 MB of constants a frame, 5 % of it
 /// rewritten; 64 MiB holds several frames of that.
 pub const UPLOAD_RING: u64 = 64 << 20;
+/// Most bytes one copy from the ring takes (a quarter of the ring at most): a staged
+/// range longer than that, as a render target is, goes in several copies, so a staging
+/// of any size streams through the ring.
+pub const UPLOAD_PIECE: u64 = 16 << 20;
 
 /// Where each queue stood: (its fence, the value it last signalled).
 type Marks = Vec<(HostFenceId, u64)>;
@@ -208,6 +212,8 @@ pub struct D3d12Host {
     view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
     card: RwLock<Option<Box<dyn CardSpace>>>,
     upload: Mutex<Option<Upload>>,
+    /// Bytes of the upload ring, when it is made.
+    upload_bytes: u64,
     /// Host copies of title resources the title released, kept until every queue has
     /// passed the work executed before the release (work recorded on them may still run).
     released: Mutex<Vec<(ID3D12Resource, Marks)>>,
@@ -259,9 +265,18 @@ impl D3d12Host {
             view_heap: RwLock::new(None),
             card: RwLock::new(None),
             upload: Mutex::new(None),
+            upload_bytes: UPLOAD_RING,
             released: Mutex::new(Vec::new()),
             timers: timing::Timers::default(),
         })
+    }
+
+    /// The host with an upload ring of `bytes` instead of [`UPLOAD_RING`] (tests: a
+    /// staging larger than the ring).
+    #[must_use]
+    pub const fn with_upload_ring(mut self, bytes: u64) -> Self {
+        self.upload_bytes = bytes;
+        self
     }
 
     #[must_use]
@@ -350,7 +365,7 @@ impl D3d12Host {
     fn upload_ring(&self) -> Result<std::sync::MutexGuard<'_, Option<Upload>>, HostError> {
         let mut u = lock(&self.upload);
         if u.is_none() {
-            let buffer = buffer(&self.device, UPLOAD_RING, D3D12_HEAP_TYPE_UPLOAD)?;
+            let buffer = buffer(&self.device, self.upload_bytes, D3D12_HEAP_TYPE_UPLOAD)?;
             let mut mapped = std::ptr::null_mut();
             let none = D3D12_RANGE { Begin: 0, End: 0 };
             // SAFETY: an upload buffer of ours, mapped once for its life.
@@ -359,7 +374,7 @@ impl D3d12Host {
             *u = Some(Upload {
                 buffer,
                 mapped: mapped.cast(),
-                ring: Ring::new(UPLOAD_RING),
+                ring: Ring::new(self.upload_bytes),
             });
         }
         Ok(u)
@@ -796,16 +811,19 @@ impl Host for D3d12Host {
         }
     }
 
-    fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>) -> Result<(), HostError> {
+    fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>, from: u64) -> Result<Option<u64>, HostError> {
         let card = read(&self.card);
         let card = card.as_ref().ok_or(HostError::Unsupported(
             "uploads before mem's card space is installed",
         ))?;
         let mut guard = self.upload_ring()?;
+        let piece_max = guard.as_ref().map_or(UPLOAD_PIECE, |u| u.ring.size() / 4).min(UPLOAD_PIECE);
         if let Some(up) = guard.as_mut() {
             up.ring.free(|f| self.completed(f));
         }
-        for (to, bytes) in staging.slices().flat_map(|(to, bytes)| pieces(&**card, to, bytes)) {
+        for (at, to, bytes) in staged_from(staging, from)
+            .flat_map(|(at, to, bytes)| pieces(&**card, to, bytes, piece_max).map(move |(p, b)| (at + (p.span.start - to.span.start), p, b)))
+        {
             let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
                 "a staged range the card space does not hold",
             ))?;
@@ -815,20 +833,26 @@ impl Host for D3d12Host {
                     Ok(r) => break r,
                     Err(RingFull::WaitFor(f, v)) => {
                         // The oldest copies are still being read: wait for them (a stall
-                        // of the submitting thread; the ring is sized so it is rare).
+                        // of the submitting thread).
                         let fence = self.fence(f).ok_or(HostError::Unsupported("fence"))?;
                         wait_fence(&fence, v, Duration::from_secs(5))?;
                         up.ring.free(|f| self.completed(f));
                     }
-                    Err(RingFull::Untagged | RingFull::TooLarge) => {
+                    // The ring is full of this list's own copies: the caller runs them
+                    // and goes on from here in a new list.
+                    Err(RingFull::Untagged) if !rec.regions.is_empty() => return Ok(Some(at)),
+                    Err(RingFull::Untagged) => {
                         return Err(HostError::Unsupported(
-                            "a staging larger than the upload ring",
+                            "the upload ring is held by copies of a list not run",
                         ));
+                    }
+                    Err(RingFull::TooLarge) => {
+                        return Err(HostError::Unsupported("a staged piece larger than the upload ring"));
                     }
                 }
             };
             // SAFETY: the region is ours until its fence passes; the mapping is the
-            // ring's buffer, `UPLOAD_RING` bytes long.
+            // ring's buffer, as long as the ring.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -845,7 +869,7 @@ impl Host for D3d12Host {
             }
             rec.regions.push(region.id);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn card_map(&self, queue: HostQueueId) {
@@ -1010,11 +1034,30 @@ impl Host for D3d12Host {
     }
 }
 
-/// A staged slice cut where the card space's buffer stops being contiguous.
+/// A staging's slices from byte `from` (counted in title bytes over its slices, in
+/// order): each with the position of its first byte.
+fn staged_from(staging: &Staging, from: u64) -> impl Iterator<Item = (u64, PhysSpan, &[u8])> + '_ {
+    let mut pos = 0u64;
+    staging.slices().filter_map(move |(to, bytes)| {
+        let start = pos;
+        pos += to.span.len();
+        if pos <= from {
+            return None;
+        }
+        let skip = from.saturating_sub(start);
+        let to = PhysSpan::new(to.backing, vcs_mem::Span::new(to.span.start + skip, to.span.end));
+        let bytes = bytes.get(skip as usize..).unwrap_or_default();
+        Some((start + skip, to, bytes))
+    })
+}
+
+/// A staged slice cut where the card space's buffer stops being contiguous, and into
+/// copies of at most `most` bytes.
 fn pieces<'a>(
     card: &'a dyn CardSpace,
     to: PhysSpan,
     bytes: &'a [u8],
+    most: u64,
 ) -> impl Iterator<Item = (PhysSpan, &'a [u8])> + 'a {
     let mut done = 0u64;
     std::iter::from_fn(move || {
@@ -1024,7 +1067,7 @@ fn pieces<'a>(
         }
         let start = to.span.start + done;
         let rest = PhysSpan::new(to.backing, vcs_mem::Span::new(start, to.span.end));
-        let n = card.contiguous(rest).clamp(1, len - done);
+        let n = card.contiguous(rest).clamp(1, len - done).min(most.max(1));
         let piece = PhysSpan::new(to.backing, vcs_mem::Span::new(start, start + n));
         // A staging of a side that keeps versions carries no bytes.
         let b = bytes.get(done as usize..(done + n) as usize).unwrap_or_default();

@@ -176,7 +176,7 @@ impl Rig {
         if !stagings.is_empty() {
             let mut rec = self.host.open(HostKind::Direct).expect("open");
             for st in &stagings {
-                self.host.upload(&mut rec, st).expect("upload");
+                assert_eq!(self.host.upload(&mut rec, st, 0).expect("upload"), None);
             }
             self.run(rec);
         }

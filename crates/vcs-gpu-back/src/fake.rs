@@ -43,6 +43,8 @@ pub enum FakeOp {
 pub struct FakeRec {
     pub kind: HostKind,
     pub ops: Vec<FakeOp>,
+    /// Staged bytes this list copies ([`FakeHost::with_upload_ring`]).
+    staged: u64,
 }
 
 /// A closed list.
@@ -101,6 +103,8 @@ struct Inner {
 /// A host on the CPU.
 pub struct FakeHost {
     model: BarrierModel,
+    /// Staged bytes one list may copy (`None`: any): the D3D12 host's upload ring.
+    ring: Option<u64>,
     inner: Mutex<Inner>,
     opened: AtomicU64,
     ticks: AtomicU64,
@@ -111,10 +115,19 @@ impl FakeHost {
     pub fn new(model: BarrierModel) -> Self {
         Self {
             model,
+            ring: None,
             inner: Mutex::new(Inner::default()),
             opened: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
         }
+    }
+
+    /// The host with room for `bytes` of staged copies per list, as the D3D12 host's
+    /// upload ring holds a list's copies until it runs.
+    #[must_use]
+    pub const fn with_upload_ring(mut self, bytes: u64) -> Self {
+        self.ring = Some(bytes);
+        self
     }
 
     /// A title resource of `subresources` sub-resources in `state`: as
@@ -462,6 +475,7 @@ impl Host for FakeHost {
         Ok(FakeRec {
             kind,
             ops: Vec::new(),
+            staged: 0,
         })
     }
 
@@ -469,9 +483,20 @@ impl Host for FakeHost {
         rec.ops.push(FakeOp::Barriers(barriers.to_vec()));
     }
 
-    fn upload(&self, rec: &mut FakeRec, staging: &Arc<Staging>) -> Result<(), HostError> {
-        rec.ops.push(FakeOp::Upload(staging.len() as u64));
-        Ok(())
+    fn upload(&self, rec: &mut FakeRec, staging: &Arc<Staging>, from: u64) -> Result<Option<u64>, HostError> {
+        let total = staging.len() as u64;
+        let room = self.ring.map_or(u64::MAX, |r| r.saturating_sub(rec.staged));
+        if room == 0 {
+            return if rec.staged == 0 {
+                Err(HostError::Unsupported("an upload ring of no bytes"))
+            } else {
+                Ok(Some(from))
+            };
+        }
+        let n = (total - from.min(total)).min(room);
+        rec.staged += n;
+        rec.ops.push(FakeOp::Upload(n));
+        Ok((from + n < total).then_some(from + n))
     }
 
     fn close(&self, rec: FakeRec) -> Result<FakeList, HostError> {

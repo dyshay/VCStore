@@ -113,8 +113,17 @@ pub trait Host: Send + Sync + 'static {
     fn open(&self, kind: HostKind) -> Result<Self::Recording, HostError>;
     /// Records barriers.
     fn barriers(&self, rec: &mut Self::Recording, barriers: &[HostBarrier]);
-    /// Records copies of a staging's slices into the card's copy of title memory.
-    fn upload(&self, rec: &mut Self::Recording, staging: &Arc<Staging>) -> Result<(), HostError>;
+    /// Records copies of a staging's slices into the card's copy of title memory, from
+    /// byte `from` of the staging (its slices' title bytes, in order). `Ok(None)`: all of
+    /// it is recorded. `Ok(Some(at))`: the host's upload space is full of copies this
+    /// recording holds; the caller runs what is recorded and calls again, with a new
+    /// recording, from `at` (a staging larger than that space goes in several calls).
+    fn upload(
+        &self,
+        rec: &mut Self::Recording,
+        staging: &Arc<Staging>,
+        from: u64,
+    ) -> Result<Option<u64>, HostError>;
     /// `mem`'s card side changed where title memory lies on the card (pages mapped or
     /// unmapped since the last call): those changes are made before `queue` runs
     /// anything further. Called before a submission's uploads. Default: no card side.

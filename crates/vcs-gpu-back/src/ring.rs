@@ -60,6 +60,12 @@ impl Ring {
         self.held.front().map(|h| h.start)
     }
 
+    /// Bytes of the ring.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
     /// `len` bytes aligned to `align` (a power of two).
     pub fn alloc(&mut self, len: u64, align: u64) -> Result<Region, RingFull> {
         let len = len.max(1);

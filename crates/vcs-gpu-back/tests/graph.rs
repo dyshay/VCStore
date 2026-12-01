@@ -24,7 +24,11 @@ struct World {
 }
 
 fn world(model: BarrierModel, batch: bool, stage: u64) -> World {
-    let host = Arc::new(FakeHost::new(model));
+    world_on(FakeHost::new(model), batch, stage)
+}
+
+fn world_on(host: FakeHost, batch: bool, stage: u64) -> World {
+    let host = Arc::new(host);
     let memory = Arc::new(FakeMemory::default());
     let mut bridge = FakeBridge::new(Arc::clone(&memory));
     bridge.stage = stage;
@@ -154,7 +158,10 @@ fn three_queues() -> Frame {
 }
 
 fn run_three_queues(model: BarrierModel, batch: bool) -> World {
-    let mut w = world(model, batch, 64);
+    three_queues_in(world(model, batch, 64))
+}
+
+fn three_queues_in(mut w: World) -> World {
     w.declare(1, 1, State::RENDER_TARGET, ResKind::Texture);
     w.declare(2, 1, State::COMMON, ResKind::Buffer);
     w.declare(3, 1, State::COMMON, ResKind::Buffer);
@@ -180,6 +187,19 @@ fn enhanced_barriers_lift_what_compute_cannot_do() {
         "one staging per frame, before the reading segment"
     );
     assert_eq!(w.host.uploaded(), 4 * 64);
+}
+
+/// A staging larger than the host's upload space streams through it: each full list
+/// runs, the next one goes on where it stopped, and every byte is copied.
+#[test]
+fn a_staging_larger_than_the_upload_space_is_copied_in_several_calls() {
+    let host = FakeHost::new(BarrierModel::Enhanced).with_upload_ring(24);
+    let w = three_queues_in(world_on(host, false, 64));
+    let c = w.runner.queues().counters();
+    assert_eq!(c.stagings, 4);
+    assert_eq!(c.upload_calls, 4 * 3, "64 bytes in lists of 24: three calls each");
+    assert_eq!(w.host.uploaded(), 4 * 64, "every byte copied");
+    assert_eq!(c.errors, 0);
 }
 
 #[test]
