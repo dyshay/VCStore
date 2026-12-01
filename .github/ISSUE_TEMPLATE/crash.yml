@@ -1,0 +1,38 @@
+name: Crash or hang
+description: VCStore stops, freezes, or the graphics device is removed.
+labels: ["type: crash", "needs triage"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: When it stops (loading, menu, in the world) and what you see.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VCStore version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: pc
+    attributes:
+      label: PC
+      description: CPU, graphics card, driver version, RAM, Windows version.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Last lines of the run log
+      description: From %LOCALAPPDATA%\vcstore\runs\<run>\. Remove anything that is the game's own data.
+      render: text
+  - type: checkboxes
+    id: policy
+    attributes:
+      label: Nothing from the game
+      description: See docs/asset-policy.md.
+      options:
+        - label: This issue holds no game files, saves, shader dumps, frames from a capture tool, or logs with the title's data (crop or describe them instead).
+          required: true
