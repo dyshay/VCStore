@@ -175,6 +175,16 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
 pub static SHADER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 impl HostObjects for TitleObjects {
+    fn table_bytes(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<(String, u64, u64)> {
+        let Some(desc) = &self.desc else { return Vec::new() };
+        args.iter()
+            .filter_map(|(slot, v)| match v {
+                vcs_gpu_front::stream::RootValue::Table(h) => Some((*slot, *h)),
+                _ => None,
+            })
+            .flat_map(|(slot, h)| desc.table_bytes(h, 8).into_iter().map(move |(what, a, n)| (format!("root slot {slot}, {what}"), a, n)))
+            .collect()
+    }
     fn describe(&self, pipeline: PipelineId, args: &[(u32, vcs_gpu_front::stream::RootValue)]) {
         use vcs_gpu_front::stream::RootValue;
         let d = vcs_res::describe_of(pipeline.0);

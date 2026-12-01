@@ -264,6 +264,8 @@ struct Account {
     planes: std::collections::BTreeSet<u32>,
     /// Pipelines looked at ([`Composition::first_look`]).
     looked: std::collections::BTreeSet<u32>,
+    /// Measures of draws, read at their composition.
+    draws: Vec<super::probe::DrawProbe>,
 }
 
 /// A copy of a texture's first subresource into a read-back buffer, recorded in a
@@ -380,7 +382,17 @@ impl Default for Composition {
 impl Composition {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0, probes: Vec::new(), planes: std::collections::BTreeSet::new(), looked: std::collections::BTreeSet::new() }))
+        Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0, probes: Vec::new(), planes: std::collections::BTreeSet::new(), looked: std::collections::BTreeSet::new(), draws: Vec::new() }))
+    }
+
+    /// The composition at which something recorded now may be read back.
+    pub fn later(&self) -> u64 {
+        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).compositions + PROBE_LAG
+    }
+
+    /// A draw's measure, read at its composition.
+    pub fn add_draw_probe(&self, p: super::probe::DrawProbe) {
+        self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).draws.push(p);
     }
 
     /// Whether `resource` was presented as a plane.
@@ -492,9 +504,17 @@ impl Composition {
             a.probes = later;
             now
         };
+        let draws: Vec<super::probe::DrawProbe> = {
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut a.draws).into_iter().partition(|p| p.due <= n);
+            a.draws = later;
+            now
+        };
         drop(a);
         for p in due {
             p.log();
+        }
+        for d in draws {
+            d.log();
         }
         if !says(n) {
             return None;

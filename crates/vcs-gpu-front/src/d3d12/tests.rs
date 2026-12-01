@@ -356,10 +356,22 @@ fn a_draw_fills_its_render_target() {
         state.apply(&c);
     }
     let w = work(Some(Bind::Graphics), state, Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 });
-    rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+    // Measured as a draw into a presented texture is: its statistics and the bytes of
+    // title memory at BASE, read back around it.
+    let mut measured = None;
+    rig.run(|r| {
+        let heap = super::probe::begin(&rig.host, r).expect("query");
+        commands.record(&rig.host, r, &w, &[]).expect("recorded");
+        measured = super::probe::end(&rig.host, r, commands.objects(), heap, &[("title memory".to_owned(), BASE, 64)], 1, 0);
+    });
     let pixels = read_texture(&rig, &rt, 16, 16);
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255]);
+    let m = measured.expect("measured");
+    let s = m.stats().expect("statistics");
+    assert_eq!((s.VSInvocations, s.CPrimitives), (3, 1), "{s:?}");
+    assert!(s.PSInvocations >= 256, "every pixel of the 16 x 16 target shaded: {s:?}");
+    assert_eq!(m.bytes(0).map(|b| b.len()), Some(64));
 }
 
 const CBV_TO_UAV: &str = r#"

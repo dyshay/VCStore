@@ -358,6 +358,32 @@ impl DescRun {
             .collect()
     }
 
+    /// The buffers the first `n` slots of the direct heap from table `handle` name: (what,
+    /// title address, bytes), for a read-back.
+    pub fn table_bytes(&self, handle: u64, n: u32) -> Vec<(String, u64, u64)> {
+        let Some((base, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
+            return Vec::new();
+        };
+        let inner = lock(&self.inner);
+        let Some(&(id, slots)) = inner.heaps.get(&base) else { return Vec::new() };
+        let Some(first) = handle.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else {
+            return Vec::new();
+        };
+        (first..(first + u64::from(n)).min(u64::from(slots)))
+            .filter_map(|i| {
+                let words = inner.heap.slot_words(id, i as u32)?;
+                match vcs_desc::decode_view(words) {
+                    Ok(vcs_desc::View::Buffer(b)) => Some((
+                        format!("table slot {} (buffer: stride {}, records {}, format {})", i - first, b.stride, b.records, b.format),
+                        b.address,
+                        b.bytes(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The debug layer's new kinds of error since the last call (with their text) and the
     /// count of each kind ([`D3d12Host::debug_report`]).
     pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {
