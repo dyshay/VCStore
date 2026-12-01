@@ -1362,3 +1362,141 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+thread_local! {
+    /// What [`direct_heap_case`]'s inspection saw: per handle made from the heap, its
+    /// index evaluated with small and with large user data, and whether it is a constant;
+    /// and the unsigned minimums emitted.
+    static DIRECT_SEEN: std::cell::RefCell<(Vec<(Option<u32>, Option<u32>, bool)>, usize)> =
+        const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+/// Lowers a program that picks a buffer from the whole view heap (a `ResourceHeap` root at
+/// s0) at slot `s1 + s2 + 1`, or at slot 4 when `constant`, with the direct regions' bounds
+/// `bounds`; what [`DIRECT_SEEN`] holds after.
+fn direct_heap_case(constant: bool, bounds: Option<[u32; 2]>) -> (Vec<(Option<u32>, Option<u32>, bool)>, usize) {
+    let mut words = resource::tests::TWO_TERM_TABLE_LOAD;
+    if constant {
+        words[0] = 0xBE86_03C0; // s_mov_b32 s6, 64
+        words[3] = 0xBE87_03A0; // s_mov_b32 s7, 32
+    }
+    INSPECT_OFFSETS.set(Some(|m| {
+        let handles = m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|args| {
+                (m.address_value(args[1], &[1; 8]), m.address_value(args[1], &[50_000; 8]), m.int_value(args[1]).is_some())
+            })
+            .collect();
+        let mins = m.call_args("dx.op.binary.i32").count();
+        DIRECT_SEEN.set((handles, mins));
+    }));
+    let was = super::super::shader::DIRECT_HERE.replace(bounds);
+    let lowered = lower_with(
+        &words,
+        vec![
+            root(RootType::ResourceHeap, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 1, 1)
+            },
+        ],
+        vec![],
+    );
+    super::super::shader::DIRECT_HERE.set(was);
+    lowered.expect("translates");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    DIRECT_SEEN.take()
+}
+
+/// An index the program computes into the whole view heap is clamped to the direct
+/// region's guard slot: however large, it never reaches the ring past it.
+#[test]
+fn a_computed_whole_heap_index_never_passes_the_direct_region() {
+    let (free, free_mins) = direct_heap_case(false, None);
+    assert!(!free.is_empty());
+    // Without a direct region the index is the program's own: 1 + 1 + 1, 50,001 x 2 + 1.
+    assert!(free.iter().all(|h| *h == (Some(3), Some(100_001), false)), "{free:?}");
+    let (clamped, mins) = direct_heap_case(false, Some([1000, 0]));
+    assert!(clamped.iter().all(|h| *h == (Some(3), Some(1000), false)), "{clamped:?}");
+    // One unsigned minimum per heap index computed (the load's handle, the size query's,
+    // `size_view_handle`, and the view's stride lookup, `slot_word`), nothing else.
+    assert_eq!(clamped.len(), 2);
+    assert_eq!(mins, free_mins + 3);
+}
+
+/// For a constant index the clamp costs nothing: the handle takes the clamped constant and
+/// no instruction is added.
+#[test]
+fn the_direct_clamp_of_a_constant_index_is_a_constant() {
+    let (free, free_mins) = direct_heap_case(true, None);
+    assert!(free.iter().all(|h| h.0 == Some(4)), "{free:?}");
+    for (bound, want) in [(1000, 4), (3, 3)] {
+        let (seen, mins) = direct_heap_case(true, Some([bound, 0]));
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|h| *h == (Some(want), Some(want), true)), "{seen:?}");
+        assert_eq!(mins, free_mins, "a constant index got an instruction");
+    }
+}
+
+/// A table's index is left to the heap-end clamp: the host may place the table in the
+/// ring, past the direct region.
+#[test]
+fn a_table_index_is_not_clamped_to_the_direct_region() {
+    INSPECT_OFFSETS.set(Some(|m| {
+        let slots: Vec<_> = m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|args| m.address_value(args[1], &[160, 2, 3]))
+            .collect();
+        assert!(!slots.is_empty());
+        assert!(slots.iter().all(|&s| s == Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)), "{slots:?}");
+    }));
+    let was = super::super::shader::DIRECT_HERE.replace(Some([2, 2]));
+    let lowered = lower_with(
+        &resource::tests::TWO_TERM_TABLE_LOAD,
+        vec![
+            root(RootType::Table, 0, 0),
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 1, 1)
+            },
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    );
+    super::super::shader::DIRECT_HERE.set(was);
+    lowered.unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+/// A sampler index clamped to the sampler heap's direct region gets no second clamp at
+/// the heap's end, and a constant index is clamped without an instruction.
+#[test]
+fn a_direct_clamped_index_is_clamped_once() {
+    use super::super::bitcode::Attr;
+    use super::super::shader::Shader;
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let (e, i32t) = (s.entry, s.t.i32);
+    let k0 = s.m.i32(0);
+    let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+    let direct = s.clamp_direct(e, tid, 16);
+    s.heap_handle(e, direct, true, false, (0, 0));
+    assert_eq!(s.m.call_args("dx.op.binary.i32").count(), 1);
+    // Not clamped before: the heap-end clamp (2,047 samplers).
+    s.heap_handle(e, tid, true, false, (0, 0));
+    assert_eq!(s.m.call_args("dx.op.binary.i32").count(), 2);
+    // A constant: no instruction, the clamped constant.
+    let far = s.m.i32(5000);
+    s.heap_handle(e, far, true, false, (0, 0));
+    assert_eq!(s.m.call_args("dx.op.binary.i32").count(), 2);
+    let last = s.m.call_args("dx.op.createHandleFromHeap").last().map(|a| s.m.int_value(a[1]));
+    assert_eq!(last, Some(Some(2047)));
+}

@@ -15,6 +15,7 @@ serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
 vcs-core.workspace = true
+vcs-desc.workspace = true
 vcs-formats.workspace = true
 vcs-pipeline.workspace = true
 vcs-shader = { workspace = true, features = ["host"] }

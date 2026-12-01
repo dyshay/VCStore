@@ -368,6 +368,60 @@ impl Module {
         }
     }
 
+    /// The value of a 32-bit integer computed from constants alone (integer arithmetic,
+    /// shifts, logic and `dx.op.binary` UMin); `None` when anything else feeds it. For
+    /// index clamps, so a constant index costs no instruction.
+    pub fn fold_u32(&self, v: V) -> Option<u32> {
+        self.fold_u32_at(v, 8)
+    }
+
+    fn fold_u32_at(&self, v: V, depth: u32) -> Option<u32> {
+        if self.int_bits_of(v) != Some(32) {
+            return None;
+        }
+        if let Some(k) = self.int_value(v) {
+            return Some(k as u32);
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let eval = |v| self.fold_u32_at(v, depth);
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (eval(*a)?, eval(*b)?);
+                Some(match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::Shl if b < 32 => a << b,
+                    Bin::LShr if b < 32 => a >> b,
+                    _ => return None,
+                })
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                Some(eval(args[1])?.min(eval(args[2])?))
+            }
+            _ => None,
+        }
+    }
+
+    fn int_bits_of(&self, v: V) -> Option<u32> {
+        let ty = match v {
+            V::Const(i) => self.consts[i as usize].0,
+            V::Inst(i) => self.insts[i as usize].ty,
+            _ => return None,
+        };
+        match self.types[ty.0 as usize] {
+            TypeDef::Int(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {

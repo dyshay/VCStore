@@ -1,23 +1,25 @@
-//! The host heaps on D3D12: the shader-visible view heap, the staging heap, the probe
-//! of the card's view limit.
+//! The host heaps on D3D12: the shader-visible view heap, the staging heap, the
+//! shader-visible sampler heap, the probe of the card's view limit.
 //!
-//! Making a view from a console description is the resource side's ([`D3d12Maker`]):
-//! it knows which host resource an address names and its host format.
+//! Making a view or a sampler from a console description is the resource side's
+//! ([`D3d12Maker`]): it knows which host resource an address names and its host format,
+//! and how the console's sampler fields map to the host's.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS19, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BINDING_TIER_3,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, ID3D12DescriptorHeap, ID3D12Device,
-    ID3D12Resource,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS19,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS19,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BINDING_TIER_3, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use crate::ViewLimit;
-use crate::decode::View;
+use crate::decode::{Sampler, View};
 use crate::host::{Host, HostSlot, MakeError, Staged, Usage};
+use crate::samplers::HOST_SAMPLERS;
 
 /// The view limit of resource binding tiers 1 and 2, and NVIDIA's.
 pub const PORTABLE_VIEWS: u32 = 1_000_000;
@@ -111,6 +113,16 @@ pub trait D3d12Maker {
         usage: Usage,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Result<(), MakeError>;
+    /// Makes the host sampler of `sampler` at `at`, a slot of the shader-visible sampler
+    /// heap.
+    fn make_sampler(
+        &mut self,
+        _device: &ID3D12Device,
+        _sampler: &Sampler,
+        _at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Result<(), MakeError> {
+        Err(MakeError("the resource side makes no samplers"))
+    }
 }
 
 /// [`Host`] on a D3D12 device.
@@ -118,17 +130,22 @@ pub struct D3d12Host<M> {
     device: ID3D12Device,
     visible: ID3D12DescriptorHeap,
     _staging_heap: ID3D12DescriptorHeap,
+    sampler_heap: ID3D12DescriptorHeap,
     step: usize,
+    sampler_step: usize,
     visible_cpu: usize,
     visible_gpu: u64,
     staging_cpu: usize,
+    sampler_cpu: usize,
+    sampler_gpu: u64,
     views: u32,
     staging: u32,
     maker: M,
 }
 
 impl<M> D3d12Host<M> {
-    /// A shader-visible heap of `views` views and a staging heap of `staging`.
+    /// A shader-visible heap of `views` views, a staging heap of `staging` and a
+    /// shader-visible sampler heap of [`HOST_SAMPLERS`].
     pub fn new(
         device: &ID3D12Device,
         views: u32,
@@ -137,24 +154,41 @@ impl<M> D3d12Host<M> {
     ) -> windows::core::Result<Self> {
         let visible = view_heap(device, views, true)?;
         let staging_heap = view_heap(device, staging.max(1), false)?;
+        // SAFETY: plain heap creation.
+        let sampler_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: HOST_SAMPLERS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }?;
         // SAFETY: queries of heaps and a device of ours.
-        let (step, visible_cpu, visible_gpu, staging_cpu) = unsafe {
+        let (step, sampler_step, visible_cpu, visible_gpu, staging_cpu, sampler_cpu, sampler_gpu) = unsafe {
             (
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
                     as usize,
                 visible.GetCPUDescriptorHandleForHeapStart().ptr,
                 visible.GetGPUDescriptorHandleForHeapStart().ptr,
                 staging_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                sampler_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                sampler_heap.GetGPUDescriptorHandleForHeapStart().ptr,
             )
         };
         Ok(Self {
             device: device.clone(),
             visible,
             _staging_heap: staging_heap,
+            sampler_heap,
             step,
+            sampler_step,
             visible_cpu,
             visible_gpu,
             staging_cpu,
+            sampler_cpu,
+            sampler_gpu,
             views,
             staging,
             maker,
@@ -165,6 +199,20 @@ impl<M> D3d12Host<M> {
     #[must_use]
     pub fn heap(&self) -> &ID3D12DescriptorHeap {
         &self.visible
+    }
+
+    /// The shader-visible sampler heap, to bind.
+    #[must_use]
+    pub fn sampler_heap(&self) -> &ID3D12DescriptorHeap {
+        &self.sampler_heap
+    }
+
+    /// The GPU handle of a sampler slot, for a root descriptor table.
+    #[must_use]
+    pub fn sampler_gpu(&self, slot: HostSlot) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.sampler_gpu + u64::from(slot) * self.sampler_step as u64,
+        }
     }
 
     /// The GPU handle of a visible slot, for a root descriptor table.
@@ -248,13 +296,30 @@ impl<M: D3d12Maker> Host for D3d12Host<M> {
         let at = self.staged(into);
         self.maker.make(&self.device, view, usage, at)
     }
+
+    fn samplers(&self) -> u32 {
+        HOST_SAMPLERS
+    }
+
+    fn make_sampler(&mut self, slot: HostSlot, sampler: &Sampler) -> Result<(), MakeError> {
+        assert!(
+            slot < HOST_SAMPLERS,
+            "sampler slot {slot} past the heap's {HOST_SAMPLERS}"
+        );
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.sampler_cpu + slot as usize * self.sampler_step,
+        };
+        self.maker.make_sampler(&self.device, sampler, at)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_SRV_DIMENSION_BUFFER, D3D12CreateDevice,
+        D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_COMPARISON_FUNC_NEVER,
+        D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_SAMPLER_DESC, D3D12_SRV_DIMENSION_BUFFER,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12CreateDevice,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
@@ -307,6 +372,61 @@ mod tests {
             }
             Ok(())
         }
+
+        fn make_sampler(
+            &mut self,
+            device: &ID3D12Device,
+            sampler: &Sampler,
+            at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        ) -> Result<(), MakeError> {
+            let desc = D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: sampler.lod_bias_levels(),
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            };
+            // SAFETY: a sampler into a slot of the sampler heap.
+            unsafe { device.CreateSampler(&raw const desc, at) };
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drives_the_sampler_heap_on_a_device() {
+        use crate::samplers::{DEFAULT_SAMPLER, SamplerHeap, SamplerLayout, TitleSamplerHeap};
+        let Some(device) = device() else { return };
+        let mut host = D3d12Host::new(&device, PORTABLE_VIEWS, 16, NullBuffers).expect("heaps");
+        let mut heap = SamplerHeap::new(SamplerLayout::default(), &mut host);
+        let base = 0x200_0000;
+        let mut title = FakeTitle::new();
+        title.map(base..base + 4096 * 16);
+        for k in 0..4096u64 {
+            let s = Sampler {
+                lod_bias: (k % 64) as i16,
+                ..DEFAULT_SAMPLER
+            };
+            let w = s.encode();
+            title.write_words(base + k * 16, &w);
+        }
+        let id = heap.register(TitleSamplerHeap { base, slots: 4096 });
+        heap.set_direct(Some(id));
+        heap.check_at_submission(&mut title, &mut host);
+        assert_eq!(
+            heap.counters().direct_made,
+            u64::from(SamplerLayout::DIRECT_DEFAULT)
+        );
+        let bound = heap
+            .table(id, base + 3000 * 16, 8, Fence(1), &mut host)
+            .expect("table");
+        assert!(matches!(bound, Bound::Ring(s) if s > SamplerLayout::DIRECT_DEFAULT));
+        let _ = host.sampler_gpu(bound.first());
+        let _ = host.sampler_heap();
     }
 
     #[test]

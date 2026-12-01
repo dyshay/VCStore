@@ -147,8 +147,14 @@ const NOT_OUTPUT: &[&str] = &[
 pub struct HostFacts {
     /// The widest wave the host runs (32 on NVIDIA).
     pub wave: u32,
-    /// The host's shader-visible view heap limit (null slot past it).
+    /// The null slot of the host's shader-visible view heap, its last: a view
+    /// index past it reads it (0: no limit).
     pub view_limit: u32,
+    /// The guard after the view heap's direct region (`T`): an index a
+    /// program computes into the whole view heap is clamped to it (0: none).
+    pub view_direct: u32,
+    /// The same for the sampler heap (0: none).
+    pub sampler_direct: u32,
     /// Whether views are read raw (the translator's raw views).
     pub raw_views: u32,
     /// The RDNA float forms in use (0 off RDNA).
@@ -159,21 +165,51 @@ pub struct HostFacts {
 }
 
 impl HostFacts {
-    /// The facts as the translator has them now. Call it after the device
-    /// is made ([`crate::seam::Descriptors`] probes the view heap first).
+    /// The facts of this host, probed with the device (call it after the
+    /// device is made), and given to the translator ([`HostFacts::apply`]).
+    /// The view heap's limit and direct regions are the ones
+    /// [`crate::seam::Descriptors::probe_view_limit`] returns, not read back
+    /// from the translator.
     pub fn probed() -> Self {
-        crate::seam::descriptors().probe_view_limit();
+        let heaps = crate::seam::descriptors().probe_view_limit();
         crate::seam::ray_tracing().requested();
-        let [wave, view_limit, raw_views, rdna] = vcs_shader::emit::host_settings();
-        Self { wave, view_limit, raw_views, rdna, hw_rt: vcs_shader::emit::hw_rt() }
+        let [wave, _, raw_views, rdna] = vcs_shader::emit::host_settings();
+        let facts = Self {
+            wave,
+            view_limit: 0,
+            view_direct: 0,
+            sampler_direct: 0,
+            raw_views,
+            rdna,
+            hw_rt: vcs_shader::emit::hw_rt(),
+        }
+        .with_heaps(heaps);
+        facts.apply();
+        facts
+    }
+
+    /// These facts with the host heaps `heaps` (`None`: no limit).
+    pub fn with_heaps(self, heaps: Option<vcs_desc::HostHeaps>) -> Self {
+        let [view_limit, view_direct, sampler_direct] = heaps.map_or([0; 3], |h| h.clamps());
+        Self { view_limit, view_direct, sampler_direct, ..self }
+    }
+
+    /// Tells the translator the heap facts: what [`HostFacts::probed`] does
+    /// with the device's, and what a preload child does with its parent's
+    /// ([`HostFacts::parse`]) before it translates.
+    pub fn apply(&self) {
+        vcs_shader::emit::set_view_heap_limit(self.view_limit);
+        vcs_shader::emit::set_direct_bounds(self.view_direct, self.sampler_direct);
     }
 
     /// One line, for a preload child to read back ([`HostFacts::parse`]).
     pub fn to_line(&self) -> String {
         format!(
-            "wave={} view_limit={} raw_views={} rdna={} hw_rt={}",
+            "wave={} view_limit={} view_direct={} sampler_direct={} raw_views={} rdna={} hw_rt={}",
             self.wave,
             self.view_limit,
+            self.view_direct,
+            self.sampler_direct,
             self.raw_views,
             self.rdna,
             u8::from(self.hw_rt)
@@ -190,6 +226,8 @@ impl HostFacts {
         Some(Self {
             wave: field("wave")?,
             view_limit: field("view_limit")?,
+            view_direct: field("view_direct")?,
+            sampler_direct: field("sampler_direct")?,
             raw_views: field("raw_views")?,
             rdna: field("rdna")?,
             hw_rt: field("hw_rt")? != 0,
@@ -796,8 +834,24 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
-    /// A synthetic host, as a parent process writes its facts down.
-    const FACTS: HostFacts = HostFacts { wave: 32, view_limit: 1_000_000, raw_views: 1, rdna: 0, hw_rt: false };
+    /// A synthetic host, as a parent process writes its facts down: NVIDIA's
+    /// view heap with `desc`'s default layouts.
+    const FACTS: HostFacts = HostFacts {
+        wave: 32,
+        view_limit: 999_999,
+        view_direct: 720_896,
+        sampler_direct: 1024,
+        raw_views: 1,
+        rdna: 0,
+        hw_rt: false,
+    };
+
+    /// The facts of a host whose `Descriptors` seam returned the default
+    /// layouts over `views`.
+    fn probed_with(views: u32) -> HostFacts {
+        let heaps = vcs_desc::HostHeaps::over(vcs_desc::ViewLimit { views }).expect("layouts");
+        FACTS.with_heaps(Some(heaps))
+    }
 
     /// The launcher's switches: what a user's launcher sets, the same for
     /// the preload and the game.
@@ -819,7 +873,7 @@ mod tests {
     /// The game's path: the launcher's switches and the facts probed with
     /// the device at start.
     fn game_settings(env: &std::collections::HashMap<&'static str, std::ffi::OsString>) -> Settings {
-        Settings::gather(&|name| env.get(name).cloned(), FACTS)
+        Settings::gather(&|name| env.get(name).cloned(), probed_with(1_000_000))
     }
 
     /// The design's test (part 2, 3.4): for the same launcher, the preload
@@ -867,6 +921,8 @@ mod tests {
         let others = [
             HostFacts { wave: 64, ..FACTS },
             HostFacts { view_limit: 1 << 20, ..FACTS },
+            HostFacts { view_direct: 1 << 19, ..FACTS },
+            HostFacts { sampler_direct: 512, ..FACTS },
             HostFacts { raw_views: 0, ..FACTS },
             HostFacts { rdna: 15, ..FACTS },
             HostFacts { hw_rt: true, ..FACTS },
@@ -874,6 +930,20 @@ mod tests {
         for facts in others {
             assert_ne!(translation_key(b"p", &Settings::gather(&|n| env.get(n).cloned(), facts)), base, "{facts:?}");
         }
+    }
+
+    /// The view limit the `Descriptors` seam returns is in the key: the same
+    /// probe gives the same key, another limit another key.
+    #[test]
+    fn a_different_view_limit_gives_a_different_key() {
+        let env = launcher();
+        let key = |views| translation_key(b"p", &Settings::gather(&|n| env.get(n).cloned(), probed_with(views)));
+        assert_eq!(probed_with(1_000_000), FACTS);
+        assert_eq!(key(1_000_000), key(1_000_000));
+        assert_ne!(key(1_000_000), key(1 << 21));
+        // No `desc` (no limit known) is a host of its own too.
+        let none = Settings::gather(&|n| env.get(n).cloned(), FACTS.with_heaps(None));
+        assert_ne!(translation_key(b"p", &none), key(1_000_000));
     }
 
     #[test]

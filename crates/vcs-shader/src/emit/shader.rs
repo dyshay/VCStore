@@ -265,6 +265,44 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The ends of the **direct regions** of the host's heaps (`vcs-desc`'s layouts): the view
+/// heap's `T` and the sampler heap's. Slot `i` of the title's bound heap lies at host slot `i`
+/// below it, and the slot at the bound itself is a guard (a null view; a default sampler).
+/// Past it the host keeps per-submission tables (the ring), which an index the program
+/// computes into the whole heap (a `ResourceHeap` or `SamplerHeap` root) must never reach:
+/// shaders translated while a bound is set clamp such an index to it, one unsigned minimum
+/// in place of the heap-end clamp, nothing at all for an index that is a constant. Indices
+/// through a table are left to the heap-end clamp: their base is the table's host slot,
+/// which the host may put in the ring. 0: no direct region (only the heap-end clamps).
+static DIRECT_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// See [`DIRECT_VIEWS`].
+static DIRECT_SAMPLERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`direct_bounds`].
+    pub(crate) static DIRECT_HERE: std::cell::Cell<Option<[u32; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`DIRECT_VIEWS`]: the guard slots of the view and sampler heaps (0: none).
+pub fn set_direct_bounds(views: u32, samplers: u32) {
+    DIRECT_VIEWS.store(views, std::sync::atomic::Ordering::Relaxed);
+    DIRECT_SAMPLERS.store(samplers, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`DIRECT_VIEWS`]: `[views, samplers]`, the bounds shaders translated now clamp
+/// whole-heap indices to (0: none).
+pub fn direct_bounds() -> [u32; 2] {
+    #[cfg(test)]
+    if let Some(b) = DIRECT_HERE.get() {
+        return b;
+    }
+    [
+        DIRECT_VIEWS.load(std::sync::atomic::Ordering::Relaxed),
+        DIRECT_SAMPLERS.load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever
@@ -350,6 +388,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap indices clamped to a direct region's guard ([`Shader::clamp_direct`]): below
+    /// the heap's end already, so [`Shader::heap_handle_at`] adds no clamp of its own.
+    pub direct_clamped: std::collections::HashSet<V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -409,6 +450,7 @@ impl Shader {
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            direct_clamped: std::collections::HashSet::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -734,6 +776,27 @@ impl Shader {
         )
     }
 
+    /// `min(index, last)`, unsigned: as `dx.op.binary` UMin (a compare and select emitted
+    /// here made the bitcode invalid), or the constant itself when `index` is one.
+    pub fn clamp_index(&mut self, block: usize, index: V, last: u32) -> V {
+        if let Some(k) = self.m.fold_u32(index) {
+            return self.m.i32(k.min(last));
+        }
+        let last = self.m.i32(last);
+        let i32t = self.t.i32;
+        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.m.tag(v, super::bitcode::Tag::Clamp);
+        v
+    }
+
+    /// A whole-heap index clamped to its direct region's guard slot `bound` ([`DIRECT_VIEWS`]);
+    /// [`Shader::heap_handle_at`] then adds no clamp of its own.
+    pub fn clamp_direct(&mut self, block: usize, index: V, bound: u32) -> V {
+        let v = self.clamp_index(block, index, bound);
+        self.direct_clamped.insert(v);
+        v
+    }
+
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
@@ -761,24 +824,18 @@ impl Shader {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
-        // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
+        let index = if self.direct_clamped.contains(&index) {
+            // Clamped to a direct region's guard, below the heap's end already.
+            index
+        } else if !sampler && limit != 0 {
+            self.clamp_index(block, index, limit)
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
             // got yet) stays inside the largest heap there is.
             // shortcut: not the bound heap's own count, which a title
             // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
+            self.clamp_index(block, index, 2047)
         } else {
             index
         };
