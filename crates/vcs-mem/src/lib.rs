@@ -85,6 +85,7 @@ pub mod class;
 pub mod copy;
 pub mod iface;
 pub mod range_map;
+pub mod ranges;
 pub mod replay;
 pub mod space;
 pub mod span;
@@ -98,7 +99,8 @@ pub use iface::{
     SectionId, Submission, UseHint,
 };
 pub use range_map::{Piece, RangeMap};
-pub use replay::{Harness, ReplayReport, replay, replay_against_oracle};
+pub use ranges::{Ranges, Seen};
+pub use replay::{Checks, Harness, ReplayReport, replay, replay_against_oracle, replay_with};
 pub use space::AddressSpace;
 pub use span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 pub use trace::{Event, Recorder, TraceReader, TraceWriter};
