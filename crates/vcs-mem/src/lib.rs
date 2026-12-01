@@ -93,7 +93,7 @@ pub mod space;
 pub mod span;
 pub mod trace;
 
-pub use card::{CardMemory, CardSubmission, FakeCard, FakeTitle, TitleMemory};
+pub use card::{CardMemory, CardSubmission, FakeCard, FakeTitle, Staging, TitleMemory};
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};
 pub use classed::{ClassMem, Config, FakeClassMem, MechStats, Phase};
 pub use copy::{AlwaysCopy, CopyStats, FakeAlwaysCopy};

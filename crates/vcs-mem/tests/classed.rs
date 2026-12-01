@@ -263,3 +263,211 @@ fn private_textures_go_cold_by_write_watch_and_stop_being_asked() {
     assert_eq!(ms.bytes_in, 8 * P + 50 * P);
     assert_eq!(o.stats().bytes_in, 100 * 8 * P);
 }
+
+// --- C→G hot ----------------------------------------------------------------------------
+
+fn constants() -> Attrs {
+    Attrs {
+        gpu: GpuAccess::Read,
+        cpu: vcs_mem::CpuCaching::WriteCombined,
+        hint: UseHint::Constants,
+        ..Attrs::default()
+    }
+}
+
+#[test]
+fn hot_rings_copy_only_their_changed_slices() {
+    let mut sc = Script::default();
+    let ring = s(0x60 * P, 0x62 * P);
+    sc.push(Event::Allocate(ring, constants()));
+    sc.push(Event::CpuWrite(ring));
+    for frame in 0..30u64 {
+        // The CPU writes a slice in each block, at a place that moves every frame...
+        let at = (frame % 16) * 0x1000;
+        // ...and two segments read all of it, the second submitted before the first is
+        // retired, with a write between them.
+        sc.push(Event::CpuWrite(s(ring.start + at, ring.start + at + 0x800)));
+        let f1 = sc.submit(&[ring], &[]);
+        sc.push(Event::CpuWrite(s(
+            ring.start + P + at + 0x400,
+            ring.start + P + at + 0xc00,
+        )));
+        let f2 = sc.submit(&[ring], &[]);
+        sc.push(Event::Retire(Fence(f1)));
+        sc.push(Event::Retire(Fence(f2)));
+    }
+    let (_, m, o) = run(&sc, QUIET, true);
+    let (ms, os) = (m.stats(), o.stats());
+    assert_eq!(os.bytes_in, 60 * 2 * P);
+    // First use: both blocks; then the one 4 KiB page written in each block (the first
+    // frame's second block write comes after the first use).
+    assert_eq!(ms.bytes_in, 2 * P + 59 * 0x1000, "{ms:?}");
+    assert_eq!(ms.faults, 0, "hot ranges are never guarded");
+    assert_eq!(ms.staged_live, 0, "stagings go when their fence passes");
+    assert_eq!(ms.staged_peak_subs, 2, "two segments in flight, each with its own");
+    assert_eq!(
+        m.block_at(ring.start).unwrap().phase,
+        Phase::Open,
+        "written every frame: never quiet"
+    );
+}
+
+#[test]
+fn a_hot_ring_left_alone_goes_cold() {
+    let mut sc = Script::default();
+    let ring = s(0x60 * P, 0x61 * P);
+    sc.push(Event::Allocate(ring, constants()));
+    for _ in 0..3 {
+        sc.push(Event::CpuWrite(s(ring.start, ring.start + 0x100)));
+        sc.use_(&[ring], &[]);
+    }
+    for _ in 0..20 {
+        sc.use_(&[ring], &[]);
+    }
+    let (_, m, _) = run(&sc, QUIET, true);
+    assert_eq!(m.block_at(ring.start).unwrap().phase, Phase::Cold);
+    assert!(
+        m.ranges()
+            .transitions()
+            .iter()
+            .any(|t| t.from == Some(Class::HotCtoG) && t.to == Class::ColdCtoG),
+        "hot → cold for a quiet time"
+    );
+}
+
+#[test]
+fn hot_pages_without_write_watch_copy_what_is_read_through_any_alias() {
+    let mut sc = Script::default();
+    let (a, b) = (s(0x100 * P, 0x101 * P), s(0x200 * P, 0x201 * P));
+    for v in [a, b] {
+        sc.push(Event::Reserve(v));
+        sc.push(Event::MapPages {
+            at: v.start,
+            pages: vec![30],
+            prot: Protection::READ_WRITE,
+        });
+    }
+    sc.push(Event::SetAttrs(a, constants()));
+    for frame in 0..10u64 {
+        sc.push(Event::CpuWrite(s(b.start + frame * 0x100, b.start + frame * 0x100 + 0x40)));
+        sc.use_(&[s(a.start, a.start + 0x1000)], &[]);
+    }
+    let (_, m, o) = run(&sc, QUIET, true);
+    assert_eq!(m.stats().faults, 0);
+    assert_eq!(m.stats().bytes_in, o.stats().bytes_in, "no way to tell: all it reads");
+}
+
+mod deferred {
+    //! A card that runs nothing until waited for, as a real queue would be behind.
+
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use vcs_mem::{CardMemory, CardSubmission, FakeCard, Fence, MemError, PhysSpan, Staging};
+
+    enum Op {
+        Up(PhysSpan, Vec<u8>),
+        Staged(Arc<Staging>),
+        Exec(CardSubmission),
+    }
+
+    #[derive(Default)]
+    pub struct DeferredCard {
+        pub card: FakeCard,
+        queue: VecDeque<Op>,
+        /// Stagings queued and still held by `mem` too, the most at once.
+        pub shared_peak: usize,
+    }
+
+    impl CardMemory for DeferredCard {
+        fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
+            self.queue.push_back(Op::Up(to, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn upload_staged(&mut self, staging: &Arc<Staging>) -> Result<(), MemError> {
+            self.queue.push_back(Op::Staged(Arc::clone(staging)));
+            let shared = self
+                .queue
+                .iter()
+                .filter(|op| matches!(op, Op::Staged(st) if Arc::strong_count(st) > 1))
+                .count();
+            self.shared_peak = self.shared_peak.max(shared);
+            Ok(())
+        }
+
+        fn execute(&mut self, submission: &CardSubmission) -> Result<(), MemError> {
+            self.queue.push_back(Op::Exec(submission.clone()));
+            Ok(())
+        }
+
+        fn wait(&mut self, fence: Fence) -> Result<(), MemError> {
+            while let Some(op) = self.queue.pop_front() {
+                match op {
+                    Op::Up(to, bytes) => self.card.upload(to, &bytes)?,
+                    Op::Staged(st) => {
+                        for (to, bytes) in st.slices() {
+                            self.card.upload(to, bytes)?;
+                        }
+                    }
+                    Op::Exec(sub) => {
+                        let done = sub.fence >= fence;
+                        self.card.execute(&sub)?;
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.card.wait(fence)
+        }
+
+        fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+            self.card.read_back(fence, from, out)
+        }
+
+        fn release(&mut self, fence: Fence) {
+            self.card.release(fence);
+        }
+    }
+}
+
+#[test]
+fn submission_n_plus_1_is_prepared_while_n_is_in_flight() {
+    use vcs_mem::{ClassMem, FakeOs, FakeTitle, Harness, Mem};
+    let ring = s(0x60 * P, 0x61 * P);
+    let mut m = ClassMem::new(
+        FakeTitle::default(),
+        deferred::DeferredCard::default(),
+        FakeOs::default(),
+        QUIET,
+    );
+    let mut o = FakeAlwaysCopy::fake();
+    m.allocate(ring, constants()).unwrap();
+    o.allocate(ring, constants()).unwrap();
+    let phys = m.space().resolve(ring).unwrap()[0].1;
+    for (fence, seed) in [(1, 11), (2, 22), (3, 33)] {
+        // The CPU rewrites the ring for the next segment while the earlier ones have not
+        // run on the card.
+        m.title_mut().pages.fill(phys, seed);
+        m.os_mut().wrote(ring);
+        o.cpu_write(ring, seed).unwrap();
+        let sub = Submission {
+            fence: Fence(fence),
+            reads: vec![ring],
+            ..Submission::default()
+        };
+        m.submit(&sub).unwrap();
+        o.submit(&sub).unwrap();
+    }
+    assert_eq!(m.stats().staged_peak_subs, 3);
+    m.retire(Fence(3)).unwrap();
+    o.retire(Fence(3)).unwrap();
+    assert_eq!(
+        m.card().card.digests(),
+        o.card_digests(),
+        "each segment read the bytes of its own time"
+    );
+    assert_eq!(m.card().shared_peak, 3);
+    assert_eq!(m.stats().staged_live, 0);
+}

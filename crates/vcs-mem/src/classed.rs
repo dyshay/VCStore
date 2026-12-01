@@ -15,14 +15,21 @@
 //! | Block | How writes are learnt |
 //! |---|---|
 //! | **C→G cold** | Open (write-watch where the OS gives it, else a guard set at each use), then, after [`Config::quiet_epochs`] with no write, **armed** (protected), **asked once more**, and **cold**: protected read-only, never asked. The first write faults, reopens it and reclassifies it. |
+//! | **C→G hot** | Never guarded. With write-watch, the pages written since the last use; without, all that is used. Quiet for [`Config::quiet_epochs`]: armed and cold like the above. |
 //! | everything else | not yet: copied at every use, like the oracle |
+//!
+//! What a submission copies goes into a [`Staging`] it owns until its fence passes, so the
+//! next one is prepared, and the CPU writes the same ranges again, while it is in flight.
 //!
 //! Faults and protections go through [`Guards`], so all of it runs on [`FakeOs`] in tests.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::card::{CardMemory, CardSubmission, DIGEST_START, FakeCard, FakeTitle, TitleMemory, digest};
+use crate::card::{
+    CardMemory, CardSubmission, DIGEST_START, FakeCard, FakeTitle, Staging, TitleMemory, digest,
+};
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
 use crate::iface::{
@@ -84,6 +91,9 @@ pub struct Block {
 enum Kind {
     /// No way to tell: copied at every use.
     Copied,
+    /// C→G hot: never guarded (it is written at every use). With write-watch, only the
+    /// pages written since the last use are copied; without, all it uses.
+    Hot,
     /// The cold machine.
     Cold,
 }
@@ -142,6 +152,12 @@ pub struct MechStats {
     /// Kernel writes into blocks our guards would have refused (must stay 0: kernel
     /// writes open the blocks first).
     pub kernel_refused: u64,
+    /// Bytes in stagings of submissions still in flight.
+    pub staged_live: u64,
+    /// The most bytes staged at once.
+    pub staged_peak: u64,
+    /// The most submissions holding a staging at once.
+    pub staged_peak_subs: u64,
 }
 
 impl MechStats {
@@ -174,6 +190,8 @@ pub struct ClassMem<T, C, O> {
     /// Physical bytes whose card copy equals the title's.
     fresh: HashMap<Backing, RangeMap<()>>,
     blocks: BTreeMap<Key, Block>,
+    /// Stagings of submissions in flight, in fence order.
+    staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
     stats: MechStats,
@@ -213,6 +231,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             next_kernel: 0,
             fresh: HashMap::new(),
             blocks: BTreeMap::new(),
+            staged: VecDeque::new(),
             watched: HashSet::new(),
             stats: MechStats::default(),
             #[cfg(test)]
@@ -317,13 +336,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if records.is_empty() {
             return Kind::Copied;
         }
-        if records
-            .iter()
-            .all(|(_, r)| matches!(r.class, Class::ColdCtoG | Class::G))
-        {
-            Kind::Cold
-        } else {
+        let has = |c: &[Class]| records.iter().any(|(_, r)| c.contains(&r.class));
+        if has(&[Class::GtoC, Class::Interpreted, Class::S]) {
             Kind::Copied
+        } else if has(&[Class::HotCtoG]) {
+            Kind::Hot
+        } else {
+            Kind::Cold
         }
     }
 
@@ -447,6 +466,20 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stale(block_phys(key));
                 self.block(key).phase = Phase::Open;
             }
+            Kind::Hot => {
+                if b.phase != Phase::Open {
+                    // Writes were faulting while it was guarded; from now on write-watch
+                    // (or nothing) tells.
+                    self.block(key).phase = Phase::Open;
+                }
+                if !b.watch {
+                    self.stale(block_phys(key));
+                } else if now.0 - b.last_write.0 >= quiet {
+                    self.arm(key);
+                } else if self.ask(key) {
+                    self.saw_write(key, block_phys(key), false);
+                }
+            }
             Kind::Cold => match b.phase {
                 Phase::Open if b.watch => {
                     if now.0 - b.last_write.0 >= quiet {
@@ -560,7 +593,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
     /// a GPU write in flight.
-    fn copy_in(&mut self, va: Addr, phys: PhysSpan) -> Result<(), MemError> {
+    fn copy_in(
+        &mut self,
+        va: Addr,
+        phys: PhysSpan,
+        staging: &mut Staging,
+    ) -> Result<(), MemError> {
         let mut skip: RangeMap<()> = RangeMap::new();
         let mut in_flight = 0;
         if let Some(m) = self.in_flight.get(&phys.backing) {
@@ -582,7 +620,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let t = Instant::now();
             buf.resize(part.len() as usize, 0);
             self.title.read(at, piece, &mut buf)?;
-            self.card.upload(piece, &buf)?;
+            staging.push(piece, &buf);
             self.ranges
                 .book_mut()
                 .note_copy_in(piece, t.elapsed().as_nanos() as u64);
@@ -995,11 +1033,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         for key in keys {
             self.sync_block(key);
         }
-        // ...then copy what is not fresh.
+        // ...then copy what is not fresh, into a staging this submission owns.
+        let mut staging = Staging::new(sub.fence);
         for (backing, pieces) in wanted {
             for (span, via) in pieces {
-                self.copy_in(via.0, PhysSpan::new(backing, span))?;
+                self.copy_in(via.0, PhysSpan::new(backing, span), &mut staging)?;
             }
+        }
+        if !staging.is_empty() {
+            let staging = Arc::new(staging);
+            self.card.upload_staged(&staging)?;
+            self.stats.staged_live += staging.len() as u64;
+            self.staged.push_back(staging);
+            self.stats.staged_peak = self.stats.staged_peak.max(self.stats.staged_live);
+            self.stats.staged_peak_subs =
+                self.stats.staged_peak_subs.max(self.staged.len() as u64);
         }
 
         let card_sub = CardSubmission {
@@ -1040,6 +1088,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         self.card.wait(fence)?;
         self.passed = self.passed.max(fence);
+        // The card has run the copies of submissions up to here: their stagings go.
+        while self.staged.front().is_some_and(|st| st.fence <= self.passed) {
+            if let Some(st) = self.staged.pop_front() {
+                self.stats.staged_live -= st.len() as u64;
+            }
+        }
         self.land_passed()
     }
 
