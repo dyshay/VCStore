@@ -15,6 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Two jobs in parallel: the shader translator's tests (the longest) apart from the rest,
+  # so a run takes about as long as the longer of the two instead of their sum.
   test:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -23,7 +25,22 @@ jobs:
       - name: Toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Tests
-        run: cargo test --workspace --locked
+        with:
+          shared-key: workspace
+      - name: Tests (all crates but the shader translator)
+        run: cargo test --workspace --exclude vcs-shader --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  shader:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shader
+      - name: Tests (shader translator)
+        run: cargo test -p vcs-shader --locked
