@@ -11,6 +11,14 @@
 //! the shader never sees: Direct3D 12 reads such views when the command is recorded,
 //! so a slot may be used again by the next recording once the call has returned (the
 //! heap's lock is held over the call).
+//!
+//! **Copies and fills inside title memory** run as small compute passes over root
+//! read-write views ([`KERNELS`]) on direct and compute lists. Title memory on the card
+//! is one buffer (`mem`'s card side), and a copy within one buffer cannot be a host copy:
+//! the buffer would have to be a copy source and a copy destination at once. As read-write
+//! views, both ends stay in one state. A barrier between unordered accesses follows each
+//! pass, so the next work sees its bytes. Copy lists, which run no shader, copy with the
+//! host's copy when the two ends lie in different buffers, and refuse otherwise (counted).
 
 use std::sync::Mutex;
 
@@ -23,6 +31,14 @@ use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows::core::Interface;
+
+use std::sync::OnceLock;
+
+use vcs_gpu_back::{BarrierModel, Host, HostBarrier, HostKind};
+use vcs_gpu_back::barrier::{Access as BAccess, Sync as BSync};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::core::PCSTR;
 
 use crate::encode::{HostCommands, Skip};
 use crate::stream::{Bind, Call, DepthView, PipelineId, RootSigId, RootValue, SignatureId, TargetView};
@@ -96,10 +112,93 @@ struct Views {
     dsv: ViewHeap,
 }
 
+/// The compute passes that copy and fill title memory: `words` 32-bit words, one per
+/// thread, between two root read-write views (the fill writes `value` and binds its
+/// destination twice).
+pub const KERNELS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), UAV(u1)"
+cbuffer K : register(b0) { uint words; uint value; };
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer src : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void copy(uint3 i : SV_DispatchThreadID) { if (i.x < words) dst.Store(i.x * 4, src.Load(i.x * 4)); }
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void fill(uint3 i : SV_DispatchThreadID) { if (i.x < words) dst.Store(i.x * 4, value); }
+"#;
+
+/// Words one pass moves at most (65,535 groups of 64).
+const PASS_WORDS: u64 = 65_535 * 64;
+
+struct Kernels {
+    root: ID3D12RootSignature,
+    copy: ID3D12PipelineState,
+    fill: ID3D12PipelineState,
+}
+
+/// HLSL compiled with the system's shader compiler (`d3dcompiler_47`).
+pub fn compile(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
+    let entry = format!("{entry}\0");
+    let target = format!("{target}\0");
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let r = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            0,
+            0,
+            &raw mut code,
+            Some(&raw mut errors),
+        )
+    };
+    let bytes = |b: &ID3DBlob| {
+        // SAFETY: a blob's own bytes.
+        unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec() }
+    };
+    match (r, code) {
+        (Ok(()), Some(c)) => Ok(bytes(&c)),
+        _ => Err(errors.map_or_else(|| "no message".into(), |e| String::from_utf8_lossy(&bytes(&e)).into_owned())),
+    }
+}
+
+fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
+    let copy = compile(KERNELS, "copy", "cs_5_1")?;
+    let fill = compile(KERNELS, "fill", "cs_5_1")?;
+    // SAFETY: plain object creation from the shaders' own root signature.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &copy).map_err(|e| e.to_string())?;
+        let pso = |code: &[u8]| -> Result<ID3D12PipelineState, String> {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&raw const desc).map_err(|e| e.to_string())
+        };
+        Ok(Kernels {
+            copy: pso(&copy)?,
+            fill: pso(&fill)?,
+            root,
+        })
+    }
+}
+
 /// Records works on a [`D3d12Host`].
 pub struct D3d12Commands<O> {
     objects: O,
     views: Mutex<Option<Views>>,
+    kernels: OnceLock<Option<Kernels>>,
 }
 
 impl<O: HostObjects> D3d12Commands<O> {
@@ -107,7 +206,63 @@ impl<O: HostObjects> D3d12Commands<O> {
         Self {
             objects,
             views: Mutex::new(None),
+            kernels: OnceLock::new(),
         }
+    }
+
+    fn kernels(&self, host: &D3d12Host) -> Result<&Kernels, Skip> {
+        self.kernels
+            .get_or_init(|| {
+                kernels(host.device())
+                    .inspect_err(|e| tracing::error!(error = %e, "the copy and fill passes did not build"))
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(Skip::Unsupported("the copy and fill passes"))
+    }
+
+    /// A pass of `kernel` over `words` words from `dst` (and `src`), in chunks a dispatch
+    /// can hold, each followed by a barrier between unordered accesses.
+    fn pass(
+        &self,
+        host: &D3d12Host,
+        rec: &mut D3d12Rec,
+        fill: Option<u32>,
+        dst: u64,
+        src: u64,
+        words: u64,
+    ) -> Result<(), Skip> {
+        let kernels = self.kernels(host)?;
+        let o = &self.objects;
+        let mut done = 0;
+        while done < words {
+            let count = (words - done).min(PASS_WORDS);
+            let to = o.gpu_address(dst + 4 * done).ok_or(Skip::Missing("title memory on the card"))?;
+            let from = o.gpu_address(src + 4 * done).ok_or(Skip::Missing("title memory on the card"))?;
+            let constants = [count as u32, fill.unwrap_or(0)];
+            // SAFETY: an open list; our own root signature and pipelines, alive with us.
+            unsafe {
+                let list = &rec.list;
+                list.SetComputeRootSignature(&kernels.root);
+                list.SetPipelineState(if fill.is_some() { &kernels.fill } else { &kernels.copy });
+                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, to);
+                list.SetComputeRootUnorderedAccessView(2, from);
+                list.Dispatch(count.div_ceil(64) as u32, 1, 1);
+            }
+            let barrier = match host.model() {
+                BarrierModel::Legacy => HostBarrier::Uav,
+                BarrierModel::Enhanced => HostBarrier::Global {
+                    sync_before: BSync::COMPUTE_SHADING,
+                    sync_after: BSync::ALL,
+                    access_before: BAccess::UNORDERED_ACCESS,
+                    access_after: BAccess::COMMON,
+                },
+            };
+            host.barriers(rec, &[barrier]);
+            done += count;
+        }
+        Ok(())
     }
 
     pub const fn objects(&self) -> &O {
@@ -390,9 +545,10 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     #[allow(clippy::too_many_lines)]
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
-        let list = &rec.list;
+        let list = &rec.list.clone();
         let o = &self.objects;
         let state = &work.state;
+        let shaders = rec.kind != HostKind::Copy;
         match work.op {
             Call::Dispatch { x, y, z } | Call::DispatchX { x, y, z, .. } => {
                 if [x, y, z].iter().any(|&n| n > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
@@ -486,8 +642,18 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 }
                 let (d, d_off) = o.locate(dst, bytes).ok_or(Skip::Missing("title memory on the card"))?;
                 let (s, s_off) = o.locate(src, bytes).ok_or(Skip::Missing("title memory on the card"))?;
-                // SAFETY: as above.
-                unsafe { list.CopyBufferRegion(&d, d_off, &s, s_off, bytes) };
+                let words = [dst, src, bytes].iter().all(|v| v.is_multiple_of(4));
+                if shaders && words {
+                    if dst < src + bytes && src < dst + bytes {
+                        return Err(Skip::Unsupported("a copy whose ends overlap"));
+                    }
+                    self.pass(host, rec, None, dst, src, bytes / 4)?;
+                } else if d == s {
+                    return Err(Skip::Unsupported("a copy within one buffer on a list that runs no shader, or not in whole words"));
+                } else {
+                    // SAFETY: as above.
+                    unsafe { list.CopyBufferRegion(&d, d_off, &s, s_off, bytes) };
+                }
             }
             Call::FillMemory { dst, bytes, value } => {
                 if bytes > FILL_MAX {
@@ -495,6 +661,10 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 }
                 if !bytes.is_multiple_of(4) || !dst.is_multiple_of(4) {
                     return Err(Skip::Unsupported("a fill not made of whole 32-bit words"));
+                }
+                if shaders {
+                    self.pass(host, rec, Some(value), dst, dst, bytes / 4)?;
+                    return Ok(());
                 }
                 let base = o.gpu_address(dst).ok_or(Skip::Missing("title memory on the card"))?;
                 let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..bytes / 4)

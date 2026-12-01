@@ -7,10 +7,8 @@ use std::time::Duration;
 use vcs_gpu_back::d3d12::{buffer, create_device, texture};
 use vcs_gpu_back::{Host, HostKind, HostQueueId, ResKind};
 use vcs_graph::{ResourceId, Subresource};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::core::PCSTR;
 
 use super::*;
 use crate::stream::{Scissor, Viewport};
@@ -23,9 +21,19 @@ fn sub_resources_name_their_mip_and_slice() {
     assert_eq!(mip_slice(4, 0), (0, 4), "no mip count reads as one mip");
 }
 
-fn device() -> Option<ID3D12Device> {
+/// Device tests one at a time: a process gets one device per adapter, and its debug
+/// messages are shared by every test that made it.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn device() -> Option<(ID3D12Device, std::sync::MutexGuard<'static, ()>)> {
     let v = std::env::var("VCSTORE_TEST_DEVICE").ok()?;
-    Some(create_device(v.eq_ignore_ascii_case("warp"), true).expect("a device"))
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = create_device(v.eq_ignore_ascii_case("warp"), true).expect("a device");
+    if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+        // SAFETY: the device's own message queue.
+        unsafe { q.ClearStoredMessages() };
+    }
+    Some((device, guard))
 }
 
 /// Title memory at `BASE` on the card: one buffer.
@@ -120,36 +128,7 @@ fn work(bind: Option<Bind>, state: State, op: Call) -> Work {
 }
 
 fn compile(source: &str, entry: &str, target: &str) -> Vec<u8> {
-    let entry = format!("{entry}\0");
-    let target = format!("{target}\0");
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let r = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            0,
-            0,
-            &raw mut code,
-            Some(&raw mut errors),
-        )
-    };
-    if r.is_err() {
-        let msg = errors.map(|e| {
-            // SAFETY: the error blob's bytes.
-            unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())).into_owned() }
-        });
-        panic!("compile failed: {msg:?}");
-    }
-    let code = code.expect("code");
-    // SAFETY: the blob's bytes.
-    unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec() }
+    super::compile(source, entry, target).unwrap_or_else(|e| panic!("compile failed: {e}"))
 }
 
 fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
@@ -162,7 +141,7 @@ fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
 /// Copies between resources and title memory, a fill, and a render-target clear.
 #[test]
 fn copies_fills_and_clears_reach_the_card() {
-    let Some(device) = device() else { return };
+    let Some((device, _one)) = device() else { return };
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
     let a = buffer(&device, 256, D3D12_HEAP_TYPE_DEFAULT).expect("a");
@@ -253,9 +232,9 @@ fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RE
 }
 
 const CS: &str = r#"
-[RootSignature("RootConstants(num32BitConstants=1, b0), UAV(u0)")]
 cbuffer K : register(b0) { uint add; };
 RWByteAddressBuffer o : register(u0);
+[RootSignature("RootConstants(num32BitConstants=1, b0), UAV(u0)")]
 [numthreads(64, 1, 1)]
 void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, i * 3 + add); }
 "#;
@@ -263,7 +242,7 @@ void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, i * 3 + add); }
 /// A dispatch with its root constants and a root read-write view into title memory.
 #[test]
 fn a_dispatch_writes_title_memory_through_its_root_view() {
-    let Some(device) = device() else { return };
+    let Some((device, _one)) = device() else { return };
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
     let code = compile(CS, "main", "cs_5_1");
@@ -302,19 +281,19 @@ fn a_dispatch_writes_title_memory_through_its_root_view() {
 }
 
 const VS: &str = r#"
+cbuffer K : register(b0) { float4 colour; };
 [RootSignature("RootConstants(num32BitConstants=4, b0)")]
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
-cbuffer K : register(b0) { float4 colour; };
 float4 ps() : SV_Target { return colour; }
 "#;
 
 /// A draw of a full-screen triangle into a render target, its colour a root constant.
 #[test]
 fn a_draw_fills_its_render_target() {
-    let Some(device) = device() else { return };
+    let Some((device, _one)) = device() else { return };
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
     let vs = compile(VS, "vs", "vs_5_1");
