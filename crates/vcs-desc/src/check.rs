@@ -129,8 +129,12 @@ pub fn check(r: &ResourceFacts, h: &HostView, supports: impl Fn(u32) -> u32) -> 
     Ok(())
 }
 
-/// A view in `view` of a texture of `r`'s format.
-fn format(r: &ResourceFacts, view: u32) -> Result<(), MakeError> {
+/// Whether D3D12 takes a view in format `view` of a texture of `r`'s format (also for
+/// render-target and depth views).
+///
+/// # Errors
+/// The reason it does not.
+pub fn format(r: &ResourceFacts, view: u32) -> Result<(), MakeError> {
     if view == r.format {
         return Ok(());
     }

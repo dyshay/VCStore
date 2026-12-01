@@ -1293,6 +1293,25 @@ impl Drop for SwapChain {
     }
 }
 
+/// Whether D3D12 takes a render-target or depth view in `format` of `resource` (its
+/// format, a fully typed member of its family, or a format it was made castable to), and
+/// of mip `mip` and layer `slice`: a view it refuses removes the device under the debug
+/// layer, so it is checked before it is made.
+///
+/// # Errors
+/// The reason it does not.
+pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, slice: u32) -> Result<(), &'static str> {
+    let r = vcs_desc::d3d12::facts(resource);
+    vcs_desc::check::format(&r, format.0 as u32).map_err(|e| e.0)?;
+    if mip >= r.mips.max(1) {
+        return Err("a target view's mip past its texture's");
+    }
+    if slice >= r.depth_or_array.max(1) {
+        return Err("a target view's layer past its texture's");
+    }
+    Ok(())
+}
+
 /// The device's casting interface, if it makes resources castable to formats outside
 /// their family (`RelaxedFormatCastingSupported`, with enhanced barriers: such resources
 /// are made in the common layout, which both barrier models take).

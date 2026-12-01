@@ -535,3 +535,20 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
     let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 45, sample_count: 1, flags: 0x2 };
     assert!(!vcs_desc::d3d12::facts(&title_texture(&device, &d).expect("made")).castable);
 }
+
+/// Render-target and depth views are checked as D3D12 checks them before they are made:
+/// a format outside the texture's family and castable formats, a mip or layer past its
+/// own, are refused (they would remove the device).
+#[test]
+fn device_refuses_target_views_d3d12_would_refuse() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let Some(device) = device() else { return };
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 65, sample_count: 1, flags: 0x1 };
+    let tex = title_texture(&device, &d).expect("made");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 0).is_ok());
+    assert!(target_view_ok(&tex, DXGI_FORMAT(28), 0, 0).is_err(), "32 bits over 8");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 1, 0).is_err());
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 1).is_err());
+    let castable = castable_device(&device).is_some();
+    assert_eq!(target_view_ok(&tex, DXGI_FORMAT(61), 0, 0).is_ok(), castable, "R8 over A8 only when castable");
+}
