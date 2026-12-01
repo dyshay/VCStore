@@ -22,6 +22,8 @@ mod cli;
 #[cfg(windows)]
 mod core;
 #[cfg(windows)]
+mod descs;
+#[cfg(windows)]
 mod plug;
 mod runfolder;
 #[cfg(windows)]

@@ -17,7 +17,9 @@
 //! work, counted); where title memory lies on the card (`vcs_gpu_back::card`: one buffer
 //! over the title's window, so root views, vertex, index and constant buffers are bound
 //! at a fixed offset from their title address; an address outside the window skips its
-//! work). **Not yet:** host command signatures. Each work that needs something missing
+//! work); descriptor tables at their byte offset in the title's view heap, whose slots
+//! `vcs-desc` places on the host's heap at their own index ([`crate::descs`]). **Not
+//! yet:** host command signatures. Each work that needs something missing
 //! is skipped and counted by reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second
 //! line).
 
@@ -54,6 +56,8 @@ pub struct FrontContext {
     /// `mem`'s card side, where title memory lies on the card (none: the card could not
     /// mirror the title's window, and works that read title memory are skipped).
     pub card: Option<Arc<CardShared>>,
+    /// `vcs-desc`'s heaps on the host (none: descriptor tables are skipped).
+    pub desc: Option<Arc<crate::descs::DescRun>>,
 }
 
 /// The command translator's parts (module documentation).
@@ -82,6 +86,7 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
     let (encoder, encoded): (Box<dyn Encoder<D3d12Host>>, _) = if with_device {
         let objects = TitleObjects {
             card: ctx.and_then(|c| c.card.clone()),
+            desc: ctx.and_then(|c| c.desc.clone()),
             ..TitleObjects::default()
         };
         let e = FrontEncoder::new(D3d12Commands::new(objects));
@@ -107,6 +112,8 @@ pub struct TitleObjects {
     bindings: Mutex<HashMap<u32, (usize, Arc<Binding>)>>,
     /// Where title memory lies on the card.
     card: Option<Arc<CardShared>>,
+    /// The title's view heaps on the host.
+    desc: Option<Arc<crate::descs::DescRun>>,
 }
 
 /// Where a translated pipeline takes the title's root arguments, from the resource side's
@@ -204,6 +211,12 @@ impl HostObjects for TitleObjects {
     }
     fn table(&self, _: Bind, _: u32, _: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         None
+    }
+    fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
+        self.desc
+            .as_ref()
+            .ok_or(Skip::Missing("the title's view heap on the host"))?
+            .table_offset(handle)
     }
 }
 

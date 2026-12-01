@@ -14,6 +14,8 @@
 //! 3. **The title**, prepared, mapped and bound ([`crate::title`]).
 //! 4. **The device and the back end** ([`Gpu`]): a Direct3D 12 device, `gpu-back`'s
 //!    host, back end, lander and pacing, the window and its flip-model swap chain.
+//!    `vcs-desc` ([`crate::descs`]) puts the title's view heaps on the host's
+//!    shader-visible heap, checked before each submission; lists are opened with it.
 //! 5. **`gpu-front`** ([`crate::plug`]), then the seams that need it: the HLE's GPU side,
 //!    the resource side's seams (descriptor heaps probed on the device, the frame clock,
 //!    the console device) and its host device (host pipelines made on it, its own lists
@@ -43,6 +45,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use crate::cli::Run;
+use crate::descs::{DescBridge, DescRun};
 use crate::plug::{self, FrontContext};
 use crate::runfolder::RunFolder;
 use crate::title;
@@ -100,6 +103,21 @@ impl Presenter<D3d12Host> for SharedChain {
 /// The view limit, probed on the device (`vcs-res`'s `Descriptors` seam).
 struct DescProbe(ID3D12Device);
 
+/// The host's heaps over the probed view limit (`None`: no layout fits).
+fn host_heaps(device: &ID3D12Device) -> Option<vcs_desc::HostHeaps> {
+    let limit = vcs_desc::d3d12::probe_view_limit(device);
+    match vcs_desc::HostHeaps::over(limit) {
+        Ok(heaps) => {
+            tracing::info!(views = limit.views, "view heap probed");
+            Some(heaps)
+        }
+        Err(e) => {
+            tracing::error!(?e, views = limit.views, "no descriptor layout over the probed view limit");
+            None
+        }
+    }
+}
+
 // SAFETY: D3D12 devices are free-threaded.
 unsafe impl Send for DescProbe {}
 // SAFETY: as above.
@@ -107,27 +125,18 @@ unsafe impl Sync for DescProbe {}
 
 impl vcs_res::seam::Descriptors for DescProbe {
     fn probe_view_limit(&self) -> Option<vcs_desc::HostHeaps> {
-        let limit = vcs_desc::d3d12::probe_view_limit(&self.0);
-        match vcs_desc::HostHeaps::over(limit) {
-            Ok(heaps) => {
-                tracing::info!(views = limit.views, "view heap probed");
-                Some(heaps)
-            }
-            Err(e) => {
-                tracing::error!(?e, views = limit.views, "no descriptor layout over the probed view limit");
-                None
-            }
-        }
+        host_heaps(&self.0)
     }
 }
 
-type Bridge = MemOver<SharedHandle>;
+type Bridge = DescBridge<MemOver<SharedHandle>>;
 
 /// The device, the back end and the window.
 struct Gpu {
     host: Arc<D3d12Host>,
     device: ID3D12Device,
     card: Option<Arc<CardShared>>,
+    desc: Option<Arc<DescRun>>,
     backend: Option<Backend<D3d12Host, Bridge>>,
     queue: HostQueueId,
     chain: Arc<Mutex<Option<SwapChain>>>,
@@ -150,8 +159,25 @@ impl Gpu {
         if let Some(c) = &card {
             host.set_card_space(Box::new(Arc::clone(c)));
         }
-        let bridge = Arc::new(MemOver::new(mem.handle(), taken));
+        // The title's view heaps on the host's (they need the card side for buffer views).
+        let desc = card.as_ref().zip(host_heaps(&device)).and_then(|(c, heaps)| {
+            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host))
+                .inspect_err(|e| tracing::error!(%e, "no host view heap: descriptor tables are skipped"))
+                .ok()
+        });
+        if let Some(d) = &desc {
+            host.set_view_heap(Some(d.heap()));
+            vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
+        }
+        let bridge = Arc::new(DescBridge {
+            inner: MemOver::new(mem.handle(), taken),
+            desc: desc.clone(),
+        });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
+        if let Some(d) = &desc {
+            let d = Arc::clone(d);
+            backend.lander().on_landed(move |upto| d.retire(upto));
+        }
         let queue = backend
             .host_queue(Queue::GRAPHICS)
             .map_err(|e| anyhow::anyhow!("the graphics queue: {e}"))?;
@@ -178,6 +204,7 @@ impl Gpu {
             host,
             device,
             card,
+            desc,
             backend: Some(backend),
             queue,
             chain,
@@ -194,6 +221,7 @@ impl Gpu {
             pacing: Arc::clone(backend.pacing()),
             mem: Arc::clone(mem),
             card: self.card.clone(),
+            desc: self.desc.clone(),
         })
     }
 
@@ -228,6 +256,7 @@ impl FrameThread {
         waits: Arc<CpuWaits>,
         encoded: Option<Arc<vcs_gpu_front::EncodeStats>>,
         card: Option<Arc<CardShared>>,
+        desc: Option<Arc<DescRun>>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -284,6 +313,9 @@ impl FrameThread {
                                 late = n.late,
                                 "card: title memory mapped"
                             );
+                        }
+                        if let Some(d) = &desc {
+                            tracing::info!("desc: {}", d.line());
                         }
                     }
                 }
@@ -444,6 +476,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             Arc::clone(&g.waits),
             plugged.encoded.clone(),
             g.card.clone(),
+            g.desc.clone(),
         )?);
     }
     log_seams(run.gpu, mem_what);

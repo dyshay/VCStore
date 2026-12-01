@@ -853,5 +853,33 @@ impl CardMemory for D3d12Card {
     }
 }
 
+/// Where a texture the title's descriptors name lies on the host: its host resource and
+/// its title bytes and host format.
+pub type Textures = dyn Fn(u64) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> + Send + Sync;
+
+/// What `desc` asks to make host views of the title's descriptors
+/// (`vcs_desc::d3d12::Resolve`): textures through `textures` (the title's textures the
+/// host made a copy of), and every other address in the window as a buffer view of the
+/// window buffer, so a descriptor naming title memory reads the card's copy of it.
+pub struct CardResolve {
+    pub card: Arc<CardShared>,
+    pub textures: Option<Arc<Textures>>,
+}
+
+impl vcs_desc::d3d12::Resolve for CardResolve {
+    fn resolve(&self, address: u64) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
+        if let Some(t) = self.textures.as_ref().and_then(|t| t(address)) {
+            return Some(t);
+        }
+        let w = self.card.window;
+        (w.start..w.end).contains(&address).then(|| {
+            (
+                self.card.buffer.clone(),
+                vcs_desc::views::HostResource { address: w.start, bytes: w.len(), texture: None },
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;

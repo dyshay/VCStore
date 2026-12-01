@@ -23,7 +23,7 @@
 //! The console's texture layout library hands out image words too
 //! (`GetTextureViewDescriptor`): [`install_xg_views`] gives the HLE the same encoder.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use vcs_desc::encode::{self, ALL, BufferRange, DEFAULT_MAPPING, EncodeError, ResDim, Resource, SamplerDesc, SamplerDescX, Shape, ViewDesc};
 use vcs_desc::formats::dxgi;
@@ -82,8 +82,39 @@ struct DescriptorHeap {
     owned: Option<(u64, u64, MemType)>,
 }
 
+/// Told of each shader-visible view heap the title makes and releases: `vcs-desc` places
+/// their slots on the host's view heap.
+pub trait ViewHeaps: Send + Sync {
+    /// A shader-visible view heap of `slots` slots at `base`.
+    fn made(&self, base: u64, slots: u32);
+    /// The heap at `base` was released.
+    fn gone(&self, base: u64);
+}
+
+static VIEW_HEAPS: RwLock<Option<Arc<dyn ViewHeaps>>> = RwLock::new(None);
+
+/// Tells `to` of every shader-visible view heap the title makes from now on (`None`: no
+/// one).
+pub fn set_view_heaps(to: Option<Arc<dyn ViewHeaps>>) {
+    *VIEW_HEAPS.write().unwrap_or_else(PoisonError::into_inner) = to;
+}
+
+fn view_heaps() -> Option<Arc<dyn ViewHeaps>> {
+    VIEW_HEAPS.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// A shader-visible view heap (the kind shaders read views from).
+const fn visible_views(desc: &HeapDesc) -> bool {
+    desc.kind == 0 && desc.flags & SHADER_VISIBLE != 0
+}
+
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
+        if visible_views(&self.desc)
+            && let Some(v) = view_heaps()
+        {
+            v.gone(self.start);
+        }
         if let Some((at, size, kind)) = self.owned {
             memory::free(at, kind, 16, true, size);
         }
@@ -122,6 +153,11 @@ pub extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, iid: *con
     tracing::debug!(?desc, placed, start = format_args!("{start:#x}"), "descriptor heap");
     if let (Ok(at), Ok(len)) = (usize::try_from(start), usize::try_from(size)) {
         vcs_hle::seam::mem::hinted(at, len, UseHint::Descriptors);
+    }
+    if visible_views(&desc)
+        && let Some(v) = view_heaps()
+    {
+        v.made(start, desc.count);
     }
     let h = Box::new(DescriptorHeap {
         object: Object::new(&FUNCTIONS),
@@ -742,6 +778,36 @@ mod tests {
         let p = Placed(HeapDesc { kind: 1, count: 4, flags: 1, nodes: 0 }, Placement { address: mine.as_ptr() as u64, size: 64 });
         assert_eq!(create_heap(std::ptr::null(), &p.0, &HEAP_IIDS[0], &mut h), S_OK);
         assert_eq!(start(h), mine.as_ptr() as u64);
+    }
+
+    /// `vcs-desc` is told of each shader-visible view heap the title makes and releases,
+    /// and of no other heap.
+    #[test]
+    fn shader_visible_view_heaps_are_told() {
+        #[derive(Default)]
+        struct Told(Mutex<Vec<(bool, u64, u32)>>);
+        impl ViewHeaps for Told {
+            fn made(&self, base: u64, slots: u32) {
+                self.0.lock().unwrap().push((true, base, slots));
+            }
+            fn gone(&self, base: u64) {
+                self.0.lock().unwrap().push((false, base, 0));
+            }
+        }
+        let told = Arc::new(Told::default());
+        set_view_heaps(Some(Arc::clone(&told) as Arc<dyn ViewHeaps>));
+        let mut views = std::ptr::null();
+        let d = [HeapDesc { kind: 0, count: 8, flags: 1, nodes: 0 }];
+        assert_eq!(create_heap(std::ptr::null(), d.as_ptr(), &HEAP_IIDS[0], &mut views), S_OK);
+        let mut samplers = std::ptr::null();
+        let d = [HeapDesc { kind: 1, count: 8, flags: 1, nodes: 0 }];
+        assert_eq!(create_heap(std::ptr::null(), d.as_ptr(), &HEAP_IIDS[0], &mut samplers), S_OK);
+        let (v, s) = (start(views), start(samplers));
+        release(views);
+        release(samplers);
+        set_view_heaps(None);
+        let seen: Vec<_> = told.0.lock().unwrap().iter().copied().filter(|&(_, b, _)| b == v || b == s).collect();
+        assert_eq!(seen, [(true, v, 8), (false, v, 0)]);
     }
 
     use vcs_desc::{Dim, Sel, View, decode_view};

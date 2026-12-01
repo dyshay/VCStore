@@ -309,3 +309,66 @@ fn device_takes_the_whole_title_window() {
     assert!(card.gpu_address((256 << 30) - 1).is_some());
     assert!(card.gpu_address(256 << 30).is_none());
 }
+
+/// A descriptor the title wrote names title memory: `desc` makes its host view in the
+/// window buffer (the card's copy), places it in the host heap at the title's slot, and
+/// a dispatch reads the title's bytes through the table.
+#[test]
+fn device_a_descriptor_table_naming_title_memory_is_read_by_a_dispatch() {
+    use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
+    use vcs_desc::{BufferView, DescHeap, Layout, Sel, TitleHeap};
+    let Some(device) = device() else { return };
+    let rig = Rig::new(device);
+    let k = kernel(&rig.device, &KERNEL.replace("SRV(t0)", "DescriptorTable(SRV(t0))"));
+    let src = words(0x7ab1e, 256);
+    rig.title_write(0x200, &src);
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None };
+    let mut dhost = DescHost::new(&rig.device, 4096, 256, ViewMaker { resolve }).expect("heaps");
+    let mut heap = DescHeap::new(Layout::new(4096, 1024).expect("layout"), &mut dhost);
+    // The title's view heap and the words it wrote at slot 5.
+    let base = 0x4000_0000;
+    let mut written = vcs_desc::FakeTitle::new();
+    written.map(base..base + 64 * 32);
+    let view = BufferView {
+        address: AT + 0x200,
+        stride: 0,
+        records: 1024,
+        swizzle: Sel::XYZW,
+        format: 0,
+        index_stride: 0,
+        add_tid: false,
+        swizzle_enable: 0,
+        oob_select: 3,
+    };
+    written.write_words(base + 5 * 32, &view.encode());
+    let id = heap.register(TitleHeap { base, slots: 64 });
+    heap.set_direct(Some(id));
+    heap.check_at_submission(&mut written, &mut dhost);
+    assert_eq!(heap.counters().direct_views, 1, "{:?}", heap.counters());
+    assert_eq!(heap.counters().no_view, 0, "{:?}", heap.counters());
+    rig.host.set_view_heap(Some(dhost.heap().clone()));
+    let table = dhost.gpu(5);
+    let out = buffer(&rig.device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT).expect("out");
+    // SAFETY: a buffer of ours.
+    let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+    let used = MemUse { reads: vec![Span::new(AT + 0x200, AT + 0x200 + 1024)], ..MemUse::default() };
+    rig.segment(
+        1,
+        &used,
+        &[],
+        // SAFETY: an open list, opened with the host view heap bound.
+        |rec| unsafe {
+            rec.list.SetComputeRootSignature(&k.root);
+            rec.list.SetPipelineState(&k.pso);
+            rec.list.SetComputeRoot32BitConstants(0, 2, [0u32, 256].as_ptr().cast(), 0);
+            rec.list.SetComputeRootDescriptorTable(1, table);
+            rec.list.SetComputeRootUnorderedAccessView(2, out_gpu);
+            rec.list.Dispatch(4, 1, 1);
+        },
+        || {},
+    );
+    let got = dwords(&rig.copy_out(&out, 0, 1024));
+    let want: Vec<u32> = dwords(&src).iter().map(|v| v + 1).collect();
+    assert_eq!(got, want);
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
