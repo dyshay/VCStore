@@ -85,7 +85,12 @@ pub fn is_device(iid: *const Iid) -> bool {
     object::is(iid, &DEVICE_IIDS)
 }
 
+/// The device answers for its own interfaces and hands out its DXGI side
+/// ([`crate::dxgi`]) for the DXGI device's.
 extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    if crate::dxgi::is_device(iid) {
+        return object::answer(object::DEVICE, iid, Some(crate::dxgi::device()), out);
+    }
     object::answer(object::DEVICE, iid, is_device(iid).then_some(this), out)
 }
 

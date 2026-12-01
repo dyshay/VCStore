@@ -6,6 +6,7 @@
 //! each module says, checked against the console's interface; the methods are new.
 //!
 //! - [`device`]: the device and the HLE's GPU side that hands it out.
+//! - [`dxgi`]: the DXGI device, adapter and output the device hands out.
 //! - [`queue`], [`list`], [`fence`]: submissions, command lists (their calls appended to
 //!   `gpu-front`'s stream), fences whose values live in title memory.
 //! - [`heap`], [`resource`]: descriptor heaps and descriptor calls; heaps and resources.
@@ -35,6 +36,8 @@ pub mod registry;
 
 #[cfg(windows)]
 pub mod device;
+#[cfg(windows)]
+pub mod dxgi;
 #[cfg(windows)]
 pub mod fence;
 #[cfg(windows)]

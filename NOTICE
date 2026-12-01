@@ -36,7 +36,9 @@ of vcs-hle's xmem.rs, moved.
 vcs-device (the device layer) is new code that follows the object layouts,
 interface ids and method places of VIctory's victory-gpu device.rs,
 queue.rs, list.rs, fence.rs, descriptor.rs, resource.rs and frame.rs, as
-each of its files names on its first line.
+each of its files names on its first line. It takes one file of VIctory's
+victory-gpu: dxgi.rs (the DXGI device, adapter and output the device hands
+out), as crates/vcs-device/src/dxgi.rs.
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):
@@ -48,7 +50,7 @@ VIctory authors, as named in the git history of the taken paths
   artor410, AscilCH, ashrafsdrop, aventureroestelar-source, AwkGrep256,
   Aws, Babu Akhil, BackseatDrivers-Unbound, BaggyALPHA, ballsimulation,
   banaanpapa, Barbital11111, BastienRdz, Biskwit, BlackBookOfficial,
-  Blitzball996, BlueKaiman, borntofrag, Burak Bayraktaroglu, bvtterbroot,
+  Blitzball996, BlueKaiman, borntofrag, broccolize, Burak Bayraktaroglu, bvtterbroot,
   Caillou, Calvix2k, Cannnabis, Capt-Speed, Carlos Sant'Anna, cccw,
   CDworks-Design, chaseb64, Chris   James, cnuonr, codec_d,
   compaccount1-coder, cosminn1337, CowboyBingus, CuteBooty, cwWwWwW,
