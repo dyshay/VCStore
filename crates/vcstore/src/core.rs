@@ -314,6 +314,9 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
         vcs_hle::console::Console::SeriesX
     });
     tracing::info!("console {}", vcs_hle::console::current().name());
+    // However the run ends (the title exits or crashes, or the window closes), the log
+    // ends with every graphics call left unanswered, with counts.
+    vcs_hle::modules::kernel::at_exit(vcs_res::object::log_unanswered);
 
     let (mem, taken, mem_what) = memory();
     vcs_mem::win::set_sink(Arc::clone(&mem));
@@ -391,6 +394,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
         g.close();
     }
     tracing::info!(mem = ?mem.counters(), front = ?plugged.front.counters(), "at the end");
+    vcs_hle::modules::kernel::exiting();
     let ended = result.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(code) = ended {
         code

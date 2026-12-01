@@ -363,10 +363,32 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
     }
 }
 
+/// What runs once when the process ends, whichever way: the title exits, aborts,
+/// terminates itself, or crashes past every handler; or the run returns.
+static AT_EXIT: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `f` to what runs once at the end of the process ([`exiting`]): summaries of
+/// the run for its log.
+pub fn at_exit(f: fn()) {
+    AT_EXIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(f);
+}
+
+/// Runs what [`at_exit`] gathered, the first time only.
+pub fn exiting() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let all = std::mem::take(&mut *AT_EXIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for f in all {
+            f();
+        }
+    });
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    exiting();
     host::exit(code)
 }
 
@@ -377,6 +399,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    exiting();
     #[cfg(windows)]
     vcs_loader::exit_notices();
     host::exit_process(code)
@@ -385,6 +408,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    exiting();
     host::abort()
 }
 
@@ -392,12 +416,14 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    exiting();
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    exiting();
     host::abort()
 }
 
@@ -412,6 +438,8 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
+    // The title's own filter usually ends the process after reporting.
+    exiting();
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
@@ -427,6 +455,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        exiting();
     }
     host::terminate_process(process, code)
 }
@@ -1571,6 +1600,21 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is gathered for the end of the process runs once, however many ways
+    /// the process ends.
+    #[test]
+    fn what_runs_at_exit_runs_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        fn note() {
+            RAN.fetch_add(1, Ordering::Relaxed);
+        }
+        at_exit(note);
+        exiting();
+        exiting();
+        assert_eq!(RAN.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn disable_thread_library_calls_accepts_pseudo_modules() {

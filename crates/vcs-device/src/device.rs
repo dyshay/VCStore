@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use vcs_hle::seam::gpu::{DeviceHooks, GpuSide};
-use vcs_res::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This, guid, guid_text};
+use vcs_res::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType};
 use crate::{fence, frame, heap, list, queue, resource};
@@ -294,9 +294,7 @@ pub struct DeviceLayer;
 
 fn hand_out_device(iid: *const Iid, out: *mut *const c_void) -> HRESULT {
     if !is_device(iid) {
-        // SAFETY: the title passes an id or null.
-        let text = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-        tracing::warn!(iid = %text, "device asked for as an unknown interface");
+        object::unknown_interface(object::DEVICE, iid);
         return E_NOINTERFACE;
     }
     if out.is_null() {

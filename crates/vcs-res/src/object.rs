@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -150,7 +150,8 @@ pub extern "system" fn release(this: This) -> u32 {
 }
 
 /// Answers an interface query (or any call handing out an object): a new
-/// reference to `found`, or null and `E_NOINTERFACE`.
+/// reference to `found`, or null and `E_NOINTERFACE` (reported once per
+/// object kind and id, [`unknown_interface`]).
 pub fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
@@ -164,12 +165,41 @@ pub fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This)
         }
         None => E_NOINTERFACE,
     };
-    // SAFETY: the title passes an interface id (null is tolerated).
-    let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    unknown_interface(kind, iid);
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
+}
+
+/// Interfaces asked of each kind of object that it does not answer to, with how often.
+static UNKNOWN: Mutex<BTreeMap<(usize, Iid), u64>> = Mutex::new(BTreeMap::new());
+
+/// The title asked an object of `kind` for an interface it does not answer to: the
+/// first time for each kind and id it is logged, with the interface's name when the
+/// console has one by that id; every time it is counted for [`unanswered`].
+pub fn unknown_interface(kind: usize, iid: *const Iid) {
+    // SAFETY: the title passes an interface id (null is tolerated, counted as zeros).
+    let id = unsafe { iid.as_ref() }.copied().unwrap_or_default();
+    let mut unknown = UNKNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let calls = unknown.entry((kind, id)).or_insert(0);
+    *calls += 1;
+    if *calls == 1 {
+        tracing::warn!(
+            object = KINDS[kind],
+            iid = %guid_text(&id),
+            interface = interface_name(&id).unwrap_or("-"),
+            "unknown interface"
+        );
+    }
+}
+
+/// The name of the interface `iid`, from the local names file ([`Names`]).
+#[must_use]
+pub fn interface_name(iid: &Iid) -> Option<&'static str> {
+    if *iid == IUNKNOWN {
+        return Some("IUnknown");
+    }
+    names().interface(iid)
 }
 
 /// `IUnknown`, which every COM object answers for.
@@ -334,7 +364,9 @@ pub const ROOT_SIGNATURE: usize = 12;
 pub const QUERY_HEAP: usize = 13;
 pub const COMMAND_SIGNATURE: usize = 14;
 pub const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
+/// Copy lists, which are the console's DMA lists, with a table of their own.
+pub const DMA_LIST: usize = 16;
+const KINDS: [&str; 17] = [
     "device",
     "DXGI device",
     "adapter",
@@ -351,13 +383,129 @@ const KINDS: [&str; 16] = [
     "query heap",
     "command signature",
     "pipeline state",
+    "DMA command list",
 ];
+
+/// Each kind's section in the names file.
+const SECTIONS: [&str; 17] = [
+    "device",
+    "dxgi_device",
+    "adapter",
+    "factory",
+    "output",
+    "heap",
+    "resource",
+    "fence",
+    "queue",
+    "allocator",
+    "list",
+    "descriptor_heap",
+    "root_signature",
+    "query_heap",
+    "command_signature",
+    "pipeline",
+    "dma_list",
+];
+
+/// Names of methods and interfaces, for the reports of what is not answered. They are
+/// not part of VCStore: a local file may give them, `names.toml` in VCStore's folder
+/// (`VCSTORE_HOME`, else `%LOCALAPPDATA%\vcstore`), made by a tool kept outside the
+/// repository. Without it the reports give table offsets and interface ids only.
+///
+/// ```toml
+/// [methods.device]
+/// "0x40" = "CreateCommandQueue"
+/// [interfaces]
+/// "189819f1-1db6-4b57-be54-1821339b85f7" = "ID3D12Device"
+/// ```
+#[derive(Debug, Default)]
+pub struct Names {
+    methods: Vec<BTreeMap<usize, String>>,
+    interfaces: BTreeMap<String, String>,
+}
+
+impl Names {
+    /// Reads the file's text; what it cannot read is left out.
+    #[must_use]
+    pub fn parse(text: &str) -> Names {
+        let mut names = Names { methods: vec![BTreeMap::new(); SECTIONS.len()], ..Names::default() };
+        let Ok(table) = text.parse::<toml::Table>() else {
+            return names;
+        };
+        if let Some(methods) = table.get("methods").and_then(toml::Value::as_table) {
+            for (kind, section) in SECTIONS.iter().enumerate() {
+                let Some(slots) = methods.get(*section).and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                for (offset, name) in slots {
+                    let offset = offset.strip_prefix("0x").and_then(|o| usize::from_str_radix(o, 16).ok());
+                    if let (Some(offset), Some(name)) = (offset, name.as_str()) {
+                        names.methods[kind].insert(offset, name.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(interfaces) = table.get("interfaces").and_then(toml::Value::as_table) {
+            for (iid, name) in interfaces {
+                if let Some(name) = name.as_str() {
+                    names.interfaces.insert(iid.to_ascii_lowercase(), name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    /// The method at table offset `offset` of an object of `kind`.
+    #[must_use]
+    pub fn method(&self, kind: usize, offset: usize) -> Option<&str> {
+        self.methods.get(kind)?.get(&offset).map(String::as_str)
+    }
+
+    /// The interface `iid`.
+    #[must_use]
+    pub fn interface(&self, iid: &Iid) -> Option<&str> {
+        self.interfaces.get(&guid_text(iid)).map(String::as_str)
+    }
+}
+
+/// The local names file's place.
+fn names_file() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("VCSTORE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("vcstore")))?;
+    Some(home.join("names.toml"))
+}
+
+/// The names, read once ([`Names`]); tests never read the file.
+fn names() -> &'static Names {
+    static NAMES: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        if cfg!(test) {
+            return Names::default();
+        }
+        match names_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+            Some(text) => Names::parse(&text),
+            None => {
+                tracing::info!("no local names file: unanswered calls are given by table offset and interface id");
+                Names::default()
+            }
+        }
+    })
+}
+
+/// The name of the method at table index `slot` (its offset over 8) of an object of
+/// `kind`, from the local names file ([`Names`]).
+#[must_use]
+pub fn method_name(kind: usize, slot: usize) -> Option<&'static str> {
+    names().method(kind, slot * 8)
+}
 
 const MAX_SLOTS: usize = 160;
 
-/// Which unwritten slots have been reported; each is logged once.
-static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
-    [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
+/// Calls to each unwritten slot; the first is logged.
+static CALLS: [[AtomicU64; MAX_SLOTS]; KINDS.len()] =
+    [const { [const { AtomicU64::new(0) }; MAX_SLOTS] }; KINDS.len()];
 
 /// The four registers a win64 method call carries its first arguments in,
 /// as hex. A report of an unexpected slot can then tell a call passing an
@@ -370,28 +518,84 @@ fn argument_text(args: [usize; 4]) -> String {
     )
 }
 
-/// Logged once per slot, with the caller's offset in its module (the title
-/// image for title calls) and the four argument registers. Wrong for a slot
-/// that returns a value instead of an `HRESULT`; and a call made with fewer
-/// real arguments shows whatever its registers held (on win64 all four are
-/// registers, so reading them never touches the caller's stack).
+/// Logged once per slot, with the method's name if the local names file has it, the
+/// caller's offset in its module (the title image for title calls) and the four
+/// argument registers; every call is counted for [`unanswered`]. Wrong for a slot
+/// that returns a value instead of an `HRESULT`; and a call made with fewer real
+/// arguments shows whatever its registers held (on win64 all four are registers, so
+/// reading them never touches the caller's stack).
 extern "system" fn missing<const KIND: usize, const SLOT: usize>(
     this: This,
     second: usize,
     third: usize,
     fourth: usize,
 ) -> HRESULT {
-    if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+    if CALLS[KIND][SLOT].fetch_add(1, Ordering::Relaxed) == 0 {
         let args = argument_text([this as usize, second, third, fourth]);
         tracing::warn!(
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
+            method = method_name(KIND, SLOT).unwrap_or("-"),
             caller = caller(1),
             args = %args,
             "method not implemented"
         );
     }
     E_NOTIMPL
+}
+
+/// A call the title made that we do not answer yet, and how often it came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unanswered {
+    /// The kind of object it was made on.
+    pub object: &'static str,
+    /// The method (its table offset and name) or the interface (its id and name).
+    pub what: String,
+    pub calls: u64,
+}
+
+/// Every call not answered so far: methods not written and interfaces not answered
+/// to, the most frequent first.
+#[must_use]
+pub fn unanswered() -> Vec<Unanswered> {
+    let mut all = Vec::new();
+    for (kind, slots) in CALLS.iter().enumerate() {
+        for (slot, calls) in slots.iter().enumerate() {
+            let calls = calls.load(Ordering::Relaxed);
+            if calls > 0 {
+                let what = match method_name(kind, slot) {
+                    Some(name) => format!("method {:#x} {name}", slot * 8),
+                    None => format!("method {:#x}", slot * 8),
+                };
+                all.push(Unanswered { object: KINDS[kind], what, calls });
+            }
+        }
+    }
+    let unknown = UNKNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (&(kind, id), &calls) in unknown.iter() {
+        let what = match interface_name(&id) {
+            Some(name) => format!("interface {} {name}", guid_text(&id)),
+            None => format!("interface {}", guid_text(&id)),
+        };
+        all.push(Unanswered { object: KINDS[kind], what, calls });
+    }
+    all.sort_by(|a, b| {
+        b.calls.cmp(&a.calls).then_with(|| a.object.cmp(b.object)).then_with(|| a.what.cmp(&b.what))
+    });
+    all
+}
+
+/// Logs [`unanswered`], one line per call, at the end of a run.
+pub fn log_unanswered() {
+    let all = unanswered();
+    if all.is_empty() {
+        tracing::info!("graphics objects: every call the title made was answered");
+        return;
+    }
+    tracing::warn!(kinds = all.len(), "graphics objects: calls not answered during the run");
+    for u in all {
+        tracing::warn!(object = u.object, what = %u.what, calls = u.calls, "not answered");
+    }
 }
 
 /// A return address `up` frames above our caller (1: whoever called our
@@ -631,6 +835,58 @@ mod tests {
             argument_text([0x1234_0000, 0x0, 0xdead_beef_cafe, 0xffff_ffff_ffff_fff6]),
             "0x12340000 0x0 0xdeadbeefcafe 0xfffffffffffffff6"
         );
+    }
+
+    /// The names file gives methods by object and table offset, and interfaces by id;
+    /// what it does not give, or cannot be read, is no name.
+    #[test]
+    fn names_come_from_the_local_file() {
+        let names = Names::parse(
+            r#"
+            [methods.device]
+            "0xd0" = "Second"
+            "bad" = "Ignored"
+            [methods.dma_list]
+            "0x8" = "First"
+            [interfaces]
+            "01020304-0506-0708-090A-0b0c0d0e0f10" = "IExample"
+            "#,
+        );
+        assert_eq!(names.method(DEVICE, 0xd0), Some("Second"));
+        assert_eq!(names.method(DMA_LIST, 0x8), Some("First"));
+        assert_eq!(names.method(LIST, 0xd0), None);
+        assert_eq!(names.method(DEVICE, 0xd8), None);
+        let example = guid(0x0102_0304, 0x0506, 0x0708, [9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(names.interface(&example), Some("IExample"));
+        assert_eq!(names.interface(&[7; 16]), None);
+        assert!(Names::parse("not [ toml").method(DEVICE, 0).is_none());
+        // Without the file (tests never read it) only `IUnknown` is named.
+        assert_eq!(interface_name(&IUNKNOWN), Some("IUnknown"));
+        assert_eq!(method_name(DEVICE, 0xd0 / 8), None);
+    }
+
+    /// A method not written and an interface not answered to are each counted on every
+    /// call, and the summary names them.
+    #[test]
+    fn unanswered_calls_are_counted_and_named() {
+        const SLOT: usize = 0x30 / 8;
+        let m = missing::<COMMAND_SIGNATURE, SLOT>;
+        assert_eq!(m(std::ptr::null(), 0, 0, 0), E_NOTIMPL);
+        assert_eq!(m(std::ptr::null(), 0, 0, 0), E_NOTIMPL);
+        let odd: Iid = [0x5a; 16];
+        let mut out: This = std::ptr::dangling();
+        for _ in 0..3 {
+            assert_eq!(answer(QUERY_HEAP, &odd, None, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+        }
+        let all = unanswered();
+        let method = all.iter().find(|u| u.object == "command signature" && u.what == "method 0x30");
+        assert_eq!(method.map(|u| u.calls), Some(2), "{all:?}");
+        let text = format!("interface {}", guid_text(&odd));
+        let interface = all.iter().find(|u| u.object == "query heap" && u.what == text);
+        assert_eq!(interface.map(|u| u.calls), Some(3), "{all:?}");
+        let pos = |what: &str| all.iter().position(|u| u.what == what);
+        assert!(pos(&text) < pos("method 0x30"), "the most frequent first");
     }
 
     #[test]

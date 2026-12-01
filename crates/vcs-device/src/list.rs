@@ -787,7 +787,7 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::LIST);
 
 /// The DMA list: command list base (9), then its own methods.
 const fn dma_table() -> [*const (); 160] {
-    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut f = object::d3d12_object(object::missing_table::<{ object::DMA_LIST }, 160>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[0x38 / 8] = object::parent_device as *const ();
