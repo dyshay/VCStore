@@ -759,16 +759,24 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
         self.record_work(host, rec, work)?;
-        // The colour targets it wrote, for the composition's account of its planes.
-        let wrote: Vec<u32> = match work.op {
-            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } => {
-                work.state.colors.iter().map(|c| c.sub.resource.0).collect()
-            }
-            Call::ClearTarget { view, .. } => vec![view.sub.resource.0],
+        // The colour targets it wrote, for the composition's account of its planes: the
+        // work's kind, the host copy it wrote (as the composition finds it by number) and,
+        // for a clear, its colour.
+        let wrote: Vec<(u32, String)> = match work.op {
+            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } => work
+                .state
+                .colors
+                .iter()
+                .map(|c| (c.sub.resource.0, format!("{} into sub {} as format {}", crate::encode::kind(&work.op), c.sub.index, c.format)))
+                .collect(),
+            Call::ClearTarget { view, color } => vec![(view.sub.resource.0, format!("clear of sub {} to {color:?}", view.sub.index))],
+            Call::CopyResource { dst, .. } => vec![(dst.0, "a copy of a whole resource".to_owned())],
+            Call::CopyBuffer { dst, .. } => vec![(dst.0, "a buffer copy".to_owned())],
             _ => Vec::new(),
         };
-        for r in wrote {
-            self.composition.wrote(r);
+        for (r, what) in wrote {
+            let copy = host.resource(vcs_graph::ResourceId(r)).map_or(0, |c| c.as_raw() as usize);
+            self.composition.wrote(r, format!("{what}, host copy {copy:#x}"));
         }
         Ok(())
     }

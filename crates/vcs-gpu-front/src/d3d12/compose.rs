@@ -254,8 +254,9 @@ pub struct Composition(Mutex<Made>, Mutex<Account>);
 
 #[derive(Default)]
 struct Account {
-    /// Works that wrote each colour target since the last composition.
-    wrote: std::collections::BTreeMap<u32, u64>,
+    /// Works that wrote each colour target since the last composition: how many, and
+    /// the first few (kind, the host copy written).
+    wrote: std::collections::BTreeMap<u32, (u64, Vec<String>)>,
     compositions: u64,
     /// Read-backs of a plane and of the output, read some compositions later.
     probes: Vec<Probe>,
@@ -378,9 +379,15 @@ impl Composition {
         Self(Mutex::new(Made::Not), Mutex::new(Account { wrote: std::collections::BTreeMap::new(), compositions: 0, probes: Vec::new() }))
     }
 
-    /// A recorded work wrote colour target `resource`.
-    pub fn wrote(&self, resource: u32) {
-        *self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wrote.entry(resource).or_default() += 1;
+    /// A recorded work wrote colour target `resource` (`what`: the work and the host copy
+    /// it wrote).
+    pub fn wrote(&self, resource: u32, what: String) {
+        let mut a = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let e = a.wrote.entry(resource).or_default();
+        e.0 += 1;
+        if e.1.len() < 8 {
+            e.1.push(what);
+        }
     }
 
     /// Records `planes` into the host's output (module documentation).
@@ -475,7 +482,7 @@ impl Composition {
         if !says(n) {
             return None;
         }
-        let others: u64 = wrote.iter().filter(|(r, _)| !planes.iter().any(|p| p.sub.resource.0 == **r)).map(|(_, w)| w).sum();
+        let others: u64 = wrote.iter().filter(|(r, _)| !planes.iter().any(|p| p.sub.resource.0 == **r)).map(|(_, w)| w.0).sum();
         if planes.is_empty() {
             tracing::info!(composition = n, others, "a present with no plane");
         }
@@ -483,18 +490,20 @@ impl Composition {
             let copy = host.resource(p.sub.resource).map(|r| {
                 // SAFETY: a resource of the host's.
                 let d = unsafe { r.GetDesc() };
-                (d.Width, d.Height, d.Format.0, d.Flags.0)
+                (d.Width, d.Height, d.Format.0, d.Flags.0, format!("{:#x}", windows::core::Interface::as_raw(&r) as usize))
             });
+            let works = wrote.get(&p.sub.resource.0).map(|w| w.1.clone()).unwrap_or_default();
             tracing::info!(
                 composition = n,
                 resource = p.sub.resource.0,
                 sub = p.sub.index,
                 ?copy,
-                drawn = wrote.get(&p.sub.resource.0).copied().unwrap_or(0),
+                drawn = wrote.get(&p.sub.resource.0).map_or(0, |w| w.0),
+                ?works,
                 other_targets = others,
                 source = ?p.source,
                 placement = ?p.placement,
-                "a present's plane: its host copy (width, height, format, flags) and the recorded works that drew into it since the last present"
+                "a present's plane: its host copy (width, height, format, flags, object) and the recorded works that wrote it since the last present (the first few: kind, host copy written)"
             );
         }
         Some(n)
