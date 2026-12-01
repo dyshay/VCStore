@@ -344,6 +344,12 @@ impl FrameThread {
                         if let Some(d) = &desc {
                             tracing::info!("desc: {}", d.line());
                         }
+                        // Where the title's threads spend time in the device's methods.
+                        let times = vcs_device::timing::take();
+                        if !times.is_empty() {
+                            let line: Vec<String> = times.iter().map(|(m, n, total, most)| format!("{m}: {n} calls, {total:.0} ms, longest {most:.1} ms")).collect();
+                            tracing::info!("device methods in the last 5 s: {}", line.join("; "));
+                        }
                         // The debug layer's errors (with `--debug-layer`): each new kind
                         // with its text, then the counts of the last 5 s.
                         if let Some(d) = &desc {

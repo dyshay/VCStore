@@ -109,6 +109,7 @@ extern "system" fn allocator_release(this: This) -> u32 {
 
 /// `Reset`: the upload space is free again (the title has waited for the lists using it).
 extern "system" fn allocator_reset(this: This) -> HRESULT {
+    let _timed = crate::timing::Timed::new("allocator Reset");
     let mut c = lock(&allocator(this).chunks);
     (c.1, c.2) = (0, 0);
     S_OK
@@ -219,6 +220,7 @@ fn rest(this: This) -> Option<(OpenId, List)> {
 
 /// `KickoffX`: what an open list holds so far goes to the card.
 extern "system" fn kickoff(this: This) {
+    let _timed = crate::timing::Timed::new("list KickoffX");
     if let Some((list, commands)) = rest(this) {
         crate::layer().front.call(Call0::Kickoff { list, commands });
     }
@@ -293,6 +295,7 @@ extern "system" fn list_type(this: This) -> u32 {
 
 /// `Close`: an open list's last commands go with its close.
 extern "system" fn close(this: This) -> HRESULT {
+    let _timed = crate::timing::Timed::new("list Close");
     let open = lock(&list(this).state).open.is_some();
     if open && let Some((list, commands)) = rest(this) {
         crate::layer().front.call(Call0::Close { list, commands });
@@ -304,6 +307,7 @@ extern "system" fn close(this: This) -> HRESULT {
 }
 
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _timed = crate::timing::Timed::new("list Reset");
     if allocator.is_null() {
         return E_INVALIDARG;
     }

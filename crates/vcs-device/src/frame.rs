@@ -85,6 +85,7 @@ pub extern "system" fn schedule(_: This, _kind: u32, _offset_us: u32, _extra: *c
 
 /// Device method `WaitFrameEventX`.
 pub extern "system" fn wait(_: This, kind: u32, timeout_ms: u32, _extra: *const u8, flags: u32, token: *mut u64) -> HRESULT {
+    let _timed = crate::timing::Timed::new("device WaitFrameEventX");
     let interval = Duration::from_micros(u64::from(INTERVAL_US.load(Ordering::Relaxed)));
     let to_tick = to_next_tick(start().elapsed(), interval);
     let limit = Duration::from_millis(u64::from(timeout_ms));

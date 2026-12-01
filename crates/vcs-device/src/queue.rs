@@ -167,6 +167,7 @@ fn front() -> &'static Arc<crate::StreamFront> {
 }
 
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    let _timed = crate::timing::Timed::new("queue ExecuteCommandLists");
     if lists.is_null() || count == 0 {
         return;
     }
@@ -205,6 +206,7 @@ fn submit(q: Queue, lists: &[This], token: Option<u64>) {
 /// `ExecuteCommandLists2X(count, lists, token, flags)`: the token and flags (chaining,
 /// switch-buffer insertion) change nothing for the host.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
+    let _timed = crate::timing::Timed::new("queue ExecuteCommandLists2X");
     if lists.is_null() || count == 0 {
         return;
     }
@@ -215,6 +217,7 @@ extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: 
 }
 
 extern "system" fn signal(this: This, f: This, value: u64) -> HRESULT {
+    let _timed = crate::timing::Timed::new("queue Signal");
     let Some(f) = fence::of(f) else {
         return E_INVALIDARG;
     };
@@ -240,6 +243,7 @@ extern "system" fn signal2_x(this: This, f: This, value: u64, _bottom: *const u8
 const GREATER_EQUAL: u32 = 7;
 
 extern "system" fn wait(this: This, f: This, value: u64) -> HRESULT {
+    let _timed = crate::timing::Timed::new("queue Wait");
     let Some(f) = fence::of(f) else {
         return E_INVALIDARG;
     };
@@ -397,6 +401,7 @@ const STILL_DRAWING: HRESULT = 0x887A_000A_u32 as i32;
 /// `PresentX(count, planes, parameters)`: zero planes blank the display. The pacer
 /// checks it first (tokens in order, "still drawing" for do-not-wait).
 extern "system" fn present(this: This, count: u32, planes: *const PlaneParams, params: *const PresentParams) -> HRESULT {
+    let _timed = crate::timing::Timed::new("queue PresentX");
     if count > 2 || (count > 0 && planes.is_null()) {
         return E_INVALIDARG;
     }

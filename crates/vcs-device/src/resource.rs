@@ -286,6 +286,7 @@ fn heap_alignment(desc: &HeapDesc) -> Option<u32> {
 /// are aligned from its start; the allocator's attributes hold at most 512 KiB, larger
 /// blocks come in 2 MiB pages).
 pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _timed = crate::timing::Timed::new("device CreateHeap");
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -509,6 +510,7 @@ fn make_castable(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::timing::Timed::new("device Create*Resource");
     let size = size_of_resource(desc);
     let buffer = desc.dimension == BUFFER;
     let kind = if buffer { ResKind::Buffer } else { ResKind::Texture };

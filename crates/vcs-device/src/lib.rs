@@ -35,6 +35,7 @@
 #![cfg_attr(test, allow(clippy::borrow_as_ptr, clippy::cast_ptr_alignment, clippy::items_after_statements))]
 
 pub mod front;
+pub mod timing;
 pub mod registry;
 
 #[cfg(windows)]
