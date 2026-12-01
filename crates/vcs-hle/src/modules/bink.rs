@@ -92,7 +92,7 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 const WILL_LOOP: u32 = 0x80;
 
 /// The wrapped exports, in the order of [`WRAPPERS`].
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -103,6 +103,8 @@ const NAMES: [&str; 12] = [
     "BinkNextFrame",
     "BinkGoto",
     "BinkPause",
+    "BinkGetFrameBuffersInfo",
+    "BinkRegisterFrameBuffers",
     "BinkCopyToBuffer",
     "BinkCopyToBufferRect",
 ];
@@ -112,7 +114,7 @@ const PAUSE: usize = 9;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
-const WRAPPERS: [Export; 10] = [
+const WRAPPERS: [Export; 12] = [
     close,
     wait,
     should_skip,
@@ -123,13 +125,28 @@ const WRAPPERS: [Export; 10] = [
     next_frame,
     goto,
     pause,
+    frame_buffers_info,
+    register_frame_buffers,
 ];
 /// The copies of a frame to the title's memory, wrapped with eleven
 /// argument slots ([`Copy`]).
 const COPIES: [Copy; 2] = [copy_to_buffer, copy_to_buffer_rect];
 
 /// The DLL's own address of each wrapped export (0 until bound).
-static ORIGINALS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
+static ORIGINALS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+/// Calls of each wrapped export, for the log (said at the first and every power of two).
+static CALLS_OF: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+
+/// Counts a call of export `i` for `movie`; says it at the first and every power of two,
+/// with the frame the movie is on.
+fn count(i: usize, movie: *mut Movie) {
+    let n = CALLS_OF[i].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        // SAFETY: the title passes the handle the DLL opened (or null).
+        let frame = unsafe { movie.as_ref() }.map(|m| (m.frame_num, m.last_frame_num, m.frames));
+        tracing::info!(export = NAMES[i], calls = n, ?frame, "Bink: an export called (frame, last frame, frames)");
+    }
+}
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
@@ -174,6 +191,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
 
 /// Calls the DLL's own export `i`.
 fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    count(i, movie);
     let address = ORIGINALS[i].load(Ordering::Acquire);
     // SAFETY: only a wrapper calls this, and a wrapper is only bound once
     // its original is stored; every wrapped export has this shape (see the
@@ -322,6 +340,7 @@ macro_rules! copy_wrapper {
             if skipped(movie) {
                 return 0;
             }
+            count($i, movie);
             let address = ORIGINALS[$i].load(Ordering::Acquire);
             // SAFETY: bound once its original is stored; see `Copy`.
             let original: Copy = unsafe { std::mem::transmute::<usize, Copy>(address) };
@@ -329,8 +348,30 @@ macro_rules! copy_wrapper {
         }
     };
 }
-copy_wrapper!(copy_to_buffer, 10);
-copy_wrapper!(copy_to_buffer_rect, 11);
+copy_wrapper!(copy_to_buffer, 12);
+copy_wrapper!(copy_to_buffer_rect, 13);
+
+/// `BinkGetFrameBuffersInfo(movie, buffers)` and `BinkRegisterFrameBuffers(movie,
+/// buffers)`: passed on; the frame-buffer description (where the decoder writes its
+/// planes) is said, its first 48 quadwords, for the first four calls of each.
+fn frame_buffers(i: usize, movie: *mut Movie, buffers: usize, b: usize, c: usize) -> usize {
+    let r = forward(i, movie, buffers, b, c);
+    if CALLS_OF[i].load(Ordering::Relaxed) <= 4 && buffers != 0 {
+        // SAFETY: the title passes its description, larger than this; read after the
+        // call, which fills it (information) or reads it (registration).
+        let words: Vec<String> = (0..48).map(|k| format!("{:#x}", unsafe { (buffers as *const u64).add(k).read_unaligned() })).collect();
+        tracing::info!(export = NAMES[i], buffers = format_args!("{buffers:#x}"), "Bink frame buffers (quadwords): {}", words.join(" "));
+    }
+    r
+}
+
+extern "system" fn frame_buffers_info(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    frame_buffers(10, movie, a, b, c)
+}
+
+extern "system" fn register_frame_buffers(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    frame_buffers(11, movie, a, b, c)
+}
 
 /// `BinkPause(movie, pause)`: a skipped movie stays paused (the title may
 /// resume it when its first frame would show); others go to the DLL.

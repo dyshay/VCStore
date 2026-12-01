@@ -244,7 +244,7 @@ impl HostObjects for TitleObjects {
             .flat_map(|(slot, h)| desc.table_bytes(h, 8).into_iter().map(move |(what, a, n)| (format!("root slot {slot}, {what}"), a, n)))
             .collect()
     }
-    fn describe(&self, pipeline: PipelineId, args: &[(u32, vcs_gpu_front::stream::RootValue)]) {
+    fn describe(&self, pipeline: PipelineId, args: &[(u32, vcs_gpu_front::stream::RootValue)], why: &'static str) {
         use vcs_gpu_front::stream::RootValue;
         let d = vcs_res::describe_of(pipeline.0);
         let stages: Vec<String> = d.as_ref().map(|d| d.stages.iter().map(|(stage, hash, dxil, used)| format!("{stage} {hash} ({} bytes of DXIL), uses {used}", dxil.len())).collect()).unwrap_or_default();
@@ -253,7 +253,7 @@ impl HostObjects for TitleObjects {
             state = d.as_ref().map_or("unknown", |d| d.state.as_str()),
             ?stages,
             ?args,
-            "a draw into a presented texture: its pipeline as the host made it (blend, sample mask, rasterizer, depth, ..., targets) and its root arguments"
+            "{why}: its pipeline as the host made it (blend, sample mask, rasterizer, depth, ..., targets; the stages' uses) and its root arguments"
         );
         if let (Some(d), Some(dir)) = (&d, SHADER_DIR.get()) {
             let _ = std::fs::create_dir_all(dir);
@@ -267,7 +267,7 @@ impl HostObjects for TitleObjects {
         if let Some(desc) = &self.desc {
             for (slot, v) in args {
                 if let RootValue::Table(handle) = v {
-                    for line in desc.describe_table(*handle, 16) {
+                    for line in desc.describe_table(*handle, 8) {
                         tracing::info!(pipeline = pipeline.0, slot, "table slot: {line}");
                     }
                 }

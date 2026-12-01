@@ -400,6 +400,12 @@ impl Composition {
         self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planes.contains(&resource)
     }
 
+    /// Whether pipeline `serial` records its first work now (then never again).
+    pub fn first_use(&self, serial: u32) -> bool {
+        static SEEN: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+        SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(serial)
+    }
+
     /// Whether pipeline `serial` is looked at for the first time (then never again).
     pub fn first_look(&self, serial: u32) -> bool {
         self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).looked.insert(serial)

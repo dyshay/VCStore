@@ -83,7 +83,7 @@ pub trait HostObjects: Send + Sync + 'static {
     /// Says, once per pipeline, what the host made of `pipeline` and what the root
     /// arguments `args` of a draw into a presented texture name (a look at a present
     /// that shows nothing). Default: nothing.
-    fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)]) {}
+    fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)], _why: &'static str) {}
     /// The descriptor at title address `at` (a slot of the title's view heap) is written
     /// through by a shader: its host view must take writes. Default: nothing.
     fn writable(&self, _at: u64) {}
@@ -858,7 +858,13 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             if let Some(p) = probe::end(host, rec, &self.objects, heap, &bytes, pipeline, self.composition.later()) {
                 self.composition.add_draw_probe(p);
             }
-            self.objects.describe(PipelineId(pipeline), &args);
+            self.objects.describe(PipelineId(pipeline), &args, "a draw into a presented texture");
+        } else if let (Some(p), Some(bind)) = (work.state.pipeline, work.bind)
+            && self.composition.first_use(p.0)
+        {
+            // Every pipeline's first work, once (what a run's works are made of).
+            let args: Vec<(u32, RootValue)> = work.state.root_args(bind).iter().map(|(k, v)| (*k, v.clone())).collect();
+            self.objects.describe(p, &args, if bind == Bind::Compute { "a pipeline's first dispatch" } else { "a pipeline's first draw" });
         }
         recorded?;
         // The colour targets it wrote, for the composition's account of its planes: the
