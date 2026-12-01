@@ -2505,14 +2505,22 @@ fn cbv_byte_and_halfword_loads_read_the_addressed_bytes() {
         0x7f, 0x7f, 0x807f, 0xffff_807f,
         0x80, 0xffff_ff80, 0xab80, 0xffff_ab80,
     ];
-    let raw = View::Buffer { data: &data, stride: super::host::Stride::Raw };
-    for (kind, input) in [(ResourceType::Srv, raw), (ResourceType::Cbv, View::Cbv(&data))] {
+    let raw = || View::Buffer { data: &data, stride: super::host::Stride::Raw };
+    // A constant buffer is read raw from its slot (`constants_raw`, the default: the host
+    // gives a raw view), or, with it off, through a constant buffer view.
+    for (kind, constants_raw, input) in [
+        (ResourceType::Srv, true, raw()),
+        (ResourceType::Cbv, true, raw()),
+        (ResourceType::Cbv, false, View::Cbv(&data)),
+    ] {
+        super::shader::CONSTANTS_RAW_HERE.set(Some(constants_raw));
         let used = vec![table_buffer(kind, 0), table_buffer(ResourceType::Uav, 1)];
         let shader = build_table_typed_cs(&body, used).expect("lower");
+        super::shader::CONSTANTS_RAW_HERE.set(None);
         let results = super::waterfall_tests::run(&shader, &[input, View::RawUav(16)]);
         assert!(!results.is_empty(), "no SM 6.6 device available");
         for (backend, words) in results {
-            assert_eq!(words, expected, "{backend} {kind:?} readback");
+            assert_eq!(words, expected, "{backend} {kind:?} (constants raw: {constants_raw}) readback");
         }
     }
 }

@@ -1298,8 +1298,6 @@ mod tests {
             "VCSTORE_BVH_NO_HIT",
             "VCSTORE_BVH_BUILDER",
             "VCSTORE_RDNA_FLOAT",
-            // #404: keyed only when on, beside VCSTORE_BVH_NO_HIT.
-            "VCSTORE_PORT_CBV",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "VCSTORE_PARTICLE_KNEE",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).

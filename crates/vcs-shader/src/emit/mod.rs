@@ -4187,7 +4187,7 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VCSTORE_PORT_CBV=1`): a table's constant buffer is
+    /// Renderer port 5 ([`constants_raw`]): a table's constant buffer is
     /// read as raw bytes through the raw twin of its slot, at a constant and
     /// at a computed offset, and gives the dwords the constant buffer read
     /// gives without the switch; the slot itself (a constant buffer view, of
@@ -4339,7 +4339,7 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VCSTORE_PORT_CBV=1`): a root constant buffer becomes a
+    /// Renderer port 5 ([`constants_raw`]): a root constant buffer becomes a
     /// root SRV read as raw bytes (`root_srvs` instead of `root_cbvs`), and
     /// gives the same dwords when dispatched as a root SRV on WARP.
     #[test]

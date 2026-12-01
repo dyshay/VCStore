@@ -8088,9 +8088,10 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            // (Renderer port 5: the twin of a constant buffer's slot, or the slot
+            // itself where there are no twins, is a raw view of its bytes, read as
+            // one.)
+            let as_raw = super::shader::constants_raw();
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -8269,7 +8270,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Renderer port 5 (`VCSTORE_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// Renderer port 5 ([`super::shader::constants_raw`]):
     /// the handle a constant buffer `src` is read through as raw bytes, or
     /// `None` to read it as a constant buffer, as before.
     ///
@@ -13937,7 +13938,11 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                // Read as raw bytes or as a constant buffer, as the handle was made.
+                let x = self.load_subword(byte, bits, signed, |l, at| match raw {
+                    Some(_) => l.raw_dwords(h, at, 1)[0],
+                    None => l.cbuffer_dword(h, at),
+                });
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }

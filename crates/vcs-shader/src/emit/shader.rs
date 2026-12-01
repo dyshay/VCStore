@@ -338,21 +338,18 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Renderer port 5 (`VCSTORE_PORT_CBV=1`; off by default): constant buffers are read as raw
-/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
-/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
-/// constant buffer view cannot take) instead of a copy made at every submission. The host's
-/// views must follow: the twin of every constant buffer's slot a raw view of its bytes; with
-/// no twins ([`raw_views`] 0) the slot itself is read raw, and the host makes the direct
-/// region's buffer slots raw views (`VCSTORE_DIRECT_RAW=1`). Part of the translation: the
-/// shader cache keys on the switch.
+/// Renderer port 5: constant buffers are read as raw bytes, a table's through the raw twin of
+/// its slot ([`raw_views`]), or the slot itself where there are no twins (the host makes the
+/// direct region's buffer slots raw views), a root one as a root SRV, so the host can give
+/// the card the title's bytes where they are (16-byte aligned, which a constant buffer view
+/// cannot take) instead of a copy made at every submission. Always on (a picture needs it on
+/// a host whose view heap has no room for twins); tests may turn it off for their thread.
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VCSTORE_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    true
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
