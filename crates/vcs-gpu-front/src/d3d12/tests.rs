@@ -497,3 +497,37 @@ fn an_upload_a_cbv_read_and_a_uav_write_share_title_memory_in_one_segment() {
 fn an_upload_a_cbv_read_and_a_uav_write_share_title_memory_in_one_segment_legacy() {
     upload_cbv_and_uav_in_one_segment(true);
 }
+
+/// A clear of a render target the title made is recorded once the device layer told the
+/// host of it: the host's copy is found under the title's number, and a view in one of
+/// the console's own formats names the host format the copy was made with.
+#[test]
+fn clears_of_title_targets_are_recorded() {
+    use vcs_gpu_back::{TitleResourceDesc, TitleResources};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let commands = D3d12Commands::new(Objects { memory, root: None, pipeline: None });
+    let target = |format| TitleResourceDesc {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        flags: 0x1,
+    };
+    for (id, format) in [(7, 28u32), (8, 116)] {
+        rig.host.created(ResourceId(id), &target(format)).expect("made");
+        let view = TargetView { sub: Subresource::new(id, 0), format };
+        let w = work(None, State::default(), Call::ClearTarget { view, color: [0.0; 4] });
+        let rt = rig.host.resource(ResourceId(id)).expect("registered");
+        rig.run(|r| {
+            // The graph's barrier from the common state the title's resources start in.
+            // SAFETY: an open list of ours; the resource is live.
+            unsafe { r.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
+            commands.record(&rig.host, r, &w, &[]).expect("recorded");
+        });
+    }
+}

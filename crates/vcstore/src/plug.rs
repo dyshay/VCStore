@@ -62,6 +62,9 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
     }
     if let Some(c) = ctx {
         vcs_device::frame::set_pacing(Arc::clone(&c.pacing));
+        // Textures the card writes get a host copy when the title creates them, before
+        // any work names them (a clear, a target, a barrier).
+        vcs_device::resource::set_host(Some(Arc::clone(&c.host) as Arc<dyn vcs_gpu_back::TitleResources>));
     }
     let front = Arc::clone(&vcs_device::layer().front);
     let encoder: Box<dyn Encoder<D3d12Host>> = if with_device {

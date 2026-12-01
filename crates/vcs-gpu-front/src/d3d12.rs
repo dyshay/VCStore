@@ -35,6 +35,7 @@ use windows::core::Interface;
 use std::sync::OnceLock;
 
 use vcs_gpu_back::{BarrierModel, Host, HostBarrier, HostKind};
+use vcs_gpu_back::resources::host_format;
 use vcs_gpu_back::barrier::{Access as BAccess, Sync as BSync};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -473,7 +474,8 @@ fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Resu
         return Err(Skip::Unsupported("a render target that is not a 2-D texture"));
     }
     let (mip, slice) = mip_slice(view.sub.index, u32::from(d.MipLevels));
-    let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(view.format as i32) };
+    // The console's own formats name the host format its resource was made with.
+    let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(host_format(view.format) as i32) };
     let desc = if d.SampleDesc.Count > 1 {
         D3D12_RENDER_TARGET_VIEW_DESC {
             Format: format,
@@ -518,7 +520,7 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
     let format = if view.view.format == 0 || view.view.format == DXGI_FORMAT_UNKNOWN.0 as u32 {
         d.Format
     } else {
-        DXGI_FORMAT(view.view.format as i32)
+        DXGI_FORMAT(host_format(view.view.format) as i32)
     };
     let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: format,

@@ -453,3 +453,37 @@ fn device_captures_the_presented_image() {
     }
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
+
+/// A title render target, a depth buffer of a console-only format and an unordered-access
+/// volume get host copies under the title's numbers; a texture the card only reads and a
+/// buffer do not; a release takes the copy away.
+#[test]
+fn device_makes_copies_of_the_textures_the_card_writes() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let d = |dimension, format, flags| TitleResourceDesc {
+        dimension,
+        width: 256,
+        height: 128,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        flags,
+    };
+    let made = [
+        (ResourceId(1), d(3, 28, 0x1 | 0x2_0000)),
+        (ResourceId(2), d(3, 118, 0x2)),
+        (ResourceId(3), d(4, 10, 0x4)),
+    ];
+    for (id, desc) in made {
+        host.created(id, &desc).expect("made");
+        assert!(host.resource(id).is_some(), "{id:?}");
+    }
+    host.created(ResourceId(4), &d(3, 28, 0)).unwrap();
+    host.created(ResourceId(5), &d(1, 0, 0x4)).unwrap();
+    assert!(host.resource(ResourceId(4)).is_none() && host.resource(ResourceId(5)).is_none());
+    host.released(ResourceId(1));
+    assert!(host.resource(ResourceId(1)).is_none());
+}

@@ -11,7 +11,9 @@
 //! places textures by the sizes it is told is given room, not the console's exact
 //! numbers. The console's layouts come with the detiling work in `vcs-res`.
 
-use vcs_gpu_back::ResKind;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use vcs_gpu_back::{ResKind, TitleResourceDesc, TitleResources};
 use vcs_graph::{Declared, ResourceId, State};
 use vcs_mem::{Span, UseHint};
 use vcs_res::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_FALSE, S_OK, Table, This, guid};
@@ -406,6 +408,9 @@ struct Resource {
 impl Drop for Resource {
     fn drop(&mut self) {
         crate::layer().registry.remove_resource(self.id);
+        if let Some(h) = host() {
+            h.released(self.id);
+        }
         if let Some(kind) = self.owned {
             memory::free_as(ObjectType::Resource, self.address, kind, 16, false, self.size);
         }
@@ -458,6 +463,35 @@ pub fn castable_formats<'a>(this: This) -> &'a [u32] {
     if this.is_null() { &[] } else { &resource(this).castable }
 }
 
+/// The host told of each resource the title creates and releases (`gpu-back`'s), when a
+/// back end runs the title's work.
+static HOST: RwLock<Option<Arc<dyn TitleResources>>> = RwLock::new(None);
+
+/// Tells `host` of every resource the title creates from now on, before any work can
+/// name it (`None`: no host, tests and runs with no back end).
+pub fn set_host(host: Option<Arc<dyn TitleResources>>) {
+    *HOST.write().unwrap_or_else(PoisonError::into_inner) = host;
+}
+
+fn host() -> Option<Arc<dyn TitleResources>> {
+    HOST.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+impl From<&ResourceDesc> for TitleResourceDesc {
+    fn from(d: &ResourceDesc) -> Self {
+        Self {
+            dimension: d.dimension,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            flags: d.flags,
+        }
+    }
+}
+
 fn make(desc: &ResourceDesc, properties: HeapProperties, address: u64, owned: Option<MemType>, state: u32, iid: *const Iid, out: *mut This) -> HRESULT {
     make_castable(desc, properties, address, owned, state, Box::default(), iid, out)
 }
@@ -492,6 +526,11 @@ fn make_castable(
         && let (Ok(at), Ok(len)) = (usize::try_from(address), usize::try_from(size))
     {
         vcs_hle::seam::mem::hinted(at, len, UseHint::IndirectArgs);
+    }
+    if let Some(h) = host()
+        && let Err(e) = h.created(id, &desc.into())
+    {
+        tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
     }
     tracing::debug!(?desc, address = format_args!("{address:#x}"), size, id = id.0, "resource");
     let r = Box::new(Resource {
@@ -1337,6 +1376,43 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// What the host was told.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<(Made, Vec<ResourceId>)>);
+
+    type Made = Vec<(ResourceId, TitleResourceDesc)>;
+
+    impl TitleResources for Told {
+        fn created(&self, id: ResourceId, desc: &TitleResourceDesc) -> Result<(), vcs_gpu_back::HostError> {
+            self.0.lock().unwrap().0.push((id, *desc));
+            Ok(())
+        }
+        fn released(&self, id: ResourceId) {
+            self.0.lock().unwrap().1.push(id);
+        }
+    }
+
+    /// A render target the title makes is told to the host before the call returns (so
+    /// before any work can name it), with the title's number and shape, and its release
+    /// too.
+    #[test]
+    fn the_host_is_told_of_resources_before_work_names_them() {
+        let told = Arc::new(Told::default());
+        set_host(Some(told.clone()));
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let target = texture(1920, 1080, 1, 0, RENDER_TARGET);
+        let mut r = null;
+        assert_eq!(create_reserved(null, &target, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        let id = resource(r).id;
+        let seen = told.0.lock().unwrap().0.iter().find(|(i, _)| *i == id).map(|(_, d)| *d);
+        let seen = seen.expect("told at creation");
+        assert_eq!((seen.width, seen.height, seen.format, seen.flags), (1920, 1080, 28, RENDER_TARGET));
+        assert!(seen.host_made());
+        assert_eq!(release(r), 0);
+        assert!(told.0.lock().unwrap().1.contains(&id), "and its release");
+        set_host(None);
     }
 
     /// Reserved resources of every version are made with memory of their own (the

@@ -134,6 +134,9 @@ struct Upload {
 /// rewritten; 64 MiB holds several frames of that.
 pub const UPLOAD_RING: u64 = 64 << 20;
 
+/// Where each queue stood: (its fence, the value it last signalled).
+type Marks = Vec<(HostFenceId, u64)>;
+
 /// [`Host`] on a D3D12 device.
 pub struct D3d12Host {
     device: ID3D12Device,
@@ -145,6 +148,9 @@ pub struct D3d12Host {
     view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
     card: RwLock<Option<Box<dyn CardSpace>>>,
     upload: Mutex<Option<Upload>>,
+    /// Host copies of title resources the title released, kept until every queue has
+    /// passed the work executed before the release (work recorded on them may still run).
+    released: Mutex<Vec<(ID3D12Resource, Marks)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
@@ -192,6 +198,7 @@ impl D3d12Host {
             view_heap: RwLock::new(None),
             card: RwLock::new(None),
             upload: Mutex::new(None),
+            released: Mutex::new(Vec::new()),
         })
     }
 
@@ -1154,6 +1161,82 @@ impl Drop for SwapChain {
         unsafe {
             let _ = CloseHandle(self.waitable);
         }
+    }
+}
+
+/// The host's copy of a title texture the card writes, in the common state (the graph
+/// declares title resources common; an enhanced host takes legacy-made resources only
+/// from there).
+pub fn title_texture(
+    device: &ID3D12Device,
+    d: &crate::resources::TitleResourceDesc,
+) -> Result<ID3D12Resource, HostError> {
+    let dimension = match d.dimension {
+        2 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        3 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        4 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        _ => return Err(HostError::Unsupported("a title resource that is not a texture")),
+    };
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: dimension,
+        Width: d.width,
+        Height: d.height.max(1),
+        DepthOrArraySize: d.depth_or_array_size.max(1),
+        MipLevels: d.mip_levels,
+        Format: DXGI_FORMAT(crate::resources::host_format(d.format) as i32),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: d.sample_count.max(1),
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAGS(d.host_flags() as i32),
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation.
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const props,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &raw mut out,
+        )
+    }
+    .map_err(failed("CreateCommittedResource(title texture)"))?;
+    out.ok_or(HostError::Failed("CreateCommittedResource(title texture)", 0))
+}
+
+impl crate::resources::TitleResources for D3d12Host {
+    fn created(
+        &self,
+        id: ResourceId,
+        desc: &crate::resources::TitleResourceDesc,
+    ) -> Result<(), HostError> {
+        if !desc.host_made() {
+            return Ok(());
+        }
+        let r = title_texture(&self.device, desc)?;
+        self.register(id, &r, ResKind::Texture);
+        Ok(())
+    }
+
+    fn released(&self, id: ResourceId) {
+        let Some((r, _)) = write(&self.resources).remove(&id) else {
+            return;
+        };
+        let marks: Marks = read(&self.queues)
+            .iter()
+            .map(|q| (q.fence_id, *lock(&q.value)))
+            .collect();
+        let mut kept = lock(&self.released);
+        kept.retain(|(_, marks)| marks.iter().any(|&(f, v)| self.completed(f) < v));
+        kept.push((r, marks));
     }
 }
 
