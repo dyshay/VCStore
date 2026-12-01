@@ -20,16 +20,21 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What a segment's commands read and write in title memory, as its encoder found them.
+///
+/// `writes` are bytes the commands name; `unnamed` are ranges a shader may write at
+/// addresses it computes (a read-write view from a root argument or a descriptor table),
+/// which `mem`'s safety rule makes class S and lands in full (design part 1, item 3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemUse {
     pub reads: Vec<Span>,
     pub writes: Vec<Span>,
+    pub unnamed: Vec<Span>,
 }
 
 impl MemUse {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.reads.is_empty() && self.writes.is_empty()
+        self.reads.is_empty() && self.writes.is_empty() && self.unnamed.is_empty()
     }
 }
 
@@ -176,7 +181,8 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
                 _ => sub.writes.push(Span::new(l.addr, l.addr + bytes)),
             }
         }
-        if let Err(e) = self.mem().submit(&sub) {
+        // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
+        if let Err(e) = self.mem().submit_unnamed_writes(&sub, &memory.unnamed) {
             self.refused("a submission", &e);
         }
         self.taken.take()
@@ -221,6 +227,7 @@ mod tests {
         let use_ = MemUse {
             reads: vec![Span::new(0x10_0000, 0x10_0100)],
             writes: Vec::new(),
+            unnamed: Vec::new(),
         };
         let label = WriteLabel::set(0x10_8000, Width::W32, 0xABCD);
         let st = bridge.submit(1, &use_, &[]);
@@ -230,5 +237,16 @@ mod tests {
         assert!(st.is_empty());
         bridge.landed(2, &[label]);
         assert_eq!(bridge.errors(), 0);
+        // A write through a view picked from a heap: `mem` takes it as unnamed (class S,
+        // landed in full), not as a named write.
+        let unnamed = MemUse {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            unnamed: vec![Span::new(0x10_2000, 0x10_3000)],
+        };
+        let _ = bridge.submit(3, &unnamed, &[]);
+        bridge.landed(3, &[]);
+        assert_eq!(bridge.errors(), 0);
+        assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
     }
 }

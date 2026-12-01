@@ -1151,6 +1151,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 }
 
 impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
+    fn submit_unnamed_writes(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        self.submit_with_unnamed(sub, unnamed)
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
     }

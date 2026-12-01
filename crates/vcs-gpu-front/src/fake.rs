@@ -1,0 +1,57 @@
+//! [`HostCommands`] on `vcs-gpu-back`'s fake host, for tests: each work is logged, and
+//! its accesses go into the fake list, where the fake host checks that every
+//! sub-resource is in the state the work uses it in.
+
+use std::sync::Mutex;
+
+use vcs_gpu_back::fake::{FakeHost, FakeOp, FakeRec};
+use vcs_graph::{Access, Plane, Queue, State};
+
+use crate::encode::{HostCommands, Skip};
+use crate::stream::Call;
+use crate::work::Work;
+
+/// Logs what it is given.
+#[derive(Default)]
+pub struct FakeCommands {
+    /// Works recorded, in the order the workers recorded them.
+    pub log: Mutex<Vec<Work>>,
+    /// Refuse works of this kind (to test skips): a call with the kind's shape.
+    pub refuse: Option<fn(&Call) -> bool>,
+}
+
+impl FakeCommands {
+    /// The ops of the works recorded.
+    #[must_use]
+    pub fn ops(&self) -> Vec<Call> {
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|w| w.op.clone())
+            .collect()
+    }
+}
+
+impl HostCommands<FakeHost> for FakeCommands {
+    fn record(&self, _: &FakeHost, rec: &mut FakeRec, work: &Work, accesses: &[Access]) -> Result<(), Skip> {
+        if self.refuse.is_some_and(|f| f(&work.op)) {
+            return Err(Skip::Unsupported("refused by the test"));
+        }
+        rec.ops.push(FakeOp::Work(accesses.to_vec()));
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(work.clone());
+        Ok(())
+    }
+
+    fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane]) {
+        rec.ops.push(FakeOp::Work(
+            planes
+                .iter()
+                .map(|p| Access::new(p.sub, State::SHADER_RESOURCE))
+                .collect(),
+        ));
+    }
+}
