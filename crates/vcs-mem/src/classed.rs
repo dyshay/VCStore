@@ -44,7 +44,7 @@
 //!
 //! Faults and protections go through [`Guards`], so all of it runs on [`FakeOs`] in tests.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -267,6 +267,9 @@ pub struct ClassMem<T, C, O> {
     pending: VecDeque<Pending>,
     submitted: Fence,
     passed: Fence,
+    /// Submissions past `passed` that finished on their own queue
+    /// ([`Mem::retire_one`]).
+    passed_alone: BTreeSet<Fence>,
     locks: HashMap<u64, Vec<PhysSpan>>,
     next_lock: u64,
     kernel: HashMap<u64, Span>,
@@ -316,6 +319,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             pending: VecDeque::new(),
             submitted: Fence(0),
             passed: Fence(0),
+            passed_alone: BTreeSet::new(),
             locks: HashMap::new(),
             next_lock: 0,
             kernel: HashMap::new(),
@@ -393,6 +397,17 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     fn now(&self) -> Epoch {
         self.ranges.epoch()
+    }
+
+    fn writers(&self, phys: PhysSpan) -> Vec<Fence> {
+        self.in_flight
+            .get(&phys.backing)
+            .map_or_else(Vec::new, |m| {
+                m.overlapping(phys.span)
+                    .into_iter()
+                    .map(|(_, f)| f)
+                    .collect()
+            })
     }
 
     fn last_writer(&self, phys: PhysSpan) -> Option<Fence> {
@@ -969,14 +984,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(())
     }
 
+    /// Lands passed submissions in fence order, up to the first one a lock holds back.
+    /// One not passed yet does not hold back later ones that passed on their own queue
+    /// ([`Mem::retire_one`]): bytes both wrote stay with the later one (`in_flight`).
     fn land_passed(&mut self) -> Result<(), MemError> {
-        while let Some(front) = self.pending.front() {
-            if front.fence > self.passed || front.targets.iter().any(|&t| self.locked(t)) {
+        let mut i = 0;
+        while let Some(front) = self.pending.get(i) {
+            if front.fence > self.passed && !self.passed_alone.contains(&front.fence) {
+                i += 1;
+                continue;
+            }
+            if front.targets.iter().any(|&t| self.locked(t)) {
                 break;
             }
-            let Some(sub) = self.pending.pop_front() else {
+            let Some(sub) = self.pending.remove(i) else {
                 break;
             };
+            self.passed_alone.remove(&sub.fence);
             for (i, &target) in sub.targets.iter().enumerate() {
                 let label = i >= sub.writes;
                 let named = i < sub.named;
@@ -1051,13 +1075,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.cfg.lazy_s && keys_of(phys).all(|k| self.kind(k) == Kind::Cold)
     }
 
+    /// Waits for and lands every GPU write in flight over these pieces: each writer on
+    /// its own, not every submission before it (those may be on a queue that waits for
+    /// the CPU).
     fn settle_pieces(&mut self, pieces: &[(Span, PhysSpan)]) -> Result<(), MemError> {
-        let need = pieces
-            .iter()
-            .filter_map(|&(_, p)| self.last_writer(p))
-            .max();
-        if let Some(fence) = need {
-            self.retire(fence)?;
+        let writers: BTreeSet<Fence> = pieces.iter().flat_map(|&(_, p)| self.writers(p)).collect();
+        for fence in writers {
+            self.retire_one_inner(fence)?;
         }
         if let Some(&(va, _)) = pieces.iter().find(|&&(_, p)| self.in_flight_over(p)) {
             return Err(MemError::Locked(va));
@@ -1387,6 +1411,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.retire_inner(fence)
     }
 
+    fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.retire_one_inner(fence)
+    }
+
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
         self.settle_and_land(&pieces)
@@ -1564,6 +1592,26 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stats.staged_live -= st.len() as u64;
             }
         }
+        self.land_passed()
+    }
+
+    fn retire_one_inner(&mut self, fence: Fence) -> Result<(), MemError> {
+        if fence > self.submitted {
+            return Err(MemError::FenceNotSubmitted(fence));
+        }
+        self.card.wait(fence)?;
+        if fence > self.passed {
+            self.passed_alone.insert(fence);
+        }
+        // The card has run this submission's copies (on its queue, before it).
+        let live = &mut self.stats.staged_live;
+        self.staged.retain(|st| {
+            let keep = st.fence != fence;
+            if !keep {
+                *live -= st.len() as u64;
+            }
+            keep
+        });
         self.land_passed()
     }
 }

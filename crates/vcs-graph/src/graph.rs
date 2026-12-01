@@ -5,7 +5,10 @@
 //! not the list, since one list may be named twice in a submission.
 //!
 //! Nodes are made in the title's call order, and each queue's nodes are
-//! chained in that order. Edges added on top: a fence wait after the
+//! chained in the order the queue runs them: the call order, except that
+//! the commands of a list executed before it was closed (kicked off later)
+//! go before the work the title queued behind that list, which waits until
+//! the list is closed ([`Slot`]). Edges added on top: a fence wait after the
 //! signal that meets it, and a memory wait after the label that meets it
 //! when the graph can tell, write by write, which label that is
 //! ([`WaitResolution`]). Resource order is not an edge of the graph: it is
@@ -15,7 +18,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::frame::{Call, Frame};
-use crate::model::{Command, FenceId, LabelOp, List, Plane, Queue, WaitMemory, Width, WriteLabel};
+use crate::model::{
+    Command, FenceId, LabelOp, List, MAX_PLANES, OpenId, Plane, PresentFlags, Queue, QueueKind,
+    SyncFlags, WaitEngines, WaitMemory, Width, WriteLabel,
+};
 
 /// A node of one frame's graph, by its place in the graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,14 +111,17 @@ pub enum NodeKind {
         fence: FenceId,
         value: u64,
         addr: Option<u64>,
+        sync: SyncFlags,
     },
     WaitFence {
         fence: FenceId,
         value: u64,
         signal: Option<NodeId>,
+        engines: WaitEngines,
     },
     Present {
         planes: Vec<Plane>,
+        flags: PresentFlags,
     },
 }
 
@@ -183,20 +192,75 @@ pub struct FinalValue {
     pub value: Option<(u64, NodeId)>,
 }
 
+/// One place in the order a queue runs things.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Node(NodeId),
+    /// A list executed open: what follows waits until it is closed; its
+    /// kicked-off commands go before it.
+    Open(OpenId),
+    /// A list open before these calls and closed by them: where it stood.
+    Closed(OpenId),
+}
+
+/// A call the console would refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// A queue the console cannot have (a second graphics queue).
+    Queue(Queue),
+    /// More planes than a present can show.
+    Planes(usize),
+    /// A frame token given with lists on a queue that is not the graphics
+    /// queue.
+    Token(Queue),
+    /// A kickoff or close of a list that is not open.
+    NotOpen(OpenId),
+    /// An open list executed again before it was closed.
+    AlreadyOpen(OpenId),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Queue(q) => write!(f, "{q:?} cannot exist: one graphics queue only"),
+            Self::Planes(n) => write!(f, "{n} planes: a present shows at most {MAX_PLANES}"),
+            Self::Token(q) => write!(f, "a frame token with lists on {q:?}: graphics only"),
+            Self::NotOpen(l) => write!(f, "{l:?} is not open"),
+            Self::AlreadyOpen(l) => write!(f, "{l:?} is open already"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+/// Where new nodes go in their queue's order.
+#[derive(Clone, Copy)]
+enum Place {
+    Back,
+    Before(OpenId),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     nodes: Vec<Node>,
     preds: Vec<Vec<(NodeId, EdgeKind)>>,
     succs: Vec<Vec<NodeId>>,
     queues: BTreeMap<Queue, Vec<NodeId>>,
+    lanes: BTreeMap<Queue, Vec<Slot>>,
+    open_after: Vec<(OpenId, Queue)>,
+    /// The frame token each node's lists were executed with.
+    tokens: Vec<Option<u64>>,
     final_values: Vec<FinalValue>,
 }
 
 impl Graph {
-    /// Builds the graph of `frame`. Submissions are numbered from
-    /// `first_submission`. With `label_fence` off, every memory wait goes
-    /// the CPU path; those the graph could follow are marked
-    /// [`CpuReason::Evaluable`].
+    /// Builds the graph of `frame`, which opens no list it does not close.
+    /// Submissions are numbered from `first_submission`. With `label_fence`
+    /// off, every memory wait goes the CPU path; those the graph could
+    /// follow are marked [`CpuReason::Evaluable`].
+    ///
+    /// Panics on a call the console would refuse; the runner uses
+    /// [`Graph::try_build`].
     #[must_use]
     pub fn build(
         frame: &Frame,
@@ -204,63 +268,182 @@ impl Graph {
         known: &dyn KnownValues,
         label_fence: bool,
     ) -> Self {
+        match Self::try_build(frame, first_submission, known, label_fence, &[]) {
+            Ok(g) => g,
+            Err(e) => panic!("a call the console would refuse: {e}"),
+        }
+    }
+
+    /// Builds the graph of `frame` with the lists `open` (in the order they
+    /// were executed) still open from earlier calls, or refuses it.
+    pub fn try_build(
+        frame: &Frame,
+        first_submission: u32,
+        known: &dyn KnownValues,
+        label_fence: bool,
+        open: &[(OpenId, Queue)],
+    ) -> Result<Self, CallError> {
         let mut g = Self::default();
+        let mut opened: Vec<(OpenId, Queue)> = open.to_vec();
+        for &(id, q) in open {
+            g.lanes.entry(q).or_default().push(Slot::Open(id));
+        }
         let mut submission = first_submission;
         for call in &frame.calls {
+            if let Some(q) = call.queue()
+                && !q.possible()
+            {
+                return Err(CallError::Queue(q));
+            }
             match call {
-                Call::Execute { queue, lists } => {
+                Call::Execute {
+                    queue,
+                    lists,
+                    token,
+                } => {
+                    if token.is_some() && queue.kind != QueueKind::Graphics {
+                        return Err(CallError::Token(*queue));
+                    }
                     for (position, list) in lists.iter().enumerate() {
-                        g.cut(*queue, submission, position as u32, list);
+                        g.cut(
+                            *queue,
+                            Place::Back,
+                            submission,
+                            position as u32,
+                            list,
+                            *token,
+                        );
                     }
                     submission = submission.wrapping_add(1);
+                }
+                Call::ExecuteOpen { queue, list } => {
+                    if opened.iter().any(|(l, _)| l == list) {
+                        return Err(CallError::AlreadyOpen(*list));
+                    }
+                    opened.push((*list, *queue));
+                    g.lanes.entry(*queue).or_default().push(Slot::Open(*list));
+                }
+                Call::Kickoff { list, commands } | Call::Close { list, commands } => {
+                    let Some(&(_, queue)) = opened.iter().find(|(l, _)| l == list) else {
+                        return Err(CallError::NotOpen(*list));
+                    };
+                    g.cut(queue, Place::Before(*list), submission, 0, commands, None);
+                    submission = submission.wrapping_add(1);
+                    if matches!(call, Call::Close { .. }) {
+                        opened.retain(|(l, _)| l != list);
+                        let was_open = open.iter().any(|(l, _)| l == list);
+                        let lane = g.lanes.entry(queue).or_default();
+                        if let Some(at) = lane.iter().position(|s| *s == Slot::Open(*list)) {
+                            if was_open {
+                                lane[at] = Slot::Closed(*list);
+                            } else {
+                                lane.remove(at);
+                            }
+                        }
+                    }
                 }
                 Call::Signal {
                     queue,
                     fence,
                     value,
                     addr,
+                    sync,
                 } => {
                     g.push(
                         *queue,
+                        Place::Back,
                         NodeKind::Signal {
                             fence: *fence,
                             value: *value,
                             addr: *addr,
+                            sync: *sync,
                         },
+                        None,
                     );
                 }
                 Call::WaitFence {
                     queue,
                     fence,
                     value,
+                    engines,
                 } => {
                     g.push(
                         *queue,
+                        Place::Back,
                         NodeKind::WaitFence {
                             fence: *fence,
                             value: *value,
                             signal: None,
+                            engines: *engines,
                         },
+                        None,
                     );
                 }
-                Call::Present { queue, planes } => {
+                Call::Present {
+                    queue,
+                    planes,
+                    flags,
+                } => {
+                    if planes.len() > MAX_PLANES {
+                        return Err(CallError::Planes(planes.len()));
+                    }
                     g.push(
                         *queue,
+                        Place::Back,
                         NodeKind::Present {
                             planes: planes.clone(),
+                            flags: *flags,
                         },
+                        None,
                     );
                 }
             }
         }
+        g.open_after = opened;
+        g.chain_lanes();
         g.resolve_fences();
         g.resolve_waits(known, label_fence);
         g.final_values = g.compute_final_values(known);
-        g
+        Ok(g)
+    }
+
+    /// Queue edges between the nodes of each queue, in the order it runs
+    /// them.
+    fn chain_lanes(&mut self) {
+        let lanes: Vec<(Queue, Vec<NodeId>)> = self
+            .lanes
+            .iter()
+            .map(|(q, slots)| {
+                let nodes = slots
+                    .iter()
+                    .filter_map(|s| match s {
+                        Slot::Node(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                (*q, nodes)
+            })
+            .collect();
+        for (q, nodes) in lanes {
+            for p in nodes.windows(2) {
+                self.edge(p[0], p[1], EdgeKind::Queue);
+            }
+            if !nodes.is_empty() {
+                self.queues.insert(q, nodes);
+            }
+        }
     }
 
     /// Cuts one list at its memory waits.
-    fn cut(&mut self, queue: Queue, submission: u32, position: u32, list: &List) {
+    fn cut(
+        &mut self,
+        queue: Queue,
+        place: Place,
+        submission: u32,
+        position: u32,
+        list: &List,
+        token: Option<u64>,
+    ) {
         let mut part = 0;
         let mut start = 0;
         let flush = |g: &mut Self, part: u32, range: Range<usize>| {
@@ -276,16 +459,18 @@ impl Graph {
                 };
                 g.push(
                     queue,
+                    place,
                     NodeKind::Segment {
                         id,
                         list: list.clone(),
                         range,
                     },
+                    token,
                 );
             }
             for c in commands {
                 if let Command::WriteLabel(label) = c {
-                    g.push(queue, NodeKind::Label(*label));
+                    g.push(queue, place, NodeKind::Label(*label), token);
                 }
             }
         };
@@ -295,10 +480,12 @@ impl Graph {
                 let resolution = WaitResolution::Cpu(CpuReason::Unknown);
                 self.push(
                     queue,
+                    place,
                     NodeKind::WaitMemory {
                         wait: *wait,
                         resolution,
                     },
+                    token,
                 );
                 part += 1;
                 start = i + 1;
@@ -307,17 +494,21 @@ impl Graph {
         flush(self, part, start..list.len());
     }
 
-    fn push(&mut self, queue: Queue, kind: NodeKind) -> NodeId {
+    fn push(&mut self, queue: Queue, place: Place, kind: NodeKind, token: Option<u64>) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(Node { queue, kind });
         self.preds.push(Vec::new());
         self.succs.push(Vec::new());
-        let chain = self.queues.entry(queue).or_default();
-        if let Some(&last) = chain.last() {
-            self.preds[id.index()].push((last, EdgeKind::Queue));
-            self.succs[last.index()].push(id);
+        self.tokens.push(token);
+        let lane = self.lanes.entry(queue).or_default();
+        let at = match place {
+            Place::Back => None,
+            Place::Before(list) => lane.iter().position(|s| *s == Slot::Open(list)),
+        };
+        match at {
+            Some(at) => lane.insert(at, Slot::Node(id)),
+            None => lane.push(Slot::Node(id)),
         }
-        chain.push(id);
         id
     }
 
@@ -550,10 +741,30 @@ impl Graph {
             .flat_map(|(to, p)| p.iter().map(move |&(from, k)| (from, NodeId(to as u32), k)))
     }
 
-    /// Each queue's nodes, in the title's order.
+    /// Each queue's nodes, in the order the queue runs them.
     #[must_use]
     pub fn queues(&self) -> &BTreeMap<Queue, Vec<NodeId>> {
         &self.queues
+    }
+
+    /// Each queue's order with the open lists in it: where kicked-off
+    /// commands went, and what waits for a list to be closed.
+    #[must_use]
+    pub fn lanes(&self) -> &BTreeMap<Queue, Vec<Slot>> {
+        &self.lanes
+    }
+
+    /// The lists still open after these calls, in the order they were
+    /// executed.
+    #[must_use]
+    pub fn open_after(&self) -> &[(OpenId, Queue)] {
+        &self.open_after
+    }
+
+    /// The frame token a node's lists were executed with.
+    #[must_use]
+    pub fn token(&self, n: NodeId) -> Option<u64> {
+        self.tokens[n.index()]
     }
 
     #[must_use]

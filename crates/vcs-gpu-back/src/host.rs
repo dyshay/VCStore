@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vcs_graph::ResourceId;
+use vcs_graph::{ResourceId, TimeSource};
 use vcs_mem::Staging;
 
 use crate::barrier::{BarrierModel, HostBarrier};
@@ -23,6 +23,18 @@ pub enum HostKind {
     Compute,
     /// Copies only.
     Copy,
+}
+
+/// A host queue's priority (D3D12 has normal and high for a title's queues).
+///
+/// The console runs compute queues on pipes 1 and 3, and those given a priority above
+/// the default, ahead of the others; they get the host's high priority
+/// ([`vcs_graph::QueueDesc::high_priority`]). The graphics and copy queues stay normal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HostPriority {
+    #[default]
+    Normal,
+    High,
 }
 
 /// A host queue, as the host numbered it.
@@ -76,9 +88,19 @@ pub trait Host: Send + Sync + 'static {
     /// Which barriers the device takes (decided once, at start).
     fn model(&self) -> BarrierModel;
 
-    /// A new queue of `kind`. Each has a fence of its own, signalled after every
-    /// [`execute`](Self::execute) ([`queue_fence`](Self::queue_fence)).
-    fn create_queue(&self, kind: HostKind) -> Result<HostQueueId, HostError>;
+    /// A new queue of `kind` at `priority`. Each has a fence of its own, signalled after
+    /// every [`execute`](Self::execute) ([`queue_fence`](Self::queue_fence)).
+    fn create_queue(
+        &self,
+        kind: HostKind,
+        priority: HostPriority,
+    ) -> Result<HostQueueId, HostError>;
+    /// The priority a queue was made with.
+    fn queue_priority(&self, queue: HostQueueId) -> HostPriority;
+    /// A reading of `source` now: the GPU's timestamp counter (at the frequency the
+    /// host reports for its queues, which the HLE gives the title) or the system clock.
+    /// Timestamp labels take it when their queue passes them.
+    fn clock(&self, source: TimeSource) -> u64;
     /// The kind of a queue.
     fn queue_kind(&self, queue: HostQueueId) -> HostKind;
     /// The fence `execute` signals on `queue`.

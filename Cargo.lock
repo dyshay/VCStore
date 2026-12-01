@@ -551,6 +551,9 @@ dependencies = [
 [[package]]
 name = "vcs-graph"
 version = "0.1.0"
+dependencies = [
+ "tracing",
+]
 
 [[package]]
 name = "vcs-hle"

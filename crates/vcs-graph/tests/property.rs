@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{check_card, check_order, label, list, runner, runner_cpu, wait, work};
 use vcs_graph::{
     Command, Compare, FenceId, Frame, LabelOp, List, Placement, Plane, Queue, QueueKind, Rect,
@@ -89,7 +91,10 @@ fn command(rng: &mut Rng) -> Command {
                         Compare::NotEqual,
                         Compare::Less,
                     ]);
-                    WaitMemory::new(addr, Width::W32, c, rng.below(4))
+                    // Every wait can be met (`Less` than 0 could not): one
+                    // that cannot holds its queue for good, as it hangs the
+                    // console.
+                    WaitMemory::new(addr, Width::W32, c, 1 + rng.below(3))
                 }
             };
             wait(w)
@@ -154,9 +159,18 @@ fn frame(rng: &mut Rng, fences: &mut [u64; 2]) -> Frame {
     f
 }
 
+/// A value that meets `w`.
+fn meeting(w: &WaitMemory) -> u64 {
+    let r = w.reference;
+    [r, r + 1, r.wrapping_sub(1), 0, w.mask, 0xFFFF_FFFF]
+        .into_iter()
+        .find(|&v| w.holds_for(v))
+        .expect("the generator makes waits that can be met")
+}
+
 #[test]
 fn submission_order_respects_every_edge_on_random_frames() {
-    let mut forced = 0;
+    let mut released = 0;
     let mut edges = 0;
     let mut evaluable_off = 0;
     for case in 0..300u64 {
@@ -164,7 +178,7 @@ fn submission_order_respects_every_edge_on_random_frames() {
         // Both modes of `VCSTORE_LABEL_FENCE`, alternately.
         let label_fence = case % 2 == 0;
         let make = if label_fence { runner } else { runner_cpu };
-        let (mut r, _) = make(case + 1, 1 + (case % 3) as usize, 2);
+        let (mut r, memory) = make(case + 1, 1 + (case % 3) as usize, 2);
         for res in 0..RESOURCES {
             r.declare(ResourceId(res), SUBS, State::COMMON);
             r.queues_mut().declare(ResourceId(res), SUBS, State::COMMON);
@@ -172,9 +186,23 @@ fn submission_order_respects_every_edge_on_random_frames() {
         let mut fences = [0u64; 2];
         for _ in 0..3 {
             let f = frame(&mut rng, &mut fences);
-            let report = r.run_frame(&f);
+            let id = r.push(&f).expect("a frame the console would run");
+            // A wait nothing in the frame meets holds its queue and is
+            // never let go; the CPU writes the value, as a title thread
+            // would, and the queue moves on.
+            let mut spins = 0;
+            while !r.finish(Some(Duration::from_millis(2))) {
+                spins += 1;
+                assert!(spins < 500, "case {case}: {}", r.stuck());
+                for h in r.stuck().held {
+                    if let Some(w) = h.wait {
+                        memory.cpu_write(w.addr, meeting(&w));
+                        released += 1;
+                    }
+                }
+            }
+            let report = r.report(id);
             check_order(&report);
-            forced += report.counters.forced_waits;
             edges += report.counters.waits_edge;
             if label_fence {
                 assert_eq!(
@@ -190,7 +218,7 @@ fn submission_order_respects_every_edge_on_random_frames() {
     }
     // The generator reaches both kinds of waits.
     assert!(
-        edges > 0 && forced > 0 && evaluable_off > 0,
-        "edges {edges}, forced {forced}, evaluable with the switch off {evaluable_off}"
+        edges > 0 && released > 0 && evaluable_off > 0,
+        "edges {edges}, released by the CPU {released}, evaluable with the switch off {evaluable_off}"
     );
 }

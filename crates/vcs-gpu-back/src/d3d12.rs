@@ -19,7 +19,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use vcs_graph::{Plane, ResourceId};
+use vcs_graph::{Plane, ResourceId, TimeSource};
 use vcs_mem::{PhysSpan, Staging};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -34,13 +34,17 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory2, IDXGIFactory4, IDXGIFactory5,
     IDXGISwapChain3,
 };
-use windows::Win32::Graphics::Dxgi::{DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::backend::Inbox;
 use crate::barrier::{Access, BarrierModel, HostBarrier, Layout, Sub, Sync};
-use crate::host::{Host, HostError, HostFenceId, HostKind, HostQueueId, LOST, ResKind};
+use crate::host::{
+    Host, HostError, HostFenceId, HostKind, HostPriority, HostQueueId, LOST, ResKind,
+};
 use crate::mem_bridge::lock;
 use crate::present::{PresentOutcome, Presenter};
 use crate::ring::{Ring, RingFull};
@@ -83,6 +87,7 @@ pub trait CardSpace: Send + std::marker::Sync {
 struct HostQ {
     queue: ID3D12CommandQueue,
     kind: HostKind,
+    priority: HostPriority,
     fence_id: HostFenceId,
     fence: ID3D12Fence,
     /// The last value signalled; held while executing so values follow call order.
@@ -466,7 +471,11 @@ impl D3d12Host {
                 if m.Severity == D3D12_MESSAGE_SEVERITY_ERROR
                     || m.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
                 {
-                    out.push(windows::core::PCSTR(m.pDescription).to_string().unwrap_or_default());
+                    out.push(
+                        windows::core::PCSTR(m.pDescription)
+                            .to_string()
+                            .unwrap_or_default(),
+                    );
                 }
             }
         }
@@ -564,9 +573,17 @@ impl Host for D3d12Host {
         self.model
     }
 
-    fn create_queue(&self, kind: HostKind) -> Result<HostQueueId, HostError> {
+    fn create_queue(
+        &self,
+        kind: HostKind,
+        priority: HostPriority,
+    ) -> Result<HostQueueId, HostError> {
         let desc = D3D12_COMMAND_QUEUE_DESC {
             Type: list_type(kind),
+            Priority: match priority {
+                HostPriority::Normal => D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                HostPriority::High => D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            },
             ..Default::default()
         };
         // SAFETY: plain object creation.
@@ -586,6 +603,7 @@ impl Host for D3d12Host {
         q.push(Arc::new(HostQ {
             queue,
             kind,
+            priority,
             fence_id,
             fence,
             value: Mutex::new(0),
@@ -595,6 +613,28 @@ impl Host for D3d12Host {
 
     fn queue_kind(&self, queue: HostQueueId) -> HostKind {
         self.queue(queue).kind
+    }
+
+    fn queue_priority(&self, queue: HostQueueId) -> HostPriority {
+        self.queue(queue).priority
+    }
+
+    fn clock(&self, source: TimeSource) -> u64 {
+        // The first queue's calibration: its GPU timestamp and the performance counter
+        // read together. Every queue of the device counts at the frequency the HLE gives
+        // the title.
+        let Some(q) = read(&self.queues).first().cloned() else {
+            return 0;
+        };
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        // SAFETY: two out-pointers to locals.
+        if unsafe { q.queue.GetClockCalibration(&raw mut gpu, &raw mut cpu) }.is_err() {
+            return 0;
+        }
+        match source {
+            TimeSource::Gpu => gpu,
+            TimeSource::System => cpu,
+        }
     }
 
     fn queue_fence(&self, queue: HostQueueId) -> HostFenceId {
@@ -622,7 +662,9 @@ impl Host for D3d12Host {
                 // SAFETY: the list's run has finished (its fence passed), so its
                 // allocator and the list may be reset.
                 unsafe {
-                    r.alloc.Reset().map_err(failed("ID3D12CommandAllocator::Reset"))?;
+                    r.alloc
+                        .Reset()
+                        .map_err(failed("ID3D12CommandAllocator::Reset"))?;
                     r.list
                         .Reset(&r.alloc, None::<&ID3D12PipelineState>)
                         .map_err(failed("ID3D12GraphicsCommandList::Reset"))?;
@@ -670,17 +712,17 @@ impl Host for D3d12Host {
 
     fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>) -> Result<(), HostError> {
         let card = read(&self.card);
-        let card = card
-            .as_ref()
-            .ok_or(HostError::Unsupported("uploads before mem's card space is installed"))?;
+        let card = card.as_ref().ok_or(HostError::Unsupported(
+            "uploads before mem's card space is installed",
+        ))?;
         let mut guard = self.upload_ring()?;
         if let Some(up) = guard.as_mut() {
             up.ring.free(|f| self.completed(f));
         }
         for (to, bytes) in staging.slices() {
-            let (dst, offset) = card
-                .locate(to)
-                .ok_or(HostError::Unsupported("a staged range the card space does not hold"))?;
+            let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
+                "a staged range the card space does not hold",
+            ))?;
             let up = guard.as_mut().expect("made above");
             let region = loop {
                 match up.ring.alloc(bytes.len() as u64, 16) {
@@ -693,7 +735,9 @@ impl Host for D3d12Host {
                         up.ring.free(|f| self.completed(f));
                     }
                     Err(RingFull::Untagged | RingFull::TooLarge) => {
-                        return Err(HostError::Unsupported("a staging larger than the upload ring"));
+                        return Err(HostError::Unsupported(
+                            "a staging larger than the upload ring",
+                        ));
                     }
                 }
             };
@@ -817,10 +861,7 @@ impl Host for D3d12Host {
         if fences.is_empty() {
             return Ok(true);
         }
-        let device1: ID3D12Device1 = self
-            .device
-            .cast()
-            .map_err(failed("ID3D12Device1"))?;
+        let device1: ID3D12Device1 = self.device.cast().map_err(failed("ID3D12Device1"))?;
         // SAFETY: an event of our own for this wait, closed before returning; the fences
         // and values outlive the call.
         unsafe {
@@ -832,7 +873,10 @@ impl Host for D3d12Host {
                 D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                 event,
             );
-            let r = WaitForSingleObject(event, timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32);
+            let r = WaitForSingleObject(
+                event,
+                timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            );
             let _ = CloseHandle(event);
             set.map_err(failed("SetEventOnMultipleFenceCompletion"))?;
             Ok(r == WAIT_OBJECT_0)
@@ -859,7 +903,10 @@ fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<bool
         }
         let event = CreateEventW(None, false, false, None).map_err(failed("CreateEventW"))?;
         let set = fence.SetEventOnCompletion(value, event);
-        let r = WaitForSingleObject(event, timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32);
+        let r = WaitForSingleObject(
+            event,
+            timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+        );
         let _ = CloseHandle(event);
         set.map_err(failed("SetEventOnCompletion"))?;
         Ok(r == WAIT_OBJECT_0)
@@ -935,7 +982,7 @@ impl SwapChain {
                 .cast::<IDXGISwapChain3>()
                 .map_err(failed("IDXGISwapChain3"))?;
             chain
-                .SetMaximumFrameLatency(crate::pacing::MAX_IN_FLIGHT as u32)
+                .SetMaximumFrameLatency(crate::pacing::MAX_AHEAD as u32)
                 .map_err(failed("SetMaximumFrameLatency"))?;
             let waitable = chain.GetFrameLatencyWaitableObject();
             let output = texture(
@@ -1060,7 +1107,12 @@ const fn lost(hr: i32) -> bool {
 }
 
 impl Presenter<D3d12Host> for SwapChain {
-    fn present(&mut self, host: &D3d12Host, queue: HostQueueId, _planes: &[Plane]) -> PresentOutcome {
+    fn present(
+        &mut self,
+        host: &D3d12Host,
+        queue: HostQueueId,
+        _planes: &[Plane],
+    ) -> PresentOutcome {
         // SAFETY: the chain's buffers and our output, recorded into a list of ours that
         // runs on the chain's queue before the present.
         unsafe {
@@ -1074,13 +1126,29 @@ impl Presenter<D3d12Host> for SwapChain {
             // Legacy transitions on both models: these two resources are the
             // presenter's own, never in the graph's states.
             rec.list.ResourceBarrier(&[
-                transition(&self.output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(
+                    &self.output,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ),
             ]);
             rec.list.CopyResource(&back, &self.output);
             rec.list.ResourceBarrier(&[
-                transition(&self.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                transition(
+                    &self.output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                ),
+                transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                ),
             ]);
             let Ok(list) = host.close(rec) else {
                 return PresentOutcome::Skipped;
@@ -1097,7 +1165,8 @@ impl Presenter<D3d12Host> for SwapChain {
             if lost(first) {
                 return PresentOutcome::Lost(first);
             }
-            let retry = (first < 0 && self.tearing).then(|| self.chain.Present(0, DXGI_PRESENT(0)).0);
+            let retry =
+                (first < 0 && self.tearing).then(|| self.chain.Present(0, DXGI_PRESENT(0)).0);
             if let Some(hr) = retry
                 && lost(hr)
             {
@@ -1129,10 +1198,9 @@ impl ResSubmission {
 
 impl vcs_res::seam::Submission for ResSubmission {
     fn new_list(&self) -> windows::core::Result<vcs_res::seam::HostList> {
-        let rec = self
-            .host
-            .open(HostKind::Direct)
-            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+        let rec = self.host.open(HostKind::Direct).map_err(|e| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string())
+        })?;
         Ok(vcs_res::seam::HostList {
             list: rec.list,
             allocator: rec.alloc,
@@ -1188,9 +1256,11 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
         }
         let mut device: Option<ID3D12Device> = None;
         if warp {
-            let factory: IDXGIFactory4 =
-                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(failed("CreateDXGIFactory2"))?;
-            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().map_err(failed("EnumWarpAdapter"))?;
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+                .map_err(failed("CreateDXGIFactory2"))?;
+            let adapter: IDXGIAdapter1 = factory
+                .EnumWarpAdapter()
+                .map_err(failed("EnumWarpAdapter"))?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device)

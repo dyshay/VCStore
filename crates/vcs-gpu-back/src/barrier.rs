@@ -287,7 +287,11 @@ pub const fn legacy(state: State, kind: ResKind) -> Legacy {
 pub const fn enhanced(state: State, kind: ResKind) -> (Layout, Access, Sync) {
     let buffer = matches!(kind, ResKind::Buffer);
     if has(state, State::RENDER_TARGET) {
-        return (Layout::RenderTarget, Access::RENDER_TARGET, Sync::RENDER_TARGET);
+        return (
+            Layout::RenderTarget,
+            Access::RENDER_TARGET,
+            Sync::RENDER_TARGET,
+        );
     }
     if has(state, State::UNORDERED_ACCESS) {
         return (
@@ -567,7 +571,10 @@ mod tests {
     fn enhanced_layouts() {
         let t = ResKind::Texture;
         assert_eq!(enhanced(State::RENDER_TARGET, t).0, Layout::RenderTarget);
-        assert_eq!(enhanced(State::SHADER_RESOURCE, t).0, Layout::ShaderResource);
+        assert_eq!(
+            enhanced(State::SHADER_RESOURCE, t).0,
+            Layout::ShaderResource
+        );
         assert_eq!(enhanced(State::COPY_SOURCE, t).0, Layout::Common);
         assert_eq!(enhanced(State::COPY_DEST, t).0, Layout::Common);
         let mixed = State::SHADER_RESOURCE.combine(State::COPY_SOURCE);
@@ -596,7 +603,10 @@ mod tests {
         else {
             panic!("{b:?}")
         };
-        assert_eq!((sync_before, sync_after), (Sync::COMPUTE_SHADING, Sync::COMPUTE_SHADING));
+        assert_eq!(
+            (sync_before, sync_after),
+            (Sync::COMPUTE_SHADING, Sync::COMPUTE_SHADING)
+        );
         assert_eq!(layout_after, Layout::ShaderResource);
     }
 
@@ -667,6 +677,9 @@ mod tests {
             panic!()
         };
         // The copy queue did not do the unordered accesses: a fence orders them.
-        assert_eq!((sync_before, access_before), (Sync::NONE, Access::NO_ACCESS));
+        assert_eq!(
+            (sync_before, access_before),
+            (Sync::NONE, Access::NO_ACCESS)
+        );
     }
 }

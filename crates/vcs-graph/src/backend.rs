@@ -19,6 +19,8 @@ pub struct SegmentWork<'a> {
     /// What the segment needs and leaves; its `internal` transitions go
     /// into the buffer before the commands they name.
     pub states: &'a SegmentStates,
+    /// The frame token its lists were executed with, if any.
+    pub token: Option<u64>,
 }
 
 /// Translates segments into host command buffers. Runs on the workers, so
@@ -53,7 +55,9 @@ pub trait Queues {
     fn wait_fence(&mut self, queue: Queue, fence: FenceId, value: u64);
 
     /// A label: the backend has `mem` land it in title memory once the work
-    /// before it on `queue` is done, only its bytes, to every view.
+    /// before it on `queue` is done (on `queue` alone: other queues are not
+    /// waited for), only its bytes, to every view. Labels whose value
+    /// depends on memory or a clock are performed then, in that order.
     fn write_label(&mut self, queue: Queue, label: WriteLabel);
 
     /// Shows what the last composition wrote.
@@ -73,6 +77,12 @@ pub trait MemoryWaits: Send + Sync + 'static {
     /// Calls `wake` once the value at the wait's address meets it: at once
     /// if it does now. `mem` chooses how it watches (a wake from a landed
     /// label or an HLE write, or a timed look for values the CPU writes
-    /// without a call).
+    /// without a call). A wait that is never met is never woken.
     fn notify_when(&self, wait: WaitMemory, wake: Wake);
+
+    /// The value at `addr` now, for the watchdog's dump; `None` if `mem`
+    /// cannot read it.
+    fn peek(&self, _addr: u64, _width: Width) -> Option<u64> {
+        None
+    }
 }

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use vcs_graph::{
-    Access, Command, ConsoleActions, Plane, Queue, SegmentId, SegmentWork, State, Translator,
+    Access, Command, ConsoleActions, DmaOp, Plane, Queue, SegmentId, SegmentWork, State, Translator,
 };
 
 use crate::barrier::{BarrierModel, host_kind, legal, translate};
@@ -31,6 +31,9 @@ pub struct Recorded<L> {
     pub uav_entry: bool,
     /// Internal transitions its queue could not make (recorded anyway, and counted).
     pub illegal: u32,
+    /// DMA operations the encoder had no host path for: reported by the backend, not
+    /// dropped silently.
+    pub unsupported: Vec<DmaOp>,
     pub error: Option<HostError>,
 }
 
@@ -51,6 +54,12 @@ pub trait Encoder<H: Host>: Send + Sync + 'static {
     /// Console barrier actions with no host barrier (design part 2, 4.3 item 5): some may
     /// need a pass. Default: nothing (they are counted by the graph).
     fn actions(&self, _host: &H, _rec: &mut H::Recording, _actions: ConsoleActions) {}
+    /// Records a DMA list's operation, and adds the title memory it reads and writes;
+    /// whether the host had a path for it. Default: none (copies and fills come with the
+    /// resource side; LZ, JPEG, error codes and raw packets have no path yet).
+    fn dma(&self, _host: &H, _rec: &mut H::Recording, _op: &DmaOp, _memory: &mut MemUse) -> bool {
+        false
+    }
     /// Records the composition of `planes`, back to front, into the presenter's output.
     fn compose(
         &self,
@@ -92,6 +101,7 @@ impl<H: Host, E: Encoder<H>> Recorder<H, E> {
             memory: MemUse::default(),
             uav_entry: false,
             illegal: 0,
+            unsupported: Vec::new(),
             error: Some(e),
         }
     }
@@ -108,6 +118,7 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
         };
         let mut memory = MemUse::default();
         let mut illegal = 0;
+        let mut unsupported = Vec::new();
         let mut internal = work.states.internal.iter().peekable();
         let mut barriers = Vec::new();
         for (index, command) in work.commands.iter().enumerate() {
@@ -140,6 +151,11 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 Command::Barrier { actions } => {
                     self.encoder.actions(&self.host, &mut rec, *actions);
                 }
+                Command::Dma(op) => {
+                    if !self.encoder.dma(&self.host, &mut rec, op, &mut memory) {
+                        unsupported.push(*op);
+                    }
+                }
                 Command::WaitMemory(_) | Command::WriteLabel(_) => {}
             }
         }
@@ -163,6 +179,7 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 memory,
                 uav_entry,
                 illegal,
+                unsupported,
                 error: None,
             },
             Err(e) => Self::failed(kind, Some(work.id), e),
@@ -186,6 +203,7 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 memory,
                 uav_entry: false,
                 illegal: 0,
+                unsupported: Vec::new(),
                 error: None,
             },
             Err(e) => Self::failed(kind, None, e),

@@ -548,6 +548,7 @@ where
                 }
                 r
             }
+            Event::RetireOne(f) => (test.retire_one(*f), oracle.retire_one(*f)),
             Event::Settle(s) => {
                 let r = (test.settle(*s), oracle.settle(*s));
                 if r.0.is_ok() && r.1.is_ok() {
