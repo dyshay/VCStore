@@ -524,6 +524,18 @@ name = "vcs-formats"
 version = "0.1.0"
 
 [[package]]
+name = "vcs-gpu-back"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "vcs-desc",
+ "vcs-graph",
+ "vcs-mem",
+ "vcs-res",
+ "windows",
+]
+
+[[package]]
 name = "vcs-graph"
 version = "0.1.0"
 
