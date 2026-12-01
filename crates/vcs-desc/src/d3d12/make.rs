@@ -67,11 +67,12 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             View::Buffer(b) => b.address,
             View::Image(i) => i.address,
         };
-        let (resource, info) = self
+        let made = self
             .resolve
             .resolve(address)
-            .ok_or(MakeError("no host resource holds the address"))?;
-        let h = host_view(view, usage, &info)?;
+            .ok_or(MakeError("no host resource holds the address"))
+            .and_then(|(resource, info)| Ok((resource, host_view(view, usage, &info)?)));
+        let (resource, h) = made.inspect_err(|e| note_unmade(e.0))?;
         checked_view(device, &resource, &h, at)
     }
 
@@ -342,6 +343,25 @@ fn supports(device: &ID3D12Device, format: u32) -> u32 {
         let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
         if ok { f.Support1.0 as u32 } else { 0 }
     })
+}
+
+/// Views not made before D3D12 is asked (no host resource holds the address; the view
+/// does not fit the host resource, as an image view of the window buffer), by reason.
+static UNMADE: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+fn note_unmade(why: &'static str) {
+    let mut unmade = UNMADE.lock().unwrap_or_else(PoisonError::into_inner);
+    match unmade.iter_mut().find(|e| e.0 == why) {
+        Some(e) => e.1 += 1,
+        None => unmade.push((why, 1)),
+    }
+}
+
+/// Views not made so far because they do not fit a host resource, by reason (an image
+/// view of a texture the host keeps no copy of reads its address in the window buffer:
+/// "an image view of a buffer").
+pub fn unmade() -> Vec<(&'static str, u64)> {
+    UNMADE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// The views refused, by reason: how many, and the first, as asked; whether it was told

@@ -11,7 +11,7 @@ mod make;
 mod views_tests;
 
 pub use make::{
-    CASTABLE, Resolve, ViewMaker, checked_view, create_view, facts, new_refusals, refusals,
+    CASTABLE, Resolve, ViewMaker, checked_view, create_view, facts, new_refusals, refusals, unmade,
     sampler_desc, srv_desc, uav_desc,
 };
 
