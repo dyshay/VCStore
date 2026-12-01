@@ -1,0 +1,24 @@
+[package]
+name = "vcs-desc"
+description = "Console descriptors in title memory, decoded and placed on the host's shader-visible view heap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The model (decode, slots, cache, ring, tables, the check at submission) has no
+# dependency and runs on the CPU with fakes. Only the D3D12 heap (`d3d12`) needs
+# `windows`.
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

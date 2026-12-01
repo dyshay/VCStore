@@ -1,0 +1,614 @@
+//! The title's view heaps on the host's visible heap (design part 2, 5.2 and 5.3).
+//!
+//! | Region | Holds |
+//! |---|---|
+//! | **Direct** `[0, T)` | Slot `i` of the title's bound view heap at its own index `i`, for shaders that index the heap by a computed value |
+//! | **Ring** `[T, null)` | Tables made per submission, freed by fence ([`crate::ring`]) |
+//! | **Null** `views - 1` | A null view: translated shaders read it for any index at or past it |
+//!
+//! At each submission [`DescHeap::check_at_submission`] reads the slots `mem` says were
+//! written ([`Interpreted`]), keeps their words (the shadow), decodes and checks them,
+//! and places the direct ones. Tables are then resolved from the shadow, never from title
+//! memory: what a submission sees is what was checked for it.
+//!
+//! A table is bound **in place** when it lies in the direct region and every entry is
+//! read as a shader resource (the direct region's usage). Otherwise its entries go to a
+//! run of the ring; a table with the same entries (words, generations, usages) made in
+//! the last [`RING_FRAMES`] frames is reused.
+//!
+//! Nothing is aliased silently:
+//! - a full ring answers with the fence to wait for ([`DescError::RingFull`]) and counts
+//!   a stall; [`DescHeap::table_or_wait`] waits and retries, and never drops the table;
+//! - a table longer than the ring is refused ([`DescError::TableTooLarge`]);
+//! - a slot whose view cannot be made (staging full of this frame's views, the host
+//!   refused) reads null and is counted;
+//! - title slots at or past `T` that hold a view are counted
+//!   ([`Counters::beyond_direct`]): a shader indexing them by a computed value would
+//!   read the ring, and only a census can say `T` is high enough (open question 1).
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::cache::{CacheCounters, ViewCache, ViewKey};
+use crate::decode::{IMAGE_BYTES, Invalid, View, decode_view, view_words};
+use crate::host::{Host, HostSlot, Usage};
+use crate::interp::Interpreted;
+use crate::ring::{Fence, Ring, RingError, RunId};
+
+/// Bytes of a slot of the console's view heap.
+pub const VIEW_SLOT_BYTES: u64 = 32;
+
+/// Frames a table made in the ring may be reused for (design part 2, 5.3).
+pub const RING_FRAMES: u64 = 3;
+
+/// Slots read from title memory at once.
+const READ_CHUNK: u32 = 2048;
+
+/// Where the regions of the visible heap lie.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layout {
+    views: u32,
+    direct: u32,
+}
+
+/// Why a layout was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutError {
+    /// No room for a ring slot and the null slot after the direct region.
+    NoRing,
+}
+
+impl Layout {
+    /// NVIDIA's shader-visible view heap (resource binding tier 3 without a larger
+    /// reported limit, and tiers 1-2).
+    pub const NVIDIA_VIEWS: u32 = 1_000_000;
+    /// The direct region design part 2, 5.2 starts from: the highest title slot seen
+    /// in use was about 720,000. To be fixed by the census (open question 1).
+    pub const DIRECT_DEFAULT: u32 = 720_896;
+
+    /// A heap of `views` views with a direct region of `direct` slots.
+    pub fn new(views: u32, direct: u32) -> Result<Self, LayoutError> {
+        if views < 2 || direct > views - 2 {
+            return Err(LayoutError::NoRing);
+        }
+        Ok(Self { views, direct })
+    }
+
+    /// Views in the visible heap.
+    #[must_use]
+    pub const fn views(&self) -> u32 {
+        self.views
+    }
+
+    /// Slots of the direct region, `[0, direct)`.
+    #[must_use]
+    pub const fn direct(&self) -> u32 {
+        self.direct
+    }
+
+    /// The null slot, the heap's last.
+    #[must_use]
+    pub const fn null_slot(&self) -> HostSlot {
+        self.views - 1
+    }
+
+    /// The ring's slots.
+    #[must_use]
+    pub const fn ring(&self) -> Range<u32> {
+        self.direct..self.views - 1
+    }
+}
+
+/// One of the title's shader-visible view heaps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TitleHeap {
+    /// Its first byte (the address its GPU handles start from).
+    pub base: u64,
+    /// Its slots, 32 bytes each.
+    pub slots: u32,
+}
+
+impl TitleHeap {
+    /// Its bytes.
+    #[must_use]
+    pub fn span(&self) -> Range<u64> {
+        self.base..self.base + u64::from(self.slots) * VIEW_SLOT_BYTES
+    }
+}
+
+/// A registered title heap.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HeapId(pub u32);
+
+/// Where a table is bound: its first slot in the visible heap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound {
+    /// In place, in the direct region (or the null slot for an empty table).
+    Direct(HostSlot),
+    /// A run of the ring.
+    Ring(HostSlot),
+}
+
+impl Bound {
+    /// The first slot.
+    #[must_use]
+    pub const fn first(self) -> HostSlot {
+        match self {
+            Self::Direct(s) | Self::Ring(s) => s,
+        }
+    }
+}
+
+/// Why a table was not bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DescError {
+    /// No such heap.
+    NoHeap(HeapId),
+    /// The table's address is not a slot of the heap.
+    NotInHeap(u64),
+    /// The table's address is not at a slot's start.
+    Misaligned(u64),
+    /// The ring has no room until `wait_for` has passed (and [`DescHeap::retire`] was
+    /// told).
+    RingFull {
+        /// The fence to wait for.
+        wait_for: Fence,
+    },
+    /// The table is longer than the whole ring.
+    TableTooLarge(u32),
+}
+
+/// Counts since the start (`beyond_direct` is a gauge).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Counters {
+    /// Submissions checked.
+    pub checks: u64,
+    /// Slots read from title memory.
+    pub slots_read: u64,
+    /// Slots whose words changed.
+    pub slots_changed: u64,
+    /// Changed slots holding words that are no descriptor (read as null).
+    pub invalid: u64,
+    /// Slots that could not be read (read as null).
+    pub unreadable: u64,
+    /// Direct slots given a view.
+    pub direct_views: u64,
+    /// Direct slots made null.
+    pub direct_nulls: u64,
+    /// Slots of the direct heap at or past the direct region that hold a view now.
+    pub beyond_direct: u64,
+    /// Tables bound in place.
+    pub tables_in_place: u64,
+    /// Tables found made in the ring.
+    pub tables_reused: u64,
+    /// Tables made in the ring.
+    pub tables_made: u64,
+    /// Table entries past their heap's end (read as null).
+    pub entries_past_end: u64,
+    /// Times the ring was full.
+    pub ring_stalls: u64,
+    /// Slots left null because no view could be made for them.
+    pub no_view: u64,
+}
+
+/// What one check found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CheckReport {
+    /// Slots read.
+    pub read: u64,
+    /// Slots that changed.
+    pub changed: u64,
+    /// Changed slots that are not descriptors.
+    pub invalid: u64,
+}
+
+struct Registered {
+    heap: TitleHeap,
+    /// The words of each slot as last checked.
+    shadow: Vec<[u32; 8]>,
+    /// Read every slot at the next check.
+    full_pass: bool,
+}
+
+struct TableEntry {
+    run: RunId,
+    at: HostSlot,
+    made: u64,
+}
+
+type TableKey = Vec<Option<ViewKey>>;
+
+/// The title's view heaps on the host's visible heap.
+pub struct DescHeap {
+    layout: Layout,
+    heaps: Vec<Option<Registered>>,
+    direct: Option<HeapId>,
+    /// Place every direct slot at the next check.
+    refresh_direct: bool,
+    cache: ViewCache,
+    ring: Ring<TableKey>,
+    tables: HashMap<TableKey, TableEntry>,
+    frame: u64,
+    counters: Counters,
+}
+
+impl DescHeap {
+    /// A heap laid out as `layout` over `host`, whose staging slots the content cache
+    /// takes. Writes the null slot.
+    ///
+    /// # Panics
+    /// If the host's visible heap is smaller than the layout's.
+    pub fn new(layout: Layout, host: &mut dyn Host) -> Self {
+        assert!(
+            host.views() >= layout.views(),
+            "the host heap holds {} views, the layout {}",
+            host.views(),
+            layout.views()
+        );
+        host.null(layout.null_slot());
+        let ring = layout.ring();
+        Self {
+            layout,
+            heaps: Vec::new(),
+            direct: None,
+            refresh_direct: false,
+            cache: ViewCache::new(host.staging()),
+            ring: Ring::new(ring.start, ring.end),
+            tables: HashMap::new(),
+            frame: 0,
+            counters: Counters::default(),
+        }
+    }
+
+    /// The layout.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Counts since the start.
+    #[must_use]
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// The content cache's counts.
+    #[must_use]
+    pub fn cache_counters(&self) -> CacheCounters {
+        self.cache.counters()
+    }
+
+    /// Slots the ring holds now.
+    #[must_use]
+    pub fn ring_used(&self) -> u32 {
+        self.ring.used()
+    }
+
+    /// The title made a shader-visible view heap. Its slots are read at the next check.
+    pub fn register(&mut self, heap: TitleHeap) -> HeapId {
+        let reg = Registered {
+            heap,
+            shadow: vec![[0; 8]; heap.slots as usize],
+            full_pass: true,
+        };
+        let id = HeapId(self.heaps.len() as u32);
+        self.heaps.push(Some(reg));
+        id
+    }
+
+    /// The title released a heap.
+    pub fn unregister(&mut self, id: HeapId) {
+        if let Some(h) = self.heaps.get_mut(id.0 as usize) {
+            *h = None;
+        }
+        if self.direct == Some(id) {
+            self.direct = None;
+            self.refresh_direct = true;
+        }
+    }
+
+    /// The title bound `id` as its view heap: its slots take the direct region from the
+    /// next check on.
+    pub fn set_direct(&mut self, id: Option<HeapId>) {
+        if self.direct != id {
+            self.direct = id;
+            self.refresh_direct = true;
+        }
+    }
+
+    /// A new frame begins (the title's frame count).
+    pub fn begin_frame(&mut self, frame: u64) {
+        self.frame = frame;
+        self.cache.begin_frame(frame);
+    }
+
+    /// The card has passed `done`: ring runs used last by submissions up to it are
+    /// freed.
+    pub fn retire(&mut self, done: Fence) {
+        for key in self.ring.retire(done) {
+            if let Some(entry) = self.tables.get(&key)
+                && self.ring.at(entry.run).is_none()
+            {
+                self.tables.remove(&key);
+            }
+        }
+    }
+
+    /// A submission is about to go to the card: reads and checks the slots written since
+    /// the last check, and places the direct ones.
+    pub fn check_at_submission(
+        &mut self,
+        mem: &mut dyn Interpreted,
+        host: &mut dyn Host,
+    ) -> CheckReport {
+        self.counters.checks += 1;
+        let mut report = CheckReport::default();
+        let mut buf = Vec::new();
+        for h in 0..self.heaps.len() {
+            let Some(reg) = self.heaps[h].as_mut() else {
+                continue;
+            };
+            let span = reg.heap.span();
+            let mut ranges = mem.written(span.clone());
+            if reg.full_pass {
+                reg.full_pass = false;
+                ranges = vec![span.clone()];
+            }
+            let direct = self.direct == Some(HeapId(h as u32));
+            for r in ranges {
+                let start = r.start.max(span.start);
+                let end = r.end.min(span.end);
+                if start >= end {
+                    continue;
+                }
+                let first = ((start - span.start) / VIEW_SLOT_BYTES) as u32;
+                let last = (end - span.start).div_ceil(VIEW_SLOT_BYTES) as u32;
+                let mut at = first;
+                while at < last {
+                    let n = READ_CHUNK.min(last - at);
+                    self.check_slots(h, at, n, direct, &mut buf, mem, host, &mut report);
+                    at += n;
+                }
+            }
+        }
+        if self.refresh_direct {
+            self.refresh_direct = false;
+            self.place_all_direct(host);
+        }
+        report
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_slots(
+        &mut self,
+        h: usize,
+        first: u32,
+        n: u32,
+        direct: bool,
+        buf: &mut Vec<u8>,
+        mem: &mut dyn Interpreted,
+        host: &mut dyn Host,
+        report: &mut CheckReport,
+    ) {
+        let Some(reg) = self.heaps[h].as_mut() else {
+            return;
+        };
+        let base = reg.heap.base + u64::from(first) * VIEW_SLOT_BYTES;
+        buf.clear();
+        buf.resize(n as usize * IMAGE_BYTES, 0);
+        let whole = mem.read(base, buf);
+        for k in 0..n {
+            let i = first + k;
+            let bytes: &mut [u8; IMAGE_BYTES] = (&mut buf
+                [k as usize * IMAGE_BYTES..(k as usize + 1) * IMAGE_BYTES])
+                .try_into()
+                .expect("32 bytes");
+            if !whole && !mem.read(base + u64::from(k) * VIEW_SLOT_BYTES, bytes) {
+                // Unmapped: the GPU would fault; the host reads null.
+                *bytes = [0; IMAGE_BYTES];
+                self.counters.unreadable += 1;
+            }
+            let words = view_words(bytes);
+            self.counters.slots_read += 1;
+            report.read += 1;
+            let Some(reg) = self.heaps[h].as_mut() else {
+                return;
+            };
+            let old = std::mem::replace(&mut reg.shadow[i as usize], words);
+            if old == words {
+                continue;
+            }
+            self.counters.slots_changed += 1;
+            report.changed += 1;
+            let decoded = decode_view(words);
+            if decoded.is_err() {
+                self.counters.invalid += 1;
+                report.invalid += 1;
+            }
+            if !direct {
+                continue;
+            }
+            if i < self.layout.direct() {
+                if !self.refresh_direct {
+                    self.place_direct(i, decoded, host);
+                }
+            } else {
+                let was = !matches!(decode_view(old), Ok(View::Null) | Err(_));
+                let is = !matches!(decoded, Ok(View::Null) | Err(_));
+                match (was, is) {
+                    (false, true) => self.counters.beyond_direct += 1,
+                    (true, false) => self.counters.beyond_direct -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Places every direct slot from the shadow of the direct heap (null where there is
+    /// none), and recounts the views past the direct region.
+    fn place_all_direct(&mut self, host: &mut dyn Host) {
+        let words: Vec<[u32; 8]> = match self
+            .direct
+            .and_then(|id| self.heaps.get(id.0 as usize)?.as_ref())
+        {
+            Some(reg) => reg.shadow.clone(),
+            None => Vec::new(),
+        };
+        for i in 0..self.layout.direct() {
+            if let Some(w) = words.get(i as usize) {
+                self.place_direct(i, decode_view(*w), host);
+            } else {
+                host.null(i);
+                self.counters.direct_nulls += 1;
+            }
+        }
+        self.counters.beyond_direct = words
+            .iter()
+            .skip(self.layout.direct() as usize)
+            .filter(|w| !matches!(decode_view(**w), Ok(View::Null) | Err(_)))
+            .count() as u64;
+    }
+
+    fn place_direct(&mut self, i: u32, decoded: Result<View, Invalid>, host: &mut dyn Host) {
+        let view = match decoded {
+            Ok(View::Null) | Err(_) => {
+                host.null(i);
+                self.counters.direct_nulls += 1;
+                return;
+            }
+            Ok(v) => v,
+        };
+        let generation = host.generation(&view);
+        let key = ViewKey::of(&view, generation, Usage::Srv).expect("not null");
+        if let Ok(staged) = self.cache.get(&key, &view, host) {
+            host.copy(i, staged);
+            self.counters.direct_views += 1;
+        } else {
+            host.null(i);
+            self.counters.no_view += 1;
+        }
+    }
+
+    /// The host slots of the table at `at` in heap `heap`, one entry per `usages`, for
+    /// the submission of `fence`. Entries are taken from the last check.
+    pub fn table(
+        &mut self,
+        heap: HeapId,
+        at: u64,
+        usages: &[Usage],
+        fence: Fence,
+        host: &mut dyn Host,
+    ) -> Result<Bound, DescError> {
+        let reg = self
+            .heaps
+            .get(heap.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(DescError::NoHeap(heap))?;
+        let span = reg.heap.span();
+        if !span.contains(&at) {
+            return Err(DescError::NotInHeap(at));
+        }
+        if !(at - span.start).is_multiple_of(VIEW_SLOT_BYTES) {
+            return Err(DescError::Misaligned(at));
+        }
+        let first = ((at - span.start) / VIEW_SLOT_BYTES) as u32;
+        let n = usages.len() as u32;
+        if n == 0 {
+            return Ok(Bound::Direct(self.layout.null_slot()));
+        }
+        let end = u64::from(first) + u64::from(n);
+        if self.direct == Some(heap)
+            && end <= u64::from(self.layout.direct().min(reg.heap.slots))
+            && usages.iter().all(|u| *u == Usage::Srv)
+        {
+            self.counters.tables_in_place += 1;
+            return Ok(Bound::Direct(first));
+        }
+        // The entries, from the shadow.
+        let mut views = Vec::with_capacity(usages.len());
+        let mut key: TableKey = Vec::with_capacity(usages.len());
+        for (k, usage) in usages.iter().enumerate() {
+            let i = first as usize + k;
+            let view = if let Some(w) = reg.shadow.get(i) {
+                decode_view(*w).ok().filter(|v| *v != View::Null)
+            } else {
+                self.counters.entries_past_end += 1;
+                None
+            };
+            key.push(view.and_then(|v| ViewKey::of(&v, host.generation(&v), *usage)));
+            views.push(view);
+        }
+        if let Some(entry) = self.tables.get(&key) {
+            if self.frame.saturating_sub(entry.made) < RING_FRAMES
+                && self.ring.touch(entry.run, fence)
+            {
+                self.counters.tables_reused += 1;
+                return Ok(Bound::Ring(entry.at));
+            }
+            self.tables.remove(&key);
+        }
+        let (run, slot) = match self.ring.alloc(n, fence, key.clone()) {
+            Ok(r) => r,
+            Err(RingError::Full { wait_for }) => {
+                self.counters.ring_stalls += 1;
+                return Err(DescError::RingFull { wait_for });
+            }
+            Err(RingError::TooLarge) => return Err(DescError::TableTooLarge(n)),
+        };
+        for (k, (entry, view)) in key.iter().zip(&views).enumerate() {
+            let dst = slot + k as u32;
+            let (Some(entry), Some(view)) = (entry, view) else {
+                host.null(dst);
+                continue;
+            };
+            let staged = self.cache.get(entry, view, host).ok();
+            if let Some(staged) = staged {
+                host.copy(dst, staged);
+            } else {
+                host.null(dst);
+                self.counters.no_view += 1;
+            }
+        }
+        self.counters.tables_made += 1;
+        self.tables.insert(
+            key,
+            TableEntry {
+                run,
+                at: slot,
+                made: self.frame,
+            },
+        );
+        Ok(Bound::Ring(slot))
+    }
+
+    /// [`table`](Self::table), waiting while the ring is full: `wait(fence)` must return
+    /// once the card has passed `fence` (submitting what carries it first, if it was not
+    /// submitted yet) and give the fence passed. Errors other than a full ring are
+    /// returned as they are; a full ring is returned only if `wait` gives back an earlier
+    /// fence than asked.
+    pub fn table_or_wait(
+        &mut self,
+        heap: HeapId,
+        at: u64,
+        usages: &[Usage],
+        fence: Fence,
+        host: &mut dyn Host,
+        wait: &mut dyn FnMut(Fence) -> Fence,
+    ) -> Result<Bound, DescError> {
+        loop {
+            match self.table(heap, at, usages, fence, host) {
+                Err(DescError::RingFull { wait_for }) => {
+                    let done = wait(wait_for);
+                    if done < wait_for {
+                        return Err(DescError::RingFull { wait_for });
+                    }
+                    self.retire(done);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

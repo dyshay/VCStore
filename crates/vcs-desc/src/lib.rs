@@ -1,0 +1,122 @@
+//! `desc`: the console's descriptors, which live in title memory, on the host's
+//! shader-visible view heap (design part 2, section 5).
+//!
+//! New code; `VIctory`'s descriptor heaps (`descriptor.rs`, `descriptor/host.rs`) are a
+//! reference for behaviour and figures only.
+//!
+//! - [`decode`]: a slot's words to a host-neutral description (buffer, image, sampler),
+//!   checked. Tests build descriptors from the documented layout.
+//! - [`interp`]: what `desc` needs from `mem` for the "Interpreted" class: the ranges
+//!   written since the last submission, and a read that fails instead of faulting.
+//! - [`heap`]: the visible heap's regions (direct, ring, null), the check at submission,
+//!   tables in place or in the ring, reuse within three frames, lifetime by fence, the
+//!   full-ring stall.
+//! - [`cache`]: host views made once per content (words, generation, usage) in a staging
+//!   heap, evicted least recently used first, never while in use this frame.
+//! - [`ring`]: the ring's runs, freed in order by fence.
+//! - [`host`]: the one trait behind which D3D12 sits ([`host::Host`]), and a fake.
+//! - [`d3d12`] (Windows): the heaps on a device and the probe of the view limit.
+//!
+//! # The view limit
+//!
+//! The resource side asks for the host's view heap limit once, at start, before any
+//! translation ([`ProbedLimit`]; `vcs-res`'s `seam::Descriptors::probe_view_limit`).
+//! The null slot it gives is the one translated shaders clamp view indices to.
+//!
+//! # Left for later
+//!
+//! - **Samplers on the host.** They decode ([`decode::Sampler`]) but are not placed: the
+//!   host's shader-visible sampler heap holds 2,048, the console's far more.
+//! - **Content dedup** is cut from milestone A by the design; [`cache`] is here because
+//!   staging views must live somewhere, and keying them by content costs nothing more.
+//! - **Generations**: the core must tell `desc` when a resource is placed again at an
+//!   address a direct slot names, so the slot is made again (the table path already keys
+//!   by generation).
+
+pub mod cache;
+pub mod decode;
+pub mod heap;
+pub mod host;
+pub mod interp;
+pub mod ring;
+
+#[cfg(windows)]
+pub mod d3d12;
+
+pub use cache::{CacheCounters, CacheError, ViewCache, ViewKey};
+pub use decode::{BufferView, Dim, ImageView, Invalid, Sampler, Sel, View, decode_view};
+pub use heap::{Bound, CheckReport, Counters, DescError, DescHeap, HeapId, Layout, TitleHeap};
+pub use host::{FakeHost, Host, HostSlot, MakeError, Staged, Usage};
+pub use interp::{FakeTitle, Interpreted};
+pub use ring::{Fence, Ring, RingError};
+
+use std::sync::OnceLock;
+
+/// The host's shader-visible view heap size; its last slot is the null slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ViewLimit {
+    /// Views in the heap.
+    pub views: u32,
+}
+
+impl ViewLimit {
+    /// The slot translated shaders read for any view index at or past it.
+    #[must_use]
+    pub const fn null_slot(self) -> u32 {
+        self.views - 1
+    }
+}
+
+/// The view limit, probed once per process.
+pub struct ProbedLimit(OnceLock<ViewLimit>);
+
+impl ProbedLimit {
+    /// Not probed yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// The limit, probing it with `probe` on the first call only.
+    pub fn get_or_probe(&self, probe: impl FnOnce() -> ViewLimit) -> ViewLimit {
+        *self.0.get_or_init(probe)
+    }
+
+    /// The limit, if probed.
+    #[must_use]
+    pub fn get(&self) -> Option<ViewLimit> {
+        self.0.get().copied()
+    }
+}
+
+impl Default for ProbedLimit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_is_probed_once() {
+        let limit = ProbedLimit::new();
+        assert_eq!(limit.get(), None);
+        let mut calls = 0;
+        let a = limit.get_or_probe(|| {
+            calls += 1;
+            ViewLimit { views: 1_000_000 }
+        });
+        let b = limit.get_or_probe(|| ViewLimit { views: 5 });
+        assert_eq!(
+            (a, b, calls),
+            (
+                ViewLimit { views: 1_000_000 },
+                ViewLimit { views: 1_000_000 },
+                1
+            )
+        );
+        assert_eq!(a.null_slot(), 999_999);
+    }
+}
