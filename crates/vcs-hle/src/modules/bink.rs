@@ -388,7 +388,9 @@ extern "system" fn pause(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
         crate::trace::trace_for(5, "a Bink movie paused");
     }
     if say {
-        tracing::info!(pause = a, thread = ?std::thread::current().id(), "Bink: the title pauses (1) or resumes (0) a movie");
+        // SAFETY: a plain query of the calling thread (the id the import trace uses).
+        let os_thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::info!(pause = a, os_thread, "Bink: the title pauses (1) or resumes (0) a movie");
     }
     let r = forward(PAUSE, movie, a, b, c);
     if say {
