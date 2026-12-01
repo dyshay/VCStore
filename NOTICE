@@ -33,6 +33,10 @@ apps/victory/src/run.rs the finding of the title's executable, the
 choice of the title's own DLLs and the loading of DLLs the title loads
 itself (LateDlls, LoaderLock). vcs-mem's win/gap.rs is the gap handling
 of vcs-hle's xmem.rs, moved.
+vcs-device (the device layer) is new code that follows the object layouts,
+interface ids and method places of VIctory's victory-gpu device.rs,
+queue.rs, list.rs, fence.rs, descriptor.rs, resource.rs and frame.rs, as
+each of its files names on its first line.
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):

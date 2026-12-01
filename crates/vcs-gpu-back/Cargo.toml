@@ -15,6 +15,7 @@ vcs-desc.workspace = true
 vcs-graph.workspace = true
 vcs-mem.workspace = true
 vcs-res.workspace = true
+zlib-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

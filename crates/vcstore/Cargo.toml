@@ -18,6 +18,7 @@ vcs-loader.workspace = true
 vcs-hle.workspace = true
 vcs-mem.workspace = true
 vcs-graph.workspace = true
+vcs-device.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 
@@ -25,6 +26,7 @@ tracing.workspace = true
 vcs-gpu-back.workspace = true
 vcs-desc.workspace = true
 vcs-res.workspace = true
+vcs-gpu-front.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D12",

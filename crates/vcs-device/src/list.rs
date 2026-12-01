@@ -1,0 +1,948 @@
+// The list object's layout and its method places follow VIctory (GPL-3.0),
+// crates/victory-gpu/src/list.rs at 3126bff1 (its "newer" table); the methods are new.
+//! Command allocators and command lists.
+//!
+//! **Layout.** The title's inlined code writes packets itself while the list's put
+//! pointer is below its limits. Ours are all zero, so every inline check fails and every
+//! command reaches a method of the table. What the inlined code still touches whatever
+//! the limits sits where it expects it: the type at 0x10, the put pointers at 0x18, the
+//! CPU state at 0x140, the two 128-entry root header tables, and the 8-dword pipeline
+//! shadow at 0x544 (setting a pipeline copies its packet there before the limit check).
+//!
+//! **Methods** only append their arguments to the list's stream (`gpu-front`'s
+//! [`stream`]), as design part 2, 4.3 asks; the queue decodes it at submission
+//! ([`built`]). Methods with nothing to record on the host (markers, hints, debug state)
+//! do nothing; the others the stream does not carry yet log their table offset once
+//! (`vcs-res`'s missing slots), so a run shows what to write next.
+//!
+//! **Copy lists** are the console's DMA lists, with a table of their own.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use vcs_gpu_front::stream::{
+    self, Bind, Call, DepthView, IndexBuffer, PipelineId, RootSigId, RootValue, Scissor, SignatureId, VertexBuffer,
+    Viewport,
+};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use vcs_graph::{Call as Call0, Front, List, OpenId, Queue};
+use vcs_res::object::{self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid};
+
+use crate::memory::{self, MemType};
+use crate::resource;
+
+pub const ALLOCATOR_IIDS: [Iid; 4] = [
+    guid(0x6102_dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]),
+    vcs_res::format::PAGEABLE_IIDS[0],
+    vcs_res::format::PAGEABLE_IIDS[1],
+    vcs_res::format::PAGEABLE_IIDS[2],
+];
+
+/// `ID3D12CommandList`, `ID3D12GraphicsCommandList` .. `8`, the DMA list, and the
+/// device child, object and unknown interfaces.
+pub const LIST_IIDS: [Iid; 13] = [
+    guid(0x7116_d91c, 0xe7e4, 0x47ce, [0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5]),
+    guid(0x5b16_0d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]),
+    guid(0x5531_03fb, 0x1fe7, 0x4557, [0xbb, 0x38, 0x94, 0x6d, 0x7d, 0x0e, 0x7c, 0xa7]),
+    guid(0x38c3_e585, 0xff17, 0x412c, [0x91, 0x50, 0x4f, 0xc6, 0xf9, 0xd7, 0x2a, 0x28]),
+    guid(0x6fda_83a7, 0xb84c, 0x4e38, [0x9a, 0xc8, 0xc7, 0xbd, 0x22, 0x01, 0x6b, 0x3d]),
+    guid(0x8754_318e, 0xd3a9, 0x4a51, [0x86, 0x87, 0xc5, 0x25, 0x75, 0x1f, 0x71, 0xbb]),
+    guid(0x5505_0859, 0x4024, 0x474c, [0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea]),
+    guid(0xc382_7890, 0xe548, 0x4cfa, [0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37, 0x0f, 0x80]),
+    guid(0xdd17_1223, 0x8b61, 0x4769, [0x90, 0xe3, 0x16, 0x0c, 0xcd, 0xe4, 0xe2, 0xc1]),
+    guid(0xee93_6ef9, 0x599d, 0x4d28, [0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51]),
+    guid(0x30bc_77b9, 0x8379, 0x4b25, [0x95, 0xde, 0xb8, 0x58, 0x8c, 0x42, 0x27, 0x5d]),
+    guid(0x905d_b94b, 0xa00c, 0x4140, [0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57]),
+    guid(0xc4fe_c28f, 0x7966, 0x4e95, [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8]),
+];
+
+/// Bytes of upload space an allocator takes at a time (`AllocateFromCommandAllocatorX`).
+const CHUNK: u64 = 4 << 20;
+
+#[repr(C)]
+struct Allocator {
+    object: Object,
+    kind: u32,
+    /// Upload space: chunks taken so far, and the next free byte (chunk, offset).
+    chunks: Mutex<(Vec<u64>, usize, u64)>,
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        for &c in &lock(&self.chunks).0 {
+            memory::free(c, MemType::GraphicsWriteCombined, 16, false, CHUNK);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn allocator<'a>(this: This) -> &'a Allocator {
+    // SAFETY: the title passes one of our allocators.
+    unsafe { &*this.cast::<Allocator>() }
+}
+
+/// Device method `CreateCommandAllocator(type, iid, out)`.
+pub extern "system" fn create_allocator(_: This, kind: u32, iid: *const Iid, out: *mut This) -> HRESULT {
+    let a = Box::new(Allocator {
+        object: Object::new(&ALLOCATOR_FUNCTIONS),
+        kind,
+        chunks: Mutex::new((Vec::new(), 0, 0)),
+    });
+    object::hand_out(ALLOCATOR, a, iid, &ALLOCATOR_IIDS, out)
+}
+
+extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    object::answer(ALLOCATOR, iid, object::is(iid, &ALLOCATOR_IIDS).then_some(this), out)
+}
+
+extern "system" fn allocator_release(this: This) -> u32 {
+    object::release_boxed::<Allocator>(this)
+}
+
+/// `Reset`: the upload space is free again (the title has waited for the lists using it).
+extern "system" fn allocator_reset(this: This) -> HRESULT {
+    let mut c = lock(&allocator(this).chunks);
+    (c.1, c.2) = (0, 0);
+    S_OK
+}
+
+static ALLOCATOR_FUNCTIONS: Table<24> = {
+    let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
+    f[0] = allocator_query as *const ();
+    f[2] = allocator_release as *const ();
+    f[7] = object::parent_device as *const (); // 0x38
+    f[8] = allocator_reset as *const (); // 0x40 Reset
+    f[9] = object::ignore as *const (); // 0x48 SetAllocatorCallbackX
+    Table(f)
+};
+const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
+
+/// The layout the title's inlined code reads (module documentation), then ours.
+#[repr(C)]
+struct CommandList {
+    object: Object,
+    kind: u32,
+    /// The put pointer, then the plain, draw, API and unbiased API limits: all zero.
+    put: [u64; 5],
+    reserved: [u32; 64],
+    cpu_state: [u8; 4],
+    graphics_root_headers: [u32; 128],
+    compute_root_headers: [u32; 128],
+    pipeline_shadow: [u32; 8],
+    /// Room past the console's fields for what newer titles keep there.
+    newer: [u32; 256],
+    stream: Mutex<Vec<u32>>,
+    allocator: Mutex<usize>,
+    state: Mutex<Recording>,
+}
+
+/// Where a list is between its reset and the card.
+#[derive(Default)]
+struct Recording {
+    closed: bool,
+    /// Executed before its close: its number for the graph, and the commands handed over
+    /// so far.
+    open: Option<(OpenId, usize)>,
+}
+const _: () = assert!(std::mem::offset_of!(CommandList, kind) == 0x10);
+const _: () = assert!(std::mem::offset_of!(CommandList, put) == 0x18);
+const _: () = assert!(std::mem::offset_of!(CommandList, cpu_state) == 0x140);
+const _: () = assert!(std::mem::offset_of!(CommandList, pipeline_shadow) == 0x544);
+
+fn list<'a>(this: This) -> &'a CommandList {
+    // SAFETY: the title passes one of our lists.
+    unsafe { &*this.cast::<CommandList>() }
+}
+
+fn put(this: This, call: &Call) {
+    stream::put(&mut lock(&list(this).stream), call);
+}
+
+/// The list's commands as the work graph's, decoded from its whole stream now (each work
+/// carries the state it runs with, so any tail of them stands alone).
+fn built(this: This) -> List {
+    let words = lock(&list(this).stream).clone();
+    let b = vcs_gpu_front::build(&words, &*crate::layer().registry);
+    if b.counters.unknown_calls > 0 || b.counters.damaged {
+        tracing::warn!(counters = ?b.counters, "a list decoded with calls left out");
+    }
+    b.list
+}
+
+/// Numbers of open lists.
+static NEXT_OPEN: AtomicU32 = AtomicU32::new(1);
+
+/// What a submission of a list hands to the graph.
+pub enum Submitted {
+    /// A closed list.
+    Closed(List),
+    /// A list executed before its close: the graph's open list and what it holds so far.
+    Open(Vec<Call0>),
+    /// A null list.
+    Nothing,
+}
+
+/// The list executed on queue `queue` (module documentation).
+pub fn submitted(this: This, queue: Queue) -> Submitted {
+    if this.is_null() {
+        return Submitted::Nothing;
+    }
+    let all = built(this);
+    let mut r = lock(&list(this).state);
+    if r.closed {
+        return Submitted::Closed(all);
+    }
+    let id = OpenId(NEXT_OPEN.fetch_add(1, Ordering::Relaxed));
+    r.open = Some((id, all.len()));
+    Submitted::Open(vec![
+        Call0::ExecuteOpen { queue, list: id },
+        Call0::Kickoff { list: id, commands: all },
+    ])
+}
+
+/// The commands of an open list not handed over yet, and its number.
+fn rest(this: This) -> Option<(OpenId, List)> {
+    let all = built(this);
+    let mut r = lock(&list(this).state);
+    let (id, sent) = r.open?;
+    r.open = Some((id, all.len()));
+    Some((id, all[sent.min(all.len())..].iter().cloned().collect()))
+}
+
+/// `KickoffX`: what an open list holds so far goes to the card.
+extern "system" fn kickoff(this: This) {
+    if let Some((list, commands)) = rest(this) {
+        crate::layer().front.call(Call0::Kickoff { list, commands });
+    }
+}
+
+fn make(kind: u32, allocator: This, pipeline: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let table: &'static Table<160> = if kind == 3 { &DMA_FUNCTIONS } else { &FUNCTIONS };
+    let l = Box::new(CommandList {
+        object: Object::new(table),
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        cpu_state: [0; 4],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        stream: Mutex::new(Vec::new()),
+        allocator: Mutex::new(allocator as usize),
+        state: Mutex::new(Recording::default()),
+    });
+    let at = std::ptr::from_ref::<CommandList>(&l).cast::<Object>();
+    if !pipeline.is_null() {
+        set_pipeline(at, pipeline);
+    }
+    object::hand_out(LIST, l, iid, &LIST_IIDS, out)
+}
+
+/// Device method `CreateCommandList(nodes, type, allocator, pipeline, iid, out)`.
+pub extern "system" fn create(
+    _: This,
+    _nodes: u32,
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    make(kind, allocator, pipeline, iid, out)
+}
+
+/// `D3D12XBOX_COMMAND_LIST_DESC`.
+#[repr(C)]
+pub struct ListDescX {
+    kind: u32,
+    flags: u32,
+    nodes: u32,
+    barrier_batch: u32,
+}
+
+/// Device method `CreateCommandListX(desc, allocator, pipeline, iid, out)`.
+pub extern "system" fn create_x(_: This, desc: *const ListDescX, allocator: This, pipeline: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(d) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    tracing::debug!(kind = d.kind, flags = d.flags, batch = d.barrier_batch, "command list (console)");
+    make(d.kind, allocator, pipeline, iid, out)
+}
+
+extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
+}
+
+extern "system" fn release(this: This) -> u32 {
+    object::release_boxed::<CommandList>(this)
+}
+
+extern "system" fn list_type(this: This) -> u32 {
+    list(this).kind
+}
+
+/// `Close`: an open list's last commands go with its close.
+extern "system" fn close(this: This) -> HRESULT {
+    let open = lock(&list(this).state).open.is_some();
+    if open && let Some((list, commands)) = rest(this) {
+        crate::layer().front.call(Call0::Close { list, commands });
+    }
+    let mut r = lock(&list(this).state);
+    r.closed = true;
+    r.open = None;
+    S_OK
+}
+
+extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    lock(&list(this).stream).clear();
+    *lock(&list(this).state) = Recording::default();
+    *lock(&list(this).allocator) = allocator as usize;
+    if !pipeline.is_null() {
+        set_pipeline(this, pipeline);
+    }
+    S_OK
+}
+
+extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    reset(this, allocator, pipeline)
+}
+
+extern "system" fn draw(this: This, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    put(this, &Call::Draw {
+        vertices,
+        instances,
+        first_vertex,
+        first_instance,
+    });
+}
+
+extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    put(this, &Call::DrawIndexed {
+        indices,
+        instances,
+        first_index,
+        base_vertex,
+        first_instance,
+    });
+}
+
+extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    put(this, &Call::Dispatch { x, y, z });
+}
+
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    put(this, &Call::DispatchX { x, y, z, flags });
+}
+
+/// Buffers both known: a copy between resources; else between their addresses (title
+/// memory is one address space).
+extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, bytes: u64) {
+    match (resource::id(dst), resource::id(src)) {
+        (Some(d), Some(s)) => put(this, &Call::CopyBuffer {
+            dst: d,
+            dst_offset,
+            src: s,
+            src_offset,
+            bytes,
+        }),
+        _ => put(this, &Call::CopyMemory {
+            dst: resource::address(dst) + dst_offset,
+            src: resource::address(src) + src_offset,
+            bytes,
+        }),
+    }
+}
+
+extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    if let (Some(dst), Some(src)) = (resource::id(dst), resource::id(src)) {
+        put(this, &Call::CopyResource { dst, src });
+    }
+}
+
+extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    put(this, &Call::CopyMemory { dst, src, bytes });
+}
+
+extern "system" fn fill32(this: This, dst: u64, bytes: u64, value: u32, _flags: u32) {
+    put(this, &Call::FillMemory { dst, bytes, value });
+}
+
+/// A 64-bit fill whose halves agree is a 32-bit fill; others are not carried yet.
+extern "system" fn fill64(this: This, dst: u64, bytes: u64, value: u64, flags: u32) {
+    if value as u32 == (value >> 32) as u32 {
+        fill32(this, dst, bytes, value as u32, flags);
+    } else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("a 64-bit fill of two different halves: not recorded (first of them)"));
+    }
+}
+
+extern "system" fn topology(this: This, t: u32) {
+    put(this, &Call::SetTopology(t));
+}
+
+extern "system" fn viewports(this: This, count: u32, v: *const [f32; 6]) {
+    if v.is_null() {
+        return;
+    }
+    // SAFETY: the title passes `count` viewports.
+    let v = unsafe { std::slice::from_raw_parts(v, count as usize) };
+    let views = v
+        .iter()
+        .map(|v| Viewport {
+            x: v[0],
+            y: v[1],
+            width: v[2],
+            height: v[3],
+            min_depth: v[4],
+            max_depth: v[5],
+        })
+        .collect();
+    put(this, &Call::SetViewports(views));
+}
+
+extern "system" fn scissors(this: This, count: u32, r: *const [i32; 4]) {
+    if r.is_null() {
+        return;
+    }
+    // SAFETY: the title passes `count` rectangles.
+    let r = unsafe { std::slice::from_raw_parts(r, count as usize) };
+    let rects = r
+        .iter()
+        .map(|r| Scissor {
+            left: r[0],
+            top: r[1],
+            right: r[2],
+            bottom: r[3],
+        })
+        .collect();
+    put(this, &Call::SetScissors(rects));
+}
+
+extern "system" fn blend_factor(this: This, f: *const [f32; 4]) {
+    // SAFETY: the title passes four floats (null: all one).
+    let f = unsafe { f.as_ref() }.copied().unwrap_or([1.0; 4]);
+    put(this, &Call::SetBlendFactor(f));
+}
+
+extern "system" fn stencil_ref(this: This, r: u32) {
+    put(this, &Call::SetStencilRef(r));
+}
+
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    if pipeline.is_null() {
+        return;
+    }
+    // What the title's inlined code would have copied before its limit check.
+    // SAFETY: one of our pipelines: its packet is at 0x10.
+    let packet = unsafe { pipeline.cast::<u8>().add(0x10).cast::<[u32; 8]>().read_unaligned() };
+    let l = this.cast_mut().cast::<CommandList>();
+    // SAFETY: our own list; the title writes this shadow from its thread only.
+    unsafe { (*l).pipeline_shadow = packet };
+    put(this, &Call::SetPipeline(PipelineId(vcs_res::pipeline_serial(pipeline))));
+}
+
+extern "system" fn barrier(this: This, count: u32, _barriers: *const u8) {
+    put(this, &Call::Barrier { transitions: count });
+}
+
+/// The enhanced barrier `Barrier(group count, groups)`.
+extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    put(this, &Call::Barrier { transitions: count });
+}
+
+fn root_signature(this: This, bind: Bind, root: This) {
+    let root = RootSigId(crate::layer().registry.object_number(root as usize));
+    put(this, &Call::SetRootSignature { bind, root });
+}
+
+extern "system" fn compute_root_signature(this: This, root: This) {
+    root_signature(this, Bind::Compute, root);
+}
+
+extern "system" fn graphics_root_signature(this: This, root: This) {
+    root_signature(this, Bind::Graphics, root);
+}
+
+fn root(this: This, bind: Bind, slot: u32, value: RootValue) {
+    put(this, &Call::SetRoot { bind, slot, value });
+}
+
+extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    root(this, Bind::Compute, slot, RootValue::Table(handle));
+}
+
+extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    root(this, Bind::Graphics, slot, RootValue::Table(handle));
+}
+
+extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+    root(this, Bind::Compute, slot, RootValue::Constants { offset, values: vec![value] });
+}
+
+extern "system" fn graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
+    root(this, Bind::Graphics, slot, RootValue::Constants { offset, values: vec![value] });
+}
+
+fn constants(this: This, bind: Bind, slot: u32, count: u32, values: *const u32, offset: u32) {
+    if values.is_null() {
+        return;
+    }
+    // SAFETY: the title passes `count` values.
+    let values = unsafe { std::slice::from_raw_parts(values, count as usize) }.to_vec();
+    root(this, bind, slot, RootValue::Constants { offset, values });
+}
+
+extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    constants(this, Bind::Compute, slot, count, values, offset);
+}
+
+extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    constants(this, Bind::Graphics, slot, count, values, offset);
+}
+
+extern "system" fn compute_cbv(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Compute, slot, RootValue::Cbv(addr));
+}
+extern "system" fn graphics_cbv(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Graphics, slot, RootValue::Cbv(addr));
+}
+extern "system" fn compute_srv(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Compute, slot, RootValue::Srv(addr));
+}
+extern "system" fn graphics_srv(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Graphics, slot, RootValue::Srv(addr));
+}
+extern "system" fn compute_uav(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Compute, slot, RootValue::Uav(addr));
+}
+extern "system" fn graphics_uav(this: This, slot: u32, addr: u64) {
+    root(this, Bind::Graphics, slot, RootValue::Uav(addr));
+}
+
+/// `D3D12_INDEX_BUFFER_VIEW` and `D3D12_VERTEX_BUFFER_VIEW`: an address, a size, then a
+/// format or a stride.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferView {
+    addr: u64,
+    bytes: u32,
+    last: u32,
+}
+
+extern "system" fn index_buffer(this: This, view: *const BufferView) {
+    // SAFETY: the title passes a view (null unbinds).
+    let ib = unsafe { view.as_ref() }.map(|v| IndexBuffer {
+        addr: v.addr,
+        bytes: v.bytes,
+        format: v.last,
+    });
+    put(this, &Call::SetIndexBuffer(ib));
+}
+
+extern "system" fn vertex_buffers(this: This, first: u32, count: u32, views: *const BufferView) {
+    let views = if views.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title passes `count` views.
+        unsafe { std::slice::from_raw_parts(views, count as usize) }
+            .iter()
+            .map(|v| VertexBuffer {
+                addr: v.addr,
+                bytes: v.bytes,
+                stride: v.last,
+            })
+            .collect()
+    };
+    put(this, &Call::SetVertexBuffers { first, views });
+}
+
+/// `OMSetRenderTargets(count, handles, single range, depth handle)`: the views the
+/// title made with our calls, read now (the slots may be written again right after).
+extern "system" fn targets(this: This, count: u32, handles: *const u64, single: i32, depth: *const u64) {
+    let registry = &crate::layer().registry;
+    let mut colors = Vec::new();
+    if !handles.is_null() {
+        for i in 0..count as usize {
+            let h = if single != 0 {
+                // SAFETY: one handle, the first of `count` in a row.
+                (unsafe { *handles }) + i as u64 * u64::from(crate::heap::RTV_BYTES)
+            } else {
+                // SAFETY: the title passes `count` handles.
+                unsafe { *handles.add(i) }
+            };
+            if let Some(v) = registry.view(h) {
+                colors.push(v);
+            }
+        }
+    }
+    // SAFETY: the title passes a depth handle or null.
+    let depth = unsafe { depth.as_ref() }.and_then(|&h| registry.view(h)).map(|view| DepthView { view, read_only: false });
+    put(this, &Call::SetTargets { colors, depth });
+}
+
+extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], _count: u32, _rects: *const u8) {
+    let Some(view) = crate::layer().registry.view(handle) else {
+        return;
+    };
+    // SAFETY: the title passes four floats (null: black).
+    let color = unsafe { color.as_ref() }.copied().unwrap_or_default();
+    put(this, &Call::ClearTarget { view, color });
+}
+
+extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, _count: u32, _rects: *const u8) {
+    let Some(view) = crate::layer().registry.view(handle) else {
+        return;
+    };
+    put(this, &Call::ClearDepth { view, flags, depth, stencil });
+}
+
+extern "system" fn execute_indirect(this: This, signature: This, max: u32, args: This, offset: u64, count: This, count_offset: u64) {
+    if signature.is_null() || args.is_null() {
+        return;
+    }
+    let signature = SignatureId(crate::layer().registry.object_number(signature as usize));
+    let count = (!count.is_null()).then(|| resource::address(count) + count_offset);
+    put(this, &Call::ExecuteIndirect {
+        signature,
+        max,
+        args: resource::address(args) + offset,
+        count,
+    });
+}
+
+extern "system" fn flush(this: This, flags: u32, _base: u64, _bytes: usize) {
+    put(this, &Call::Flush { flags });
+}
+
+extern "system" fn write32(this: This, addr: u64, value: u32, flush: u32, flags: u32) {
+    put(this, &Call::WriteBottom {
+        addr,
+        value: u64::from(value),
+        wide: false,
+        flush,
+        flags,
+    });
+}
+
+extern "system" fn write64(this: This, addr: u64, value: u64, flush: u32, flags: u32) {
+    put(this, &Call::WriteBottom {
+        addr,
+        value,
+        wide: true,
+        flush,
+        flags,
+    });
+}
+
+extern "system" fn write32_top(this: This, addr: u64, value: u32, flags: u32) {
+    put(this, &Call::WriteTop {
+        addr,
+        value: u64::from(value),
+        wide: false,
+        flags,
+    });
+}
+
+extern "system" fn write64_top(this: This, addr: u64, value: u64, flags: u32) {
+    put(this, &Call::WriteTop {
+        addr,
+        value,
+        wide: true,
+        flags,
+    });
+}
+
+extern "system" fn write_end_of_shader(this: This, addr: u64, value: u32, stage: u32) {
+    put(this, &Call::WriteEndOfStage { addr, value, stage });
+}
+
+extern "system" fn wait32(this: This, addr: u64, compare: u32, reference: u32, mask: u32, flags: u32) {
+    put(this, &Call::Wait32 {
+        addr,
+        compare,
+        reference,
+        mask,
+        flags,
+    });
+}
+
+extern "system" fn wait64(this: This, addr: u64, compare: u32, reference: u64, flags: u32) {
+    put(this, &Call::Wait64 {
+        addr,
+        compare,
+        reference,
+        flags,
+    });
+}
+
+/// `AllocateFromCommandAllocatorX(size, alignment)`: upload space from the list's
+/// allocator, free again when the allocator is reset.
+extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    let a = *lock(&list(this).allocator);
+    if a == 0 || size > CHUNK {
+        return std::ptr::null_mut();
+    }
+    let align = alignment.clamp(16, 64 << 10).next_power_of_two();
+    let mut c = lock(&allocator(a as This).chunks);
+    loop {
+        let (chunk, offset) = (c.1, c.2.next_multiple_of(align));
+        if chunk < c.0.len() && offset + size <= CHUNK {
+            c.2 = offset + size;
+            return (c.0[chunk] + offset) as *mut u8;
+        }
+        if chunk < c.0.len() {
+            (c.1, c.2) = (chunk + 1, 0);
+            continue;
+        }
+        let Some(at) = memory::alloc(CHUNK, MemType::GraphicsWriteCombined, 16, false) else {
+            return std::ptr::null_mut();
+        };
+        c.0.push(at);
+        c.2 = 0;
+    }
+}
+
+/// Methods with nothing for the host to do: markers, events, hints, debug and
+/// performance state, depth bounds, sample masks, shading rates (not applied yet).
+const QUIET: [usize; 23] = [
+    0x58, 0x100, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x230, 0x258, 0x2a0, 0x300, 0x308, 0x310,
+    0x318, 0x328, 0x330, 0x338, 0x340, 0x348, 0x470,
+];
+
+const fn list_table() -> [*const (); 160] {
+    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut i = 0;
+    while i < QUIET.len() {
+        f[QUIET[i] / 8] = object::ignore as *const ();
+        i += 1;
+    }
+    f[0] = query as *const ();
+    f[2] = release as *const ();
+    f[0x38 / 8] = object::parent_device as *const ();
+    f[0x40 / 8] = list_type as *const ();
+    f[0x48 / 8] = close as *const ();
+    f[0x50 / 8] = reset as *const ();
+    f[0x60 / 8] = draw as *const ();
+    f[0x68 / 8] = draw_indexed as *const ();
+    f[0x70 / 8] = dispatch as *const ();
+    f[0x78 / 8] = copy_buffer_region as *const ();
+    f[0x88 / 8] = copy_resource as *const ();
+    f[0xa0 / 8] = topology as *const ();
+    f[0xa8 / 8] = viewports as *const ();
+    f[0xb0 / 8] = scissors as *const ();
+    f[0xb8 / 8] = blend_factor as *const ();
+    f[0xc0 / 8] = stencil_ref as *const ();
+    f[0xc8 / 8] = set_pipeline as *const ();
+    f[0xd0 / 8] = barrier as *const ();
+    f[0x108 / 8] = compute_root_signature as *const ();
+    f[0x110 / 8] = graphics_root_signature as *const ();
+    f[0x118 / 8] = compute_table as *const ();
+    f[0x120 / 8] = graphics_table as *const ();
+    f[0x128 / 8] = compute_constant as *const ();
+    f[0x130 / 8] = graphics_constant as *const ();
+    f[0x138 / 8] = compute_constants as *const ();
+    f[0x140 / 8] = graphics_constants as *const ();
+    f[0x148 / 8] = compute_cbv as *const ();
+    f[0x150 / 8] = graphics_cbv as *const ();
+    f[0x158 / 8] = compute_srv as *const ();
+    f[0x160 / 8] = graphics_srv as *const ();
+    f[0x168 / 8] = compute_uav as *const ();
+    f[0x170 / 8] = graphics_uav as *const ();
+    f[0x178 / 8] = index_buffer as *const ();
+    f[0x180 / 8] = vertex_buffers as *const ();
+    f[0x190 / 8] = targets as *const ();
+    f[0x198 / 8] = clear_dsv as *const ();
+    f[0x1a0 / 8] = clear_rtv as *const ();
+    f[0x1e8 / 8] = execute_indirect as *const ();
+    f[0x1f0 / 8] = copy_memory as *const ();
+    f[0x1f8 / 8] = fill32 as *const ();
+    f[0x200 / 8] = fill64 as *const ();
+    f[0x228 / 8] = flush as *const ();
+    f[0x238 / 8] = write32 as *const ();
+    f[0x240 / 8] = write64 as *const ();
+    f[0x248 / 8] = wait32 as *const ();
+    f[0x250 / 8] = wait64 as *const ();
+    f[0x280 / 8] = dispatch_x as *const ();
+    f[0x2d0 / 8] = write32_top as *const ();
+    f[0x2d8 / 8] = write64_top as *const ();
+    f[0x2e0 / 8] = write_end_of_shader as *const ();
+    f[0x2f8 / 8] = kickoff as *const ();
+    f[0x458 / 8] = reset_x as *const ();
+    f[0x490 / 8] = barrier_groups as *const ();
+    f[0x4a0 / 8] = allocate_upload as *const ();
+    f
+}
+
+static FUNCTIONS: Table<160> = Table(list_table());
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::LIST);
+
+/// The DMA list: command list base (9), then its own methods.
+const fn dma_table() -> [*const (); 160] {
+    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    f[0] = query as *const ();
+    f[2] = release as *const ();
+    f[0x38 / 8] = object::parent_device as *const ();
+    f[0x40 / 8] = list_type as *const ();
+    f[0x48 / 8] = close as *const ();
+    f[0x50 / 8] = reset as *const ();
+    f[0x58 / 8] = copy_buffer_region as *const ();
+    f[0x68 / 8] = copy_resource as *const ();
+    f[0x78 / 8] = barrier as *const ();
+    // Markers and events.
+    f[0x98 / 8] = object::ignore as *const ();
+    f[0xa0 / 8] = object::ignore as *const ();
+    f[0xa8 / 8] = object::ignore as *const ();
+    f[0xb0 / 8] = object::ignore as *const ();
+    f[0xb8 / 8] = object::ignore as *const ();
+    f[0xc0 / 8] = copy_memory as *const ();
+    f[0xc8 / 8] = fill32 as *const ();
+    f[0xd0 / 8] = write64 as *const ();
+    f[0xd8 / 8] = wait64 as *const ();
+    f
+}
+
+static DMA_FUNCTIONS: Table<160> = Table(dma_table());
+
+#[cfg(test)]
+mod tests {
+    use vcs_gpu_front::stream::decode;
+
+    use super::*;
+
+    fn call<F: Copy>(this: This, offset: usize) -> F {
+        // SAFETY: one of our objects; its first field is its table.
+        let f = unsafe { *(*this.cast::<*const *const ()>()).add(offset / 8) };
+        // SAFETY: the caller names the slot's signature.
+        unsafe { std::mem::transmute_copy(&f) }
+    }
+
+    fn calls_of(l: This) -> Vec<Call> {
+        let words = lock(&list(l).stream).clone();
+        decode(&words).expect("decodes").calls.into_iter().map(|(_, c)| c).collect()
+    }
+
+    fn new_list(kind: u32) -> This {
+        let mut a = std::ptr::null();
+        assert_eq!(create_allocator(std::ptr::null(), kind, &ALLOCATOR_IIDS[0], &mut a), S_OK);
+        let mut l = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, kind, a, std::ptr::null(), &LIST_IIDS[1], &mut l), S_OK);
+        l
+    }
+
+    /// Calls through the console's places reach the stream in order, with the console's
+    /// argument order (draws: vertex count first; waits with their mask).
+    #[test]
+    fn methods_at_their_places_write_the_stream() {
+        let l = new_list(0);
+        // The limits are zero: every inline check fails.
+        // SAFETY: the put pointers at 0x18.
+        assert_eq!(unsafe { l.cast::<u8>().add(0x18).cast::<[u64; 5]>().read() }, [0; 5]);
+        call::<extern "system" fn(This, u32, u32, u32, u32)>(l, 0x60)(l, 3, 1, 0, 0);
+        call::<extern "system" fn(This, u64, u32, u32, u32, u32)>(l, 0x248)(l, 0x1000, 3, 1, 0xff, 0);
+        call::<extern "system" fn(This, u64, u32, u32, u32)>(l, 0x238)(l, 0x2000, 7, 0, 0);
+        call::<extern "system" fn(This, u32, u32, u32, u32)>(l, 0x280)(l, 2, 1, 1, 4);
+        let calls = calls_of(l);
+        assert_eq!(
+            calls,
+            vec![
+                Call::Draw {
+                    vertices: 3,
+                    instances: 1,
+                    first_vertex: 0,
+                    first_instance: 0
+                },
+                Call::Wait32 {
+                    addr: 0x1000,
+                    compare: 3,
+                    reference: 1,
+                    mask: 0xff,
+                    flags: 0
+                },
+                Call::WriteBottom {
+                    addr: 0x2000,
+                    value: 7,
+                    wide: false,
+                    flush: 0,
+                    flags: 0
+                },
+                Call::DispatchX { x: 2, y: 1, z: 1, flags: 4 },
+            ]
+        );
+        // Reset empties it.
+        let a = *lock(&list(l).allocator) as This;
+        assert_eq!(call::<extern "system" fn(This, This, This) -> HRESULT>(l, 0x50)(l, a, std::ptr::null()), S_OK);
+        assert!(lock(&list(l).stream).is_empty());
+        assert_eq!(call::<extern "system" fn(This) -> u32>(l, 0x40)(l), 0);
+    }
+
+    /// A list executed before its close hands its commands over at the execution, at
+    /// each kickoff and at its close, each once.
+    #[test]
+    fn lists_executed_before_their_close_hand_over_their_commands_once() {
+        let l = new_list(0);
+        call::<extern "system" fn(This, u32, u32, u32)>(l, 0x70)(l, 1, 1, 1);
+        let Submitted::Open(calls) = submitted(l, Queue::GRAPHICS) else {
+            panic!("an open list");
+        };
+        let Call0::Kickoff { list: id, commands } = &calls[1] else {
+            panic!("its commands so far");
+        };
+        assert!(matches!(calls[0], Call0::ExecuteOpen { list, .. } if list == *id));
+        let first = commands.len();
+        assert!(first > 0);
+        call::<extern "system" fn(This, u32, u32, u32)>(l, 0x70)(l, 2, 1, 1);
+        let (_, more) = rest(l).expect("open");
+        assert!(!more.is_empty() && more.len() <= first, "only what came after");
+        assert!(rest(l).expect("open").1.is_empty(), "nothing twice");
+        assert_eq!(call::<extern "system" fn(This) -> HRESULT>(l, 0x48)(l), S_OK);
+        assert!(matches!(submitted(l, Queue::GRAPHICS), Submitted::Closed(_)));
+    }
+
+    /// Copy lists are DMA lists: their copy and 64-bit write sit at the DMA table's places.
+    #[test]
+    fn copy_lists_use_the_dma_table() {
+        let l = new_list(3);
+        call::<extern "system" fn(This, u64, u64, u64, u32)>(l, 0xc0)(l, 0x10, 0x20, 64, 0);
+        call::<extern "system" fn(This, u64, u64, u32, u32)>(l, 0xd0)(l, 0x30, 5, 0, 0);
+        let calls = calls_of(l);
+        assert_eq!(calls[0], Call::CopyMemory { dst: 0x10, src: 0x20, bytes: 64 });
+        assert!(matches!(calls[1], Call::WriteBottom { addr: 0x30, value: 5, wide: true, .. }));
+    }
+
+    /// Upload space comes from the allocator and is reused after its reset.
+    #[test]
+    fn upload_space_is_reused_after_a_reset() {
+        let l = new_list(0);
+        let a = call::<extern "system" fn(This, u64, u64) -> *mut u8>(l, 0x4a0)(l, 100, 256);
+        let b = call::<extern "system" fn(This, u64, u64) -> *mut u8>(l, 0x4a0)(l, 100, 256);
+        assert!(!a.is_null() && (a as u64).is_multiple_of(256));
+        assert_eq!(b as u64, a as u64 + 256);
+        let alloc = *lock(&list(l).allocator) as This;
+        assert_eq!(allocator_reset(alloc), S_OK);
+        let c = call::<extern "system" fn(This, u64, u64) -> *mut u8>(l, 0x4a0)(l, 100, 256);
+        assert_eq!(c, a);
+    }
+
+    /// Setting a pipeline copies its packet into the shadow at 0x544, as the title's
+    /// inlined code does before its limit check.
+    #[test]
+    fn the_pipeline_shadow_holds_the_packet() {
+        let l = new_list(0);
+        let fake = [0u8; 0x40];
+        let mut p = fake;
+        p[0x10..0x14].copy_from_slice(&0xC004_FE00u32.to_le_bytes());
+        p[0x24..0x28].copy_from_slice(&9u32.to_le_bytes());
+        set_pipeline(l, p.as_ptr().cast());
+        assert_eq!(list(l).pipeline_shadow[0], 0xC004_FE00);
+        assert_eq!(calls_of(l), vec![Call::SetPipeline(PipelineId(9))]);
+    }
+}

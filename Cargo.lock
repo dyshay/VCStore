@@ -522,6 +522,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcs-device"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "vcs-gpu-back",
+ "vcs-gpu-front",
+ "vcs-graph",
+ "vcs-hle",
+ "vcs-mem",
+ "vcs-res",
+ "windows-sys",
+]
+
+[[package]]
 name = "vcs-formats"
 version = "0.1.0"
 
@@ -535,6 +549,7 @@ dependencies = [
  "vcs-mem",
  "vcs-res",
  "windows",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -654,7 +669,9 @@ dependencies = [
  "tracing",
  "vcs-core",
  "vcs-desc",
+ "vcs-device",
  "vcs-gpu-back",
+ "vcs-gpu-front",
  "vcs-graph",
  "vcs-hle",
  "vcs-loader",

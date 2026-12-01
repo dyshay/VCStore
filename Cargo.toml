@@ -28,6 +28,7 @@ vcs-desc = { path = "crates/vcs-desc" }
 vcs-hle = { path = "crates/vcs-hle" }
 vcs-gpu-back = { path = "crates/vcs-gpu-back" }
 vcs-gpu-front = { path = "crates/vcs-gpu-front" }
+vcs-device = { path = "crates/vcs-device" }
 
 # External crates (same versions as VIctory's tree, so the two share a lock)
 anyhow = "1.0.104"

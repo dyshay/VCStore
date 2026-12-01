@@ -32,6 +32,7 @@ use vcs_gpu_back::backend::{Backend, BackendConfig};
 use vcs_gpu_back::d3d12::{D3d12Host, SwapChain};
 use vcs_gpu_back::mem_bridge::Taken;
 use vcs_gpu_back::{FrameClockHandle, HostQueueId, MemOver, PresentOutcome, Presenter, Recorder, Tap};
+use vcs_device::StreamFront;
 use vcs_graph::{Front, Plane, Queue, Runner};
 use vcs_mem::{AlwaysCopy, ClassMem, FakeCard, SharedHandle, SharedMem};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -118,10 +119,11 @@ struct Gpu {
     queue: HostQueueId,
     chain: Arc<Mutex<Option<SwapChain>>>,
     waits: Arc<CpuWaits>,
+    captures: Mutex<Option<crate::capture::Captures>>,
 }
 
 impl Gpu {
-    fn start(run: &Run, mem: &Arc<SharedMem>, taken: Taken, title: &str) -> Result<Self> {
+    fn start(run: &Run, mem: &Arc<SharedMem>, taken: Taken, title: &str, folder: &RunFolder) -> Result<Self> {
         let device = vcs_gpu_back::d3d12::create_device(run.warp, run.debug_layer)
             .map_err(|e| anyhow::anyhow!("no Direct3D 12 device: {e}"))?;
         let host = Arc::new(D3d12Host::new(&device, false).map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -133,8 +135,18 @@ impl Gpu {
             .map_err(|e| anyhow::anyhow!("the graphics queue: {e}"))?;
         let (w, h) = run.size;
         let hwnd = crate::window::open(title, w, h)?;
-        let chain = SwapChain::new(&host, queue, hwnd, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)
+        let mut chain = SwapChain::new(&host, queue, hwnd, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)
             .map_err(|e| anyhow::anyhow!("swap chain: {e}"))?;
+        let captures = match crate::capture::Captures::start(Arc::clone(&host), folder.path()) {
+            Ok((c, sink)) => {
+                chain.set_capture(Some(sink));
+                Some(c)
+            }
+            Err(e) => {
+                tracing::warn!(%e, "no frame captures");
+                None
+            }
+        };
         let chain = Arc::new(Mutex::new(Some(chain)));
         backend.set_presenter(Box::new(SharedChain(Arc::clone(&chain))));
         let waits = CpuWaits::spawn(waits::title_reader());
@@ -147,6 +159,7 @@ impl Gpu {
             queue,
             chain,
             waits,
+            captures: Mutex::new(captures),
         })
     }
 
@@ -163,6 +176,12 @@ impl Gpu {
     /// Closes the swap chain once its queue is idle.
     fn close(&self) {
         let chain = self.chain.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // The last image, captured before the chain goes.
+        if let Some(c) = self.captures.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let last = chain.as_ref().filter(|_| c.room()).and_then(|ch| ch.capture_now(&self.host, self.queue));
+            let written = c.finish(last);
+            tracing::info!(written, "frame captures");
+        }
         if let Some(chain) = chain
             && let Err(e) = chain.close(&self.host, self.queue)
         {
@@ -179,7 +198,7 @@ struct FrameThread {
 
 impl FrameThread {
     fn spawn(
-        front: Arc<dyn Front>,
+        front: Arc<StreamFront>,
         mut runner: Runner<Recorder<D3d12Host, plug::AnyEncoder>, Backend<D3d12Host, Bridge>, CpuWaits>,
         mem: Arc<SharedMem>,
         waits: Arc<CpuWaits>,
@@ -190,25 +209,34 @@ impl FrameThread {
             .name("vcstore-frames".into())
             .spawn(move || {
                 let mut said = Instant::now();
-                let mut frames = 0u64;
+                let mut pushes = 0u64;
                 while !s.load(Ordering::Acquire) {
-                    if let Some(frame) = front.next_frame(Duration::from_millis(100)) {
+                    if let Some(frame) = front.next_frame(Duration::from_millis(2)) {
+                        for q in front.take_queues() {
+                            if let Err(e) = runner.queues_mut().declare_queue(q) {
+                                tracing::error!(%e, ?q, "queue refused by the back end");
+                            }
+                        }
                         for d in front.take_declared() {
                             runner.declare(d.resource, d.subresources, d.state);
                         }
-                        let report = runner.run_frame(&frame);
-                        runner.queues_mut().flush_all();
-                        frames += 1;
-                        if report.counters.forced_waits > 0 {
-                            tracing::warn!(forced = report.counters.forced_waits, "memory waits let go unmet");
+                        // Calls are taken a few at a time: the title may wait on the CPU
+                        // for work it submitted earlier in the same frame.
+                        if runner.push(&frame).is_ok() {
+                            pushes += 1;
                         }
                     }
+                    runner.pump(Duration::from_millis(1));
+                    runner.queues_mut().flush_all();
                     if said.elapsed() >= Duration::from_secs(5) {
                         said = Instant::now();
+                        let held = (!runner.idle()).then(|| runner.stuck());
                         tracing::info!(
-                            frames,
+                            pushes,
                             front = ?front.counters(),
                             back = ?runner.queues().counters(),
+                            graph = ?runner.take_counters(),
+                            held = ?held,
                             mem = ?mem.counters(),
                             waits = ?waits.counters(),
                             "every 5 s"
@@ -251,7 +279,7 @@ fn title_frame(cfg: &vcs_core::Config, exe: &Path) -> Result<()> {
 fn log_seams(gpu: bool, mem: &str) {
     let lines = [
         ("hle mem", mem.to_owned()),
-        ("hle gpu", "plug::gpu_front's GPU side (stub until gpu-front: the device is refused)".to_owned()),
+        ("hle gpu", "vcs-device's device layer (plug::gpu_front)".to_owned()),
         ("hle desc", "none: vcs-desc has no image-descriptor encoder yet (XG's texture view descriptor is refused)".to_owned()),
         ("hle bench", "none: no timeline or in-run A/B in this build".to_owned()),
         ("hle ui", "none: no F1 menu in this build".to_owned()),
@@ -260,7 +288,7 @@ fn log_seams(gpu: bool, mem: &str) {
         (
             "res",
             if gpu {
-                "descriptors probed on the device, frame clock from gpu-back's pacing, console device from gpu-front (none yet); ray tracing, cores, bench, host memory: defaults".to_owned()
+                "descriptors probed on the device, frame clock from gpu-back's pacing, console device from vcs-device; ray tracing, cores, bench, host memory: defaults".to_owned()
             } else {
                 "defaults (no device)".to_owned()
             },
@@ -302,7 +330,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
         loaded.exe.file_stem().unwrap_or_default().to_string_lossy()
     );
     let mut gpu = if run.gpu {
-        Some(Gpu::start(run, &mem, taken, &name)?)
+        Some(Gpu::start(run, &mem, taken, &name, folder)?)
     } else {
         tracing::info!("no device (--no-gpu): no window, no back end");
         None

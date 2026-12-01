@@ -1,0 +1,23 @@
+[package]
+name = "vcs-device"
+description = "The console's Direct3D device layer: the device, queues, lists, fences, heaps and resources the title holds, laid out as its inlined code expects, handing the title's calls to gpu-front's stream and the work graph."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+vcs-graph.workspace = true
+vcs-gpu-front.workspace = true
+vcs-hle.workspace = true
+vcs-mem.workspace = true
+vcs-gpu-back.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vcs-res.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Performance"] }
+
+[lints]
+workspace = true

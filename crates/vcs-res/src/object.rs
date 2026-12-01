@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
-pub(crate) const S_FALSE: HRESULT = 1;
-pub(crate) const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-pub(crate) const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-pub(crate) const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-pub(crate) const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
-pub(crate) const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+pub const S_FALSE: HRESULT = 1;
+pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// What D3D and DXGI return for a missing item (adapter, output, private
 /// data).
-pub(crate) const NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
-pub(crate) const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
+pub const NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
+pub const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
 
 pub type Iid = [u8; 16];
 
@@ -51,7 +51,7 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
-    pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
+    pub const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),
             bits: 0,
@@ -60,16 +60,16 @@ impl Object {
     }
 }
 
-pub(crate) type This = *const Object;
+pub type This = *const Object;
 
 #[repr(transparent)]
-pub(crate) struct Table<const N: usize>(pub [*const (); N]);
+pub struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
 /// The number of slots in `table`, for the compile-time checks against
 /// [`console_slots`].
-pub(crate) const fn slots<const N: usize>(_: &Table<N>) -> usize {
+pub const fn slots<const N: usize>(_: &Table<N>) -> usize {
     N
 }
 
@@ -79,43 +79,43 @@ pub(crate) const fn slots<const N: usize>(_: &Table<N>) -> usize {
 /// A table of ours that is shorter sends a call to a later method through
 /// whatever memory follows it, so each table asserts it is at least this
 /// long.
-pub(crate) mod console_slots {
+pub mod console_slots {
     /// `ID3D12Device11`.
-    pub(crate) const DEVICE: usize = 139;
+    pub const DEVICE: usize = 139;
     /// `ID3D12CommandQueue`: `EnableLiveDebuggingX` 0x120 and
     /// `WaitX` 0x128 are the last two.
-    pub(crate) const QUEUE: usize = 38;
+    pub const QUEUE: usize = 38;
     /// `ID3D12CommandAllocator`.
-    pub(crate) const ALLOCATOR: usize = 10;
+    pub const ALLOCATOR: usize = 10;
     /// `ID3D12GraphicsCommandList8`.
-    pub(crate) const LIST: usize = 150;
+    pub const LIST: usize = 150;
     /// `ID3D12DescriptorHeap`.
-    pub(crate) const DESCRIPTOR_HEAP: usize = 12;
+    pub const DESCRIPTOR_HEAP: usize = 12;
     /// `ID3D12Fence1`.
-    pub(crate) const FENCE: usize = 13;
+    pub const FENCE: usize = 13;
     /// `ID3D12Heap1`.
-    pub(crate) const HEAP: usize = 11;
+    pub const HEAP: usize = 11;
     /// `ID3D12Resource2`.
-    pub(crate) const RESOURCE: usize = 20;
+    pub const RESOURCE: usize = 20;
     /// `ID3D12RootSignature`.
-    pub(crate) const ROOT_SIGNATURE: usize = 9;
+    pub const ROOT_SIGNATURE: usize = 9;
     /// `ID3D12QueryHeap`.
-    pub(crate) const QUERY_HEAP: usize = 8;
+    pub const QUERY_HEAP: usize = 8;
     /// `ID3D12CommandSignature`.
-    pub(crate) const COMMAND_SIGNATURE: usize = 8;
+    pub const COMMAND_SIGNATURE: usize = 8;
     /// `ID3D12PipelineState`.
-    pub(crate) const PIPELINE: usize = 14;
+    pub const PIPELINE: usize = 14;
     /// `IDXGIDevice2`.
-    pub(crate) const DXGI_DEVICE: usize = 17;
+    pub const DXGI_DEVICE: usize = 17;
     /// `IDXGIAdapter2`.
-    pub(crate) const ADAPTER: usize = 12;
+    pub const ADAPTER: usize = 12;
     /// `IDXGIFactory2`.
-    pub(crate) const FACTORY: usize = 25;
+    pub const FACTORY: usize = 25;
     /// `IDXGIOutput`.
-    pub(crate) const OUTPUT: usize = 22;
+    pub const OUTPUT: usize = 22;
 }
 
-pub(crate) extern "system" fn add_ref(this: This) -> u32 {
+pub extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
@@ -125,7 +125,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 /// CuteBooty/victory-8gb (after fxceless, victory-fork d4a528ba), for
 /// VIctory's `resource::alias_of` (`mem` in VCStore).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn add_ref_alive(this: This) -> bool {
+pub fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.
     let refs = &unsafe { &*this }.refs;
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -137,12 +137,12 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
 /// Whether `this` still has at least one live reference: `false` once its
 /// count has reached 0 and it is being released.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_alive(this: This) -> bool {
+pub fn is_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.
     unsafe { &*this }.refs.load(Ordering::Acquire) > 0
 }
 
-pub(crate) extern "system" fn release(this: This) -> u32 {
+pub extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
     let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
@@ -151,7 +151,7 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
 
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
-pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
+pub fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -173,10 +173,10 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
 }
 
 /// `IUnknown`, which every COM object answers for.
-pub(crate) const IUNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+pub const IUNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
 /// Whether `iid` is one of `known`, or `IUnknown`.
-pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
+pub fn is(iid: *const Iid, known: &[Iid]) -> bool {
     // SAFETY: the title passes an interface id (null is tolerated).
     unsafe { iid.as_ref() }.is_some_and(|i| *i == IUNKNOWN || known.contains(i))
 }
@@ -184,7 +184,7 @@ pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
 /// Hands a new object to the title as one of `known`, or drops it. `T`
 /// starts with its `Object`; its table's release slot is
 /// [`release_boxed::<T>`].
-pub(crate) fn hand_out<T>(
+pub fn hand_out<T>(
     kind: usize,
     object: Box<T>,
     iid: *const Iid,
@@ -202,7 +202,7 @@ pub(crate) fn hand_out<T>(
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
-pub(crate) fn release_boxed<T>(this: This) -> u32 {
+pub fn release_boxed<T>(this: This) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -285,7 +285,7 @@ extern "system" fn set_private_data(
 
 /// Fills a D3D12 table's object methods: private data and name (setting
 /// an interface as private data stays unwritten).
-pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*const (); N] {
+pub const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*const (); N] {
     f[3] = get_private_data as *const (); // 0x18
     f[4] = set_private_data as *const (); // 0x20
     f[6] = set_name as *const (); // 0x30
@@ -293,7 +293,7 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 }
 
 /// The object methods' name setter: names only reach our log.
-pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+pub extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let name = if name.is_null() {
         String::new()
     } else {
@@ -308,7 +308,7 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
 
 /// The device-child method: the device that made the object, as any of
 /// the interfaces the device itself answers to.
-pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+pub extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let device = crate::seam::device().device();
     answer(
         DEVICE,
@@ -318,22 +318,22 @@ pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut 
     )
 }
 
-pub(crate) const DEVICE: usize = 0;
-pub(crate) const DXGI_DEVICE: usize = 1;
-pub(crate) const ADAPTER: usize = 2;
-pub(crate) const FACTORY: usize = 3;
-pub(crate) const OUTPUT: usize = 4;
-pub(crate) const HEAP: usize = 5;
-pub(crate) const RESOURCE: usize = 6;
-pub(crate) const FENCE: usize = 7;
-pub(crate) const QUEUE: usize = 8;
-pub(crate) const ALLOCATOR: usize = 9;
-pub(crate) const LIST: usize = 10;
-pub(crate) const DESCRIPTOR_HEAP: usize = 11;
-pub(crate) const ROOT_SIGNATURE: usize = 12;
-pub(crate) const QUERY_HEAP: usize = 13;
-pub(crate) const COMMAND_SIGNATURE: usize = 14;
-pub(crate) const PIPELINE: usize = 15;
+pub const DEVICE: usize = 0;
+pub const DXGI_DEVICE: usize = 1;
+pub const ADAPTER: usize = 2;
+pub const FACTORY: usize = 3;
+pub const OUTPUT: usize = 4;
+pub const HEAP: usize = 5;
+pub const RESOURCE: usize = 6;
+pub const FENCE: usize = 7;
+pub const QUEUE: usize = 8;
+pub const ALLOCATOR: usize = 9;
+pub const LIST: usize = 10;
+pub const DESCRIPTOR_HEAP: usize = 11;
+pub const ROOT_SIGNATURE: usize = 12;
+pub const QUERY_HEAP: usize = 13;
+pub const COMMAND_SIGNATURE: usize = 14;
+pub const PIPELINE: usize = 15;
 const KINDS: [&str; 16] = [
     "device",
     "DXGI device",
@@ -397,7 +397,7 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
 /// A return address `up` frames above our caller (1: whoever called our
 /// caller), as `+offset` into its module.
 #[inline(never)]
-pub(crate) fn caller(up: u32) -> String {
+pub fn caller(up: u32) -> String {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -428,7 +428,7 @@ pub(crate) fn caller(up: u32) -> String {
 }
 
 /// Accepts and ignores (debug-only settings).
-pub(crate) extern "system" fn ignore() -> HRESULT {
+pub extern "system" fn ignore() -> HRESULT {
     S_OK
 }
 
@@ -439,7 +439,7 @@ macro_rules! missing {
 /// A table of `N` slots that log and fail; callers fill in what they have.
 /// Tables are made longer than the interfaces we know, so that a method a
 /// newer title adds logs instead of jumping into whatever follows the table.
-pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
+pub const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
     let all = missing!(KIND;
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
         32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
@@ -462,7 +462,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 }
 
 #[cfg(test)]
-pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
+pub fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
     let f = unsafe { *(*object).functions.add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
@@ -474,7 +474,7 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 /// logging, failing ones, [`missing`]. They are compared, not called, so that
 /// the slots they stand for are not marked as reported.
 #[cfg(test)]
-pub(crate) fn assert_room<const KIND: usize, const N: usize>(table: &Table<N>, old_len: usize) {
+pub fn assert_room<const KIND: usize, const N: usize>(table: &Table<N>, old_len: usize) {
     assert!(N >= old_len + 8, "{N} entries, {old_len} before");
     let all = missing_table::<KIND, N>();
     let spare = &table.0[old_len..old_len + 8];

@@ -38,6 +38,7 @@
 
 pub mod backend;
 pub mod barrier;
+pub mod capture;
 #[cfg(windows)]
 pub mod d3d12;
 pub mod fake;

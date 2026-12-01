@@ -16,6 +16,8 @@
 //!
 //! The command translator (`gpu-front`) plugs in at one place, [`plug`].
 
+#[cfg(windows)]
+mod capture;
 mod cli;
 #[cfg(windows)]
 mod core;

@@ -28,8 +28,9 @@
 //! the host's side is done already and the title must not see a failure it would not see
 //! on the console.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use vcs_mem::{
     Attrs, Backing, CpuCaching, GpuAccess, KernelWrite, LockId, Mem, MemError, PhysSpan,
@@ -118,6 +119,8 @@ pub fn protection(protect: u32) -> Protection {
     })
 }
 
+/// `PAGE_READWRITE`: the CPU reads and writes, nothing else said.
+const PAGE_READWRITE: u32 = 0x04;
 const PAGE_NOCACHE: u32 = 0x200;
 const PAGE_WRITECOMBINE: u32 = 0x400;
 const PAGE_GRAPHICS_NOACCESS: u32 = 0x800;
@@ -146,11 +149,16 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
     } else {
         GpuAccess::ReadWrite
     };
+    let gpu_execute = protect
+        & (PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ | PAGE_GRAPHICS_EXECUTE_READWRITE)
+        != 0;
     // Memory the GPU writes coherently past its own caches is how the console makes the
-    // fence memory titles poll: labels, unless the title said otherwise.
+    // fence memory titles poll: labels, unless the title said otherwise. Command-buffer
+    // memory is made the same way and the GPU executes it: not labels.
     let coherent = protect & PAGE_GRAPHICS_COHERENT != 0;
     let gpu_uncached = protect & PAGE_GRAPHICS_NOCACHE != 0;
-    let hint = if hint == UseHint::Unknown && coherent && gpu_uncached { UseHint::Labels } else { hint };
+    let hint =
+        if hint == UseHint::Unknown && coherent && gpu_uncached && !gpu_execute { UseHint::Labels } else { hint };
     let cpu = if protect & PAGE_WRITECOMBINE != 0 {
         CpuCaching::WriteCombined
     } else if protect & PAGE_NOCACHE != 0 {
@@ -160,9 +168,7 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
     };
     Attrs {
         gpu,
-        gpu_execute: protect
-            & (PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ | PAGE_GRAPHICS_EXECUTE_READWRITE)
-            != 0,
+        gpu_execute,
         cpu,
         coherent,
         gpu_uncached,
@@ -175,6 +181,7 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
 /// The title reserved a placeholder at `[at, at + len)`: views may fill it later.
 pub fn reserved(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
+        forget(&mut book(), s);
         tell(Told::Reserve(s));
     }
 }
@@ -182,6 +189,7 @@ pub fn reserved(at: usize, len: usize) {
 /// The title released the placeholder at `[at, at + len)` and what was mapped there.
 pub fn released(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
+        forget(&mut book(), s);
         tell(Told::Release(s));
     }
 }
@@ -222,24 +230,105 @@ pub fn protected(at: usize, len: usize, prot: Protection) {
 
 // --- Allocations ------------------------------------------------------------------------
 
-/// The title has private memory at `[at, at + len)` with these attributes.
+/// What each allocated range is now, by its first address: its end and its attributes.
+/// On the console a range's CPU caching (write-combined, uncached) and its coherency are
+/// fixed when it is reserved; a later commit or protection asking otherwise keeps them
+/// and only changes what the GPU may do. Kept here so that a new protection
+/// ([`described`]) or a use the device layer learns ([`hinted`]) is said to `mem` with
+/// what the range was allocated as.
+type Book = BTreeMap<u64, (u64, Attrs)>;
+
+static BOOK: Mutex<Book> = Mutex::new(BTreeMap::new());
+
+fn book() -> MutexGuard<'static, Book> {
+    BOOK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cuts the record across `at`, if one is, in two at `at`.
+fn split(book: &mut Book, at: u64) {
+    if let Some((&start, &(end, attrs))) = book.range(..at).next_back()
+        && end > at
+    {
+        book.insert(start, (at, attrs));
+        book.insert(at, (end, attrs));
+    }
+}
+
+/// Drops what is recorded inside `s` (records across its ends keep their outer parts).
+fn forget(book: &mut Book, s: Span) {
+    split(book, s.start);
+    split(book, s.end);
+    let inside: Vec<u64> = book.range(s.start..s.end).map(|(&start, _)| start).collect();
+    for start in inside {
+        book.remove(&start);
+    }
+}
+
+/// Changes the records inside `s` with `change`; returns `s` in pieces as they are now:
+/// recorded pieces as changed, the others (nothing recorded) as `gap`.
+fn redescribe(book: &mut Book, s: Span, change: impl Fn(Attrs) -> Attrs, gap: Attrs) -> Vec<(Span, Attrs)> {
+    split(book, s.start);
+    split(book, s.end);
+    let mut pieces = Vec::new();
+    let mut at = s.start;
+    for (&start, (end, attrs)) in book.range_mut(s.start..s.end) {
+        if start > at {
+            pieces.push((Span::new(at, start), gap));
+        }
+        *attrs = change(*attrs);
+        pieces.push((Span::new(start, *end), *attrs));
+        at = *end;
+    }
+    if at < s.end {
+        pieces.push((Span::new(at, s.end), gap));
+    }
+    pieces
+}
+
+/// The title has private memory at `[at, at + len)` with these attributes (those of
+/// its reservation: kept for [`described`] and [`hinted`]).
 pub fn allocated(at: usize, len: usize, attrs: Attrs) {
     if let Some(s) = span(at, len) {
+        let mut book = book();
+        forget(&mut book, s);
+        book.insert(s.start, (s.end, attrs));
         tell(Told::Allocate(s, attrs));
     }
 }
 
 /// The title described `[at, at + len)` again (a new protection or commit of memory it
-/// has).
+/// has). As on the console, only what the GPU may do (its access, whether it executes)
+/// is taken from `attrs` where the range was allocated here: the CPU caching, the
+/// coherency, the GPU caching and the use hint stay those it was allocated with.
+/// Elsewhere `attrs` is said as it is.
 pub fn described(at: usize, len: usize, attrs: Attrs) {
     if let Some(s) = span(at, len) {
-        tell(Told::SetAttrs(s, attrs));
+        let mut book = book();
+        let change = |was: Attrs| Attrs { gpu: attrs.gpu, gpu_execute: attrs.gpu_execute, ..was };
+        for (piece, now) in redescribe(&mut book, s, change, attrs) {
+            tell(Told::SetAttrs(piece, now));
+        }
     }
 }
 
-/// The title freed its private memory at `[at, at + len)`.
+/// The device layer learned what `[at, at + len)` is used for (descriptor heaps,
+/// indirect arguments): said with that hint and otherwise as recorded (as read-write
+/// memory, cached, where nothing is). Kept for later descriptions of the range.
+pub fn hinted(at: usize, len: usize, hint: UseHint) {
+    if let Some(s) = span(at, len) {
+        let mut book = book();
+        let gap = attrs(PAGE_READWRITE, hint);
+        for (piece, now) in redescribe(&mut book, s, |was| Attrs { hint, ..was }, gap) {
+            tell(Told::SetAttrs(piece, now));
+        }
+    }
+}
+
+/// The title freed its private memory at `[at, at + len)` (what is recorded of it goes:
+/// a part committed again later is described from its new protection alone).
 pub fn freed(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
+        forget(&mut book(), s);
         tell(Told::Free(s));
     }
 }
@@ -514,5 +603,69 @@ mod tests {
         assert_eq!(attrs(PAGE_GRAPHICS_NOACCESS, UseHint::Unknown).gpu, GpuAccess::None);
         assert_eq!(attrs(0x04, UseHint::Unknown).gpu, GpuAccess::ReadWrite);
         assert!(attrs(PAGE_GRAPHICS_EXECUTE_READ, UseHint::Unknown).gpu_execute);
+        // Command buffers are made like fence memory, but the GPU executes them.
+        let commands = attrs(
+            PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE | PAGE_GRAPHICS_NOCACHE | PAGE_GRAPHICS_COHERENT,
+            UseHint::Unknown,
+        );
+        assert_eq!(commands.hint, UseHint::Unknown);
+        assert_eq!(vcs_mem::Class::initial(commands), vcs_mem::Class::Interpreted);
+    }
+
+    /// A new protection keeps what the range was allocated with (CPU caching,
+    /// coherency, GPU caching, hint) and takes the new GPU access, piece by
+    /// piece; a hint is kept for later descriptions; what was freed is
+    /// described as told.
+    #[test]
+    fn descriptions_keep_what_the_range_was_allocated_with() {
+        use testing::{Recorder, Told as Got};
+        let _serial = testing::serial();
+        let recorder = Recorder::default();
+        install(Box::new(recorder.clone()));
+        // Above the user address space: no other test's memory.
+        let at = 0x9000_0000_0000_usize;
+        let s = |from: usize, len: usize| Span::at(from as u64, len as u64).unwrap();
+        let wc_read = attrs(PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_GRAPHICS_READONLY, UseHint::Unknown);
+        allocated(at, 0x2_0000, wc_read);
+        // Uncached and GPU-coherent asked later: kept write-combined, made GPU-writable.
+        let asked = attrs(
+            PAGE_READWRITE | PAGE_NOCACHE | PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_COHERENT | PAGE_GRAPHICS_NOCACHE,
+            UseHint::Unknown,
+        );
+        assert_eq!(asked.hint, UseHint::Labels);
+        described(at + 0x1_0000, 0x1_0000, asked);
+        let rw = Attrs { gpu: GpuAccess::ReadWrite, ..wc_read };
+        // Descriptors across the allocation and past it.
+        hinted(at, 0x3_0000, UseHint::Descriptors);
+        // A protection over the hinted range keeps the hint.
+        described(at, 0x1_0000, attrs(PAGE_READWRITE | PAGE_GRAPHICS_READONLY, UseHint::Unknown));
+        freed(at, 0x2_0000);
+        described(at, 0x1_0000, asked);
+        hinted(at, 0x1_0000, UseHint::IndirectArgs);
+        uninstall();
+
+        let mine: Vec<Got> = recorder
+            .told()
+            .into_iter()
+            .filter(|t| matches!(t, Got::Allocate(sp, _) | Got::Describe(sp, _) | Got::Free(sp) if sp.start >= at as u64))
+            .collect();
+        let d = |sp, a| Got::Describe(sp, a);
+        let hint = |a: Attrs, hint| Attrs { hint, ..a };
+        assert_eq!(
+            mine,
+            [
+                Got::Allocate(s(at, 0x2_0000), wc_read),
+                d(s(at + 0x1_0000, 0x1_0000), rw),
+                d(s(at, 0x1_0000), hint(wc_read, UseHint::Descriptors)),
+                d(s(at + 0x1_0000, 0x1_0000), hint(rw, UseHint::Descriptors)),
+                d(s(at + 0x2_0000, 0x1_0000), attrs(PAGE_READWRITE, UseHint::Descriptors)),
+                d(s(at, 0x1_0000), hint(wc_read, UseHint::Descriptors)),
+                Got::Free(s(at, 0x2_0000)),
+                d(s(at, 0x1_0000), asked),
+                d(s(at, 0x1_0000), attrs(PAGE_READWRITE, UseHint::IndirectArgs)),
+            ]
+        );
+        assert_eq!(vcs_mem::Class::initial(attrs(PAGE_READWRITE, UseHint::Descriptors)), vcs_mem::Class::Interpreted);
+        assert!(book().range(at as u64..).next().is_none(), "nothing recorded once freed");
     }
 }

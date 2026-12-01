@@ -12,9 +12,16 @@
 //!
 //! shortcut: only vertex plus pixel pipelines from streams and compute
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only. The 32-byte
-//! packet after the header stays zero: titles only copy it inline, which
-//! our null command-list limits keep from running.
+//! and the plain graphics description, keep their containers only.
+//!
+//! **The packet.** Every console pipeline object holds, right after its
+//! header (offset 0x10), the 8-dword command packet that sets it. The
+//! title's inlined code reads it whatever the command-list limits: setting a
+//! pipeline copies all 8 dwords into the list's pipeline shadow before the
+//! limit check, the root-argument writers read the shadow's geometry and
+//! tessellation bits, compute dispatches read the wave32 bit, and the title
+//! may copy the packet into its own bundles and indirect records. The
+//! runtime that makes the pipeline chooses the packet; ours is [`packet`].
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
@@ -755,7 +762,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
-    let pipeline = Box::new(Pipeline {
+    let kinds = packet_kinds(&shaders);
+    let mut pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         #[cfg(windows)]
@@ -769,14 +777,147 @@ fn hand_out(
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
     });
+    let address = std::ptr::from_ref(&*pipeline) as u64;
+    pipeline.packet = packet(address, kinds);
     #[cfg(windows)]
-    let pointer = std::ptr::from_ref(&*pipeline) as usize;
+    let pointer = address as usize;
     let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
     #[cfg(windows)]
     if let Some(trace) = trace {
         trace.record(if result == crate::object::S_OK { pointer } else { 0 }, result);
     }
     result
+}
+
+/// What the packet says of a pipeline ([`packet`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketKinds {
+    pub compute: bool,
+    /// Compute: its program runs in waves of 32 lanes.
+    pub wave32: bool,
+    /// Graphics: a stage runs on the hardware hull stage (tessellation).
+    pub tessellation: bool,
+    /// Graphics: a stage runs on the hardware geometry stage.
+    pub geometry: bool,
+}
+
+/// The packet's header: a type-3 packet with an opcode no hardware packet
+/// uses, so a reader of command buffers that does not know it skips it by
+/// its count.
+pub const PACKET_OPCODE: u32 = 0xFE;
+/// The context hash's tessellation and geometry bits, the wave32 bit of
+/// dword 4 (the console's own places for them).
+pub const PACKET_TESSELLATION: u32 = 0x1;
+pub const PACKET_GEOMETRY: u32 = 0x2;
+pub const PACKET_WAVE32: u32 = 0x10_0000;
+/// Dword 4's mark of a compute pipeline.
+pub const PACKET_COMPUTE: u32 = 0x8000_0000;
+/// The one-dword filler packet the console pads with.
+pub const PACKET_FILLER: u32 = 0x8000_0000;
+
+/// The 8 dwords at offset 0x10 of the pipeline object at `address`, laid out
+/// as the console's pipeline descriptor: a header, the context hash, then
+/// data; graphics uses 6 dwords, compute 7; the rest is filler.
+///
+/// | Dword | Holds |
+/// |---|---|
+/// | 0 | header: type 3, opcode [`PACKET_OPCODE`], body count (5 graphics, 6 compute) |
+/// | 1 | context hash: serial << 2, tessellation (bit 0), geometry (bit 1) |
+/// | 2, 3 | the object's address, low then high |
+/// | 4 | wave32 (bit 20), compute mark (bit 31) |
+/// | 5 | the serial (unique per process) |
+/// | 6 | compute: 0; graphics: filler |
+/// | 7 | filler |
+///
+/// The address and serial let a reader of the title's own bundles or indirect
+/// records find the pipeline again ([`pipeline_of_packet`]).
+pub fn packet(address: u64, kinds: PacketKinds) -> [u32; 8] {
+    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    packet_with_serial(address, kinds, serial)
+}
+
+fn packet_with_serial(address: u64, kinds: PacketKinds, serial: u32) -> [u32; 8] {
+    let body: u32 = if kinds.compute { 6 } else { 5 };
+    let header = 0xC000_0000 | (body - 1) << 16 | PACKET_OPCODE << 8;
+    let mut hash = serial << 2;
+    if !kinds.compute {
+        hash |= if kinds.tessellation { PACKET_TESSELLATION } else { 0 };
+        hash |= if kinds.geometry { PACKET_GEOMETRY } else { 0 };
+    }
+    let mut flags = 0;
+    if kinds.compute {
+        flags |= PACKET_COMPUTE;
+        flags |= if kinds.wave32 { PACKET_WAVE32 } else { 0 };
+    }
+    [
+        header,
+        hash,
+        address as u32,
+        (address >> 32) as u32,
+        flags,
+        serial,
+        if kinds.compute { 0 } else { PACKET_FILLER },
+        PACKET_FILLER,
+    ]
+}
+
+/// The pipeline object a packet of ours names (the object address in dwords 2
+/// and 3), checked against the packet the object holds; `None` for a packet
+/// that is not one of ours or names a pipeline whose packet differs.
+///
+/// # Safety
+/// The packet must come from a pipeline the title has not released.
+pub unsafe fn pipeline_of_packet(words: &[u32]) -> Option<This> {
+    let [header, _, low, high, _, _, ..] = *words else { return None };
+    if header & 0xC000_FF00 != 0xC000_0000 | PACKET_OPCODE << 8 {
+        return None;
+    }
+    let address = u64::from(low) | u64::from(high) << 32;
+    if address == 0 {
+        return None;
+    }
+    let this = address as This;
+    let body = ((header >> 16) & 0x3FFF) as usize + 1;
+    if body > 6 || words.len() <= body {
+        return None;
+    }
+    // SAFETY: the caller's promise: the packet names a live pipeline.
+    let held = unsafe { &(*this.cast::<Pipeline>()).packet };
+    (held[..=body] == words[..=body]).then_some(this)
+}
+
+/// What the packet says of a pipeline with these stages. A program's hardware
+/// stage decides when its container can be read: a vertex or mesh program
+/// the compiler put on the hardware geometry stage counts as geometry, since
+/// its root arguments must then be written to that stage's registers too
+/// (the reason the console's bits exist).
+fn packet_kinds(shaders: &[Arc<Shader>]) -> PacketKinds {
+    use vcs_shader::HwStage;
+    let mut kinds = PacketKinds::default();
+    for shader in shaders {
+        match shader.stage {
+            "compute" => kinds.compute = true,
+            "hull" | "domain" => kinds.tessellation = true,
+            "geometry" => kinds.geometry = true,
+            _ => {}
+        }
+        for program in shader.programs().unwrap_or_default() {
+            match program.stage {
+                HwStage::Cs => kinds.wave32 |= !program.wave64,
+                HwStage::Hs | HwStage::Ls => kinds.tessellation = true,
+                HwStage::Gs | HwStage::Es | HwStage::Ms => kinds.geometry = true,
+                _ => {}
+            }
+        }
+    }
+    if kinds.compute {
+        kinds.tessellation = false;
+        kinds.geometry = false;
+    } else {
+        kinds.wave32 = false;
+    }
+    kinds
 }
 
 /// Device method.
@@ -1568,6 +1709,69 @@ mod tests {
         }
     }
 
+    /// A compute pipeline's packet: a 7-dword packet our header names, the
+    /// wave32 bit of dword 4 from its program (wave32 here), no geometry or
+    /// tessellation bits, filler in dword 7; it leads back to the object.
+    #[test]
+    fn compute_packets_carry_wave32_and_lead_back() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode {
+                code: container.as_ptr(),
+                size: container.len(),
+            },
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        // What the title's inlined code reads: the 8 dwords at offset 0x10.
+        // SAFETY: `p` is one of our pipelines.
+        let words = unsafe { *p.cast::<u8>().add(0x10).cast::<[u32; 8]>() };
+        assert_eq!(words[0], 0xC005_FE00, "type 3, six body dwords");
+        assert_eq!(words[1] & 3, 0);
+        assert_ne!(words[4] & PACKET_WAVE32, 0, "wave32 program");
+        assert_ne!(words[4] & PACKET_COMPUTE, 0);
+        assert_eq!(u64::from(words[2]) | u64::from(words[3]) << 32, p as u64);
+        assert_eq!((words[6], words[7]), (0, PACKET_FILLER));
+        // SAFETY: `p` is live.
+        assert_eq!(unsafe { pipeline_of_packet(&words[..7]) }, Some(p));
+        let mut other = words;
+        other[5] ^= 1;
+        // SAFETY: as above.
+        assert_eq!(unsafe { pipeline_of_packet(&other[..7]) }, None, "a packet the object does not hold");
+    }
+
+    /// Graphics packets: six dwords, then filler; the context hash's bits
+    /// follow the stages (hull or domain: tessellation; geometry: geometry);
+    /// a wave64 compute program leaves dword 4's wave32 bit clear; each
+    /// pipeline has its own serial.
+    #[test]
+    fn graphics_packets_carry_their_stage_bits() {
+        let plain = PacketKinds::default();
+        let p = packet_with_serial(0x1234_5678_9ABC, plain, 7);
+        assert_eq!(p, [0xC004_FE00, 7 << 2, 0x5678_9ABC, 0x1234, 0, 7, PACKET_FILLER, PACKET_FILLER]);
+        let tess = PacketKinds {
+            tessellation: true,
+            geometry: true,
+            ..plain
+        };
+        assert_eq!(packet_with_serial(0, tess, 1)[1] & 3, PACKET_TESSELLATION | PACKET_GEOMETRY);
+        let wave64 = PacketKinds {
+            compute: true,
+            ..plain
+        };
+        assert_eq!(packet_with_serial(0, wave64, 1)[4], PACKET_COMPUTE);
+        // Stage names alone (containers that do not read) still set the bits.
+        // Containers are shared by content: each stage gets bytes of its own.
+        let shader = |stage: &'static str| super::shader(stage, format!("packet test {stage}").as_bytes());
+        let kinds = packet_kinds(&[shader("vertex"), shader("hull"), shader("domain"), shader("pixel")]);
+        assert!(kinds.tessellation && !kinds.geometry && !kinds.compute);
+        let kinds = packet_kinds(&[shader("vertex"), shader("geometry"), shader("pixel")]);
+        assert!(kinds.geometry && !kinds.tessellation);
+        assert_ne!(packet(0, plain)[5], packet(0, plain)[5]);
+    }
+
     /// `DeserializeComputePipelineStateX` makes a pipeline of that container;
     /// one with a part missing or a program that does not read fails with
     /// `out` null.
@@ -1704,7 +1908,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    /// The stream layout the title builds (title+0x86f090): root
+    /// The stream layout the title builds: root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.

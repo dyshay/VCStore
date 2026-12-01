@@ -105,6 +105,13 @@ impl Front for DropFront {
             Call::Present { .. } => {
                 self.presents.fetch_add(1, Ordering::Relaxed);
             }
+            Call::Kickoff { commands, .. } | Call::Close { commands, .. } => {
+                let works = commands.iter().filter(|c| matches!(c, Command::Work { .. })).count();
+                self.commands.fetch_add(works as u64, Ordering::Relaxed);
+            }
+            Call::ExecuteOpen { .. } => {
+                self.lists.fetch_add(1, Ordering::Relaxed);
+            }
             Call::Signal { .. } | Call::WaitFence { .. } => {}
         }
     }

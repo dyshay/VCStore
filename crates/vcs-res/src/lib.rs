@@ -35,7 +35,7 @@ mod compilemem;
 #[cfg(windows)]
 mod compose;
 #[cfg(windows)]
-mod format;
+pub mod format;
 #[cfg(windows)]
 mod gpudetile;
 #[cfg(windows)]
@@ -58,3 +58,41 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 pub mod signature;
+
+/// The device methods the resource side answers, for the device layer's
+/// table: (byte offset in the console device's table, method). Offsets as
+/// the console's newest device interface lays them out.
+#[cfg(windows)]
+#[must_use]
+pub fn device_methods() -> [(usize, *const ()); 8] {
+    [
+        (0x50, pipeline::create_graphics as *const ()),
+        (0x58, pipeline::create_compute as *const ()),
+        (0x80, root::create as *const ()),
+        (0x148, signature::create as *const ()),
+        (0x1f0, pipeline::create_compute_x as *const ()),
+        (0x218, pipeline::deserialize_compute as *const ()),
+        (0x2b0, pipeline::create_stream as *const ()),
+        (0x228, object::ignore as *const ()),
+    ]
+}
+
+/// A command signature's record stride and arguments (type, then up to
+/// three fields each); `None` for null.
+#[cfg(windows)]
+#[must_use]
+pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
+    signature::layout(this).map(|(s, a)| (s, a.to_vec()))
+}
+
+/// The serial a pipeline's packet carries (dword 5), which names it in a
+/// list's stream; 0 for null.
+#[cfg(windows)]
+#[must_use]
+pub fn pipeline_serial(this: object::This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: one of our pipelines: its packet starts at offset 0x10.
+    unsafe { this.cast::<u8>().add(0x10).cast::<[u32; 8]>().read()[5] }
+}

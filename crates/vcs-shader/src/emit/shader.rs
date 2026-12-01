@@ -111,8 +111,11 @@ pub fn program_key(container: &[u8]) -> u32 {
         .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
-/// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
-pub const MEMORY_PAGES: u32 = 1 << 21;
+/// Entries of the [`SLOT_MEMORY`] directory: title addresses below 256 GiB
+/// (2^22 pages of 64 KiB): all the graphics memory the console's GPU page
+/// tables cover, 159.375 GiB with their default size, up to 8 units of
+/// 4 MiB. The HLE places no title memory above it.
+pub const MEMORY_PAGES: u32 = 1 << 22;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;

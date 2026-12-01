@@ -255,6 +255,13 @@ impl D3d12Host {
         Arc::clone(&read(&self.queues)[id.0 as usize])
     }
 
+    /// The last submission of `queue` the card has finished (its fence's value).
+    #[must_use]
+    pub fn queue_completed(&self, queue: HostQueueId) -> u64 {
+        // SAFETY: a fence of ours.
+        unsafe { self.queue(queue).fence.GetCompletedValue() }
+    }
+
     fn bind_heap(&self, kind: HostKind, list: &ID3D12GraphicsCommandList) {
         if kind == HostKind::Copy {
             return;
@@ -925,6 +932,51 @@ pub struct SwapChain {
     output: ID3D12Resource,
     waitable: HANDLE,
     tearing: bool,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    capture: Option<Box<dyn CaptureSink>>,
+}
+
+/// A presented image copied into a read-back buffer: ready once `queue` has finished
+/// submission `value` ([`D3d12Host::queue_completed`]). Rows are `pitch` bytes apart,
+/// RGBA 8 bits a channel.
+pub struct Readback {
+    pub buffer: ID3D12Resource,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub queue: HostQueueId,
+    pub value: u64,
+}
+
+// SAFETY: a read-back buffer, mapped by one thread once the card is done with it.
+unsafe impl Send for Readback {}
+
+impl Readback {
+    /// The image, rows packed and opaque, once the card has finished; `None` if the
+    /// buffer does not map.
+    #[must_use]
+    pub fn rgba(&self) -> Option<Vec<u8>> {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of ours whose copy has finished.
+        unsafe { self.buffer.Map(0, None, Some(&raw mut p)) }.ok()?;
+        let len = self.pitch as usize * self.height as usize;
+        // SAFETY: the mapped buffer holds `len` bytes.
+        let data = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
+        let rows = crate::capture::pack_rows(data, self.width, self.height, self.pitch as usize);
+        // SAFETY: mapped above.
+        unsafe { self.buffer.Unmap(0, None) };
+        rows
+    }
+}
+
+/// Which presented frames are captured, and where they go.
+pub trait CaptureSink: Send {
+    /// Whether the frame being presented now is captured.
+    fn wanted(&mut self) -> bool;
+    /// A capture, recorded and submitted (not finished on the card yet).
+    fn taken(&mut self, readback: Readback);
 }
 
 // SAFETY: DXGI swap chains are used from the submitting thread only; the waitable object
@@ -997,6 +1049,10 @@ impl SwapChain {
                 output,
                 waitable,
                 tearing,
+                width,
+                height,
+                format,
+                capture: None,
             })
         }
     }
@@ -1018,6 +1074,70 @@ impl SwapChain {
         }
         drop(self);
         Ok(())
+    }
+
+    /// Frames to capture (`None`: none).
+    pub fn set_capture(&mut self, sink: Option<Box<dyn CaptureSink>>) {
+        self.capture = sink;
+    }
+
+    /// Records a copy of the output (in the copy-source state) into a new read-back
+    /// buffer; the buffer and its row pitch.
+    fn record_readback(&self, host: &D3d12Host, list: &ID3D12GraphicsCommandList) -> Option<(ID3D12Resource, u32)> {
+        let pitch = (self.width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let buffer = buffer(host.device(), u64::from(pitch) * u64::from(self.height), D3D12_HEAP_TYPE_READBACK).ok()?;
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer; the buffer outlives the list's execution.
+            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: self.format,
+                        Width: self.width,
+                        Height: self.height,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above, for the output.
+            pResource: unsafe { std::mem::transmute_copy(&self.output) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: an open list of ours; both locations are alive.
+        unsafe { list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None) };
+        Some((buffer, pitch))
+    }
+
+    /// Copies the output into a read-back buffer now, on `queue`, outside a present
+    /// (the capture at the end of a run).
+    pub fn capture_now(&self, host: &D3d12Host, queue: HostQueueId) -> Option<Readback> {
+        let rec = host.open(HostKind::Direct).ok()?;
+        // SAFETY: our output, recorded into a list of ours on the chain's queue.
+        unsafe {
+            rec.list.ResourceBarrier(&[transition(&self.output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        let taken = self.record_readback(host, &rec.list);
+        // SAFETY: as above.
+        unsafe {
+            rec.list.ResourceBarrier(&[transition(&self.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        let list = host.close(rec).ok()?;
+        let value = host.execute(queue, vec![list]).ok()?;
+        let (buffer, pitch) = taken?;
+        Some(Readback {
+            buffer,
+            width: self.width,
+            height: self.height,
+            pitch,
+            queue,
+            value,
+        })
     }
 
     /// Signalled when the chain can take another frame: what the HLE's frame event
@@ -1138,6 +1258,10 @@ impl Presenter<D3d12Host> for SwapChain {
                 ),
             ]);
             rec.list.CopyResource(&back, &self.output);
+            // The image shown, read back from our own output on the same list (never
+            // the desktop or another window).
+            let wanted = self.capture.as_mut().is_some_and(|c| c.wanted());
+            let taken = if wanted { self.record_readback(host, &rec.list) } else { None };
             rec.list.ResourceBarrier(&[
                 transition(
                     &self.output,
@@ -1153,8 +1277,18 @@ impl Presenter<D3d12Host> for SwapChain {
             let Ok(list) = host.close(rec) else {
                 return PresentOutcome::Skipped;
             };
-            if host.execute(queue, vec![list]).is_err() {
+            let Ok(value) = host.execute(queue, vec![list]) else {
                 return PresentOutcome::Skipped;
+            };
+            if let (Some((buffer, pitch)), Some(sink)) = (taken, self.capture.as_mut()) {
+                sink.taken(Readback {
+                    buffer,
+                    width: self.width,
+                    height: self.height,
+                    pitch,
+                    queue,
+                    value,
+                });
             }
             let flags = if self.tearing {
                 DXGI_PRESENT_ALLOW_TEARING

@@ -389,3 +389,67 @@ fn device_clocks_move_and_queue_priorities_are_kept() {
     );
     assert!(g1 > g0 && s1 > s0, "gpu {g0} -> {g1}, system {s0} -> {s1}");
 }
+
+/// A cleared output, presented with a capture asked for, reads back as that colour in the
+/// PNG written from it; the capture at the end does too.
+#[test]
+fn device_captures_the_presented_image() {
+    use std::sync::Mutex;
+
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    struct Keep(Arc<Mutex<Vec<Readback>>>);
+    impl CaptureSink for Keep {
+        fn wanted(&mut self) -> bool {
+            true
+        }
+        fn taken(&mut self, r: Readback) {
+            self.0.lock().unwrap().push(r);
+        }
+    }
+    let Some(device) = device() else { return };
+    let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    // SAFETY: a plain window of a system class, destroyed at the end.
+    let hwnd = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("vcs-gpu-back capture"), WS_OVERLAPPEDWINDOW, 0, 0, 64, 32, None, None, None, None)
+    }
+    .expect("window");
+    let mut chain = SwapChain::new(&host, q, hwnd, 64, 32, DXGI_FORMAT_R8G8B8A8_UNORM).expect("swap chain");
+    // Clear the output to a colour.
+    // SAFETY: a heap and a view of ours, recorded and run before the present.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .expect("rtv heap");
+        let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+        device.CreateRenderTargetView(chain.output(), None, rtv);
+        let rec = host.open(HostKind::Direct).expect("list");
+        rec.list.ClearRenderTargetView(rtv, &[1.0, 0.5, 0.0, 1.0], None);
+        let list = host.close(rec).expect("closed");
+        host.execute(q, vec![list]).expect("executed");
+    }
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    chain.set_capture(Some(Box::new(Keep(Arc::clone(&kept)))));
+    assert!(matches!(chain.present(&host, q, &[]), PresentOutcome::Shown { .. }));
+    let end = chain.capture_now(&host, q).expect("capture at the end");
+    let mut readbacks = std::mem::take(&mut *kept.lock().unwrap());
+    readbacks.push(end);
+    for r in &readbacks {
+        let start = std::time::Instant::now();
+        while host.queue_completed(r.queue) < r.value {
+            assert!(start.elapsed() < Duration::from_secs(10), "the copy finishes");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let rgba = r.rgba().expect("maps");
+        let png = crate::capture::png_rgba(r.width, r.height, &rgba, 1).expect("png");
+        let (w, h, back) = crate::capture::read_png_rgba(&png).expect("reads");
+        assert_eq!((w, h), (64, 32));
+        assert!(back[0] == 255 && (127..=128).contains(&back[1]) && back[2] == 0 && back[3] == 255, "the cleared colour: {:?}", &back[..4]);
+    }
+    chain.close(&host, q).expect("closes");
+    // SAFETY: our window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}

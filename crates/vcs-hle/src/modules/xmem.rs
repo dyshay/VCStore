@@ -25,7 +25,7 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -150,25 +150,148 @@ fn note_gpu_protection(at: usize, size: usize, asked: u32) {
 }
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
+/// The XMem flag bit that makes memory graphics memory (CPU-only is bit 0
+/// alone).
+const GRAPHICS_BIT: u64 = 2;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// `XMEM_2MB_ALIGN`: a 2 MiB-aligned address, whatever the page size.
 const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
-/// The last address bit the GPU's by-address directory reaches
-/// (`vcs_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
-/// Title memory above it is read as 0 by shaders that reach it by address
-/// (page 0x1fffff, "pages that had no copy"); placed there it loses vehicle
-/// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
-const TITLE_TOP_BITS: u32 = 37;
+/// The addresses the GPU's by-address directory reaches, one past the last
+/// (`vcs_shader::emit::MEMORY_PAGES` = 2^22 pages of 64 KiB = 256 GiB; kept
+/// in step by hand: this crate does not depend on the shader crate). Title
+/// memory above it would read as 0 in shaders that reach it by address (its
+/// pages clamp to the directory's last entry, never filled), so none is
+/// placed there, whatever the title configured.
+const DIRECTORY_REACH: u64 = 256 << 30;
 
-/// Address space kept free for the title in [4 GiB, 2^37) from the start
-/// (`VCSTORE_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the
-/// window is full by the time the title asks for its 6.5 GB heap
-/// (`XMemVirtualAlloc refused size=6538919936 ... os error 8`, then the
-/// crash at +0x1e6c284): reservations made after ours take it. The spare
-/// is given back and the title's request is tried again.
+const GIB: u64 = 1 << 30;
+
+/// The GPU's virtual memory as the title configured it (or did not): the
+/// device layer's `D3D12ConfigureVirtualMemoryX`, or creating a device,
+/// which configures it with the defaults if the title has not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirtualMemory {
+    /// Configured (by the title, by a device, by default): fixed from then on.
+    configured: bool,
+    /// 32-bit graphics memory from 1 GiB, not 2 GiB (the configuration's
+    /// legacy lower-bound flag).
+    legacy_low: bool,
+    /// The GPU page tables' size, in 4 MiB units as the title gave it (0:
+    /// the default).
+    page_tables: u32,
+}
+
+/// The configuration's flag for the legacy lower bound of 32-bit graphics
+/// memory (1 GiB).
+const VM_LEGACY_LOWER_BOUND: u32 = 1;
+/// The page tables' default size, in 4 MiB units.
+const PAGE_TABLES_DEFAULT: u32 = 5;
+/// The page tables' largest size, in 4 MiB units (more is taken as this).
+const PAGE_TABLES_MAX: u32 = 33;
+
+impl VirtualMemory {
+    const DEFAULT: Self = Self { configured: false, legacy_low: false, page_tables: 0 };
+
+    /// The first address of 32-bit graphics memory: 2 GiB, or 1 GiB with
+    /// the legacy flag. It ends at 4 GiB.
+    fn low_32bit(self) -> u64 {
+        if self.legacy_low { GIB } else { 2 * GIB }
+    }
+
+    /// One past the last graphics address the page tables cover. The
+    /// console documents ~159.375 GiB for the default 5 units; that each
+    /// 4 MiB of page tables maps 32 GiB of 64 KiB pages (8-byte entries),
+    /// less a fixed 640 MiB, is our inference from it. Never past 40 bits.
+    fn page_table_end(self) -> u64 {
+        let units = match self.page_tables {
+            0 => PAGE_TABLES_DEFAULT,
+            n => n.min(PAGE_TABLES_MAX),
+        };
+        (u64::from(units) * 32 * GIB - (640 << 20)).min(1 << 40)
+    }
+
+    /// One past the last address title memory is placed at: the page
+    /// tables' end, below the by-address directory's reach.
+    fn top(self) -> u64 {
+        self.page_table_end().min(DIRECTORY_REACH)
+    }
+
+    /// The first and one-past-last valid graphics addresses, as the
+    /// configuration call reports them: from the 32-bit window's start up
+    /// to [`VirtualMemory::top`].
+    fn valid(self) -> (u64, u64) {
+        (self.low_32bit(), self.top())
+    }
+}
+
+static VIRTUAL_MEMORY: Mutex<VirtualMemory> = Mutex::new(VirtualMemory::DEFAULT);
+/// Graphics memory was allocated (`XMemVirtualAlloc` with graphics flags):
+/// the configuration can no longer change.
+static GRAPHICS_ALLOCATED: AtomicBool = AtomicBool::new(false);
+
+fn virtual_memory() -> VirtualMemory {
+    *VIRTUAL_MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Configures where graphics memory goes, as `D3D12ConfigureVirtualMemoryX`
+/// does: `flags` (bit 0: 32-bit graphics memory from 1 GiB, not 2 GiB) and
+/// the page tables' size in 4 MiB units (0: the default, 5; clamped to
+/// 1..=33). `Ok` with the first and one-past-last valid graphics addresses
+/// if configured; `Err` with the ones in force if graphics memory was
+/// allocated or the memory configured already (the console fails then,
+/// and still reports them). Past the by-address directory's reach (256
+/// GiB) the end is capped there, with a warning.
+pub fn configure_virtual_memory(flags: u32, page_table_4mb_pages: u32) -> Result<(u64, u64), (u64, u64)> {
+    let mut vm = VIRTUAL_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let refused = GRAPHICS_ALLOCATED.load(Ordering::Acquire) || vm.configured;
+    let asked = VirtualMemory {
+        configured: true,
+        legacy_low: flags & VM_LEGACY_LOWER_BOUND != 0,
+        page_tables: page_table_4mb_pages,
+    };
+    configure_in(&mut vm, refused, asked)
+}
+
+/// [`configure_virtual_memory`] on `vm`: `asked` unless `refused`.
+fn configure_in(vm: &mut VirtualMemory, refused: bool, asked: VirtualMemory) -> Result<(u64, u64), (u64, u64)> {
+    if refused {
+        tracing::warn!(?asked, now = ?*vm, "graphics virtual memory configured too late: kept as it was");
+        return Err(vm.valid());
+    }
+    if asked.page_table_end() > DIRECTORY_REACH {
+        tracing::warn!(
+            page_tables = asked.page_tables,
+            end_gib = asked.page_table_end() >> 30,
+            reach_gib = DIRECTORY_REACH >> 30,
+            "graphics virtual memory configured past the by-address directory's reach: title memory placed below it"
+        );
+    }
+    *vm = asked;
+    tracing::info!(?asked, valid = ?vm.valid(), "graphics virtual memory configured");
+    Ok(vm.valid())
+}
+
+/// Creating a device configures graphics memory with the defaults if the
+/// title has not configured it.
+pub fn configure_default() {
+    let mut vm = VIRTUAL_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    vm.configured = true;
+}
+
+/// 64-bit graphics memory: its first address (4 GiB) and one past its last
+/// (the page tables' end, below the by-address directory's reach).
+pub fn graphics_window() -> (u64, u64) {
+    (4 * GIB, virtual_memory().top())
+}
+
+/// Address space kept free for the title in its 64-bit window from the
+/// start (`VCSTORE_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs
+/// the window is full by the time the title asks for a large heap:
+/// reservations made after ours take it, the title's request is refused and
+/// it fails. The spare is given back and the title's request is tried again.
 static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 /// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
@@ -334,8 +457,7 @@ fn reserve_first_fit(
     protect: u32,
 ) -> Option<*mut c_void> {
     let step = align.max(64 << 10).next_power_of_two();
-    // Not from 0 (the 32-bit window's start): a null address is the system's
-    // to choose, anywhere.
+    // Never from 0: a null address is the system's to choose, anywhere.
     let mut from = lowest.max(step);
     for _ in 0..4 {
         let at = first_fit(regions(from, highest), from, highest, size, align)?;
@@ -364,22 +486,26 @@ fn refuse_for_test(size: usize) -> bool {
     size >> 20 == at_least >> 20 && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The addresses XMem `flags` allow, first and last: the low 4 GiB for
-/// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
-/// title's big pools would otherwise crowd out) up to 46 down to 40 bits
-/// from the field at bit 12, or 40 bits without one: the console keeps
-/// title memory there, and its ray-tracing structures must be (
-/// the title's BVH builder refuses one above; the title asks for its GPU heap
-/// with no field). Decision 0001.
+/// The addresses XMem `flags` allow, first and last: [2 GiB, 4 GiB) for
+/// 32-bit memory ([1 GiB, 4 GiB) with the configuration's legacy flag), as
+/// the console assigns them; else from 4 GiB (kept for 32-bit requests,
+/// which large pools would otherwise crowd out) up to 46 down to 40 bits
+/// from the field at bit 12, or 40 bits without one, and below the GPU page
+/// tables' end ([`VirtualMemory::top`], 159.375 GiB by default): the console
+/// keeps graphics memory there, and ray-tracing structures must be below 40
+/// bits. Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
+    address_range_in(flags, virtual_memory())
+}
+
+/// [`address_range`] under the configuration `vm`.
+fn address_range_in(flags: u64, vm: VirtualMemory) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
+        _ => return (vm.low_32bit() as usize, u32::MAX as usize),
     };
-    // Below the by-address directory's reach: the title's pools fit there
-    // many times over, and shaders read nothing above it.
-    (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
+    ((4 * GIB) as usize, ((1u64 << bits).min(vm.top()) - 1) as usize)
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -546,13 +672,18 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if !at.is_null() && flags & GRAPHICS_BIT != 0 {
+        GRAPHICS_ALLOCATED.store(true, Ordering::Release);
+    }
     if !at.is_null() {
         if kind & MEM_RESERVE_PLACEHOLDER != 0 {
             // Views fill it later (`XMemMapPhysicalPages`).
             mem::reserved(at as usize, size);
         } else if kind & MEM_RESERVE != 0 {
             // A fresh reservation: private memory with the attributes asked
-            // for (CPU caching, GPU access), its protection below.
+            // for (CPU caching, coherency, GPU access and caching: fixed from
+            // now on, as on the console), its protection below. The host's
+            // reservation takes only the CPU part.
             mem::allocated(at as usize, size, mem::attrs(asked, UseHint::Unknown));
             mem::protected(at as usize, size, mem::protection(protect));
         } else {
@@ -762,14 +893,51 @@ fn virtual_block(attributes: u64) -> bool {
     attributes >> MEMORY_TYPE_SHIFT & 0xf != 0 || attributes & ALLOC_32BIT != 0
 }
 
+/// The page protection the console gives memory of an `XMemAlloc` memory
+/// type: CPU caching (write-combined, uncached), GPU access, whether the GPU
+/// executes it (command buffers), its coherency and GPU caching. Physical
+/// types say nothing of the GPU.
+fn memory_type_protection(memory_type: u64) -> u32 {
+    const RW: u32 = PAGE_READWRITE;
+    const NOCACHE: u32 = 0x200;
+    const WC: u32 = 0x400;
+    const COHERENT: u32 = 0x2_0000;
+    const GPU_NOCACHE: u32 = 0x4_0000;
+    match memory_type {
+        // Graphics, write-combined.
+        0x1 => RW | WC | PAGE_GRAPHICS_READWRITE,
+        // Graphics, write-combined, the GPU only reads.
+        0x2 => RW | WC | PAGE_GRAPHICS_READONLY,
+        // Graphics, cacheable and coherent.
+        0x3 => RW | COHERENT | PAGE_GRAPHICS_READWRITE,
+        // Cacheable, not coherent, the GPU only reads; shader code (0xB) too:
+        // the GPU reads it, it is not a command buffer.
+        0x4 | 0xB => RW | PAGE_GRAPHICS_READONLY,
+        // Command buffers, write-combined.
+        0x5 => RW | WC | PAGE_GRAPHICS_EXECUTE_READWRITE | GPU_NOCACHE,
+        // Command buffers, cacheable.
+        0x6 => RW | PAGE_GRAPHICS_EXECUTE_READWRITE | GPU_NOCACHE | COHERENT,
+        // Physical: cacheable, write-combined, uncached.
+        0x8 => RW | WC,
+        0x9 => RW | NOCACHE,
+        // Fence memory: the GPU writes it past its caches, coherently.
+        0xA => RW | COHERENT | GPU_NOCACHE | PAGE_GRAPHICS_READWRITE,
+        // Executable, write-combined.
+        0xC => RW | WC | PAGE_GRAPHICS_EXECUTE_READWRITE,
+        // Heap (32-bit) and physical cacheable memory.
+        _ => RW,
+    }
+}
+
 /// A block of graphics (or physical, or 32-bit) memory: committed through
 /// [`XMemVirtualAlloc`], so the GPU side tracks it as title memory and
 /// watches its writes, at the asked alignment (a reservation is aligned to
 /// 64 KiB, or to 2 MiB for more; none above 512 KiB is named) and in
-/// 2 MiB pages if asked.
-// shortcut: the cache attributes of the memory types (write-combined,
-// uncached, GPU read-only, non-coherent, executable) are not applied: the
-// block is cacheable read-write host memory, as `XMemVirtualAlloc`'s is.
+/// 2 MiB pages if asked. It is asked for with its memory type's protection
+/// ([`memory_type_protection`]): the host's pages are cacheable read-write
+/// (only the CPU part reaches the host), and `mem` is told the whole of it
+/// (CPU caching, GPU access and execution, coherency), which places the
+/// block in its first class.
 fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     const ALLOCATION_GRANULARITY: usize = 64 << 10;
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
@@ -789,7 +957,8 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
         kind |= PAGES_2M;
     }
     let size = size.max(1);
-    let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
+    let protect = memory_type_protection(attributes >> MEMORY_TYPE_SHIFT & 0xf);
+    let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, protect);
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
     }
@@ -3573,14 +3742,169 @@ mod tests {
 
     #[test]
     fn title_memory_stays_within_the_by_address_directory() {
-        // Every 64-bit request: no field (40 bits on the console), and fields 1..=7.
-        for field in 0..8u64 {
-            let (lowest, highest) = address_range(field << 12);
-            assert_eq!(lowest, 1 << 32);
-            assert!(highest < 1 << TITLE_TOP_BITS, "field {field}: highest {highest:#x}");
+        // Every 64-bit request: no field (40 bits on the console), and fields
+        // 1..=7, with any page-table size.
+        for page_tables in [0, 1, 5, 8, 9, 33, 1000] {
+            let vm = VirtualMemory { configured: true, legacy_low: false, page_tables };
+            for field in 0..8u64 {
+                let (lowest, highest) = address_range_in(field << 12, vm);
+                assert_eq!(lowest, 1 << 32);
+                assert!((highest as u64) < DIRECTORY_REACH, "field {field}: highest {highest:#x}");
+                assert!((highest as u64) < vm.page_table_end(), "field {field}: highest {highest:#x}");
+            }
         }
-        // 32-bit requests keep the low 4 GiB.
-        assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    /// 32-bit graphics memory is placed in [2 GiB, 4 GiB) as the console
+    /// assigns it, or [1 GiB, 4 GiB) with the legacy lower bound.
+    #[test]
+    fn the_32bit_window_follows_the_lower_bound() {
+        let vm = VirtualMemory::DEFAULT;
+        assert_eq!(address_range_in(GRAPHICS | ADDRESS_32BIT, vm), (2 << 30, u32::MAX as usize));
+        let legacy = VirtualMemory { configured: true, legacy_low: true, page_tables: 0 };
+        assert_eq!(address_range_in(GRAPHICS | ADDRESS_32BIT, legacy), (1 << 30, u32::MAX as usize));
+        assert_eq!(legacy.valid().0, 1 << 30);
+        // The global configuration is the default in tests (nothing configures it).
+        assert_eq!(address_range(ADDRESS_32BIT), (2 << 30, u32::MAX as usize));
+    }
+
+    /// The 64-bit window ends where the page tables do: 159.375 GiB by
+    /// default, 31.375 GiB for one 4 MiB unit, 255.375 GiB for 8; past the
+    /// directory's reach (9 units and more) it is capped at 256 GiB.
+    #[test]
+    fn the_64bit_window_ends_at_the_page_tables_end() {
+        const MIB: u64 = 1 << 20;
+        let end = |page_tables| {
+            let vm = VirtualMemory { configured: true, legacy_low: false, page_tables };
+            (address_range_in(GRAPHICS, vm).1 as u64 + 1, vm.valid().1)
+        };
+        let default_end = 159 * GIB + 384 * MIB;
+        assert_eq!(VirtualMemory::DEFAULT.page_table_end(), default_end);
+        assert_eq!(end(0), (default_end, default_end));
+        assert_eq!(end(5), (default_end, default_end));
+        assert_eq!(end(1), (31 * GIB + 384 * MIB, 31 * GIB + 384 * MIB));
+        assert_eq!(end(8), (255 * GIB + 384 * MIB, 255 * GIB + 384 * MIB));
+        assert_eq!(end(9), (DIRECTORY_REACH, DIRECTORY_REACH));
+        assert_eq!(end(33), (DIRECTORY_REACH, DIRECTORY_REACH));
+        assert_eq!(VirtualMemory { configured: true, legacy_low: false, page_tables: 99 }.page_table_end(), 1 << 40);
+        // A 46-bit field changes nothing; nor does the 40-bit one.
+        let vm = VirtualMemory { configured: true, legacy_low: false, page_tables: 2 };
+        assert_eq!(address_range_in(1 << 12, vm).1 as u64 + 1, 63 * GIB + 384 * MIB);
+        assert_eq!(address_range_in(7 << 12, vm).1 as u64 + 1, 63 * GIB + 384 * MIB);
+    }
+
+    /// Configuring takes effect once; after a graphics allocation (or a
+    /// configuration, a device's) it is refused and reports what is in force.
+    #[test]
+    fn configuring_virtual_memory_is_refused_once_fixed() {
+        let mut vm = VirtualMemory::DEFAULT;
+        let asked = VirtualMemory { configured: true, legacy_low: true, page_tables: 2 };
+        assert_eq!(configure_in(&mut vm, false, asked), Ok((1 << 30, 63 * GIB + (384 << 20))));
+        assert_eq!(vm, asked);
+        let later = VirtualMemory { configured: true, legacy_low: false, page_tables: 7 };
+        assert_eq!(configure_in(&mut vm, true, later), Err((1 << 30, 63 * GIB + (384 << 20))));
+        assert_eq!(vm, asked, "kept as it was");
+
+        // On the process's own: once graphics memory is allocated, refused.
+        let p = XMemAllocDefault(4096, 1 << MEMORY_TYPE_SHIFT);
+        assert!(!p.is_null());
+        assert!(GRAPHICS_ALLOCATED.load(Ordering::Acquire));
+        let before = virtual_memory();
+        assert_eq!(configure_virtual_memory(1, 9), Err(before.valid()));
+        assert_eq!(virtual_memory(), before);
+        let (low, high) = graphics_window();
+        assert_eq!(low, 4 * GIB);
+        assert!(high <= DIRECTORY_REACH && (low..high).contains(&(p as u64)), "{p:p}");
+        XMemFreeDefault(p, 0);
+    }
+
+    /// Each `XMemAlloc` memory type is said to `mem` with its protection's
+    /// attributes, which place it in its first class: command buffers
+    /// interpreted, write-combined GPU-read-only memory hot C->G, cacheable
+    /// GPU-read-only memory (and shader code) cold C->G, fence memory G->C.
+    #[test]
+    fn memory_types_reach_mem_with_their_attributes() {
+        use crate::seam::mem::testing::{Recorder, Told, serial};
+        use vcs_mem::{Class, CpuCaching, GpuAccess};
+        let _serial = serial();
+        let recorder = Recorder::default();
+        crate::seam::mem::install(Box::new(recorder.clone()));
+        let cases = [
+            (0x1, CpuCaching::WriteCombined, GpuAccess::ReadWrite, false, Class::S),
+            (0x2, CpuCaching::WriteCombined, GpuAccess::Read, false, Class::HotCtoG),
+            (0x3, CpuCaching::Cached, GpuAccess::ReadWrite, false, Class::S),
+            (0x4, CpuCaching::Cached, GpuAccess::Read, false, Class::ColdCtoG),
+            (0x5, CpuCaching::WriteCombined, GpuAccess::ReadWrite, true, Class::Interpreted),
+            (0x6, CpuCaching::Cached, GpuAccess::ReadWrite, true, Class::Interpreted),
+            (0x7, CpuCaching::Cached, GpuAccess::ReadWrite, false, Class::S),
+            (0x8, CpuCaching::WriteCombined, GpuAccess::ReadWrite, false, Class::S),
+            (0x9, CpuCaching::Uncached, GpuAccess::ReadWrite, false, Class::S),
+            (0xA, CpuCaching::Cached, GpuAccess::ReadWrite, false, Class::GtoC),
+            (0xB, CpuCaching::Cached, GpuAccess::Read, false, Class::ColdCtoG),
+            (0xC, CpuCaching::WriteCombined, GpuAccess::ReadWrite, true, Class::Interpreted),
+        ];
+        let mut blocks = Vec::new();
+        for (memory_type, cpu, gpu, execute, class) in cases {
+            let p = XMemAllocDefault(3000, memory_type << MEMORY_TYPE_SHIFT);
+            assert!(!p.is_null(), "type {memory_type:#x}");
+            // Cacheable read-write on the host whatever the type.
+            // SAFETY: 3000 bytes were allocated.
+            unsafe { p.cast::<u8>().write_bytes(0xab, 3000) };
+            assert_eq!(query(p).host.Protect, PAGE_READWRITE, "type {memory_type:#x}");
+            blocks.push((p, memory_type, cpu, gpu, execute, class));
+        }
+        crate::seam::mem::uninstall();
+        let told = recorder.told();
+        for (p, memory_type, cpu, gpu, execute, class) in blocks {
+            let attrs = told
+                .iter()
+                .rev()
+                .find_map(|t| match t {
+                    Told::Allocate(s, attrs) if s.start == p as u64 => Some(*attrs),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("type {memory_type:#x} allocated"));
+            assert_eq!((attrs.cpu, attrs.gpu, attrs.gpu_execute), (cpu, gpu, execute), "type {memory_type:#x}");
+            assert_eq!(Class::initial(attrs), class, "type {memory_type:#x}: {attrs:?}");
+            XMemFreeDefault(p, 0);
+        }
+    }
+
+    /// A later commit asking for other caching keeps the reservation's
+    /// (fixed when reserved, as on the console) and takes the new GPU access.
+    #[test]
+    fn a_later_commit_keeps_the_reserved_caching() {
+        use crate::seam::mem::testing::{Recorder, Told, serial};
+        use vcs_mem::{CpuCaching, GpuAccess, UseHint};
+        let _serial = serial();
+        let recorder = Recorder::default();
+        crate::seam::mem::install(Box::new(recorder.clone()));
+        // Write-combined, GPU read-only, reserved only.
+        let asked = PAGE_READWRITE | 0x400 | PAGE_GRAPHICS_READONLY;
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE, GRAPHICS, asked);
+        assert!(!base.is_null());
+        // A part committed uncached and GPU-writable.
+        let part = base as usize + PAGE;
+        let got = XMemVirtualAlloc(part as *mut c_void, PAGE, MEM_COMMIT, GRAPHICS, PAGE_READWRITE | 0x200 | PAGE_GRAPHICS_READWRITE);
+        assert_eq!(got as usize, part);
+        crate::seam::mem::hinted(part, PAGE, UseHint::Descriptors);
+        crate::seam::mem::uninstall();
+        let span = |at: usize, len: usize| vcs_mem::Span::at(at as u64, len as u64).unwrap();
+        let told = recorder.told();
+        let described: Vec<_> = told
+            .iter()
+            .filter_map(|t| match t {
+                Told::Describe(s, attrs) if *s == span(part, PAGE) => Some(*attrs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(described.len(), 2, "{told:?}");
+        let (commit, hint) = (described[0], described[1]);
+        assert_eq!(commit.cpu, CpuCaching::WriteCombined, "the reserved caching");
+        assert_eq!(commit.gpu, GpuAccess::ReadWrite, "the new GPU access");
+        assert_eq!(commit.hint, UseHint::Unknown);
+        assert_eq!(hint, vcs_mem::Attrs { hint: UseHint::Descriptors, ..commit });
+        title_virtual_free(base, 0, MEM_RELEASE);
     }
 
     #[test]

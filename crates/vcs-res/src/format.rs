@@ -7,7 +7,7 @@
 use crate::object::{Iid, guid};
 
 /// The interfaces every device child also answers for.
-pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
+pub const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
         0x63ee58fb,
         0x1268,
