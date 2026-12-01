@@ -254,8 +254,9 @@ impl Shader {
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use vcs_shader::{Container, FourCC, HwStage};
-    // The translation depends on it (a view index past a capped heap).
-    crate::seam::descriptors().probe_view_limit();
+    // The translation depends on the host's facts (a view index past a capped
+    // heap, the direct regions): probed and given to the translator once.
+    let _ = crate::shader_cache::Settings::current();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => vcs_shader::native_programs(part.data).map_err(|e| e.to_string())?,

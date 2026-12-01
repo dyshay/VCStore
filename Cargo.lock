@@ -594,6 +594,7 @@ dependencies = [
  "toml",
  "tracing",
  "vcs-core",
+ "vcs-desc",
  "vcs-formats",
  "vcs-pipeline",
  "vcs-shader",

@@ -3,8 +3,9 @@
 //! | Region | Holds |
 //! |---|---|
 //! | **Direct** `[0, T)` | Slot `i` of the title's bound view heap at its own index `i`, for shaders that index the heap by a computed value |
-//! | **Ring** `[T, null)` | Tables made per submission, freed by fence ([`crate::ring`]) |
-//! | **Null** `views - 1` | A null view: translated shaders read it for any index at or past it |
+//! | **Guard** `T` | A null view: translated shaders clamp an index they compute into the whole heap to `T` |
+//! | **Ring** `(T, null)` | Tables made per submission, freed by fence ([`crate::ring`]) |
+//! | **Null** `views - 1` | A null view: translated shaders read it for any other index at or past it |
 //!
 //! At each submission [`DescHeap::check_at_submission`] reads the slots `mem` says were
 //! written ([`Interpreted`]), keeps their words (the shadow), decodes and checks them,
@@ -23,10 +24,17 @@
 //! - a slot whose view cannot be made (staging full of this frame's views, the host
 //!   refused) reads null and is counted;
 //! - title slots at or past `T` that hold a view are counted
-//!   ([`Counters::beyond_direct`]): a shader indexing them by a computed value would
-//!   read the ring, and only a census can say `T` is high enough (open question 1).
+//!   ([`Counters::beyond_direct`]): a shader indexing them by a computed value reads the
+//!   guard's null view (its index is clamped to `T`; `vcs_shader::emit::set_direct_bounds`),
+//!   never the ring, and only a census can say `T` is high enough (open question 1).
+//!
+//! **Resources placed again.** A direct slot's host view names a host resource. When the
+//! title places another resource at an address a direct slot's view names, the core bumps
+//! the generation its [`Host::generation`] gives for that address and calls
+//! [`DescHeap::resource_moved`] with the resource's bytes before the next check; the check
+//! makes those slots again. Tables need nothing: their key holds the generation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::cache::{CacheCounters, ViewCache, ViewKey};
@@ -54,7 +62,7 @@ pub struct Layout {
 /// Why a layout was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LayoutError {
-    /// No room for a ring slot and the null slot after the direct region.
+    /// No room for the guard, a ring slot and the null slot after the direct region.
     NoRing,
 }
 
@@ -68,7 +76,7 @@ impl Layout {
 
     /// A heap of `views` views with a direct region of `direct` slots.
     pub fn new(views: u32, direct: u32) -> Result<Self, LayoutError> {
-        if views < 2 || direct > views - 2 {
+        if views < 3 || direct > views - 3 {
             return Err(LayoutError::NoRing);
         }
         Ok(Self { views, direct })
@@ -92,10 +100,17 @@ impl Layout {
         self.views - 1
     }
 
-    /// The ring's slots.
+    /// The guard: a null view right after the direct region, the slot translated shaders
+    /// clamp an index they compute into the whole heap to (`T`).
+    #[must_use]
+    pub const fn guard(&self) -> HostSlot {
+        self.direct
+    }
+
+    /// The ring's slots, between the guard and the null slot.
     #[must_use]
     pub const fn ring(&self) -> Range<u32> {
-        self.direct..self.views - 1
+        self.direct + 1..self.views - 1
     }
 }
 
@@ -189,6 +204,9 @@ pub struct Counters {
     pub ring_stalls: u64,
     /// Slots left null because no view could be made for them.
     pub no_view: u64,
+    /// Direct slots made again because their resource was placed again
+    /// ([`DescHeap::resource_moved`]).
+    pub moved: u64,
 }
 
 /// What one check found.
@@ -228,6 +246,11 @@ pub struct DescHeap {
     cache: ViewCache,
     ring: Ring<TableKey>,
     tables: HashMap<TableKey, TableEntry>,
+    /// Direct slots by the address their view names, and the address of each.
+    by_address: BTreeMap<u64, BTreeSet<u32>>,
+    direct_address: HashMap<u32, u64>,
+    /// Direct slots to make again at the next check ([`DescHeap::resource_moved`]).
+    moved: BTreeSet<u32>,
     frame: u64,
     counters: Counters,
 }
@@ -246,6 +269,7 @@ impl DescHeap {
             layout.views()
         );
         host.null(layout.null_slot());
+        host.null(layout.guard());
         let ring = layout.ring();
         Self {
             layout,
@@ -255,6 +279,9 @@ impl DescHeap {
             cache: ViewCache::new(host.staging()),
             ring: Ring::new(ring.start, ring.end),
             tables: HashMap::new(),
+            by_address: BTreeMap::new(),
+            direct_address: HashMap::new(),
+            moved: BTreeSet::new(),
             frame: 0,
             counters: Counters::default(),
         }
@@ -373,9 +400,77 @@ impl DescHeap {
         }
         if self.refresh_direct {
             self.refresh_direct = false;
+            self.moved.clear();
             self.place_all_direct(host);
+        } else if !self.moved.is_empty() {
+            self.place_moved(host);
         }
         report
+    }
+
+    /// The core placed a resource again over `span`, an address range direct slots' views
+    /// may name (a placed resource made at the address of one released or aliased): the
+    /// direct slots whose view starts in `span` are made again at the next
+    /// [`check_at_submission`](Self::check_at_submission), with the generation
+    /// [`Host::generation`] gives then.
+    ///
+    /// What the core must do, in order, before the next submission's check:
+    /// 1. answer the new generation for views naming `span` from [`Host::generation`]
+    ///    (the resource side's `D3d12Maker::generation` on the card);
+    /// 2. call this with the new resource's bytes.
+    ///
+    /// Returns the direct slots marked. Ring tables need no call: their key holds the
+    /// generation, so the next table asked for is made again.
+    pub fn resource_moved(&mut self, span: Range<u64>) -> usize {
+        if span.is_empty() {
+            return 0;
+        }
+        let before = self.moved.len();
+        for slots in self.by_address.range(span).map(|(_, s)| s) {
+            self.moved.extend(slots.iter().copied());
+        }
+        self.moved.len() - before
+    }
+
+    /// Makes the direct slots of [`resource_moved`](Self::resource_moved) again.
+    fn place_moved(&mut self, host: &mut dyn Host) {
+        let moved = std::mem::take(&mut self.moved);
+        let Some(reg) = self
+            .direct
+            .and_then(|id| self.heaps.get(id.0 as usize)?.as_ref())
+        else {
+            return;
+        };
+        let words: Vec<(u32, [u32; 8])> = moved
+            .into_iter()
+            .filter_map(|i| Some((i, *reg.shadow.get(i as usize)?)))
+            .collect();
+        for (i, w) in words {
+            self.counters.moved += 1;
+            self.place_direct(i, decode_view(w), host);
+        }
+    }
+
+    /// Notes what address direct slot `i`'s view names now (`None`: none).
+    fn index_direct(&mut self, i: u32, address: Option<u64>) {
+        let old = match address {
+            Some(a) => self.direct_address.insert(i, a),
+            None => self.direct_address.remove(&i),
+        };
+        if old == address {
+            return;
+        }
+        if let Some(old) = old
+            && let Some(slots) = self.by_address.get_mut(&old)
+        {
+            slots.remove(&i);
+            if slots.is_empty() {
+                self.by_address.remove(&old);
+            }
+        }
+        if let Some(a) = address {
+            self.by_address.entry(a).or_default().insert(i);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -454,6 +549,8 @@ impl DescHeap {
             Some(reg) => reg.shadow.clone(),
             None => Vec::new(),
         };
+        self.by_address.clear();
+        self.direct_address.clear();
         for i in 0..self.layout.direct() {
             if let Some(w) = words.get(i as usize) {
                 self.place_direct(i, decode_view(*w), host);
@@ -472,12 +569,21 @@ impl DescHeap {
     fn place_direct(&mut self, i: u32, decoded: Result<View, Invalid>, host: &mut dyn Host) {
         let view = match decoded {
             Ok(View::Null) | Err(_) => {
+                self.index_direct(i, None);
                 host.null(i);
                 self.counters.direct_nulls += 1;
                 return;
             }
             Ok(v) => v,
         };
+        self.index_direct(
+            i,
+            match view {
+                View::Buffer(b) => Some(b.address),
+                View::Image(im) => Some(im.address),
+                View::Null => None,
+            },
+        );
         let generation = host.generation(&view);
         let key = ViewKey::of(&view, generation, Usage::Srv).expect("not null");
         if let Ok(staged) = self.cache.get(&key, &view, host) {
