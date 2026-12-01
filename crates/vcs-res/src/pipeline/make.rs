@@ -77,6 +77,9 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    /// Builds put off so far ([`retry_delay_ms`]); with `driver_oom`, at most
+    /// [`DRIVER_ATTEMPTS`] builds are tried.
+    deferrals: AtomicU32,
     /// This key exhausted memory inside D3D; its rebuilds share a rate limit.
     driver_oom: AtomicBool,
     /// The first frame whose draw of this pass over the screen was dropped
@@ -355,6 +358,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            deferrals: AtomicU32::new(0),
             driver_oom: AtomicBool::new(false),
         }
     }
@@ -415,9 +419,27 @@ impl Pending {
     }
 }
 
-/// How long a pipeline whose compile the memory guard put off waits before it
-/// is tried again.
+/// How long a pipeline whose compile was put off waits before it is tried
+/// again the first time; each further deferral of the same pipeline doubles
+/// it, up to [`RETRY_MAX_MS`] ([`retry_delay_ms`]).
 const RETRY_AFTER_MS: u64 = 1000;
+/// The longest pause between two builds of one pipeline.
+const RETRY_MAX_MS: u64 = 32_000;
+/// Builds of one pipeline tried while the driver answers `E_OUTOFMEMORY`:
+/// after that many it is recorded as refused for the run. A driver that keeps
+/// failing a compile for memory may keep what each attempt allocated, so a
+/// pipeline asked for every frame must not be rebuilt for ever (a fixed
+/// one-second retry without a cap grew the process by gigabytes in an hour).
+/// Deferrals by our own memory guard, which call no driver, have no cap.
+const DRIVER_ATTEMPTS: u32 = 8;
+
+/// The pause after the `n`th deferral of one pipeline (`n` from 1): 1 s, then
+/// doubled each time, at most [`RETRY_MAX_MS`].
+fn retry_delay_ms(n: u32) -> u64 {
+    RETRY_AFTER_MS
+        .checked_shl(n.saturating_sub(1))
+        .map_or(RETRY_MAX_MS, |d| d.min(RETRY_MAX_MS))
+}
 
 /// Across the process, at most four new attempts per second on keys previously
 /// refused by D3D for memory. New keys and cache hits do not need a retry slot.
@@ -465,24 +487,43 @@ impl Pending {
     }
 
     /// The build was put off for the PC's low memory: queued again by the next
-    /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
+    /// ask after its pause ([`retry_delay_ms`]), not recorded as refused;
+    /// after [`DRIVER_ATTEMPTS`] builds the driver failed for memory, recorded
+    /// as refused. Called under the build lock.
     fn defer(&self, driver_oom: bool) {
         static GUARD: AtomicU64 = AtomicU64::new(0);
         static DRIVER: AtomicU64 = AtomicU64::new(0);
+        static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+        let deferrals = self.deferrals.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.driver_oom.load(Ordering::Relaxed) && deferrals >= DRIVER_ATTEMPTS {
+            let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::warn!(
+                    shaders = ?self.shaders,
+                    attempts = deferrals,
+                    so_far = n,
+                    "host pipeline refused: the driver ran out of memory on every build; not tried again this run"
+                );
+            }
+            let _ = self.made.set(None);
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            return;
+        }
         let (counter, reason) = if driver_oom {
             (&DRIVER, "D3D12 returned E_OUTOFMEMORY")
         } else {
             (&GUARD, "memory guard")
         };
+        let delay = retry_delay_ms(deferrals);
         let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
             tracing::warn!(
                 shaders = ?self.shaders,
-                so_far = n, reason,
-                "host pipeline not made: {reason}; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+                so_far = n, reason, delay_ms = delay, attempt = deferrals,
+                "host pipeline not made: {reason}; it is tried again after the pause, its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+        self.retry_at.store(crate::host::now_ms() + delay, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
     }
 }
@@ -2110,6 +2151,63 @@ mod tests {
             None
         });
         assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    /// Pauses double from one second and stop growing at the most.
+    #[test]
+    fn retry_pauses_back_off() {
+        let delays: Vec<u64> = (1..=8).map(super::retry_delay_ms).collect();
+        assert_eq!(delays, [1000, 2000, 4000, 8000, 16_000, 32_000, 32_000, 32_000]);
+        assert_eq!(super::retry_delay_ms(0), 1000);
+        assert_eq!(super::retry_delay_ms(u32::MAX), super::RETRY_MAX_MS);
+    }
+
+    /// A pipeline the driver refuses for memory on every build is built at
+    /// most [`DRIVER_ATTEMPTS`] times, each after a longer pause, then
+    /// recorded as refused: never rebuilt on a fixed timer for ever.
+    #[test]
+    fn a_pipeline_the_driver_keeps_refusing_for_memory_is_given_up() {
+        let p = Pending::new(Vec::new(), None);
+        let mut builds = 0;
+        let mut pauses = Vec::new();
+        for _ in 0..3 * super::DRIVER_ATTEMPTS {
+            // Each pause over: the next ask enters the build.
+            p.retry_at.store(0, Ordering::Relaxed);
+            let before = crate::host::now_ms();
+            p.make_with(|driver_oom| {
+                builds += 1;
+                *driver_oom = true;
+                None
+            });
+            if p.made.get().is_some() {
+                break;
+            }
+            pauses.push(p.retry_at.load(Ordering::Relaxed).saturating_sub(before));
+        }
+        assert_eq!(builds, super::DRIVER_ATTEMPTS, "builds tried");
+        assert!(matches!(p.made.get(), Some(None)), "recorded as refused");
+        assert!(pauses.windows(2).all(|w| w[1] >= w[0]), "pauses grow: {pauses:?}");
+        assert!(pauses.last().is_some_and(|&d| d >= 16_000), "{pauses:?}");
+        // Asked again: nothing is built.
+        p.retry_at.store(0, Ordering::Relaxed);
+        p.make_with(|_| panic!("rebuilt after it was given up"));
+    }
+
+    /// Our own memory guard calls no driver: its deferrals back off too, but
+    /// the pipeline stays retryable.
+    #[test]
+    fn guard_deferrals_back_off_without_a_cap() {
+        let p = Pending::new(Vec::new(), None);
+        for _ in 0..2 * super::DRIVER_ATTEMPTS {
+            p.retry_at.store(0, Ordering::Relaxed);
+            p.make_with(|_| {
+                crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+                None
+            });
+        }
+        assert!(p.made.get().is_none(), "still retryable");
+        let pause = p.retry_at.load(Ordering::Relaxed).saturating_sub(crate::host::now_ms());
+        assert!(pause > 16_000, "{pause}");
     }
 
     #[test]
