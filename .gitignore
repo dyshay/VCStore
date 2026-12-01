@@ -20,3 +20,6 @@
 /saves/
 /logs/
 *.log
+
+# Local configuration (vcs-core reads ./vcstore.toml; see vcstore.example.toml).
+/vcstore.toml
