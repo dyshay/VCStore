@@ -526,6 +526,8 @@ name = "vcs-device"
 version = "0.1.0"
 dependencies = [
  "tracing",
+ "vcs-desc",
+ "vcs-formats",
  "vcs-gpu-back",
  "vcs-gpu-front",
  "vcs-graph",

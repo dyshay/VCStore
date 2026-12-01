@@ -18,8 +18,8 @@
 //!
 //! # What is not there yet
 //!
-//! Shader-resource, unordered-access and sampler views are written as null views (no
-//! encoder of the card's image and sampler words); descriptor tables name no view
+//! Views and samplers are the card's own words (`vcs-desc`'s encoder), but unordered-access
+//! counters are not carried; descriptor tables name no view
 //! (`vcs-desc` is not wired); texture sizes are estimates; queries, predication, texture
 //! copies, bundles, page-mapping copies and execution of a list before its close are not
 //! carried. Each such method logs its table offset once.

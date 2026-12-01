@@ -16,6 +16,8 @@ vcs-mem.workspace = true
 vcs-gpu-back.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+vcs-desc.workspace = true
+vcs-formats.workspace = true
 vcs-res.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Performance"] }
 

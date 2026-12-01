@@ -260,7 +260,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 40] = [
+        let ours: [(usize, *const ()); 42] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -288,7 +288,9 @@ fn table() -> &'static Table<160> {
             (0x148, create_signature as *const ()),
             (0x180, queue::create_x as *const ()),
             (0x1c8, deserialize_graphics as *const ()),
-            (0x1e8, heap::create_sampler as *const ()),
+            (0x170, heap::create_srv_x as *const ()),
+            (0x178, heap::create_uav_x as *const ()),
+            (0x1e8, heap::create_sampler_x as *const ()),
             (0x248, list::create_x as *const ()),
             (0x260, resource::create_committed as *const ()),
             (0x270, frame::set_interval as *const ()),
@@ -446,6 +448,12 @@ mod tests {
             (0x78, heap::increment_size as *const (), "GetDescriptorHandleIncrementSize"),
             (0x88, heap::create_cbv as *const (), "CreateConstantBufferView"),
             (0xc0, heap::copy_simple as *const (), "CopyDescriptorsSimple"),
+            (0x90, heap::create_srv as *const (), "CreateShaderResourceView"),
+            (0x98, heap::create_uav as *const (), "CreateUnorderedAccessView"),
+            (0xb0, heap::create_sampler as *const (), "CreateSampler"),
+            (0x170, heap::create_srv_x as *const (), "CreatePlacedShaderResourceViewX"),
+            (0x178, heap::create_uav_x as *const (), "CreatePlacedUnorderedAccessViewX"),
+            (0x1e8, heap::create_sampler_x as *const (), "CreateSamplerX"),
             (0xd0, custom_heap_properties as *const (), "GetCustomHeapProperties"),
             (0xd8, resource::create_committed as *const (), "CreateCommittedResource"),
             (0xe8, resource::create_placed as *const (), "CreatePlacedResource"),

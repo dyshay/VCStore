@@ -239,6 +239,15 @@ pub fn address(this: This) -> u64 {
     if this.is_null() { 0 } else { resource(this).address }
 }
 
+/// A resource's address and description (`None` for null): what its views describe.
+#[must_use]
+pub fn described(this: This) -> Option<(u64, ResourceDesc)> {
+    (!this.is_null()).then(|| {
+        let r = resource(this);
+        (r.address, r.desc)
+    })
+}
+
 /// A resource's format (`DXGI_FORMAT`).
 #[must_use]
 pub fn format(this: This) -> u32 {
@@ -422,18 +431,16 @@ pub const RAW_VIEW_LOCATION: usize = 40;
 /// ([`RAW_VIEW_LOCATION`]) and by console fields (image format, memory type, and for
 /// shader-resource views level-of-detail hints).
 ///
-/// They write through the same path as views of resources: `heap`'s view methods, given
-/// the console's description and no resource. Seam for the encoder of the card's words
-/// (`heap`, `vcs-desc`): without a resource object, the encoder takes the resource
-/// description passed here and the address in the view description, which it does not
-/// read yet; until it does, the view is the null view every other such view is.
-pub extern "system" fn create_raw_srv(this: This, _resource: *const ResourceDesc, desc: *const u8, handle: u64) {
-    crate::heap::create_srv(this, std::ptr::null(), desc, handle);
+/// They write through `heap`'s encoder of the card's words
+/// ([`crate::heap::create_raw_srv_x`]): the resource description passed here, at the
+/// address in the view description.
+pub extern "system" fn create_raw_srv(this: This, resource: *const ResourceDesc, desc: *const u8, handle: u64) {
+    crate::heap::create_raw_srv_x(this, resource, desc.cast(), handle);
 }
 
 /// [`create_raw_srv`]'s unordered-access twin (its counter address follows the view's).
-pub extern "system" fn create_raw_uav(this: This, _resource: *const ResourceDesc, desc: *const u8, handle: u64) {
-    crate::heap::create_uav(this, std::ptr::null(), std::ptr::null(), desc, handle);
+pub extern "system" fn create_raw_uav(this: This, resource: *const ResourceDesc, desc: *const u8, handle: u64) {
+    crate::heap::create_raw_uav_x(this, resource, desc.cast(), handle);
 }
 
 /// Device method `GetResourceAllocationInfo(visible, count, descs)`, returned through
@@ -577,11 +584,10 @@ mod tests {
         assert_eq!(hr, E_INVALIDARG);
     }
 
-    /// Raw views write their slot through the views' path (a null view until the encoder
-    /// reads the address), and the console's description puts the address after the
-    /// standard one.
+    /// Raw views write the card's words for the resource description at the address the
+    /// console's description puts after the standard one.
     #[test]
-    fn raw_views_write_their_slot_through_the_views_path() {
+    fn raw_views_are_the_cards_words_at_the_descriptions_address() {
         #[repr(C)]
         struct RawSrv {
             format: u32,
@@ -596,15 +602,23 @@ mod tests {
         }
         assert_eq!(std::mem::offset_of!(RawSrv, location), RAW_VIEW_LOCATION);
         assert_eq!(size_of::<RawSrv>(), 64);
-        let d = buffer(256);
-        let v = RawSrv { format: 28, dimension: 4, mapping: 0x1688, union: [0; 3], location: 0x1_0000, image_format: 0, memory_type: 0, warn_lod: 0.0, perf: 0 };
+        let d = ResourceDesc { dimension: 3, width: 64, height: 64, mip_levels: 1, format: 28, ..buffer(0) };
+        let v = RawSrv { format: 28, dimension: 4, mapping: 0x1688, union: [1 << 32, 0, 0], location: 0x1_0000, image_format: 0, memory_type: 0, warn_lod: 0.0, perf: 0 };
         let mut slot = [0xABu8; 64];
         create_raw_srv(std::ptr::null(), &d, (&raw const v).cast(), slot.as_mut_ptr() as u64);
-        assert_eq!(slot[..32], [0; 32]);
+        let words: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(slot[4 * k..4 * k + 4].try_into().unwrap()));
+        let Ok(vcs_desc::View::Image(i)) = vcs_desc::decode_view(words) else { panic!("not an image: {words:x?}") };
+        assert_eq!((i.address, i.width, i.height), (0x1_0000, 64, 64), "at the description's address");
         assert_eq!(slot[32..], [0xAB; 32], "nothing past the slot");
+        // The unordered-access description: format, dimension, a 32-byte union, then the
+        // address at the same offset.
+        let u = crate::heap::UavDescX { uav: crate::heap::UavDesc { format: 28, dimension: 4, u: [0; 8] }, location: 0x2_0000, ..Default::default() };
+        assert_eq!(std::mem::offset_of!(crate::heap::UavDescX, location), RAW_VIEW_LOCATION);
         slot = [0xAB; 64];
-        create_raw_uav(std::ptr::null(), &d, (&raw const v).cast(), slot.as_mut_ptr() as u64);
-        assert_eq!(slot[..32], [0; 32]);
+        create_raw_uav(std::ptr::null(), &d, (&raw const u).cast(), slot.as_mut_ptr() as u64);
+        let words: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(slot[4 * k..4 * k + 4].try_into().unwrap()));
+        let Ok(vcs_desc::View::Image(i)) = vcs_desc::decode_view(words) else { panic!("not an image") };
+        assert_eq!(i.address, 0x2_0000);
     }
 
     #[test]
