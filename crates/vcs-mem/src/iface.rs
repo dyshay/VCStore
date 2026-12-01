@@ -17,11 +17,15 @@ use crate::span::{Addr, PhysSpan, Span};
 /// The number the HLE gives a section (physical memory the title maps with views).
 pub type SectionId = u64;
 
-/// A point on the card's timeline. Submissions carry increasing fences; a fence passed
-/// means every submission up to it has finished.
+/// A submission's number. Submissions carry increasing fences, in the order they go to
+/// the card.
 ///
-/// Milestone A submits in order on one timeline (part 2, 6.2: "a plain in-order
-/// submission"), so one number orders everything. Several queues come with the graph.
+/// With one queue, a fence passed means every submission up to it has finished
+/// ([`Mem::retire`]). The console's queues are ordered only by fences and labels, and
+/// finish out of order: a label written by one queue is visible as soon as that queue
+/// passes it, while a queue submitted earlier may still wait (for the CPU, even). So a
+/// submission can also finish alone ([`Mem::retire_one`]); what it wrote lands then,
+/// except bytes a later submission also wrote.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Fence(pub u64);
 
@@ -393,11 +397,22 @@ pub trait Mem {
         all.writes.extend_from_slice(unnamed);
         self.submit(&all)
     }
-    /// The card passed `fence`: land what submissions up to it wrote, data before labels
-    /// (a title that sees a label may read the data it guards).
+    /// The card passed `fence` and everything before it (one queue): land what
+    /// submissions up to it wrote, data before labels (a title that sees a label may read
+    /// the data it guards).
     fn retire(&mut self, fence: Fence) -> Result<(), MemError>;
+    /// Submission `fence` alone finished, on its own queue; earlier submissions on other
+    /// queues may still run (or wait). Land what it wrote, data before labels, except
+    /// bytes a later submission also wrote. Several queues need it: retiring in order
+    /// would hold a label one queue passed behind a queue that waits for the CPU, which
+    /// waits for that label.
+    ///
+    /// The default refuses: a `mem` that only retires in order says so.
+    fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
+        Err(MemError::FenceNotSubmitted(fence))
+    }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
-    /// it.
+    /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;
 
     // --- Measuring ----------------------------------------------------------------------

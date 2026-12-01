@@ -6,7 +6,7 @@ use common::{label, list, wait, work};
 use vcs_graph::graph::{KnownValues, NothingKnown};
 use vcs_graph::{
     Compare, CpuReason, EdgeKind, FenceId, Frame, Graph, LabelOp, Mark, NodeKind, Queue, State,
-    Subresource, WaitMemory, WaitResolution, Width, WriteLabel,
+    Subresource, TimeSource, WaitEngine, WaitError, WaitMemory, WaitResolution, Width, WriteLabel,
 };
 
 const A: u64 = 0x1000;
@@ -158,11 +158,8 @@ fn bit_set_and_clear_are_followed_write_by_write() {
 #[test]
 fn masked_compare_uses_the_mask_on_memory_only() {
     let w = WaitMemory {
-        addr: A,
-        width: Width::W32,
-        compare: Compare::Equal,
-        reference: 0x10,
         mask: 0xF0,
+        ..WaitMemory::new(A, Width::W32, Compare::Equal, 0x10)
     };
     assert!(w.holds_for(0x1F));
     assert!(!w.holds_for(0x2F));
@@ -185,7 +182,28 @@ fn masked_compare_uses_the_mask_on_memory_only() {
             "code {code}"
         );
     }
-    assert_eq!(Compare::from_code(9), None);
+    // Codes outside 1-8 are errors, never a wait taken as met.
+    assert_eq!(Compare::from_code(9), Err(WaitError::BadCompare(9)));
+    assert_eq!(Compare::from_code(0), Err(WaitError::BadCompare(0)));
+    assert_eq!(
+        WaitMemory::from_console(A, Width::W32, 0, 1, !0, WaitEngine::MicroEngine),
+        Err(WaitError::BadCompare(0))
+    );
+    // The prefetch parser waits only for greater-or-equal.
+    assert_eq!(
+        WaitMemory::from_console(A, Width::W32, 3, 1, !0, WaitEngine::PrefetchParser),
+        Err(WaitError::PrefetchCompare(Compare::Equal))
+    );
+    assert_eq!(
+        WaitMemory::from_console(A + 4, Width::W64, 7, 1, 0xF, WaitEngine::MicroEngine),
+        Err(WaitError::Misaligned(A + 4))
+    );
+    let w = WaitMemory::from_console(A, Width::W64, 7, 1, 0xF, WaitEngine::PrefetchParser).unwrap();
+    assert_eq!(
+        (w.mask, w.engine),
+        (u64::MAX, WaitEngine::PrefetchParser),
+        "64-bit waits have no mask"
+    );
 }
 
 #[test]
@@ -230,7 +248,12 @@ fn waits_the_graph_cannot_follow_go_the_cpu_path() {
         Queue::GRAPHICS,
         &[list(vec![
             rt(),
-            label(WriteLabel::with_op(A, Width::W32, LabelOp::Opaque, 0)),
+            label(WriteLabel::with_op(
+                A,
+                Width::W32,
+                LabelOp::Timestamp(TimeSource::Gpu),
+                0,
+            )),
         ])],
     );
     f.execute(Queue::COMPUTE, &[wait_on()]);

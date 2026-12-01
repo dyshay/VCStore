@@ -208,7 +208,7 @@ fn cpu_path_wait_holds_its_queue_until_the_value_lands() {
         check_order(&report);
         check_card(&r);
         assert_eq!(report.counters.waits_cpu, 1);
-        assert_eq!(report.counters.forced_waits, 0);
+        assert!(report.stuck.is_none());
         assert_eq!(memory.pending(), 0);
         // The lighting segment went after graphics' label was submitted.
         let pos = |pred: &dyn Fn(&NodeKind) -> bool| {
@@ -227,23 +227,41 @@ fn cpu_path_wait_holds_its_queue_until_the_value_lands() {
 }
 
 #[test]
-fn a_cpu_wait_nothing_meets_is_let_go_and_counted() {
+fn a_wait_nothing_meets_stays_held_and_is_reported_never_let_go() {
     let mut f = Frame::new();
     f.execute(
         Queue::COMPUTE,
         &[list(vec![
             wait(WaitMemory::new(A, Width::W32, Compare::Equal, 99)),
-            work(&[]),
+            work(&[(DEPTH, State::SHADER_RESOURCE)]),
         ])],
     );
     f.execute(Queue::GRAPHICS, &[list(vec![work(&[])])]);
     let (mut r, memory) = runner(1, 1, 20);
     memory.cpu_write(A, 1);
     let report = r.run_frame(&f);
-    check_order(&report);
     assert_eq!(report.counters.waits_cpu, 1);
-    assert_eq!(report.counters.forced_waits, 1);
-    assert!(report.counters.submit_blocked_ns >= Duration::from_millis(15).as_nanos() as u64);
+    assert_eq!(report.counters.held_waits, 1);
+    assert!(report.counters.watchdog_fires >= 1, "{:?}", report.counters);
+    // Graphics went; compute stands at its wait, with what memory holds.
+    let stuck = report.stuck.expect("reported stuck");
+    assert_eq!(stuck.held.len(), 1);
+    let h = &stuck.held[0];
+    assert_eq!(h.queue, Queue::COMPUTE);
+    assert_eq!(h.wait.map(|w| w.reference), Some(99));
+    assert_eq!(h.value, Some(1));
+    assert!(stuck.to_string().contains("memory 0x1"), "{stuck}");
+    // The segment behind the wait never went: no data read before it is
+    // ready.
+    assert!(!r.queues().calls.iter().any(|(q, _)| *q == Queue::COMPUTE));
+    // More time changes nothing.
+    assert!(!r.pump(Duration::from_millis(30)));
+    assert!(!r.queues().calls.iter().any(|(q, _)| *q == Queue::COMPUTE));
+    // The CPU writes the value: the queue moves on.
+    memory.cpu_write(A, 99);
+    assert!(r.finish(Some(Duration::from_secs(5))));
+    assert!(r.queues().calls.iter().any(|(q, _)| *q == Queue::COMPUTE));
+    check_card(&r);
 }
 
 #[test]
@@ -260,7 +278,7 @@ fn a_cpu_write_meets_a_cpu_path_wait() {
     memory.cpu_write(A, 0x8 | 0x1);
     let report = r.run_frame(&f);
     assert_eq!(report.counters.waits_cpu, 1);
-    assert_eq!(report.counters.forced_waits, 0);
+    assert!(report.stuck.is_none());
 }
 
 #[test]
@@ -422,7 +440,7 @@ fn by_default_the_label_wait_goes_the_cpu_path_and_counts_as_evaluable() {
         check_card(&r);
         let c = report.counters;
         assert_eq!(
-            (c.waits_cpu, c.waits_evaluable, c.waits_edge, c.forced_waits),
+            (c.waits_cpu, c.waits_evaluable, c.waits_edge, c.held_waits),
             (1, 1, 0, 0)
         );
         assert_eq!(memory.pending(), 0);

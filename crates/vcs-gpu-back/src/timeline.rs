@@ -1,11 +1,18 @@
-//! One order over every host queue, for `mem` and `desc`.
+//! Submissions in flight on every host queue, for `mem` and `desc`.
 //!
-//! `mem` numbers submissions on one timeline: a fence passed means every submission up to
-//! it has finished (`vcs_mem::Fence`). The graph runs several host queues that finish out
-//! of order, so each submission (a segment, a label, a fence the title placed in memory)
-//! gets a sequence number in submission order and the host point it waits behind (a
-//! queue's fence value). The **passed prefix** is the last number whose submissions have
-//! all finished: what `mem` may retire.
+//! Each submission (a segment, a label, a fence the title placed in memory) gets a
+//! sequence number in submission order and the host point it waits behind (its queue's
+//! fence value). The console's queues are ordered only by fences and labels, so a
+//! submission is done when **its own** queue passes it, whatever runs before it on
+//! other queues: a label one queue wrote is visible then, even while a queue submitted
+//! earlier waits on a fence the CPU signals only after it has seen that label. Landing
+//! a prefix across all queues instead would hold that label behind the waiting queue,
+//! and the title would never signal: a deadlock.
+//!
+//! [`Timeline::take_passed`] gives every submission whose fence has passed, in sequence
+//! order (on one queue, sequence order is the queue's order); [`Timeline::landed`] is
+//! the prefix all of whose submissions are done, for what frees by prefix (the
+//! descriptor ring).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -58,7 +65,7 @@ impl Timeline {
         self.next
     }
 
-    /// The last number landed.
+    /// The last number below which every submission has landed.
     #[must_use]
     pub const fn landed(&self) -> u64 {
         self.landed
@@ -78,14 +85,14 @@ impl Timeline {
         self.entries.len()
     }
 
-    /// For each fence, the lowest value an unlanded, placed submission waits for: what to
-    /// wait on next.
+    /// For each fence, the lowest value a placed submission not landed waits for: what
+    /// to wait on next.
     #[must_use]
     pub fn next_targets(&self) -> Vec<(HostFenceId, u64)> {
         let mut out: BTreeMap<HostFenceId, u64> = BTreeMap::new();
         for e in &self.entries {
             if !e.placed {
-                break;
+                continue;
             }
             if let Some((f, v)) = e.at {
                 let x = out.entry(f).or_insert(v);
@@ -95,24 +102,27 @@ impl Timeline {
         out.into_iter().collect()
     }
 
-    /// Takes the passed prefix: its last number and its labels in order. `completed`
-    /// gives each fence's value; a lost device's (`u64::MAX`) passes everything, which is
-    /// what lets a run end with its labels landed.
-    pub fn take_passed(&mut self, completed: impl Fn(HostFenceId) -> u64) -> Option<(u64, Vec<WriteLabel>)> {
-        let mut upto = None;
-        let mut labels = Vec::new();
-        while let Some(e) = self.entries.front() {
+    /// Takes every submission whose own fence has passed, in sequence order, with its
+    /// labels. `completed` gives each fence's value; a lost device's (`u64::MAX`)
+    /// passes everything, which is what lets a run end with its labels landed. Updates
+    /// [`landed`](Self::landed).
+    pub fn take_passed(
+        &mut self,
+        completed: impl Fn(HostFenceId) -> u64,
+    ) -> Vec<(u64, Vec<WriteLabel>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(e) = self.entries.get(i) {
             let done = e.placed && e.at.is_none_or(|(f, v)| completed(f) >= v);
             if !done {
-                break;
+                i += 1;
+                continue;
             }
-            let e = self.entries.pop_front().expect("front");
-            labels.extend(e.labels);
-            upto = Some(e.seq);
+            let e = self.entries.remove(i).expect("present");
+            out.push((e.seq, e.labels));
         }
-        let upto = upto?;
-        self.landed = upto;
-        Some((upto, labels))
+        self.landed = self.entries.front().map_or(self.next, |e| e.seq - 1);
+        out
     }
 }
 
@@ -123,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_prefix_waits_for_the_slowest_queue() {
+    fn each_submission_passes_with_its_own_queue() {
         let (a, b) = (HostFenceId(0), HostFenceId(1));
         let mut t = Timeline::new();
         let s1 = t.push(Vec::new());
@@ -134,24 +144,43 @@ mod tests {
         t.place(s3, Some((a, 2)));
         assert_eq!(t.next_targets(), vec![(a, 1), (b, 1)]);
         let done = |va: u64, vb: u64| move |f: HostFenceId| if f == a { va } else { vb };
-        // Queue a ran both of its submissions; b has not: only s1 lands.
-        assert_eq!(t.take_passed(done(2, 0)), Some((1, Vec::new())));
-        assert_eq!(t.take_passed(done(2, 0)), None);
-        let (upto, labels) = t.take_passed(done(2, 1)).unwrap();
-        assert_eq!((upto, labels.len()), (3, 1));
+        // Queue a ran both of its submissions; b has not: s1 and s3 pass, the prefix
+        // stops at s1.
+        let passed = t.take_passed(done(2, 0));
+        assert_eq!(passed.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(t.landed(), 1);
+        assert!(t.take_passed(done(2, 0)).is_empty());
+        let passed = t.take_passed(done(2, 1));
+        assert_eq!((passed[0].0, passed[0].1.len()), (2, 1));
         assert_eq!(t.landed(), 3);
     }
 
     #[test]
-    fn unplaced_entries_hold_the_prefix_and_nothing_before_passes_at_once() {
+    fn a_label_passes_while_an_earlier_queue_waits() {
+        // Queue a stands at a wait (its fence never moves); queue b's label passes.
+        let (a, b) = (HostFenceId(0), HostFenceId(1));
+        let mut t = Timeline::new();
+        let s1 = t.push(Vec::new());
+        let s2 = t.push(vec![WriteLabel::set(0x100, Width::W32, 1)]);
+        t.place(s1, Some((a, 1)));
+        t.place(s2, Some((b, 1)));
+        let passed = t.take_passed(|f| u64::from(f == b));
+        assert_eq!(passed.len(), 1);
+        assert_eq!(passed[0].1[0].value, 1);
+        assert_eq!(t.landed(), 0, "nothing frees by prefix yet");
+    }
+
+    #[test]
+    fn unplaced_entries_hold_only_themselves_and_nothing_before_passes_at_once() {
         let a = HostFenceId(0);
         let mut t = Timeline::new();
         let s1 = t.push(Vec::new());
         let s2 = t.push(Vec::new());
         t.place(s2, Some((a, 1)));
-        assert_eq!(t.take_passed(|_| 5), None, "s1 is not placed");
+        assert_eq!(t.take_passed(|_| 5).len(), 1, "s2 passed; s1 is not placed");
+        assert_eq!(t.landed(), 0);
         t.place(s1, None);
-        assert_eq!(t.take_passed(|_| 0), Some((1, Vec::new())));
-        assert_eq!(t.take_passed(|_| u64::MAX), Some((2, Vec::new())));
+        assert_eq!(t.take_passed(|_| 0).len(), 1);
+        assert_eq!(t.landed(), 2);
     }
 }

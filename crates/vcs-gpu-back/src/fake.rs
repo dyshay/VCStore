@@ -17,11 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vcs_graph::fake::FakeMemory;
-use vcs_graph::{Access as GAccess, Plane, Queue, ResourceId, State, Subresource, WriteLabel};
+use vcs_graph::{
+    Access as GAccess, LabelOp, Plane, Queue, ResourceId, State, Subresource, TimeSource,
+    WriteLabel,
+};
 use vcs_mem::{Span, Staging};
 
 use crate::barrier::{BarrierModel, HostBarrier, Layout, Legacy, Sub, enhanced, legacy};
-use crate::host::{Host, HostError, HostFenceId, HostKind, HostQueueId, ResKind};
+use crate::host::{Host, HostError, HostFenceId, HostKind, HostPriority, HostQueueId, ResKind};
 use crate::mem_bridge::{MemBridge, MemUse, lock};
 use crate::record::{EncodeWork, Encoder};
 
@@ -59,6 +62,7 @@ enum QOp {
 
 struct FQueue {
     kind: HostKind,
+    priority: HostPriority,
     fence: HostFenceId,
     executed: u64,
     pending: VecDeque<QOp>,
@@ -99,6 +103,7 @@ pub struct FakeHost {
     model: BarrierModel,
     inner: Mutex<Inner>,
     opened: AtomicU64,
+    ticks: AtomicU64,
 }
 
 impl FakeHost {
@@ -108,6 +113,7 @@ impl FakeHost {
             model,
             inner: Mutex::new(Inner::default()),
             opened: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
         }
     }
 
@@ -138,7 +144,10 @@ impl FakeHost {
     /// Whether every queue ran all it was given.
     #[must_use]
     pub fn idle(&self) -> bool {
-        lock(&self.inner).queues.iter().all(|q| q.pending.is_empty())
+        lock(&self.inner)
+            .queues
+            .iter()
+            .all(|q| q.pending.is_empty())
     }
 
     /// Bytes uploaded.
@@ -210,8 +219,10 @@ impl Inner {
                 let kind = self.queues[q].kind;
                 for list in lists {
                     if list.kind != kind {
-                        self.errors
-                            .push(format!("{id:?}: a {:?} list on a {kind:?} queue", list.kind));
+                        self.errors.push(format!(
+                            "{id:?}: a {:?} list on a {kind:?} queue",
+                            list.kind
+                        ));
                     }
                     for op in &list.ops {
                         self.op(model, id, kind, &clock, op);
@@ -257,7 +268,14 @@ impl Inner {
             .unwrap_or(HostState::Legacy(Legacy::COMMON))
     }
 
-    fn op(&mut self, model: BarrierModel, q: HostQueueId, kind: HostKind, clock: &Clock, op: &FakeOp) {
+    fn op(
+        &mut self,
+        model: BarrierModel,
+        q: HostQueueId,
+        kind: HostKind,
+        clock: &Clock,
+        op: &FakeOp,
+    ) {
         match op {
             FakeOp::Upload(n) => self.uploaded += n,
             FakeOp::Barriers(bs) => {
@@ -293,7 +311,14 @@ impl Inner {
         }
     }
 
-    fn barrier(&mut self, model: BarrierModel, q: HostQueueId, kind: HostKind, clock: &Clock, b: &HostBarrier) {
+    fn barrier(
+        &mut self,
+        model: BarrierModel,
+        q: HostQueueId,
+        kind: HostKind,
+        clock: &Clock,
+        b: &HostBarrier,
+    ) {
         match *b {
             HostBarrier::Uav | HostBarrier::Global { .. } => {}
             HostBarrier::Transition {
@@ -357,9 +382,8 @@ impl Inner {
     fn access(&mut self, q: HostQueueId, clock: &Clock, sub: Subresource, writes: bool) {
         let tick = clock.get(&q).copied().unwrap_or(0);
         let track = self.tracks.entry(sub).or_default();
-        let before = |(oq, ot): (HostQueueId, u64)| {
-            oq == q || clock.get(&oq).copied().unwrap_or(0) >= ot
-        };
+        let before =
+            |(oq, ot): (HostQueueId, u64)| oq == q || clock.get(&oq).copied().unwrap_or(0) >= ot;
         let mut race = track.last_write.is_some_and(|w| !before(w));
         if writes {
             race |= track.reads.iter().any(|(&oq, &ot)| !before((oq, ot)));
@@ -385,13 +409,18 @@ impl Host for FakeHost {
         self.model
     }
 
-    fn create_queue(&self, kind: HostKind) -> Result<HostQueueId, HostError> {
+    fn create_queue(
+        &self,
+        kind: HostKind,
+        priority: HostPriority,
+    ) -> Result<HostQueueId, HostError> {
         let mut i = lock(&self.inner);
         let fence = HostFenceId(i.fences.len() as u32);
         i.fences.push((0, Vec::new()));
         let id = HostQueueId(i.queues.len() as u16);
         i.queues.push(FQueue {
             kind,
+            priority,
             fence,
             executed: 0,
             pending: VecDeque::new(),
@@ -402,6 +431,19 @@ impl Host for FakeHost {
 
     fn queue_kind(&self, queue: HostQueueId) -> HostKind {
         lock(&self.inner).queues[queue.0 as usize].kind
+    }
+
+    fn queue_priority(&self, queue: HostQueueId) -> HostPriority {
+        lock(&self.inner).queues[queue.0 as usize].priority
+    }
+
+    fn clock(&self, source: TimeSource) -> u64 {
+        // A clock that only moves forward; the system clock is apart from the GPU's.
+        let t = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        match source {
+            TimeSource::Gpu => t,
+            TimeSource::System => t | (1 << 62),
+        }
     }
 
     fn queue_fence(&self, queue: HostQueueId) -> HostFenceId {
@@ -517,10 +559,11 @@ impl Host for FakeHost {
 #[derive(Default)]
 pub struct FakeEncoder;
 
-impl Encoder<FakeHost> for FakeEncoder {
-    fn encode(&self, _: &FakeHost, rec: &mut FakeRec, work: &EncodeWork<'_>, memory: &mut MemUse) {
-        rec.ops.push(FakeOp::Work(work.accesses.to_vec()));
-        if let [tag @ (1 | 2), lo, hi, len, ..] = *work.words {
+impl FakeEncoder {
+    /// What a command's words declare.
+    fn declared(words: &[u32]) -> MemUse {
+        let mut memory = MemUse::default();
+        if let [tag @ (1 | 2), lo, hi, len, ..] = *words {
             let addr = u64::from(lo) | (u64::from(hi) << 32);
             let span = Span::new(addr, addr + u64::from(len));
             if tag == 1 {
@@ -529,16 +572,23 @@ impl Encoder<FakeHost> for FakeEncoder {
                 memory.writes.push(span);
             }
         }
+        memory
+    }
+}
+
+impl Encoder<FakeHost> for FakeEncoder {
+    fn encode(&self, _: &FakeHost, rec: &mut FakeRec, work: &EncodeWork<'_>, memory: &mut MemUse) {
+        rec.ops.push(FakeOp::Work(work.accesses.to_vec()));
+        let d = Self::declared(work.words);
+        memory.reads.extend(d.reads);
+        memory.writes.extend(d.writes);
     }
 
-    fn compose(
-        &self,
-        _: &FakeHost,
-        rec: &mut FakeRec,
-        _: Queue,
-        planes: &[Plane],
-        _: &mut MemUse,
-    ) {
+    fn footprint(&self, work: &EncodeWork<'_>) -> Option<MemUse> {
+        Some(Self::declared(work.words))
+    }
+
+    fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane], _: &mut MemUse) {
         rec.ops.push(FakeOp::Work(
             planes
                 .iter()
@@ -549,11 +599,13 @@ impl Encoder<FakeHost> for FakeEncoder {
 }
 
 /// A `mem` bridge over `vcs-graph`'s fake memory: labels land there (waking the graph's
-/// CPU-path waits), and submissions are logged. `stage` bytes are handed back as one
-/// staging per submission that reads.
+/// CPU-path waits) when their submission passes, those that depend on memory computed
+/// from what is there then and timestamps from the host's clock; submissions are
+/// logged. `stage` bytes are handed back as one staging per submission that reads.
 pub struct FakeBridge {
     pub memory: Arc<FakeMemory>,
     pub submitted: Mutex<Vec<(u64, MemUse, Vec<WriteLabel>)>>,
+    /// Submissions passed, in the order they did.
     pub landed: Mutex<Vec<u64>>,
     pub stage: u64,
 }
@@ -582,10 +634,16 @@ impl MemBridge for FakeBridge {
         vec![Arc::new(st)]
     }
 
-    fn landed(&self, upto: u64, labels: &[WriteLabel]) {
+    fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         for l in labels {
-            self.memory.land(l);
+            match l.op {
+                LabelOp::Timestamp(source) => {
+                    self.memory
+                        .land(&WriteLabel::set(l.addr, l.width, clock(source)));
+                }
+                _ => self.memory.land(l),
+            }
         }
-        lock(&self.landed).push(upto);
+        lock(&self.landed).push(seq);
     }
 }

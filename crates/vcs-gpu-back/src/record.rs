@@ -10,10 +10,10 @@
 use std::sync::Arc;
 
 use vcs_graph::{
-    Access, Command, ConsoleActions, Plane, Queue, SegmentId, SegmentWork, State, Translator,
+    Access, Command, ConsoleActions, DmaOp, Plane, Queue, SegmentId, SegmentWork, State, Translator,
 };
 
-use crate::barrier::{BarrierModel, host_kind, legal, translate};
+use crate::barrier::{BarrierModel, host_kind, legal, title_memory_between, translate};
 use crate::host::{Host, HostError, HostKind};
 use crate::mem_bridge::MemUse;
 
@@ -31,6 +31,12 @@ pub struct Recorded<L> {
     pub uav_entry: bool,
     /// Internal transitions its queue could not make (recorded anyway, and counted).
     pub illegal: u32,
+    /// Barriers put between a work that wrote title memory and a later one that reads or
+    /// writes those bytes ([`crate::barrier::title_memory_between`]).
+    pub title_barriers: u32,
+    /// DMA operations the encoder had no host path for: reported by the backend, not
+    /// dropped silently.
+    pub unsupported: Vec<DmaOp>,
     pub error: Option<HostError>,
 }
 
@@ -51,6 +57,19 @@ pub trait Encoder<H: Host>: Send + Sync + 'static {
     /// Console barrier actions with no host barrier (design part 2, 4.3 item 5): some may
     /// need a pass. Default: nothing (they are counted by the graph).
     fn actions(&self, _host: &H, _rec: &mut H::Recording, _actions: ConsoleActions) {}
+    /// What a command will read and write in title memory, known before it is recorded
+    /// (its words carry its footprint), so the recorder can order it after an earlier
+    /// write of the same bytes ([`crate::barrier::title_memory_between`]). `None`: not
+    /// known, taken as touching everything written before it.
+    fn footprint(&self, _work: &EncodeWork<'_>) -> Option<MemUse> {
+        None
+    }
+    /// Records a DMA list's operation, and adds the title memory it reads and writes;
+    /// whether the host had a path for it. Default: none (copies and fills come with the
+    /// resource side; LZ, JPEG, error codes and raw packets have no path yet).
+    fn dma(&self, _host: &H, _rec: &mut H::Recording, _op: &DmaOp, _memory: &mut MemUse) -> bool {
+        false
+    }
     /// Records the composition of `planes`, back to front, into the presenter's output.
     fn compose(
         &self,
@@ -92,6 +111,8 @@ impl<H: Host, E: Encoder<H>> Recorder<H, E> {
             memory: MemUse::default(),
             uav_entry: false,
             illegal: 0,
+            title_barriers: 0,
+            unsupported: Vec::new(),
             error: Some(e),
         }
     }
@@ -108,8 +129,12 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
         };
         let mut memory = MemUse::default();
         let mut illegal = 0;
+        let mut unsupported = Vec::new();
         let mut internal = work.states.internal.iter().peekable();
         let mut barriers = Vec::new();
+        // Title memory written by earlier works of the segment and not ordered yet.
+        let mut written: Vec<vcs_mem::Span> = Vec::new();
+        let mut title_barriers = 0;
         for (index, command) in work.commands.iter().enumerate() {
             barriers.clear();
             while let Some((_, b)) = internal.next_if(|(at, _)| *at <= index) {
@@ -135,10 +160,31 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                         words,
                         accesses,
                     };
+                    if !written.is_empty() {
+                        let touches = self
+                            .encoder
+                            .footprint(&w)
+                            .is_none_or(|f| touches(&f, &written));
+                        if touches {
+                            if let Some(b) = title_memory_between(self.model, kind) {
+                                self.host.barriers(&mut rec, &[b]);
+                                title_barriers += 1;
+                            }
+                            written.clear();
+                        }
+                    }
+                    let (w0, u0) = (memory.writes.len(), memory.unnamed.len());
                     self.encoder.encode(&self.host, &mut rec, &w, &mut memory);
+                    written.extend_from_slice(&memory.writes[w0..]);
+                    written.extend_from_slice(&memory.unnamed[u0..]);
                 }
                 Command::Barrier { actions } => {
                     self.encoder.actions(&self.host, &mut rec, *actions);
+                }
+                Command::Dma(op) => {
+                    if !self.encoder.dma(&self.host, &mut rec, op, &mut memory) {
+                        unsupported.push(*op);
+                    }
                 }
                 Command::WaitMemory(_) | Command::WriteLabel(_) => {}
             }
@@ -163,6 +209,8 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 memory,
                 uav_entry,
                 illegal,
+                title_barriers,
+                unsupported,
                 error: None,
             },
             Err(e) => Self::failed(kind, Some(work.id), e),
@@ -186,9 +234,20 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 memory,
                 uav_entry: false,
                 illegal: 0,
+                title_barriers: 0,
+                unsupported: Vec::new(),
                 error: None,
             },
             Err(e) => Self::failed(kind, None, e),
         }
     }
+}
+
+/// Whether a command that reads and writes `f` touches bytes in `written`.
+fn touches(f: &MemUse, written: &[vcs_mem::Span]) -> bool {
+    f.reads
+        .iter()
+        .chain(&f.writes)
+        .chain(&f.unnamed)
+        .any(|a| written.iter().any(|w| a.overlaps(*w)))
 }

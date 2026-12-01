@@ -18,7 +18,7 @@
 //! Classes are recorded (allocation hints, mapping) and copies are counted under them, so
 //! the counters say what "always copy" costs per class; nothing here acts on a class.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use crate::card::{
@@ -81,6 +81,9 @@ pub struct AlwaysCopy<T, C> {
     pending: VecDeque<Pending>,
     submitted: Fence,
     passed: Fence,
+    /// Submissions past `passed` that finished on their own queue
+    /// ([`Mem::retire_one`]).
+    passed_alone: BTreeSet<Fence>,
     locks: HashMap<u64, Vec<PhysSpan>>,
     next_lock: u64,
     kernel: HashMap<u64, Span>,
@@ -101,6 +104,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
             pending: VecDeque::new(),
             submitted: Fence(0),
             passed: Fence(0),
+            passed_alone: BTreeSet::new(),
             locks: HashMap::new(),
             next_lock: 0,
             kernel: HashMap::new(),
@@ -157,6 +161,17 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     /// The GPU writes in flight over a backing, by the fence of their last writer.
     pub(crate) fn in_flight_map(&self, backing: Backing) -> Option<&RangeMap<Fence>> {
         self.in_flight.get(&backing)
+    }
+
+    fn writers(&self, phys: PhysSpan) -> Vec<Fence> {
+        self.in_flight
+            .get(&phys.backing)
+            .map_or_else(Vec::new, |m| {
+                m.overlapping(phys.span)
+                    .into_iter()
+                    .map(|(_, f)| f)
+                    .collect()
+            })
     }
 
     fn last_writer(&self, phys: PhysSpan) -> Option<Fence> {
@@ -229,15 +244,23 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     }
 
     /// Lands every passed submission, in fence order, up to the first one a lock holds
-    /// back (later ones wait behind it, so landings never pass each other).
+    /// back (later ones wait behind it). A submission not passed yet does not hold back
+    /// later ones that passed on their own queue: bytes both wrote stay with the later
+    /// one (`in_flight`), so landings of one byte never pass each other.
     fn land_passed(&mut self) -> Result<(), MemError> {
-        while let Some(front) = self.pending.front() {
-            if front.fence > self.passed || front.targets.iter().any(|&t| self.locked(t)) {
+        let mut i = 0;
+        while let Some(front) = self.pending.get(i) {
+            if front.fence > self.passed && !self.passed_alone.contains(&front.fence) {
+                i += 1;
+                continue;
+            }
+            if front.targets.iter().any(|&t| self.locked(t)) {
                 break;
             }
-            let Some(sub) = self.pending.pop_front() else {
+            let Some(sub) = self.pending.remove(i) else {
                 break;
             };
+            self.passed_alone.remove(&sub.fence);
             for &target in &sub.targets {
                 let mine: Vec<Span> =
                     self.in_flight
@@ -261,14 +284,13 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
         Ok(())
     }
 
-    /// Waits for and lands every GPU write in flight over these pieces.
+    /// Waits for and lands every GPU write in flight over these pieces: each writer on
+    /// its own, not every submission before it (those may be on a queue that waits for
+    /// the CPU).
     fn settle_pieces(&mut self, pieces: &[(Span, PhysSpan)]) -> Result<(), MemError> {
-        let need = pieces
-            .iter()
-            .filter_map(|&(_, p)| self.last_writer(p))
-            .max();
-        if let Some(fence) = need {
-            self.retire(fence)?;
+        let writers: BTreeSet<Fence> = pieces.iter().flat_map(|&(_, p)| self.writers(p)).collect();
+        for fence in writers {
+            self.retire_one(fence)?;
         }
         match pieces.iter().find(|&&(_, p)| self.in_flight_over(p)) {
             Some(&(va, _)) => Err(MemError::Locked(va)),
@@ -574,6 +596,17 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         }
         self.card.wait(fence)?;
         self.passed = self.passed.max(fence);
+        self.land_passed()
+    }
+
+    fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
+        if fence > self.submitted {
+            return Err(MemError::FenceNotSubmitted(fence));
+        }
+        self.card.wait(fence)?;
+        if fence > self.passed {
+            self.passed_alone.insert(fence);
+        }
         self.land_passed()
     }
 

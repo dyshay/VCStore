@@ -106,6 +106,8 @@ pub enum Event {
     Submit(Submission),
     /// [`Mem::retire`].
     Retire(Fence),
+    /// [`Mem::retire_one`] (version 2).
+    RetireOne(Fence),
     /// [`Mem::settle`].
     Settle(Span),
     /// Observed: the title's CPU wrote the range.
@@ -226,6 +228,7 @@ mod tag {
     pub const FIRST_V2: u8 = 24;
     pub const SUBMIT_UNNAMED: u8 = 24;
     pub const CPU_ACCESS: u8 = 25;
+    pub const RETIRE_ONE: u8 = 26;
 }
 
 /// Bits of a [`CpuAccess`] record.
@@ -404,6 +407,10 @@ fn encode(event: &Event, out: &mut Vec<u8>) {
         }
         Event::Retire(f) => {
             out.push(tag::RETIRE);
+            put(out, f.0);
+        }
+        Event::RetireOne(f) => {
+            out.push(tag::RETIRE_ONE);
             put(out, f.0);
         }
         Event::Settle(s) => {
@@ -690,6 +697,7 @@ impl<R: Read> TraceReader<R> {
                 })
             }
             tag::RETIRE => Event::Retire(Fence(self.var()?)),
+            tag::RETIRE_ONE => Event::RetireOne(Fence(self.var()?)),
             tag::SETTLE => Event::Settle(self.span()?),
             tag::CPU_WRITE => Event::CpuWrite(self.span()?),
             tag::CPU_READ => Event::CpuRead(self.span()?),
@@ -755,6 +763,7 @@ impl Event {
             Self::Unlock(_) => "unlock",
             Self::Submit(_) => "submit",
             Self::Retire(_) => "retire",
+            Self::RetireOne(_) => "retire_one",
             Self::Settle(_) => "settle",
             Self::CpuWrite(_) | Self::CpuAccess(CpuAccess { write: true, .. }) => "cpu-write",
             Self::CpuRead(_) | Self::CpuAccess(_) => "cpu-read",
@@ -811,6 +820,7 @@ impl fmt::Display for Event {
                 )
             }
             Self::Retire(fence) => write!(f, "retire {}", fence.0),
+            Self::RetireOne(fence) => write!(f, "retire one {}", fence.0),
             Self::Settle(s) => write!(f, "settle {s:?}"),
             Self::CpuWrite(s) => write!(f, "cpu-write {s:?}"),
             Self::CpuRead(s) => write!(f, "cpu-read {s:?}"),
@@ -1043,6 +1053,11 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
         self.log(Event::Retire(fence));
         self.inner.retire(fence)
+    }
+
+    fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.log(Event::RetireOne(fence));
+        self.inner.retire_one(fence)
     }
 
     fn settle(&mut self, span: Span) -> Result<(), MemError> {

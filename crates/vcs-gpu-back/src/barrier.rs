@@ -287,7 +287,11 @@ pub const fn legacy(state: State, kind: ResKind) -> Legacy {
 pub const fn enhanced(state: State, kind: ResKind) -> (Layout, Access, Sync) {
     let buffer = matches!(kind, ResKind::Buffer);
     if has(state, State::RENDER_TARGET) {
-        return (Layout::RenderTarget, Access::RENDER_TARGET, Sync::RENDER_TARGET);
+        return (
+            Layout::RenderTarget,
+            Access::RENDER_TARGET,
+            Sync::RENDER_TARGET,
+        );
     }
     if has(state, State::UNORDERED_ACCESS) {
         return (
@@ -517,6 +521,60 @@ pub const fn between_segments(model: BarrierModel, kind: HostKind) -> HostBarrie
     }
 }
 
+/// The barrier between two works of one list when the first wrote title memory on the
+/// card and the second reads or writes those bytes.
+///
+/// **Title memory on the card has one state inside a list** (it is not a graph
+/// resource, so no transition ever names it):
+///
+/// - In a direct or compute list it is reached only by shaders, at its GPU addresses:
+///   constant-buffer and shader-resource reads, read-write (unordered) writes, and the
+///   copy and fill passes, which are shaders too. No host copy names it there, so it is
+///   never a copy source or destination and a read-write view in the same list. With
+///   legacy barriers it starts each list in the common state (buffers decay at every
+///   `ExecuteCommandLists`) and views at addresses carry no state; with enhanced
+///   barriers buffers have no layout at all.
+/// - Host copies into or out of it run only in lists of their own: `mem`'s uploads,
+///   which the backend executes before the segment that needs them (the boundary makes
+///   them visible), and copy-queue lists.
+///
+/// So the only thing to order inside a list is a write before a later access of the same
+/// bytes, which is this barrier: legacy, a barrier between unordered accesses; enhanced,
+/// a global barrier from read-write writes to every shader read. `None` on a copy list
+/// with legacy barriers (nothing to name; host copies there are ordered by the list's
+/// boundary).
+#[must_use]
+pub const fn title_memory_between(model: BarrierModel, kind: HostKind) -> Option<HostBarrier> {
+    match (model, kind) {
+        (BarrierModel::Legacy, HostKind::Copy) => None,
+        (BarrierModel::Legacy, _) => Some(HostBarrier::Uav),
+        (BarrierModel::Enhanced, HostKind::Copy) => Some(HostBarrier::Global {
+            sync_before: Sync::COPY,
+            sync_after: Sync::COPY,
+            access_before: Access::COPY_DEST,
+            access_after: Access(Access::COPY_SOURCE.0 | Access::COPY_DEST.0),
+        }),
+        (BarrierModel::Enhanced, _) => {
+            // Every scope: the accesses after include index and vertex input and
+            // indirect arguments, which shading scopes alone do not cover.
+            Some(HostBarrier::Global {
+                sync_before: Sync::ALL.on(kind),
+                sync_after: Sync::ALL.on(kind),
+                access_before: Access::UNORDERED_ACCESS,
+                access_after: Access(
+                    Access::UNORDERED_ACCESS.0
+                        | Access::SHADER_RESOURCE.0
+                        | Access::CONSTANT_BUFFER.0
+                        | Access::INDIRECT_ARGUMENT.0
+                        | Access::VERTEX_BUFFER.0
+                        | Access::INDEX_BUFFER.0,
+                )
+                .on(kind),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vcs_graph::Subresource;
@@ -567,7 +625,10 @@ mod tests {
     fn enhanced_layouts() {
         let t = ResKind::Texture;
         assert_eq!(enhanced(State::RENDER_TARGET, t).0, Layout::RenderTarget);
-        assert_eq!(enhanced(State::SHADER_RESOURCE, t).0, Layout::ShaderResource);
+        assert_eq!(
+            enhanced(State::SHADER_RESOURCE, t).0,
+            Layout::ShaderResource
+        );
         assert_eq!(enhanced(State::COPY_SOURCE, t).0, Layout::Common);
         assert_eq!(enhanced(State::COPY_DEST, t).0, Layout::Common);
         let mixed = State::SHADER_RESOURCE.combine(State::COPY_SOURCE);
@@ -596,7 +657,10 @@ mod tests {
         else {
             panic!("{b:?}")
         };
-        assert_eq!((sync_before, sync_after), (Sync::COMPUTE_SHADING, Sync::COMPUTE_SHADING));
+        assert_eq!(
+            (sync_before, sync_after),
+            (Sync::COMPUTE_SHADING, Sync::COMPUTE_SHADING)
+        );
         assert_eq!(layout_after, Layout::ShaderResource);
     }
 
@@ -667,6 +731,29 @@ mod tests {
             panic!()
         };
         // The copy queue did not do the unordered accesses: a fence orders them.
-        assert_eq!((sync_before, access_before), (Sync::NONE, Access::NO_ACCESS));
+        assert_eq!(
+            (sync_before, access_before),
+            (Sync::NONE, Access::NO_ACCESS)
+        );
+    }
+
+    #[test]
+    fn title_memory_barriers_order_writes_before_any_later_access() {
+        use BarrierModel::{Enhanced, Legacy};
+        assert_eq!(title_memory_between(Legacy, HostKind::Copy), None);
+        assert_eq!(title_memory_between(Legacy, HostKind::Compute), Some(HostBarrier::Uav));
+        let Some(HostBarrier::Global {
+            access_before,
+            access_after,
+            sync_after,
+            ..
+        }) = title_memory_between(Enhanced, HostKind::Compute)
+        else {
+            panic!("a global barrier");
+        };
+        assert_eq!(access_before, Access::UNORDERED_ACCESS);
+        assert!(access_after.allowed_on(HostKind::Compute), "{access_after:?}");
+        assert_ne!(access_after.0 & Access::CONSTANT_BUFFER.0, 0);
+        assert_eq!(sync_after, Sync::ALL);
     }
 }

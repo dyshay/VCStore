@@ -115,6 +115,15 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         }
     }
 
+    fn footprint(&self, work: &EncodeWork<'_>) -> Option<MemUse> {
+        let w = Work::read(work.words).ok()?;
+        Some(MemUse {
+            reads: w.memory.reads,
+            writes: w.memory.writes,
+            unnamed: w.memory.unnamed,
+        })
+    }
+
     fn actions(&self, _host: &H, _rec: &mut H::Recording, actions: ConsoleActions) {
         if !actions.is_empty() {
             self.actions.fetch_add(1, Ordering::Relaxed);

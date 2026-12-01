@@ -169,7 +169,8 @@ fn world(model: BarrierModel, commands: FakeCommands) -> World {
         memory,
         Config {
             workers: 3,
-            stall: Duration::from_secs(2),
+            watchdog: Duration::from_secs(2),
+            hang: Some(Duration::from_secs(20)),
             label_fence: false,
         },
     );
@@ -189,7 +190,8 @@ fn run(w: &mut World, frames: usize) {
     let f = frame(&o);
     for _ in 0..frames {
         let report = w.runner.run_frame(&f);
-        assert_eq!(report.counters.forced_waits, 0, "the label met the wait");
+        assert!(report.stuck.is_none(), "the label met the wait");
+        assert_eq!(report.counters.held_waits, 0);
         w.runner.queues_mut().flush_all();
     }
     let lander = w.runner.queues().lander();

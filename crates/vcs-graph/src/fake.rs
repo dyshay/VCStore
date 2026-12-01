@@ -79,6 +79,8 @@ struct MemoryInner {
     cpu: HashSet<u64>,
     pending: Vec<(WaitMemory, Wake)>,
     notified: u32,
+    /// The fake's clock, for timestamp labels.
+    clock: u64,
 }
 
 impl FakeMemory {
@@ -87,11 +89,17 @@ impl FakeMemory {
         lock(&self.inner).values.get(&addr).copied().unwrap_or(0)
     }
 
-    /// A GPU write landed.
+    /// A GPU write landed: values that depend on what is there are
+    /// computed from it, at this point; timestamps read the fake's clock.
     pub fn land(&self, label: &WriteLabel) {
         let mut m = lock(&self.inner);
         let before = m.values.get(&label.addr).copied().unwrap_or(0);
-        let after = label.apply(before).unwrap_or(before ^ 0x5A5A);
+        let after = if let Some(v) = label.apply(before) {
+            v
+        } else {
+            m.clock += 1000;
+            m.clock
+        };
         m.values.insert(label.addr, after);
         Self::wake(m);
     }
@@ -133,6 +141,10 @@ impl MemoryWaits for FakeMemory {
     fn known_value(&self, addr: u64, _: Width) -> Option<u64> {
         let m = lock(&self.inner);
         (!m.cpu.contains(&addr)).then(|| m.values.get(&addr).copied().unwrap_or(0))
+    }
+
+    fn peek(&self, addr: u64, _: Width) -> Option<u64> {
+        Some(self.value(addr))
     }
 
     fn notify_when(&self, wait: WaitMemory, wake: Wake) {

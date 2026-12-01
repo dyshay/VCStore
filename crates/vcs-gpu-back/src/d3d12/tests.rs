@@ -23,35 +23,80 @@ use crate::record::{EncodeWork, Encoder, Recorder};
 fn our_barrier_values_are_d3d12s() {
     use crate::barrier::Legacy;
     assert_eq!(sync(Sync::ALL_SHADING), D3D12_BARRIER_SYNC_ALL_SHADING);
-    assert_eq!(sync(Sync::COMPUTE_SHADING), D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    assert_eq!(
+        sync(Sync::COMPUTE_SHADING),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    );
     assert_eq!(sync(Sync::COPY), D3D12_BARRIER_SYNC_COPY);
     assert_eq!(sync(Sync::RENDER_TARGET), D3D12_BARRIER_SYNC_RENDER_TARGET);
     assert_eq!(sync(Sync::DEPTH_STENCIL), D3D12_BARRIER_SYNC_DEPTH_STENCIL);
-    assert_eq!(sync(Sync::EXECUTE_INDIRECT), D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+    assert_eq!(
+        sync(Sync::EXECUTE_INDIRECT),
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+    );
     assert_eq!(sync(Sync::ALL), D3D12_BARRIER_SYNC_ALL);
     assert_eq!(access(Access::NO_ACCESS), D3D12_BARRIER_ACCESS_NO_ACCESS);
-    assert_eq!(access(Access::SHADER_RESOURCE), D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-    assert_eq!(access(Access::UNORDERED_ACCESS), D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-    assert_eq!(access(Access::RENDER_TARGET), D3D12_BARRIER_ACCESS_RENDER_TARGET);
-    assert_eq!(access(Access::DEPTH_STENCIL_READ), D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ);
-    assert_eq!(access(Access::DEPTH_STENCIL_WRITE), D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE);
+    assert_eq!(
+        access(Access::SHADER_RESOURCE),
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+    );
+    assert_eq!(
+        access(Access::UNORDERED_ACCESS),
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+    );
+    assert_eq!(
+        access(Access::RENDER_TARGET),
+        D3D12_BARRIER_ACCESS_RENDER_TARGET
+    );
+    assert_eq!(
+        access(Access::DEPTH_STENCIL_READ),
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+    );
+    assert_eq!(
+        access(Access::DEPTH_STENCIL_WRITE),
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
+    );
     assert_eq!(access(Access::COPY_DEST), D3D12_BARRIER_ACCESS_COPY_DEST);
-    assert_eq!(access(Access::COPY_SOURCE), D3D12_BARRIER_ACCESS_COPY_SOURCE);
-    assert_eq!(access(Access::INDIRECT_ARGUMENT), D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
-    assert_eq!(access(Access::CONSTANT_BUFFER), D3D12_BARRIER_ACCESS_CONSTANT_BUFFER);
-    assert_eq!(access(Access::VERTEX_BUFFER), D3D12_BARRIER_ACCESS_VERTEX_BUFFER);
-    assert_eq!(access(Access::INDEX_BUFFER), D3D12_BARRIER_ACCESS_INDEX_BUFFER);
+    assert_eq!(
+        access(Access::COPY_SOURCE),
+        D3D12_BARRIER_ACCESS_COPY_SOURCE
+    );
+    assert_eq!(
+        access(Access::INDIRECT_ARGUMENT),
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+    );
+    assert_eq!(
+        access(Access::CONSTANT_BUFFER),
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+    );
+    assert_eq!(
+        access(Access::VERTEX_BUFFER),
+        D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+    );
+    assert_eq!(
+        access(Access::INDEX_BUFFER),
+        D3D12_BARRIER_ACCESS_INDEX_BUFFER
+    );
     let l = |x: Legacy| D3D12_RESOURCE_STATES(x.0 as i32);
     assert_eq!(l(Legacy::RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
-    assert_eq!(l(Legacy::UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    assert_eq!(
+        l(Legacy::UNORDERED_ACCESS),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    );
     assert_eq!(l(Legacy::DEPTH_WRITE), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     assert_eq!(l(Legacy::DEPTH_READ), D3D12_RESOURCE_STATE_DEPTH_READ);
     assert_eq!(
         l(Legacy::NON_PIXEL_SHADER_RESOURCE),
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
     );
-    assert_eq!(l(Legacy::PIXEL_SHADER_RESOURCE), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    assert_eq!(l(Legacy::INDIRECT_ARGUMENT), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    assert_eq!(
+        l(Legacy::PIXEL_SHADER_RESOURCE),
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    );
+    assert_eq!(
+        l(Legacy::INDIRECT_ARGUMENT),
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    );
     assert_eq!(l(Legacy::COPY_DEST), D3D12_RESOURCE_STATE_COPY_DEST);
     assert_eq!(l(Legacy::COPY_SOURCE), D3D12_RESOURCE_STATE_COPY_SOURCE);
     assert_eq!(
@@ -78,12 +123,22 @@ impl Encoder<D3d12Host> for NoWork {
 fn work(accesses: &[(Subresource, State)]) -> Command {
     Command::Work {
         words: vec![0],
-        accesses: accesses.iter().map(|&(s, st)| GAccess::new(s, st)).collect(),
+        accesses: accesses
+            .iter()
+            .map(|&(s, st)| GAccess::new(s, st))
+            .collect(),
     }
 }
 
 fn texture_for_test(device: &ID3D12Device) -> ID3D12Resource {
-    texture(device, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("texture")
+    texture(
+        device,
+        64,
+        64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_STATE_COMMON,
+    )
+    .expect("texture")
 }
 
 /// One frame over three queues on the device: a render target read by compute (a lifted
@@ -107,7 +162,11 @@ fn frame_on_three_queues(force_legacy: bool) {
 
     let memory = Arc::new(FakeMemory::default());
     let bridge = Arc::new(FakeBridge::new(Arc::clone(&memory)));
-    let backend = Backend::new(Arc::clone(&host), Arc::clone(&bridge), BackendConfig::default());
+    let backend = Backend::new(
+        Arc::clone(&host),
+        Arc::clone(&bridge),
+        BackendConfig::default(),
+    );
     let recorder = Recorder::new(Arc::clone(&host), NoWork);
     let mut runner = Runner::new(
         Arc::new(recorder),
@@ -115,7 +174,8 @@ fn frame_on_three_queues(force_legacy: bool) {
         Arc::clone(&memory),
         Config {
             workers: 3,
-            stall: Duration::from_secs(2),
+            watchdog: Duration::from_secs(2),
+            hang: Some(Duration::from_secs(10)),
             label_fence: false,
         },
     );
@@ -134,11 +194,20 @@ fn frame_on_three_queues(force_legacy: bool) {
     ]
     .into();
     let compute: List = vec![
-        Command::WaitMemory(WaitMemory::new(flag, Width::W32, vcs_graph::Compare::Equal, 1)),
+        Command::WaitMemory(WaitMemory::new(
+            flag,
+            Width::W32,
+            vcs_graph::Compare::Equal,
+            1,
+        )),
         work(&[(t, State::SHADER_RESOURCE), (bsub, State::UNORDERED_ACCESS)]),
     ]
     .into();
-    let copy: List = vec![work(&[(bsub, State::COPY_SOURCE), (osub, State::COPY_DEST)])].into();
+    let copy: List = vec![work(&[
+        (bsub, State::COPY_SOURCE),
+        (osub, State::COPY_DEST),
+    ])]
+    .into();
     let plane = Plane {
         sub: Subresource::new(4, 0),
         source: Rect {
@@ -162,7 +231,7 @@ fn frame_on_three_queues(force_legacy: bool) {
         .present(Queue::GRAPHICS, &[plane]);
     for _ in 0..3 {
         let report = runner.run_frame(&frame);
-        assert_eq!(report.counters.forced_waits, 0, "the label met the wait");
+        assert!(report.stuck.is_none(), "the label met the wait");
         runner.queues_mut().flush_all();
     }
     let backend = runner.queues();
@@ -170,10 +239,19 @@ fn frame_on_three_queues(force_legacy: bool) {
     assert!(backend.lander().wait_landed(last, Duration::from_secs(10)));
     assert_eq!(memory.value(0x2000), 7, "the fence in memory landed");
     let c = backend.counters();
-    assert_eq!(c.errors, 0, "{c:?}: {:?}
-{:#?}", backend.last_error(), host.debug_errors());
+    assert_eq!(
+        c.errors,
+        0,
+        "{c:?}: {:?}
+{:#?}",
+        backend.last_error(),
+        host.debug_errors()
+    );
     if host.model() == BarrierModel::Enhanced {
-        assert!(c.lifts > 0, "render target to shader read is lifted off compute");
+        assert!(
+            c.lifts > 0,
+            "render target to shader read is lifted off compute"
+        );
     }
     let errors = host.debug_errors();
     assert!(errors.is_empty(), "debug layer: {errors:#?}");
@@ -204,10 +282,15 @@ fn device_uploads_a_staging_into_the_card_space() {
     let card = super::buffer(&device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT).expect("card");
     let back = super::buffer(&device, 1 << 16, D3D12_HEAP_TYPE_READBACK).expect("readback");
     host.set_card_space(Box::new(OneBuffer(card.clone())));
-    let q = host.create_queue(HostKind::Direct).expect("queue");
+    let q = host
+        .create_queue(HostKind::Direct, crate::HostPriority::Normal)
+        .expect("queue");
     let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 7) as u8).collect();
     let mut st = Staging::new(vcs_mem::Fence(1));
-    st.push(PhysSpan::new(Backing::Section(1), Span::new(256, 256 + 4096)), &bytes);
+    st.push(
+        PhysSpan::new(Backing::Section(1), Span::new(256, 256 + 4096)),
+        &bytes,
+    );
     let st = Arc::new(st);
     // Twice: the second reuses a recycled list and ring space.
     for _ in 0..2 {
@@ -223,7 +306,10 @@ fn device_uploads_a_staging_into_the_card_space() {
         unsafe { rec.list.CopyBufferRegion(&back, 0, &card, 256, 4096) };
         let list = host.close(rec).expect("close");
         let v = host.execute(q, vec![list]).expect("execute");
-        assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+        assert!(
+            host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10))
+                .unwrap()
+        );
     }
     let mut p = std::ptr::null_mut();
     // SAFETY: a readback buffer of ours, after its copy finished.
@@ -241,7 +327,9 @@ fn device_presents_on_a_window() {
     };
     let Some(device) = device() else { return };
     let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
-    let q = host.create_queue(HostKind::Direct).expect("queue");
+    let q = host
+        .create_queue(HostKind::Direct, crate::HostPriority::Normal)
+        .expect("queue");
     // SAFETY: a plain window of a system class, destroyed at the end.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -269,10 +357,35 @@ fn device_presents_on_a_window() {
             "{outcome:?}"
         );
     }
-    chain.close(&host, q).expect("the chain closes once its queue is idle");
+    chain
+        .close(&host, q)
+        .expect("the chain closes once its queue is idle");
     // SAFETY: our window.
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// Timestamp labels read the host's clocks: the GPU timestamp counter moves forward, and
+/// a high-priority compute queue is made as one.
+#[test]
+fn device_clocks_move_and_queue_priorities_are_kept() {
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    assert_eq!(host.clock(vcs_graph::TimeSource::Gpu), 0, "no queue yet: no reading");
+    let q = host
+        .create_queue(HostKind::Compute, crate::HostPriority::High)
+        .expect("queue");
+    assert_eq!(host.queue_priority(q), crate::HostPriority::High);
+    let (g0, s0) = (
+        host.clock(vcs_graph::TimeSource::Gpu),
+        host.clock(vcs_graph::TimeSource::System),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    let (g1, s1) = (
+        host.clock(vcs_graph::TimeSource::Gpu),
+        host.clock(vcs_graph::TimeSource::System),
+    );
+    assert!(g1 > g0 && s1 > s0, "gpu {g0} -> {g1}, system {s0} -> {s1}");
 }

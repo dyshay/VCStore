@@ -1,12 +1,14 @@
 //! The thread that lands what the card finished: `mem`'s G→C writes and labels, each
-//! prefix of the timeline as soon as it has passed.
+//! submission as soon as its own queue has passed it.
 //!
 //! The submitting thread only places submissions on the [`Timeline`]; this thread waits
-//! on the host fences they stand behind, and when a prefix has passed, tells `mem`
-//! ([`MemBridge::landed`]) and then the hooks (descriptor ring, tests). A label lands at
-//! the first fence that covers it, not at the end of a frame: labels and fences the
-//! title polls in memory are landed early, which is what lets a title thread that spins
-//! on one see it while the submitting thread waits for that thread (design part 2, 4.5).
+//! on the host fences they stand behind, and when a submission has passed, tells `mem`
+//! ([`MemBridge::passed`]), which lands it and performs its labels whose value depends on
+//! memory or a clock; then, when the prefix all of whose submissions passed has grown,
+//! the hooks (descriptor ring, tests). A label lands at its own queue's fence, not at
+//! the end of a frame and not behind other queues: labels and fences the title polls in
+//! memory are landed early, which is what lets a title thread that spins on one see it
+//! while another queue waits for that thread (design part 2, 4.5).
 //!
 //! With nothing placed it sleeps on a condition variable; with work in flight it waits on
 //! the fences themselves, 2 ms at a time so that a submission placed meanwhile, behind
@@ -77,12 +79,13 @@ impl Lander {
         self.shared.cv.notify_all();
     }
 
-    /// Called with each landed prefix, after `mem` has landed it.
+    /// Called with each landed prefix (every submission up to it has passed), after
+    /// `mem` has landed it.
     pub fn on_landed(&self, hook: impl Fn(u64) + Send + 'static) {
         lock(&self.shared.hooks).push(Box::new(hook));
     }
 
-    /// The last number landed.
+    /// The last number below which every submission has landed.
     #[must_use]
     pub fn landed(&self) -> u64 {
         *lock(&self.shared.landed)
@@ -125,16 +128,25 @@ impl Drop for Lander {
 }
 
 fn run<H: Host, B: MemBridge>(s: &Shared, host: &H, bridge: &B) {
+    let mut announced = 0;
     loop {
         let mut timeline = lock(&s.timeline);
-        if let Some((upto, labels)) = timeline.take_passed(|f| host.completed(f)) {
+        let passed = timeline.take_passed(|f| host.completed(f));
+        let upto = timeline.landed();
+        if !passed.is_empty() || upto > announced {
             drop(timeline);
-            bridge.landed(upto, &labels);
-            for hook in lock(&s.hooks).iter() {
-                hook(upto);
+            let clock = |source| host.clock(source);
+            for (seq, labels) in &passed {
+                bridge.passed(*seq, labels, &clock);
             }
-            *lock(&s.landed) = upto;
-            s.landed_cv.notify_all();
+            if upto > announced {
+                announced = upto;
+                for hook in lock(&s.hooks).iter() {
+                    hook(upto);
+                }
+                *lock(&s.landed) = upto;
+                s.landed_cv.notify_all();
+            }
             continue;
         }
         if s.stop.load(Ordering::Acquire) {

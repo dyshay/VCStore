@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-/// The kind of a console queue. The title can create several queues of a
-/// kind (it uses five), so a queue is a kind and an index.
+/// The kind of a console queue. The console has exactly one graphics queue;
+/// compute and copy (DMA) queues are placed on hardware slots
+/// ([`crate::queue::QueueDesc`]), so a queue is a kind and an index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum QueueKind {
     Graphics,
@@ -21,6 +22,7 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The one graphics queue.
     pub const GRAPHICS: Self = Self {
         kind: QueueKind::Graphics,
         index: 0,
@@ -37,6 +39,13 @@ impl Queue {
     #[must_use]
     pub const fn new(kind: QueueKind, index: u8) -> Self {
         Self { kind, index }
+    }
+
+    /// Whether the console could have it: there is exactly one graphics
+    /// queue, so a graphics queue other than [`Queue::GRAPHICS`] cannot be.
+    #[must_use]
+    pub const fn possible(self) -> bool {
+        !matches!(self.kind, QueueKind::Graphics) || self.index == 0
     }
 }
 
@@ -80,12 +89,11 @@ pub enum Compare {
 }
 
 impl Compare {
-    /// From the console's comparison code (1 never .. 8 always). Unknown
-    /// codes give `None`: the caller decides (the wait then goes the CPU
-    /// path, which reads memory and treats an unknown code as met).
-    #[must_use]
-    pub const fn from_code(code: u32) -> Option<Self> {
-        Some(match code {
+    /// From the console's comparison code: the eight standard comparisons,
+    /// 1 (never) to 8 (always). Any other code is an error, never a wait
+    /// taken as met.
+    pub const fn from_code(code: u32) -> Result<Self, WaitError> {
+        Ok(match code {
             1 => Self::Never,
             2 => Self::Less,
             3 => Self::Equal,
@@ -94,7 +102,7 @@ impl Compare {
             6 => Self::NotEqual,
             7 => Self::GreaterEqual,
             8 => Self::Always,
-            _ => return None,
+            _ => return Err(WaitError::BadCompare(code)),
         })
     }
 
@@ -113,10 +121,76 @@ impl Compare {
     }
 }
 
+/// Which engine of the console's command processor performs a wait.
+///
+/// On the console a wait on the micro engine (the default) does not stop the
+/// prefetch parser or the constant engine, which fetch indirect arguments and
+/// bundles ahead of it. A D3D12 queue that waits stops as a whole, the
+/// strictest of the three, so the choice is carried for the bench and the
+/// translator and changes nothing on the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WaitEngine {
+    #[default]
+    MicroEngine,
+    /// Only greater-or-equal memory waits are possible on it.
+    PrefetchParser,
+    ConstantEngine,
+}
+
+/// The engines a queue-level fence wait stops: a plain wait stops all three;
+/// the console's extended wait stops the micro engine and those the title
+/// names. On the host, as for [`WaitEngine`], the whole queue stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WaitEngines(pub u8);
+
+impl WaitEngines {
+    /// The micro engine alone.
+    pub const MICRO: Self = Self(1);
+    pub const PREFETCH: Self = Self(2);
+    pub const CONSTANT: Self = Self(4);
+    /// A plain fence wait.
+    pub const ALL: Self = Self(7);
+}
+
+impl Default for WaitEngines {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Why a console wait was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WaitError {
+    /// A comparison code outside 1-8.
+    BadCompare(u32),
+    /// A prefetch-parser wait with another comparison than greater-or-equal.
+    PrefetchCompare(Compare),
+    /// The address is not aligned to the width.
+    Misaligned(u64),
+}
+
+impl std::fmt::Display for WaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadCompare(c) => write!(f, "comparison code {c} is not one of 1-8"),
+            Self::PrefetchCompare(c) => write!(
+                f,
+                "a prefetch-parser wait can only be greater-or-equal, not {c:?}"
+            ),
+            Self::Misaligned(a) => write!(f, "wait address {a:#x} is not aligned to its width"),
+        }
+    }
+}
+
+impl std::error::Error for WaitError {}
+
 /// A console wait for a value in memory: the commands after it in its list
 /// run once `(memory & mask) compare reference` holds. The mask applies to
 /// the memory value only, not to the reference; 64-bit waits have no mask
 /// of their own (all ones).
+///
+/// A wait that is never met holds its queue for ever, as it hangs the
+/// console's GPU: nothing lets it go as if met.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WaitMemory {
     pub addr: u64,
@@ -124,6 +198,8 @@ pub struct WaitMemory {
     pub compare: Compare,
     pub reference: u64,
     pub mask: u64,
+    /// The engine that waits.
+    pub engine: WaitEngine,
 }
 
 impl WaitMemory {
@@ -136,7 +212,45 @@ impl WaitMemory {
             compare,
             reference,
             mask: u64::MAX,
+            engine: WaitEngine::MicroEngine,
         }
+    }
+
+    /// A wait as the title gave it: address, width, comparison code,
+    /// reference, mask (ignored for 64-bit waits, which have none) and
+    /// engine. Refused, never taken as met, when the console could not run
+    /// it.
+    pub const fn from_console(
+        addr: u64,
+        width: Width,
+        code: u32,
+        reference: u64,
+        mask: u64,
+        engine: WaitEngine,
+    ) -> Result<Self, WaitError> {
+        let compare = match Compare::from_code(code) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        if matches!(engine, WaitEngine::PrefetchParser) && !matches!(compare, Compare::GreaterEqual)
+        {
+            return Err(WaitError::PrefetchCompare(compare));
+        }
+        if !addr.is_multiple_of(width.bytes()) {
+            return Err(WaitError::Misaligned(addr));
+        }
+        let mask = match width {
+            Width::W32 => mask,
+            Width::W64 => u64::MAX,
+        };
+        Ok(Self {
+            addr,
+            width,
+            compare,
+            reference,
+            mask,
+            engine,
+        })
     }
 
     /// A wait for every bit of `bits` set.
@@ -148,6 +262,7 @@ impl WaitMemory {
             compare: Compare::Equal,
             reference: bits,
             mask: bits,
+            engine: WaitEngine::MicroEngine,
         }
     }
 
@@ -160,6 +275,7 @@ impl WaitMemory {
             compare: Compare::Equal,
             reference: 0,
             mask: bits,
+            engine: WaitEngine::MicroEngine,
         }
     }
 
@@ -182,9 +298,21 @@ pub enum LabelOp {
     ClearBits,
     /// Adds the value (an atomic add from a raw packet).
     Add,
-    /// Writes something the graph cannot know when it is built: a GPU or
-    /// system timestamp. A wait on it always goes the CPU path.
-    Opaque,
+    /// Writes a clock reading (the value is ignored): something the graph
+    /// cannot know when it is built, so a wait on it always goes the CPU
+    /// path. The backend reads the host's clock when the label's queue
+    /// passes it.
+    Timestamp(TimeSource),
+}
+
+/// The clock a timestamp label reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimeSource {
+    /// The GPU's timestamp counter (on the host: the queue's, at the
+    /// frequency the host reports for it).
+    Gpu,
+    /// The system clock (on the host: the performance counter).
+    System,
 }
 
 /// When, relative to the work before it in its queue, a label is written
@@ -201,6 +329,33 @@ pub enum LabelTiming {
     BottomOfPipe,
 }
 
+/// Cache actions the console performs with a label or a fence signal
+/// (invalidates, write-backs, partial flushes), as the title asked for them.
+///
+/// Carried in the model; they change nothing on the host. D3D12 makes a
+/// submission's writes visible at its fence and at barriers, which is at
+/// least what any of these asks for, since the backend never lands a label
+/// before the work it follows has finished.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SyncFlags(pub u32);
+
+impl SyncFlags {
+    pub const NONE: Self = Self(0);
+    /// Texture (L1/L2) caches invalidated.
+    pub const INVALIDATE: Self = Self(1 << 0);
+    /// L2 written back to memory.
+    pub const WRITEBACK: Self = Self(1 << 1);
+    /// Shader stages drained (partial flushes).
+    pub const PARTIAL_FLUSH: Self = Self(1 << 2);
+    /// Colour and depth blocks flushed.
+    pub const BLOCK_FLUSH: Self = Self(1 << 3);
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// A GPU write of a value into title memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WriteLabel {
@@ -209,6 +364,8 @@ pub struct WriteLabel {
     pub op: LabelOp,
     pub value: u64,
     pub timing: LabelTiming,
+    /// Cache actions asked for with it.
+    pub sync: SyncFlags,
 }
 
 impl WriteLabel {
@@ -221,6 +378,7 @@ impl WriteLabel {
             op: LabelOp::Set,
             value,
             timing: LabelTiming::BottomOfPipe,
+            sync: SyncFlags::NONE,
         }
     }
 
@@ -232,11 +390,12 @@ impl WriteLabel {
             op,
             value,
             timing: LabelTiming::BottomOfPipe,
+            sync: SyncFlags::NONE,
         }
     }
 
     /// The value at the address after this write, from the value before it.
-    /// `None` when the result cannot be known ([`LabelOp::Opaque`]).
+    /// `None` when the result cannot be known ([`LabelOp::Timestamp`]).
     #[must_use]
     pub const fn apply(&self, before: u64) -> Option<u64> {
         let v = self.width.cut(self.value);
@@ -246,8 +405,16 @@ impl WriteLabel {
             LabelOp::SetBits => before | v,
             LabelOp::ClearBits => before & !v,
             LabelOp::Add => before.wrapping_add(v),
-            LabelOp::Opaque => return None,
+            LabelOp::Timestamp(_) => return None,
         }))
+    }
+
+    /// Whether its value depends on what is in memory or on a clock: the
+    /// backend performs it when its queue passes it, instead of landing a
+    /// value known at submission.
+    #[must_use]
+    pub const fn performed_late(&self) -> bool {
+        !matches!(self.op, LabelOp::Set)
     }
 
     /// Whether it writes any byte of `[addr, addr + bytes)`.
@@ -260,6 +427,12 @@ impl WriteLabel {
 /// A title fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FenceId(pub u32);
+
+/// A command list the title executed before closing it (the console runs
+/// its segments as they are kicked off, and holds later work on its queue
+/// until it is closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpenId(pub u32);
 
 /// A title resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -362,6 +535,46 @@ impl ConsoleActions {
     }
 }
 
+/// What a console DMA (copy) list can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DmaKind {
+    /// Memory to memory.
+    Copy,
+    /// A range filled with a 32-bit value.
+    Fill32,
+    /// LZ compression.
+    LzCompress,
+    /// LZ decompression.
+    LzDecompress,
+    /// JPEG decoding.
+    JpegDecode,
+    /// The engine's last error code written to memory.
+    ErrorCode,
+    /// Raw engine packets (not run on retail consoles).
+    RawPackets,
+}
+
+impl DmaKind {
+    /// Whether the host has a way to do it (a D3D12 copy or a fill). The
+    /// others have none yet: the runner and the backend report each one,
+    /// never drop it silently.
+    #[must_use]
+    pub const fn host_path(self) -> bool {
+        matches!(self, Self::Copy | Self::Fill32)
+    }
+}
+
+/// One DMA operation: its kind and the title memory it reads and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DmaOp {
+    pub kind: DmaKind,
+    pub src: u64,
+    pub dst: u64,
+    pub bytes: u64,
+    /// The fill value (fills).
+    pub value: u32,
+}
+
 /// One command of a console list's stream, as a list call appended it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -378,6 +591,8 @@ pub enum Command {
     },
     WaitMemory(WaitMemory),
     WriteLabel(WriteLabel),
+    /// An operation of a DMA list, for the translator.
+    Dma(DmaOp),
 }
 
 /// A recorded console list. Shared, since one list may be named several
@@ -419,6 +634,9 @@ pub enum Scaling {
     Sharp,
 }
 
+/// The most planes one present shows (the console's limit).
+pub const MAX_PLANES: usize = 2;
+
 /// One plane of a present: a resource, the part of it shown, where it
 /// goes, how it is scaled. Planes are given back to front.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,4 +647,24 @@ pub struct Plane {
     pub scaling: Scaling,
     /// The title's frame token for the plane (statistics, pacing).
     pub token: u64,
+}
+
+/// What the title asked of a present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PresentFlags(pub u32);
+
+impl PresentFlags {
+    pub const NONE: Self = Self(0);
+    /// Flip at once, not at the next vertical blank.
+    pub const IMMEDIATE: Self = Self(1);
+    /// Do not wait: "still drawing" if a plane's resource is on screen or
+    /// queued for it.
+    pub const DO_NOT_WAIT: Self = Self(2);
+    /// Keep the plane on screen.
+    pub const PERSIST: Self = Self(4);
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
 }

@@ -5,15 +5,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use vcs_gpu_back::fake::{FakeBridge, FakeEncoder, FakeHost};
+use vcs_gpu_back::{Backend, BackendConfig, BarrierModel, Host, Recorder, ResKind};
 use vcs_graph::fake::FakeMemory;
 use vcs_graph::{
     Access, Command, Compare, Config, FenceId, Frame, List, Placement, Plane, Queue, QueueKind,
     Rect, ResourceId, Runner, Scaling, State, Subresource, WaitMemory, Width, WriteLabel,
 };
-use vcs_gpu_back::fake::{FakeBridge, FakeEncoder, FakeHost};
-use vcs_gpu_back::{Backend, BackendConfig, BarrierModel, Recorder, ResKind};
 
-type FakeRunner = Runner<Recorder<FakeHost, FakeEncoder>, Backend<FakeHost, FakeBridge>, FakeMemory>;
+type FakeRunner =
+    Runner<Recorder<FakeHost, FakeEncoder>, Backend<FakeHost, FakeBridge>, FakeMemory>;
 
 struct World {
     runner: FakeRunner,
@@ -31,10 +32,7 @@ fn world(model: BarrierModel, batch: bool, stage: u64) -> World {
     let backend = Backend::new(
         Arc::clone(&host),
         Arc::clone(&bridge),
-        BackendConfig {
-            batch,
-            frames_in_flight: 2,
-        },
+        BackendConfig { batch, period: 2 },
     );
     let runner = Runner::new(
         Arc::new(Recorder::new(Arc::clone(&host), FakeEncoder)),
@@ -42,7 +40,8 @@ fn world(model: BarrierModel, batch: bool, stage: u64) -> World {
         Arc::clone(&memory),
         Config {
             workers: 3,
-            stall: Duration::from_secs(2),
+            watchdog: Duration::from_secs(2),
+            hang: Some(Duration::from_secs(10)),
             label_fence: false,
         },
     );
@@ -60,12 +59,13 @@ impl World {
         self.host.declare(ResourceId(r), subs, state, kind);
     }
 
-    /// Runs `frames` times, then waits for everything to land.
+    /// Runs `frames` times, then waits for everything to land; the frames that were
+    /// left held (never, when the labels meet the waits).
     fn run(&mut self, frame: &Frame, frames: usize) -> u32 {
-        let mut forced = 0;
+        let mut held = 0;
         for _ in 0..frames {
             let report = self.runner.run_frame(frame);
-            forced += report.counters.forced_waits;
+            held += u32::from(report.stuck.is_some());
             self.runner.queues_mut().flush_all();
         }
         let lander = self.runner.queues().lander();
@@ -73,7 +73,7 @@ impl World {
             lander.wait_landed(lander.last(), Duration::from_secs(10)),
             "everything lands"
         );
-        forced
+        held
     }
 
     fn check(&self) {
@@ -132,7 +132,11 @@ fn three_queues() -> Frame {
     .into();
     let compute: List = vec![
         Command::WaitMemory(WaitMemory::new(FLAG, Width::W32, Compare::Equal, 1)),
-        read_mem(0x10_0000, 256, &[(RT, State::SHADER_RESOURCE), (BUF, State::UNORDERED_ACCESS)]),
+        read_mem(
+            0x10_0000,
+            256,
+            &[(RT, State::SHADER_RESOURCE), (BUF, State::UNORDERED_ACCESS)],
+        ),
         Command::WriteLabel(WriteLabel::set(FLAG, Width::W32, 0)),
     ]
     .into();
@@ -155,8 +159,8 @@ fn run_three_queues(model: BarrierModel, batch: bool) -> World {
     w.declare(2, 1, State::COMMON, ResKind::Buffer);
     w.declare(3, 1, State::COMMON, ResKind::Buffer);
     w.declare(4, 1, State::SHADER_RESOURCE, ResKind::Texture);
-    let forced = w.run(&three_queues(), 4);
-    assert_eq!(forced, 0, "the labels met the waits");
+    let held = w.run(&three_queues(), 4);
+    assert_eq!(held, 0, "the labels met the waits");
     w.check();
     assert_eq!(w.memory.value(FENCE_AT), 9, "the fence in memory landed");
     assert_eq!(w.memory.value(FLAG), 0, "the last label landed");
@@ -171,7 +175,10 @@ fn enhanced_barriers_lift_what_compute_cannot_do() {
     assert_eq!(c.lifts, 4, "{c:?}");
     assert!(c.stitch_barriers > 0);
     assert_eq!(c.presents, 4);
-    assert_eq!(c.stagings, 4, "one staging per frame, before the reading segment");
+    assert_eq!(
+        c.stagings, 4,
+        "one staging per frame, before the reading segment"
+    );
     assert_eq!(w.host.uploaded(), 4 * 64);
 }
 
@@ -199,9 +206,11 @@ fn every_submission_reaches_mem_in_order_and_lands_in_order() {
         submitted.iter().any(|s| !s.1.reads.is_empty()),
         "the encoder's reads reach mem"
     );
-    let landed = w.bridge.landed.lock().unwrap();
-    assert!(landed.windows(2).all(|p| p[1] > p[0]));
-    assert_eq!(landed.last().copied(), seqs.last().copied());
+    // Every submission passed once; each queue's in its order (queues pass apart).
+    let mut landed = w.bridge.landed.lock().unwrap().clone();
+    landed.sort_unstable();
+    assert_eq!(landed, seqs);
+    assert_eq!(w.runner.queues().lander().landed(), *seqs.last().unwrap());
 }
 
 /// Many segments on two compute queues and graphics sharing sub-resources in changing
@@ -228,7 +237,10 @@ fn shared_subresources_across_queues_stay_consistent() {
                 let sub = Subresource::new(r, (k / 4 % 2) as u32);
                 let st = states[k % states.len()];
                 let queue = [Queue::GRAPHICS, Queue::COMPUTE, c1][k % 3];
-                let mut cmds = vec![work(&[(sub, st), (Subresource::new(20, 0), State::UNORDERED_ACCESS)])];
+                let mut cmds = vec![work(&[
+                    (sub, st),
+                    (Subresource::new(20, 0), State::UNORDERED_ACCESS),
+                ])];
                 if queue == Queue::GRAPHICS && k % 2 == 0 {
                     cmds.push(work(&[(sub, State::RENDER_TARGET)]));
                 }
@@ -251,4 +263,179 @@ fn pacing_counts_presents_and_frames_pass() {
     assert!(pacing.wait_slot(Duration::from_millis(10)).unwrap());
     let win = pacing.take_window();
     assert_eq!(win.attempts, 4);
+}
+
+/// The deadlock of landing in one order over all queues: compute stands at a title
+/// fence the CPU signals only once it has seen graphics' label in memory. The label must
+/// land when graphics passes it, while compute (submitted first) still waits.
+#[test]
+fn a_label_lands_while_an_earlier_queue_waits_for_the_cpu() {
+    for batch in [false, true] {
+        let mut w = world(BarrierModel::Enhanced, batch, 0);
+        let gate = FenceId(5);
+        let mut frame = Frame::new();
+        frame
+            .execute(Queue::COMPUTE, &[vec![work(&[])].into()])
+            .wait_fence(Queue::COMPUTE, gate, 1)
+            .execute(Queue::COMPUTE, &[vec![work(&[])].into()])
+            .execute(
+                Queue::GRAPHICS,
+                &[vec![
+                    work(&[]),
+                    Command::WriteLabel(WriteLabel::set(FLAG, Width::W32, 1)),
+                ]
+                .into()],
+            );
+        let report = w.runner.run_frame(&frame);
+        assert!(report.stuck.is_none(), "every node went to the host");
+        w.runner.queues_mut().flush_all();
+        // The title's thread: spin on the label, then signal the fence.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while w.memory.value(FLAG) != 1 {
+            assert!(
+                std::time::Instant::now() < end,
+                "the label never landed: deadlock"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!w.host.idle(), "compute still waits for the CPU");
+        w.runner.queues_mut().cpu_signal(gate, 1);
+        let lander = w.runner.queues().lander();
+        assert!(lander.wait_landed(lander.last(), Duration::from_secs(5)));
+        w.check();
+    }
+}
+
+#[test]
+fn one_graphics_queue_and_compute_priorities_reach_the_host() {
+    use vcs_graph::{QueueDesc, QueueError, QueuePriority};
+    let mut w = world(BarrierModel::Enhanced, false, 0);
+    let backend = w.runner.queues_mut();
+    let second = Queue::new(QueueKind::Graphics, 1);
+    assert_eq!(
+        backend.declare_queue(QueueDesc::plain(second)),
+        Err(QueueError::SecondGraphics)
+    );
+    assert!(
+        backend.host_queue(second).is_err(),
+        "never made on the host"
+    );
+    let fast = Queue::new(QueueKind::Compute, 1);
+    backend
+        .declare_queue(QueueDesc {
+            queue: fast,
+            pipe: 1,
+            slot: 0,
+            priority: QueuePriority::MEDIUM,
+        })
+        .unwrap();
+    let fast = backend.host_queue(fast).unwrap();
+    let plain = backend.host_queue(Queue::COMPUTE).unwrap();
+    assert_eq!(
+        w.host.queue_priority(fast),
+        vcs_gpu_back::HostPriority::High
+    );
+    assert_eq!(
+        w.host.queue_priority(plain),
+        vcs_gpu_back::HostPriority::Normal
+    );
+    // The graph refuses calls on a second graphics queue too.
+    let mut frame = Frame::new();
+    frame.execute(second, &[vec![work(&[])].into()]);
+    assert!(w.runner.run_frame(&frame).refused.is_some());
+}
+
+#[test]
+fn late_labels_use_the_value_in_memory_and_the_hosts_clock_when_they_pass() {
+    use vcs_graph::{LabelOp, TimeSource};
+    let mut w = world(BarrierModel::Enhanced, false, 0);
+    let stamp = FLAG + 8;
+    // The CPU wrote the flags word after the list was recorded.
+    w.memory.cpu_write(FLAG, 0b001);
+    let list: List = vec![
+        work(&[]),
+        Command::WriteLabel(WriteLabel::with_op(
+            FLAG,
+            Width::W32,
+            LabelOp::SetBits,
+            0b100,
+        )),
+        Command::WriteLabel(WriteLabel::with_op(
+            FLAG,
+            Width::W32,
+            LabelOp::ClearBits,
+            0b001,
+        )),
+        Command::WriteLabel(WriteLabel::with_op(
+            stamp,
+            Width::W64,
+            LabelOp::Timestamp(TimeSource::Gpu),
+            0,
+        )),
+    ]
+    .into();
+    let mut frame = Frame::new();
+    frame.execute(Queue::COMPUTE, &[list]);
+    assert_eq!(w.run(&frame, 1), 0);
+    w.check();
+    assert_eq!(
+        w.memory.value(FLAG),
+        0b100,
+        "set then clear on the value in memory"
+    );
+    assert!(w.memory.value(stamp) > 0, "a reading of the host's clock");
+    assert_eq!(w.runner.queues().counters().late_labels, 3);
+}
+
+#[test]
+fn dma_operations_with_no_host_path_are_reported_by_the_backend() {
+    use vcs_graph::{DmaKind, DmaOp};
+    let mut w = world(BarrierModel::Enhanced, false, 0);
+    let op = Command::Dma(DmaOp {
+        kind: DmaKind::LzDecompress,
+        src: 0,
+        dst: 0x100,
+        bytes: 16,
+        value: 0,
+    });
+    let mut frame = Frame::new();
+    frame.execute(Queue::COPY, &[vec![op].into()]);
+    let report = w.runner.run_frame(&frame);
+    assert_eq!(report.counters.unsupported_dma, 1);
+    w.runner.queues_mut().flush_all();
+    assert_eq!(w.runner.queues().counters().unsupported_dma, 1);
+}
+
+fn write_mem(addr: u64, len: u32) -> Command {
+    Command::Work {
+        words: vec![2, addr as u32, (addr >> 32) as u32, len],
+        accesses: Vec::new(),
+    }
+}
+
+/// Title memory on the card has one state inside a list: a write is ordered before a
+/// later access of the same bytes by a barrier, and only then.
+#[test]
+fn title_memory_writes_are_ordered_before_later_accesses_of_their_bytes() {
+    for model in [BarrierModel::Enhanced, BarrierModel::Legacy] {
+        let mut w = world(model, false, 0);
+        let list: List = vec![
+            write_mem(0x100, 0x100),
+            // Overlaps the write: a barrier.
+            read_mem(0x180, 4, &[]),
+            // Nothing written since: none.
+            read_mem(0x900, 4, &[]),
+            write_mem(0x900, 4),
+            // Other bytes: none.
+            read_mem(0x2000, 4, &[]),
+            // The write before: a barrier.
+            write_mem(0x902, 2),
+        ]
+        .into();
+        let mut frame = Frame::new();
+        frame.execute(Queue::GRAPHICS, &[list]);
+        assert_eq!(w.run(&frame, 1), 0);
+        w.check();
+        assert_eq!(w.runner.queues().counters().title_barriers, 2, "{model:?}");
+    }
 }

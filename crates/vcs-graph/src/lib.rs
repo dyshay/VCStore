@@ -9,7 +9,9 @@
 //! - [`frame`]: the title's queue calls for one frame.
 //! - [`graph`]: segments, waits, labels, fences, presents, and their edges.
 //! - [`states`]: per-segment states and the stitch lists between segments.
-//! - [`runner`]: workers and the submitting thread; per-frame counters.
+//! - [`queue`]: the title's queues as the console places them.
+//! - [`runner`]: workers and the submitting thread; per-frame counters; the
+//!   watchdog over waits that are never met.
 //! - [`fake`]: a recording backend and a simulated card, for tests and the
 //!   bench.
 
@@ -19,12 +21,16 @@ pub mod frame;
 pub mod graph;
 pub mod model;
 pub mod pool;
+pub mod queue;
 pub mod runner;
 pub mod states;
 
 pub use backend::{MemoryWaits, Queues, SegmentWork, Translator, Wake};
 pub use frame::{Call, Frame};
-pub use graph::{CpuReason, EdgeKind, Graph, Mark, NodeId, NodeKind, SegmentId, WaitResolution};
+pub use graph::{
+    CallError, CpuReason, EdgeKind, Graph, Mark, NodeId, NodeKind, SegmentId, Slot, WaitResolution,
+};
 pub use model::*;
-pub use runner::{Config, Counters, Report, Runner};
+pub use queue::{QueueDesc, QueueError, QueuePriority, QueueSet};
+pub use runner::{Config, Counters, Held, Report, Runner, Stuck};
 pub use states::{Barrier, SegmentStates, Target, Tracker};

@@ -17,7 +17,20 @@
 //!
 //! Labels, and title fences the title placed in memory, are submissions with no list:
 //! they stand behind the last value of their queue's fence, so they land as soon as the
-//! work before them has run.
+//! work before them **on that queue** has run, whatever other queues still do (queues
+//! are ordered only by fences and labels). Labels that set bits, clear bits, add or read
+//! a clock are performed then, on the value in memory ([`crate::labels`]).
+//!
+//! **Queues.** The console has one graphics queue: a second is refused. Compute queues
+//! keep the place the title gave them ([`Backend::declare_queue`]); those the console
+//! runs ahead (pipes 1 and 3, a priority above the default) get D3D12's high priority.
+//!
+//! **What D3D12 has no equivalent for** is carried in the model and changes nothing
+//! here: the engine a wait stops (a host wait stops the whole queue, the strictest) and
+//! the cache actions given with labels and signals (a host fence or barrier makes the
+//! work's writes visible, and a label never lands before its work has finished). DMA
+//! operations the encoder has no path for are counted and logged
+//! ([`BackendCounters::unsupported_dma`]), not dropped silently.
 //!
 //! **Batching** (`VCSTORE_ECL_BATCH=1`, off by default; a performance path being
 //! measured). NVIDIA: each `ExecuteCommandLists` costs the submitting thread a few
@@ -31,13 +44,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use vcs_graph::{Barrier, FenceId, Plane, Queue, Queues, Width, WriteLabel};
+use vcs_graph::{
+    Barrier, FenceId, Plane, Queue, QueueDesc, QueueError, QueueSet, Queues, Width, WriteLabel,
+};
 
 use crate::barrier::{BarrierModel, between_segments, host_kind, plan_stitch};
-use crate::host::{Host, HostError, HostFenceId, HostKind, HostQueueId};
+use crate::host::{Host, HostError, HostFenceId, HostKind, HostPriority, HostQueueId};
 use crate::lander::Lander;
 use crate::mem_bridge::{MemBridge, MemUse, lock};
-use crate::pacing::{Frames, MAX_IN_FLIGHT, Pacing};
+use crate::pacing::{DEFAULT_PERIOD, Frames, Pacing};
 use crate::present::{PresentOutcome, Presenter};
 use crate::record::Recorded;
 
@@ -47,15 +62,16 @@ pub struct BackendConfig {
     /// `VCSTORE_ECL_BATCH=1`: a queue's lists run in one `ExecuteCommandLists` per fence
     /// operation instead of one per segment. Off by default; being measured.
     pub batch: bool,
-    /// Frames in flight at most ([`MAX_IN_FLIGHT`]).
-    pub frames_in_flight: usize,
+    /// The title's frame period until it sets one (1-4 intervals from a frame's origin
+    /// to its display; `period - 1` frames may be in flight ahead).
+    pub period: u8,
 }
 
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             batch: std::env::var_os("VCSTORE_ECL_BATCH").is_some_and(|v| v == "1"),
-            frames_in_flight: MAX_IN_FLIGHT,
+            period: DEFAULT_PERIOD,
         }
     }
 }
@@ -80,6 +96,13 @@ pub struct BackendCounters {
     pub stagings: u64,
     pub staged_bytes: u64,
     pub labels: u64,
+    /// Labels performed when they pass (set bits, clear bits, add, timestamps).
+    pub late_labels: u64,
+    /// Barriers inside segments between a write of title memory and a later access of
+    /// those bytes ([`crate::barrier::title_memory_between`]).
+    pub title_barriers: u64,
+    /// DMA operations with no host path, reported.
+    pub unsupported_dma: u64,
     pub title_signals: u64,
     pub title_waits: u64,
     pub progress_signals: u64,
@@ -183,6 +206,7 @@ pub struct Backend<H: Host, B: MemBridge> {
     model: BarrierModel,
     config: BackendConfig,
     queues: BTreeMap<Queue, QueueState<H::List>>,
+    queue_set: QueueSet,
     title_fences: HashMap<FenceId, HostFenceId>,
     lander: Lander,
     pacing: Arc<Pacing<H>>,
@@ -196,11 +220,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
     pub fn new(host: Arc<H>, bridge: Arc<B>, config: BackendConfig) -> Self {
         let model = host.model();
         let lander = Lander::spawn(Arc::clone(&host), Arc::clone(&bridge));
-        let pacing = Arc::new(Pacing::new(
-            Arc::clone(&host),
-            Frames::new(),
-            config.frames_in_flight,
-        ));
+        let pacing = Arc::new(Pacing::new(Arc::clone(&host), Frames::new(), config.period));
         tracing::info!(?model, batch = config.batch, "gpu-back");
         Self {
             host,
@@ -208,6 +228,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             model,
             config,
             queues: BTreeMap::new(),
+            queue_set: QueueSet::new(),
             title_fences: HashMap::new(),
             lander,
             pacing,
@@ -276,6 +297,13 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         self.presenter = Some(presenter);
     }
 
+    /// A title queue as the title placed it (the HLE's queue creation), before its first
+    /// use; refused as the console refuses it (a second graphics queue, a compute slot
+    /// that does not exist or is taken).
+    pub fn declare_queue(&mut self, desc: QueueDesc) -> Result<(), QueueError> {
+        self.queue_set.declare(desc)
+    }
+
     /// The host queue a title queue runs on (made on first use).
     pub fn host_queue(&mut self, queue: Queue) -> Result<HostQueueId, HostError> {
         Ok(self.state(queue)?.host)
@@ -327,8 +355,18 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
 
     fn state(&mut self, queue: Queue) -> Result<&mut QueueState<H::List>, HostError> {
         if !self.queues.contains_key(&queue) {
+            if !queue.possible() {
+                return Err(HostError::Unsupported(
+                    "a second graphics queue (the console has one)",
+                ));
+            }
             let kind = host_kind(self.model, queue.kind);
-            let host = self.host.create_queue(kind)?;
+            let priority = if self.queue_set.get(queue).high_priority() {
+                HostPriority::High
+            } else {
+                HostPriority::Normal
+            };
+            let host = self.host.create_queue(kind, priority)?;
             let progress = self.host.create_fence(0)?;
             self.queues.insert(
                 queue,
@@ -352,9 +390,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         s.waits.clear();
         let n = lists.len() as u64;
         let r = self.host.execute(hq, lists);
-        let at = self
-            .note(r)
-            .map(|v| (self.host.queue_fence(hq), v));
+        let at = self.note(r).map(|v| (self.host.queue_fence(hq), v));
         self.counters.executes += 1;
         self.counters.lists += n;
         for &seq in seqs {
@@ -439,6 +475,9 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
     fn submit_label(&mut self, queue: Queue, label: WriteLabel) {
         self.flush(queue);
         let seq = self.lander.push(vec![label]);
+        if label.performed_late() {
+            self.counters.late_labels += 1;
+        }
         let stagings = self.bridge.submit(seq, &MemUse::default(), &[label]);
         if !stagings.is_empty() {
             tracing::warn!("mem staged bytes for a label; they are not copied");
@@ -513,11 +552,8 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
 
         self.counters.stitch_barriers += plan.local.len() as u64;
         let mut local = plan.local;
-        let batching = self.config.batch
-            && self
-                .queues
-                .get(&queue)
-                .is_some_and(|s| !s.batch.is_empty());
+        let batching =
+            self.config.batch && self.queues.get(&queue).is_some_and(|s| !s.batch.is_empty());
         if batching {
             local.insert(0, between_segments(self.model, kind));
             self.counters.between_barriers += 1;
@@ -531,7 +567,11 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         if let Some(l) = buffer.list {
             lists.push(l);
         } else {
-            let why = buffer.error.as_ref().map(ToString::to_string).unwrap_or_default();
+            let why = buffer
+                .error
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
             self.error(format!("{:?} was not recorded: {why}", buffer.segment));
         }
         if buffer.segment.is_some() {
@@ -540,6 +580,13 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
             self.counters.compositions += 1;
         }
         self.counters.illegal_internal += u64::from(buffer.illegal);
+        self.counters.title_barriers += u64::from(buffer.title_barriers);
+        if !buffer.unsupported.is_empty() {
+            self.counters.unsupported_dma += buffer.unsupported.len() as u64;
+            for op in &buffer.unsupported {
+                tracing::error!(?queue, kind = ?op.kind, "a DMA operation with no host path");
+            }
+        }
         if self.config.batch {
             let s = self.queues.get_mut(&queue).expect("made above");
             s.batch.extend(lists);
@@ -626,12 +673,14 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
             None => PresentOutcome::Skipped,
         };
         if let PresentOutcome::Lost(hr) = outcome {
-            tracing::error!(hr = format_args!("{hr:#010x}"), "present: device or output lost");
+            tracing::error!(
+                hr = format_args!("{hr:#010x}"),
+                "present: device or output lost"
+            );
         }
-        let at = self
-            .after(queue)
-            .unwrap_or((self.host.queue_fence(hq), 0));
-        self.pacing.presented(at, &outcome);
+        let at = self.after(queue).unwrap_or((self.host.queue_fence(hq), 0));
+        self.pacing
+            .presented(at, &outcome, planes.iter().map(|p| p.sub).collect());
         self.counters.presents += 1;
         self.busy(start);
     }

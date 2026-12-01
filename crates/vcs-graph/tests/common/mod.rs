@@ -49,9 +49,12 @@ pub fn runner_with(
 ) -> (FakeRunner, Arc<FakeMemory>) {
     let memory = Arc::new(FakeMemory::default());
     let queues = FakeQueues::new(Arc::clone(&memory), seed);
+    // `stall_ms`: how long a frame may stay held before `run_frame` reports
+    // it stuck (the work stays held); the watchdog logs at the same pace.
     let config = Config {
         workers,
-        stall: Duration::from_millis(stall_ms),
+        watchdog: Duration::from_millis(stall_ms),
+        hang: Some(Duration::from_millis(stall_ms)),
         label_fence,
     };
     (

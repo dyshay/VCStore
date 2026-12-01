@@ -23,7 +23,7 @@
 use vcs_gpu_back::ResKind;
 use vcs_graph::{
     Access, Command, Compare, ConsoleActions, LabelOp, LabelTiming, List, ResourceId, State,
-    Subresource, WaitMemory, Width, WriteLabel,
+    Subresource, SyncFlags, TimeSource, WaitEngine, WaitMemory, Width, WriteLabel,
 };
 use vcs_mem::Span;
 
@@ -47,9 +47,10 @@ pub struct Counters {
     pub barriers: u32,
     /// Calls of a code this build does not know (skipped).
     pub unknown_calls: u32,
-    /// Waits with a comparison code no console wait has: taken as always met, which is
-    /// what the CPU path does with them.
-    pub unknown_compare: u32,
+    /// Waits the console cannot run (a comparison code outside 1-8, a prefetch-parser
+    /// wait that is not greater-or-equal, a misaligned address): an error; the list
+    /// stops there on a wait that is never met ([`Counters::damaged`]).
+    pub bad_waits: u32,
     /// Indirect executions whose signature is unknown or that the host cannot express.
     pub refused_indirect: u32,
     /// Views whose resource is not known: their reach is a guess ([`CBV_MAX`] bytes).
@@ -86,8 +87,52 @@ pub const fn actions_of(flush: u32) -> ConsoleActions {
     ConsoleActions(a)
 }
 
+/// Wait flags: the engine that waits (the micro engine unless one is named).
+pub const WAIT_ENGINE_PFP: u32 = 1;
+pub const WAIT_ENGINE_CE: u32 = 2;
+
+/// The engine a wait's flags name.
+#[must_use]
+pub const fn engine_of(flags: u32) -> WaitEngine {
+    if flags & WAIT_ENGINE_PFP != 0 {
+        WaitEngine::PrefetchParser
+    } else if flags & WAIT_ENGINE_CE != 0 {
+        WaitEngine::ConstantEngine
+    } else {
+        WaitEngine::MicroEngine
+    }
+}
+
+/// The clock a 64-bit value write reads instead of its value, if its flags ask for one.
+const fn clock_of(wide: bool, flags: u32, gpu: u32, system: u32) -> Option<TimeSource> {
+    if !wide {
+        None
+    } else if flags & gpu != 0 {
+        Some(TimeSource::Gpu)
+    } else if flags & system != 0 {
+        Some(TimeSource::System)
+    } else {
+        None
+    }
+}
+
+/// The cache actions a flush word asks for, as the model carries them with a label.
+#[must_use]
+pub const fn sync_of(flush: u32) -> SyncFlags {
+    let mut s = 0;
+    if flush & FLUSH_INVALIDATE != 0 {
+        s |= SyncFlags::INVALIDATE.0;
+    }
+    if flush & FLUSH_WRITEBACK != 0 {
+        s |= SyncFlags::WRITEBACK.0;
+    }
+    SyncFlags(s)
+}
+
 struct Builder<'a> {
     objects: &'a dyn Objects,
+    /// A wait the console cannot run stopped the list.
+    stopped: bool,
     state: work::State,
     out: Vec<Command>,
     counters: Counters,
@@ -105,6 +150,7 @@ pub fn build(stream: &[u32], objects: &dyn Objects) -> Built {
     };
     let mut b = Builder {
         objects,
+        stopped: false,
         state: work::State::default(),
         out: Vec::with_capacity(decoded.calls.len() / 4 + 1),
         counters: Counters {
@@ -114,6 +160,9 @@ pub fn build(stream: &[u32], objects: &dyn Objects) -> Built {
         },
     };
     for (_, call) in &decoded.calls {
+        if b.stopped {
+            break;
+        }
         b.counters.calls += 1;
         b.call(call);
     }
@@ -136,26 +185,21 @@ impl Builder<'_> {
                 compare,
                 reference,
                 mask,
-                ..
-            } => {
-                let compare = self.compare(compare);
-                self.wait(WaitMemory {
-                    addr,
-                    width: Width::W32,
-                    compare,
-                    reference: u64::from(reference),
-                    mask: u64::from(mask),
-                });
-            }
+                flags,
+            } => self.wait(
+                addr,
+                Width::W32,
+                compare,
+                u64::from(reference),
+                u64::from(mask),
+                flags,
+            ),
             Call::Wait64 {
                 addr,
                 compare,
                 reference,
-                ..
-            } => {
-                let compare = self.compare(compare);
-                self.wait(WaitMemory::new(addr, Width::W64, compare, reference));
-            }
+                flags,
+            } => self.wait(addr, Width::W64, compare, reference, u64::MAX, flags),
             Call::WriteBottom {
                 addr,
                 value,
@@ -164,8 +208,14 @@ impl Builder<'_> {
                 flags,
             } => {
                 self.actions(flush);
-                let clock = wide && flags & (stream::WRITE_GPU_TIMESTAMP | stream::WRITE_SYSTEM_TIMESTAMP) != 0;
-                self.label(addr, value, wide, clock, LabelTiming::BottomOfPipe);
+                let clock = clock_of(
+                    wide,
+                    flags,
+                    stream::WRITE_GPU_TIMESTAMP,
+                    stream::WRITE_SYSTEM_TIMESTAMP,
+                );
+                let label = self.label(addr, value, wide, clock, LabelTiming::BottomOfPipe);
+                label.sync = sync_of(flush);
             }
             Call::WriteTop {
                 addr,
@@ -173,21 +223,19 @@ impl Builder<'_> {
                 wide,
                 flags,
             } => {
-                let clock = flags & (stream::TOP_GPU_TIMESTAMP | stream::TOP_SYSTEM_TIMESTAMP) != 0;
+                let clock = clock_of(
+                    wide,
+                    flags,
+                    stream::TOP_GPU_TIMESTAMP,
+                    stream::TOP_SYSTEM_TIMESTAMP,
+                );
                 self.label(addr, value, wide, clock, LabelTiming::TopOfPipe);
             }
             Call::WriteEndOfStage { addr, value, .. } => {
-                self.label(addr, u64::from(value), false, false, LabelTiming::EndOfStage);
+                self.label(addr, u64::from(value), false, None, LabelTiming::EndOfStage);
             }
             _ => self.work(call),
         }
-    }
-
-    fn compare(&mut self, code: u32) -> Compare {
-        Compare::from_code(code).unwrap_or_else(|| {
-            self.counters.unknown_compare += 1;
-            Compare::Always
-        })
     }
 
     fn actions(&mut self, flush: u32) {
@@ -198,21 +246,49 @@ impl Builder<'_> {
         }
     }
 
-    fn wait(&mut self, wait: WaitMemory) {
+    /// A memory wait as the title gave it. One the console could not run (a comparison
+    /// code outside 1-8, a greater-or-equal-only engine asked for another comparison, a
+    /// misaligned address) is an error, never a wait taken as met: the list stops there
+    /// on a wait that is never met, so nothing after it runs (the console's front end
+    /// would not go past it either), and the runner's watchdog reports what holds it.
+    fn wait(&mut self, addr: u64, width: Width, code: u32, reference: u64, mask: u64, flags: u32) {
         self.counters.waits += 1;
-        self.out.push(Command::WaitMemory(wait));
+        let engine = engine_of(flags);
+        match WaitMemory::from_console(addr, width, code, reference, mask, engine) {
+            Ok(wait) => self.out.push(Command::WaitMemory(wait)),
+            Err(e) => {
+                tracing::error!(addr, code, "a memory wait the console cannot run: {e}");
+                self.counters.bad_waits += 1;
+                self.counters.damaged = true;
+                self.stopped = true;
+                let never = WaitMemory::new(addr & !(width.bytes() - 1), width, Compare::Never, 0);
+                self.out.push(Command::WaitMemory(never));
+            }
+        }
     }
 
-    fn label(&mut self, addr: u64, value: u64, wide: bool, clock: bool, timing: LabelTiming) {
+    fn label(
+        &mut self,
+        addr: u64,
+        value: u64,
+        wide: bool,
+        clock: Option<TimeSource>,
+        timing: LabelTiming,
+    ) -> &mut WriteLabel {
         self.counters.labels += 1;
         let width = if wide { Width::W64 } else { Width::W32 };
         self.out.push(Command::WriteLabel(WriteLabel {
             addr,
             width,
-            op: if clock { LabelOp::Opaque } else { LabelOp::Set },
+            op: clock.map_or(LabelOp::Set, LabelOp::Timestamp),
             value: width.cut(value),
             timing,
+            sync: SyncFlags::NONE,
         }));
+        match self.out.last_mut() {
+            Some(Command::WriteLabel(l)) => l,
+            _ => unreachable!("a label was just pushed"),
+        }
     }
 
     fn work(&mut self, call: &Call) {
