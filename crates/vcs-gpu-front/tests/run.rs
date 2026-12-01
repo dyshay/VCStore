@@ -236,6 +236,23 @@ fn reads_writes_and_unnamed_writes_reach_mem() {
     assert_eq!(unnamed, vec![span(0x20_0000, 0x1000)], "the root read-write view, unnamed");
 }
 
+/// The buffers a work's descriptor tables show are read: they reach `mem` with its
+/// submission, as the bytes its words name do.
+#[test]
+fn what_descriptor_tables_show_reaches_mem_as_reads() {
+    let commands = FakeCommands {
+        table_reads: Some(|w| if w.bind.is_some() { vec![Span::new(0x7000_0000, 0x7000_0100)] } else { Vec::new() }),
+        ..FakeCommands::default()
+    };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    assert!(
+        submitted.iter().any(|s| s.1.reads.contains(&Span::new(0x7000_0000, 0x7000_0100))),
+        "the table's buffer is read"
+    );
+}
+
 #[test]
 fn a_work_the_host_cannot_record_declares_its_reads_only() {
     let commands = FakeCommands {

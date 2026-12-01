@@ -84,6 +84,12 @@ pub trait HostObjects: Send + Sync + 'static {
     /// arguments `args` of a draw into a presented texture name (a look at a present
     /// that shows nothing). Default: nothing.
     fn describe(&self, _pipeline: PipelineId, _args: &[(u32, RootValue)]) {}
+    /// The title memory the buffer views of the descriptor tables in `args` show, as the
+    /// title's heap holds them now: what a work reads there must be on the card. Default:
+    /// none.
+    fn table_spans(&self, _args: &[(u32, RootValue)]) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
     /// The buffers the descriptor tables of `args` name, to read back: (what, title
     /// address, bytes). Default: none.
     fn table_bytes(&self, _args: &[(u32, RootValue)]) -> Vec<(String, u64, u64)> {
@@ -766,6 +772,21 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 }
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
+    fn table_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        let Some(bind) = work.bind else { return Vec::new() };
+        let args: Vec<(u32, RootValue)> = work
+            .state
+            .root_args(bind)
+            .iter()
+            .filter(|(_, v)| matches!(v, RootValue::Table(_)))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if args.is_empty() {
+            return Vec::new();
+        }
+        self.objects.table_spans(&args)
+    }
+
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, accesses: &[Access]) -> Result<(), Skip> {
         // The first draw of a pipeline into a presented texture is measured on the card
         // (`probe`) and described (`HostObjects::describe`), once.

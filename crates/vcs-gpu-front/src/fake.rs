@@ -18,6 +18,8 @@ pub struct FakeCommands {
     pub log: Mutex<Vec<Work>>,
     /// Refuse works of this kind (to test skips): a call with the kind's shape.
     pub refuse: Option<fn(&Call) -> bool>,
+    /// What a work's descriptor tables are taken to show ([`HostCommands::table_reads`]).
+    pub table_reads: Option<fn(&Work) -> Vec<vcs_mem::Span>>,
 }
 
 impl FakeCommands {
@@ -44,6 +46,10 @@ impl HostCommands<FakeHost> for FakeCommands {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(work.clone());
         Ok(())
+    }
+
+    fn table_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        self.table_reads.map_or_else(Vec::new, |f| f(work))
     }
 
     fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane]) {
