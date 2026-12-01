@@ -541,6 +541,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcs-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "vcs-core",
+]
+
+[[package]]
+name = "vcs-res"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+ "vcs-core",
+ "vcs-formats",
+ "vcs-pipeline",
+ "vcs-shader",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "vcs-shader"
 version = "0.1.0"
 dependencies = [
