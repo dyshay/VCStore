@@ -379,7 +379,18 @@ extern "system" fn pause(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
     if skipped(movie) {
         return forward(PAUSE, movie, 1, b, c);
     }
-    forward(PAUSE, movie, a, b, c)
+    // Who pauses and resumes a movie, and whether the call comes back (said for the
+    // first 16 calls).
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    let say = SAID.fetch_add(1, Ordering::Relaxed) < 16;
+    if say {
+        tracing::info!(pause = a, thread = ?std::thread::current().id(), "Bink: the title pauses (1) or resumes (0) a movie");
+    }
+    let r = forward(PAUSE, movie, a, b, c);
+    if say {
+        tracing::info!(pause = a, returned = r, "Bink: BinkPause returned");
+    }
+    r
 }
 
 /// Resolves through `inner`, binding the title's Bink exports to the
