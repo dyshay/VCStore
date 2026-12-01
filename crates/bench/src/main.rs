@@ -28,7 +28,7 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
        bench probe-submit [--preset light|town|outdoor] [--mem copy|classes]
                           [--frames F] [--warmup W] [--workers N] [--out DIR] [--all]
                           [--draws N] [--dispatches N] [--lists N] [--compute-queues N]
-                          [--uploads N] [--in-flight N] [--target WxH] [--card lean|ram] [--coalesce]
+                          [--uploads N] [--in-flight N] [--target WxH] [--card lean|ram]
   The submission path on synthetic frames shaped like the title's: list calls,
   decoding, the work graph's workers and submitting thread, the Direct3D 12
   back end on the card and mem (always copy, or the classes with the Windows
