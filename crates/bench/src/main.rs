@@ -19,10 +19,18 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
   --before turns off what the 2026-12-01 follow-up added (interpreted
   copied when changed, S left on the card, hot kept hot); --no-* one each.
   The side file defaults to TRACE with `x` appended. The output holds
-  addresses: keep it out of the repository.";
+  addresses: keep it out of the repository.
+       bench probe-faults [--samples N] [--no-4gb] [--quick]
+  What one guard fault (vcs-mem's Windows guards and fault handler), one
+  re-arm, one write-watch ask and one copy cost on this PC, in µs: median,
+  p90, p99, max. CPU only. Defaults: 20000 samples a case; write-watch over
+  64 MB, 512 MB and 4 GB.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("probe-faults") {
+        return probe_faults(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("replay-trace") {
         return replay_trace(&args[1..]);
     }
@@ -65,6 +73,27 @@ fn replay_trace(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("bench replay-trace: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn probe_faults(args: &[String]) -> ExitCode {
+    let options = match bench::probe_faults::Options::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("bench probe-faults: {e}
+{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match bench::probe_faults::run(&options) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("bench probe-faults: {e}");
             ExitCode::FAILURE
         }
     }
