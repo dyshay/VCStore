@@ -6,6 +6,12 @@
 //!
 //! - [`decode`]: a slot's words to a host-neutral description (buffer, image, sampler),
 //!   checked. Tests build descriptors from the documented layout.
+//! - [`encode`]: the inverse, from the API's terms: a resource and a view of it (or a
+//!   sampler description) to the card's words, as the device and the texture layout
+//!   library write them into title memory.
+//! - [`formats`]: host (DXGI) formats to the card's format numbers and back.
+//! - [`views`]: decoded words to the host view that reads the same bytes (format,
+//!   dimension, ranges, component mapping), and samplers to the host's.
 //! - [`interp`]: what `desc` needs from `mem` for the "Interpreted" class: the ranges
 //!   written since the last submission, and a read that fails instead of faulting.
 //! - [`heap`]: the visible heap's regions (direct, ring, null), the check at submission,
@@ -45,17 +51,23 @@
 
 pub mod cache;
 pub mod decode;
+pub mod encode;
+pub mod formats;
 pub mod heap;
 pub mod host;
 pub mod interp;
 pub mod ring;
 pub mod samplers;
+pub mod views;
 
 #[cfg(windows)]
 pub mod d3d12;
 
 pub use cache::{CacheCounters, CacheError, ViewCache, ViewKey};
 pub use decode::{BufferView, Dim, ImageView, Invalid, Sampler, Sel, View, decode_view};
+pub use encode::{
+    BufferRange, EncodeError, ResDim, Resource, SamplerDesc, SamplerDescX, Shape, ViewDesc,
+};
 pub use heap::{
     Bound, CheckReport, Counters, DescError, DescHeap, HeapId, Layout, LayoutError, TitleHeap,
 };

@@ -1,0 +1,480 @@
+//! Formats both ways: the host's (DXGI numbers, which the console's API takes too) and the
+//! GPU's (the unified format numbers of image and buffer descriptors).
+//!
+//! New code. The GPU's numbers and channel orders are the RDNA2 ones (AMD's RDNA2 ISA
+//! reference and the open drivers' format tables): formats are numbered in families
+//! (`8`, `16`, `8_8`, `32`, `16_16`, `10_11_11`, `11_11_10`, `10_10_10_2`, `2_10_10_10`,
+//! `8_8_8_8`, `32_32`, `16_16_16_16`, `32_32_32`, `32_32_32_32`), each with its numeric
+//! kinds; image-only formats (sRGB, packed, depth, block-compressed) start at 128. AMD
+//! names list channels from the highest bits; the channel a descriptor calls X is the
+//! lowest. Buffers use the same numbers below 128.
+
+use crate::decode::Sel;
+
+/// A host format as the GPU stores it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuFormat {
+    /// The GPU's format number.
+    pub format: u16,
+    /// Where each of the view's channels (r, g, b, a) comes from in the GPU's X..W.
+    pub swizzle: [Sel; 4],
+    /// The plane it reads: 0, or 1 for the stencil of a depth-stencil format (the GPU
+    /// keeps stencil in a plane of its own).
+    pub plane: u8,
+}
+
+const fn f(format: u16, swizzle: [Sel; 4]) -> GpuFormat {
+    GpuFormat {
+        format,
+        swizzle,
+        plane: 0,
+    }
+}
+
+const XYZW: [Sel; 4] = Sel::XYZW;
+const ZYXW: [Sel; 4] = [Sel::Z, Sel::Y, Sel::X, Sel::W];
+const ZYX1: [Sel; 4] = [Sel::Z, Sel::Y, Sel::X, Sel::One];
+const X001: [Sel; 4] = [Sel::X, Sel::Zero, Sel::Zero, Sel::One];
+const XY01: [Sel; 4] = [Sel::X, Sel::Y, Sel::Zero, Sel::One];
+const XYZ1: [Sel; 4] = [Sel::X, Sel::Y, Sel::Z, Sel::One];
+const ZERO_X01: [Sel; 4] = [Sel::Zero, Sel::X, Sel::Zero, Sel::One];
+
+/// GPU format numbers the encoder and the host side name.
+pub mod gpu {
+    pub const R8_UNORM: u16 = 1;
+    pub const R8_SNORM: u16 = 2;
+    pub const R8_UINT: u16 = 5;
+    pub const R8_SINT: u16 = 6;
+    pub const R16_UNORM: u16 = 7;
+    pub const R16_SNORM: u16 = 8;
+    pub const R16_UINT: u16 = 11;
+    pub const R16_SINT: u16 = 12;
+    pub const R16_FLOAT: u16 = 13;
+    pub const RG8_UNORM: u16 = 14;
+    pub const RG8_SNORM: u16 = 15;
+    pub const RG8_UINT: u16 = 18;
+    pub const RG8_SINT: u16 = 19;
+    pub const R32_UINT: u16 = 20;
+    pub const R32_SINT: u16 = 21;
+    pub const R32_FLOAT: u16 = 22;
+    pub const RG16_UNORM: u16 = 23;
+    pub const RG16_SNORM: u16 = 24;
+    pub const RG16_UINT: u16 = 27;
+    pub const RG16_SINT: u16 = 28;
+    pub const RG16_FLOAT: u16 = 29;
+    /// `10_11_11_FLOAT`: red in the low 11 bits.
+    pub const R11G11B10_FLOAT: u16 = 36;
+    /// `2_10_10_10`: red in the low 10 bits, alpha in the top 2.
+    pub const RGB10A2_UNORM: u16 = 50;
+    pub const RGB10A2_UINT: u16 = 54;
+    pub const RGBA8_UNORM: u16 = 56;
+    pub const RGBA8_SNORM: u16 = 57;
+    pub const RGBA8_UINT: u16 = 60;
+    pub const RGBA8_SINT: u16 = 61;
+    pub const RG32_UINT: u16 = 62;
+    pub const RG32_SINT: u16 = 63;
+    pub const RG32_FLOAT: u16 = 64;
+    pub const RGBA16_UNORM: u16 = 65;
+    pub const RGBA16_SNORM: u16 = 66;
+    pub const RGBA16_UINT: u16 = 69;
+    pub const RGBA16_SINT: u16 = 70;
+    pub const RGBA16_FLOAT: u16 = 71;
+    pub const RGB32_UINT: u16 = 72;
+    pub const RGB32_SINT: u16 = 73;
+    pub const RGB32_FLOAT: u16 = 74;
+    pub const RGBA32_UINT: u16 = 75;
+    pub const RGBA32_SINT: u16 = 76;
+    pub const RGBA32_FLOAT: u16 = 77;
+    pub const RGBA8_SRGB: u16 = 130;
+    pub const RGB9E5_FLOAT: u16 = 132;
+    /// `5_6_5`: X (blue in DXGI's order) in the low bits.
+    pub const B5G6R5_UNORM: u16 = 133;
+    /// `1_5_5_5`.
+    pub const B5G5R5A1_UNORM: u16 = 134;
+    /// `4_4_4_4`.
+    pub const B4G4R4A4_UNORM: u16 = 136;
+    pub const R32_FLOAT_CLAMP: u16 = 140;
+    /// `8_24`: depth in the low 24 bits.
+    pub const D24_UNORM: u16 = 141;
+    pub const BC1_UNORM: u16 = 169;
+    pub const BC1_SRGB: u16 = 170;
+    pub const BC2_UNORM: u16 = 171;
+    pub const BC2_SRGB: u16 = 172;
+    pub const BC3_UNORM: u16 = 173;
+    pub const BC3_SRGB: u16 = 174;
+    pub const BC4_UNORM: u16 = 175;
+    pub const BC4_SNORM: u16 = 176;
+    pub const BC5_UNORM: u16 = 177;
+    pub const BC5_SNORM: u16 = 178;
+    pub const BC6_UFLOAT: u16 = 179;
+    pub const BC6_SFLOAT: u16 = 180;
+    pub const BC7_UNORM: u16 = 181;
+    pub const BC7_SRGB: u16 = 182;
+}
+
+/// DXGI format numbers the tables name.
+pub mod dxgi {
+    pub const R32G32B32A32_FLOAT: u32 = 2;
+    pub const R32G32B32A32_UINT: u32 = 3;
+    pub const R32G32B32A32_SINT: u32 = 4;
+    pub const R32G32B32_FLOAT: u32 = 6;
+    pub const R32G32B32_UINT: u32 = 7;
+    pub const R32G32B32_SINT: u32 = 8;
+    pub const R16G16B16A16_FLOAT: u32 = 10;
+    pub const R16G16B16A16_UNORM: u32 = 11;
+    pub const R16G16B16A16_UINT: u32 = 12;
+    pub const R16G16B16A16_SNORM: u32 = 13;
+    pub const R16G16B16A16_SINT: u32 = 14;
+    pub const R32G32_FLOAT: u32 = 16;
+    pub const R32G32_UINT: u32 = 17;
+    pub const R32G32_SINT: u32 = 18;
+    pub const D32_FLOAT_S8X24_UINT: u32 = 20;
+    pub const R32_FLOAT_X8X24_TYPELESS: u32 = 21;
+    pub const X32_TYPELESS_G8X24_UINT: u32 = 22;
+    pub const R10G10B10A2_UNORM: u32 = 24;
+    pub const R10G10B10A2_UINT: u32 = 25;
+    pub const R11G11B10_FLOAT: u32 = 26;
+    pub const R8G8B8A8_UNORM: u32 = 28;
+    pub const R8G8B8A8_UNORM_SRGB: u32 = 29;
+    pub const R8G8B8A8_UINT: u32 = 30;
+    pub const R8G8B8A8_SNORM: u32 = 31;
+    pub const R8G8B8A8_SINT: u32 = 32;
+    pub const R16G16_FLOAT: u32 = 34;
+    pub const R16G16_UNORM: u32 = 35;
+    pub const R16G16_UINT: u32 = 36;
+    pub const R16G16_SNORM: u32 = 37;
+    pub const R16G16_SINT: u32 = 38;
+    pub const R32_TYPELESS: u32 = 39;
+    pub const D32_FLOAT: u32 = 40;
+    pub const R32_FLOAT: u32 = 41;
+    pub const R32_UINT: u32 = 42;
+    pub const R32_SINT: u32 = 43;
+    pub const D24_UNORM_S8_UINT: u32 = 45;
+    pub const R24_UNORM_X8_TYPELESS: u32 = 46;
+    pub const X24_TYPELESS_G8_UINT: u32 = 47;
+    pub const R8G8_UNORM: u32 = 49;
+    pub const R8G8_UINT: u32 = 50;
+    pub const R8G8_SNORM: u32 = 51;
+    pub const R8G8_SINT: u32 = 52;
+    pub const R16_FLOAT: u32 = 54;
+    pub const D16_UNORM: u32 = 55;
+    pub const R16_UNORM: u32 = 56;
+    pub const R16_UINT: u32 = 57;
+    pub const R16_SNORM: u32 = 58;
+    pub const R16_SINT: u32 = 59;
+    pub const R8_UNORM: u32 = 61;
+    pub const R8_UINT: u32 = 62;
+    pub const R8_SNORM: u32 = 63;
+    pub const R8_SINT: u32 = 64;
+    pub const A8_UNORM: u32 = 65;
+    pub const R9G9B9E5_SHAREDEXP: u32 = 67;
+    pub const BC1_UNORM: u32 = 71;
+    pub const BC1_UNORM_SRGB: u32 = 72;
+    pub const BC2_UNORM: u32 = 74;
+    pub const BC2_UNORM_SRGB: u32 = 75;
+    pub const BC3_UNORM: u32 = 77;
+    pub const BC3_UNORM_SRGB: u32 = 78;
+    pub const BC4_UNORM: u32 = 80;
+    pub const BC4_SNORM: u32 = 81;
+    pub const BC5_UNORM: u32 = 83;
+    pub const BC5_SNORM: u32 = 84;
+    pub const B5G6R5_UNORM: u32 = 85;
+    pub const B5G5R5A1_UNORM: u32 = 86;
+    pub const B8G8R8A8_UNORM: u32 = 87;
+    pub const B8G8R8X8_UNORM: u32 = 88;
+    pub const B8G8R8A8_TYPELESS: u32 = 90;
+    pub const B8G8R8A8_UNORM_SRGB: u32 = 91;
+    pub const B8G8R8X8_TYPELESS: u32 = 92;
+    pub const B8G8R8X8_UNORM_SRGB: u32 = 93;
+    pub const BC6H_UF16: u32 = 95;
+    pub const BC6H_SF16: u32 = 96;
+    pub const BC7_UNORM: u32 = 98;
+    pub const BC7_UNORM_SRGB: u32 = 99;
+    pub const B4G4R4A4_UNORM: u32 = 115;
+}
+
+/// How the GPU stores the typed host format `format`; `None` for typeless formats and
+/// those the GPU has no image format for. Depth formats read as their data (a depth
+/// format names the depth plane, the stencil formats the stencil plane).
+#[must_use]
+pub fn gpu_format(format: u32) -> Option<GpuFormat> {
+    use dxgi as d;
+    use gpu as g;
+    Some(match format {
+        d::R32G32B32A32_FLOAT => f(g::RGBA32_FLOAT, XYZW),
+        d::R32G32B32A32_UINT => f(g::RGBA32_UINT, XYZW),
+        d::R32G32B32A32_SINT => f(g::RGBA32_SINT, XYZW),
+        d::R32G32B32_FLOAT => f(g::RGB32_FLOAT, XYZ1),
+        d::R32G32B32_UINT => f(g::RGB32_UINT, XYZ1),
+        d::R32G32B32_SINT => f(g::RGB32_SINT, XYZ1),
+        d::R16G16B16A16_FLOAT => f(g::RGBA16_FLOAT, XYZW),
+        d::R16G16B16A16_UNORM => f(g::RGBA16_UNORM, XYZW),
+        d::R16G16B16A16_UINT => f(g::RGBA16_UINT, XYZW),
+        d::R16G16B16A16_SNORM => f(g::RGBA16_SNORM, XYZW),
+        d::R16G16B16A16_SINT => f(g::RGBA16_SINT, XYZW),
+        d::R32G32_FLOAT => f(g::RG32_FLOAT, XY01),
+        d::R32G32_UINT => f(g::RG32_UINT, XY01),
+        d::R32G32_SINT => f(g::RG32_SINT, XY01),
+        d::D32_FLOAT_S8X24_UINT | d::R32_FLOAT_X8X24_TYPELESS | d::D32_FLOAT | d::R32_FLOAT => {
+            f(g::R32_FLOAT, X001)
+        }
+        d::X32_TYPELESS_G8X24_UINT | d::X24_TYPELESS_G8_UINT => GpuFormat {
+            format: g::R8_UINT,
+            swizzle: ZERO_X01,
+            plane: 1,
+        },
+        d::R10G10B10A2_UNORM => f(g::RGB10A2_UNORM, XYZW),
+        d::R10G10B10A2_UINT => f(g::RGB10A2_UINT, XYZW),
+        d::R11G11B10_FLOAT => f(g::R11G11B10_FLOAT, XYZ1),
+        d::R8G8B8A8_UNORM => f(g::RGBA8_UNORM, XYZW),
+        d::R8G8B8A8_UNORM_SRGB => f(g::RGBA8_SRGB, XYZW),
+        d::R8G8B8A8_UINT => f(g::RGBA8_UINT, XYZW),
+        d::R8G8B8A8_SNORM => f(g::RGBA8_SNORM, XYZW),
+        d::R8G8B8A8_SINT => f(g::RGBA8_SINT, XYZW),
+        d::R16G16_FLOAT => f(g::RG16_FLOAT, XY01),
+        d::R16G16_UNORM => f(g::RG16_UNORM, XY01),
+        d::R16G16_UINT => f(g::RG16_UINT, XY01),
+        d::R16G16_SNORM => f(g::RG16_SNORM, XY01),
+        d::R16G16_SINT => f(g::RG16_SINT, XY01),
+        d::R32_UINT => f(g::R32_UINT, X001),
+        d::R32_SINT => f(g::R32_SINT, X001),
+        d::D24_UNORM_S8_UINT | d::R24_UNORM_X8_TYPELESS => f(g::D24_UNORM, X001),
+        d::R8G8_UNORM => f(g::RG8_UNORM, XY01),
+        d::R8G8_UINT => f(g::RG8_UINT, XY01),
+        d::R8G8_SNORM => f(g::RG8_SNORM, XY01),
+        d::R8G8_SINT => f(g::RG8_SINT, XY01),
+        d::R16_FLOAT => f(g::R16_FLOAT, X001),
+        d::D16_UNORM | d::R16_UNORM => f(g::R16_UNORM, X001),
+        d::R16_UINT => f(g::R16_UINT, X001),
+        d::R16_SNORM => f(g::R16_SNORM, X001),
+        d::R16_SINT => f(g::R16_SINT, X001),
+        d::R8_UNORM => f(g::R8_UNORM, X001),
+        d::R8_UINT => f(g::R8_UINT, X001),
+        d::R8_SNORM => f(g::R8_SNORM, X001),
+        d::R8_SINT => f(g::R8_SINT, X001),
+        d::A8_UNORM => f(g::R8_UNORM, [Sel::Zero, Sel::Zero, Sel::Zero, Sel::X]),
+        d::R9G9B9E5_SHAREDEXP => f(g::RGB9E5_FLOAT, XYZ1),
+        d::BC1_UNORM => f(g::BC1_UNORM, XYZW),
+        d::BC1_UNORM_SRGB => f(g::BC1_SRGB, XYZW),
+        d::BC2_UNORM => f(g::BC2_UNORM, XYZW),
+        d::BC2_UNORM_SRGB => f(g::BC2_SRGB, XYZW),
+        d::BC3_UNORM => f(g::BC3_UNORM, XYZW),
+        d::BC3_UNORM_SRGB => f(g::BC3_SRGB, XYZW),
+        d::BC4_UNORM => f(g::BC4_UNORM, X001),
+        d::BC4_SNORM => f(g::BC4_SNORM, X001),
+        d::BC5_UNORM => f(g::BC5_UNORM, XY01),
+        d::BC5_SNORM => f(g::BC5_SNORM, XY01),
+        d::BC6H_UF16 => f(g::BC6_UFLOAT, XYZ1),
+        d::BC6H_SF16 => f(g::BC6_SFLOAT, XYZ1),
+        d::BC7_UNORM => f(g::BC7_UNORM, XYZW),
+        d::BC7_UNORM_SRGB => f(g::BC7_SRGB, XYZW),
+        // DXGI's B-first packed formats keep blue in the low bits: the GPU's X.
+        d::B5G6R5_UNORM => f(g::B5G6R5_UNORM, ZYX1),
+        d::B5G5R5A1_UNORM => f(g::B5G5R5A1_UNORM, ZYXW),
+        d::B4G4R4A4_UNORM => f(g::B4G4R4A4_UNORM, ZYXW),
+        d::B8G8R8A8_UNORM => f(g::RGBA8_UNORM, ZYXW),
+        d::B8G8R8X8_UNORM => f(g::RGBA8_UNORM, ZYX1),
+        d::B8G8R8A8_UNORM_SRGB => f(g::RGBA8_SRGB, ZYXW),
+        d::B8G8R8X8_UNORM_SRGB => f(g::RGBA8_SRGB, ZYX1),
+        _ => return None,
+    })
+}
+
+/// A host format that reads what a GPU format stores, and which host channel holds each
+/// of the GPU's X..W (`channel[k]` for the GPU's channel k).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HostFormat {
+    /// The DXGI format.
+    pub format: u32,
+    /// Host channel (0 to 3) of the GPU's X, Y, Z, W.
+    pub channel: [u8; 4],
+}
+
+const IN_ORDER: [u8; 4] = [0, 1, 2, 3];
+const SWAP_RB: [u8; 4] = [2, 1, 0, 3];
+
+/// The host format that reads the bytes of GPU format `format`. `resource` is the host
+/// resource's own format when known: a host texture made blue-first takes a blue-first
+/// view (D3D12 casts views only within a family).
+#[must_use]
+pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
+    use dxgi as d;
+    use gpu as g;
+    let blue_first = matches!(
+        resource,
+        Some(
+            d::B8G8R8A8_UNORM
+                | d::B8G8R8X8_UNORM
+                | d::B8G8R8A8_TYPELESS
+                | d::B8G8R8A8_UNORM_SRGB
+                | d::B8G8R8X8_TYPELESS
+                | d::B8G8R8X8_UNORM_SRGB
+        )
+    );
+    let in_order = |format| HostFormat {
+        format,
+        channel: IN_ORDER,
+    };
+    let swapped = |format| HostFormat {
+        format,
+        channel: SWAP_RB,
+    };
+    Some(match format {
+        g::RGBA8_UNORM if blue_first => swapped(d::B8G8R8A8_UNORM),
+        g::RGBA8_SRGB if blue_first => swapped(d::B8G8R8A8_UNORM_SRGB),
+        g::R8_UNORM => in_order(d::R8_UNORM),
+        g::R8_SNORM => in_order(d::R8_SNORM),
+        g::R8_UINT => in_order(d::R8_UINT),
+        g::R8_SINT => in_order(d::R8_SINT),
+        g::R16_UNORM => in_order(d::R16_UNORM),
+        g::R16_SNORM => in_order(d::R16_SNORM),
+        g::R16_UINT => in_order(d::R16_UINT),
+        g::R16_SINT => in_order(d::R16_SINT),
+        g::R16_FLOAT => in_order(d::R16_FLOAT),
+        g::RG8_UNORM => in_order(d::R8G8_UNORM),
+        g::RG8_SNORM => in_order(d::R8G8_SNORM),
+        g::RG8_UINT => in_order(d::R8G8_UINT),
+        g::RG8_SINT => in_order(d::R8G8_SINT),
+        g::R32_UINT => in_order(d::R32_UINT),
+        g::R32_SINT => in_order(d::R32_SINT),
+        g::R32_FLOAT | g::R32_FLOAT_CLAMP => in_order(d::R32_FLOAT),
+        g::RG16_UNORM => in_order(d::R16G16_UNORM),
+        g::RG16_SNORM => in_order(d::R16G16_SNORM),
+        g::RG16_UINT => in_order(d::R16G16_UINT),
+        g::RG16_SINT => in_order(d::R16G16_SINT),
+        g::RG16_FLOAT => in_order(d::R16G16_FLOAT),
+        g::R11G11B10_FLOAT => in_order(d::R11G11B10_FLOAT),
+        g::RGB10A2_UNORM => in_order(d::R10G10B10A2_UNORM),
+        g::RGB10A2_UINT => in_order(d::R10G10B10A2_UINT),
+        g::RGBA8_UNORM => in_order(d::R8G8B8A8_UNORM),
+        g::RGBA8_SNORM => in_order(d::R8G8B8A8_SNORM),
+        g::RGBA8_UINT => in_order(d::R8G8B8A8_UINT),
+        g::RGBA8_SINT => in_order(d::R8G8B8A8_SINT),
+        g::RG32_UINT => in_order(d::R32G32_UINT),
+        g::RG32_SINT => in_order(d::R32G32_SINT),
+        g::RG32_FLOAT => in_order(d::R32G32_FLOAT),
+        g::RGBA16_UNORM => in_order(d::R16G16B16A16_UNORM),
+        g::RGBA16_SNORM => in_order(d::R16G16B16A16_SNORM),
+        g::RGBA16_UINT => in_order(d::R16G16B16A16_UINT),
+        g::RGBA16_SINT => in_order(d::R16G16B16A16_SINT),
+        g::RGBA16_FLOAT => in_order(d::R16G16B16A16_FLOAT),
+        g::RGB32_UINT => in_order(d::R32G32B32_UINT),
+        g::RGB32_SINT => in_order(d::R32G32B32_SINT),
+        g::RGB32_FLOAT => in_order(d::R32G32B32_FLOAT),
+        g::RGBA32_UINT => in_order(d::R32G32B32A32_UINT),
+        g::RGBA32_SINT => in_order(d::R32G32B32A32_SINT),
+        g::RGBA32_FLOAT => in_order(d::R32G32B32A32_FLOAT),
+        g::RGBA8_SRGB => in_order(d::R8G8B8A8_UNORM_SRGB),
+        g::RGB9E5_FLOAT => in_order(d::R9G9B9E5_SHAREDEXP),
+        g::B5G6R5_UNORM => swapped(d::B5G6R5_UNORM),
+        g::B5G5R5A1_UNORM => swapped(d::B5G5R5A1_UNORM),
+        g::B4G4R4A4_UNORM => swapped(d::B4G4R4A4_UNORM),
+        g::D24_UNORM => in_order(d::R24_UNORM_X8_TYPELESS),
+        g::BC1_UNORM => in_order(d::BC1_UNORM),
+        g::BC1_SRGB => in_order(d::BC1_UNORM_SRGB),
+        g::BC2_UNORM => in_order(d::BC2_UNORM),
+        g::BC2_SRGB => in_order(d::BC2_UNORM_SRGB),
+        g::BC3_UNORM => in_order(d::BC3_UNORM),
+        g::BC3_SRGB => in_order(d::BC3_UNORM_SRGB),
+        g::BC4_UNORM => in_order(d::BC4_UNORM),
+        g::BC4_SNORM => in_order(d::BC4_SNORM),
+        g::BC5_UNORM => in_order(d::BC5_UNORM),
+        g::BC5_SNORM => in_order(d::BC5_SNORM),
+        g::BC6_UFLOAT => in_order(d::BC6H_UF16),
+        g::BC6_SFLOAT => in_order(d::BC6H_SF16),
+        g::BC7_UNORM => in_order(d::BC7_UNORM),
+        g::BC7_SRGB => in_order(d::BC7_UNORM_SRGB),
+        _ => return None,
+    })
+}
+
+/// Bytes per element of a GPU format (a 4x4 block for the block-compressed ones); 0 for
+/// formats [`host_format`] does not know.
+#[must_use]
+pub const fn element_bytes(format: u16) -> u32 {
+    use gpu as g;
+    match format {
+        g::R8_UNORM | g::R8_SNORM | g::R8_UINT | g::R8_SINT => 1,
+        g::R16_UNORM..=g::RG8_SINT | g::B5G6R5_UNORM..=g::B4G4R4A4_UNORM => 2,
+        g::R32_UINT..=g::RGBA8_SINT
+        | g::RGBA8_SRGB
+        | g::RGB9E5_FLOAT
+        | g::R32_FLOAT_CLAMP
+        | g::D24_UNORM => 4,
+        g::RG32_UINT..=g::RGBA16_FLOAT
+        | g::BC1_UNORM
+        | g::BC1_SRGB
+        | g::BC4_UNORM
+        | g::BC4_SNORM => 8,
+        g::RGB32_UINT..=g::RGB32_FLOAT => 12,
+        g::RGBA32_UINT..=g::RGBA32_FLOAT
+        | g::BC2_UNORM..=g::BC3_SRGB
+        | g::BC5_UNORM..=g::BC7_SRGB => 16,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every typed host format the GPU stores comes back as a host format of the same
+    /// family whose channels, through the swizzle, are the view's own.
+    #[test]
+    fn host_formats_read_back_what_the_gpu_stores() {
+        for format in 1..=191u32 {
+            let Some(g) = gpu_format(format) else {
+                continue;
+            };
+            let h = host_format(g.format, Some(format))
+                .unwrap_or_else(|| panic!("no host format for {format}"));
+            assert_ne!(
+                element_bytes(g.format),
+                0,
+                "size of gpu format {}",
+                g.format
+            );
+            // Channel i of the view reads the GPU channel its swizzle names; the host
+            // format holds that GPU channel in host component i (A8 reads as R8).
+            // Stencil planes are their own 8-bit image on the GPU.
+            if format == dxgi::A8_UNORM || g.plane != 0 {
+                continue;
+            }
+            for (i, sel) in g.swizzle.iter().enumerate() {
+                if let Some(k) = [Sel::X, Sel::Y, Sel::Z, Sel::W]
+                    .iter()
+                    .position(|s| s == sel)
+                {
+                    assert_eq!(
+                        usize::from(h.channel[k]),
+                        i,
+                        "channel {i} of {format} via host {}",
+                        h.format
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_follow_the_families() {
+        // 8 (6 kinds), 16 (7), 8_8 (6), 32 (3), 16_16 (7), 10_11_11 (7), 11_11_10 (7),
+        // 10_10_10_2 (6), 2_10_10_10 (6), 8_8_8_8 (6), 32_32 (3), 16_16_16_16 (7),
+        // 32_32_32 (3), 32_32_32_32 (3).
+        assert_eq!(gpu::RG8_UNORM, 1 + 6 + 7);
+        assert_eq!(gpu::R32_UINT, 14 + 6);
+        assert_eq!(gpu::R11G11B10_FLOAT, 30 + 6);
+        assert_eq!(gpu::RGB10A2_UNORM, 44 + 6);
+        assert_eq!(gpu::RGBA8_UNORM, 50 + 6);
+        assert_eq!(gpu::RGBA32_FLOAT, 75 + 2);
+        assert_eq!(
+            gpu_format(dxgi::B8G8R8A8_UNORM).map(|g| g.swizzle),
+            Some(ZYXW)
+        );
+        assert_eq!(
+            gpu_format(dxgi::X24_TYPELESS_G8_UINT).map(|g| g.plane),
+            Some(1)
+        );
+        assert_eq!(gpu_format(27), None, "typeless");
+    }
+}
