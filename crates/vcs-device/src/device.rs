@@ -311,6 +311,9 @@ fn table() -> &'static Table<160> {
         for (offset, method) in ours {
             f[offset / 8] = method;
         }
+        for (offset, method) in resource::device_methods() {
+            f[offset / 8] = method;
+        }
         Box::leak(Box::new(Table(f)))
     })
 }
@@ -474,6 +477,9 @@ mod tests {
             (0x3f8, resource::create_committed3 as *const (), "CreateCommittedResource3"),
         ] {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
+        }
+        for (offset, method) in resource::device_methods() {
+            assert_eq!(at(offset), method, "{offset:#x}");
         }
         for (offset, method) in vcs_res::device_methods() {
             if offset != 0x148 {

@@ -578,6 +578,97 @@ pub extern "system" fn allocation_info(out: *mut AllocationInfo, _: This, _visib
     out
 }
 
+/// `D3D12_RESOURCE_DESC1`: the plain description's fields, then a sampler-feedback mip
+/// region (width, height, depth) in the 4 bytes the plain one ends with as padding and
+/// after: 64 bytes, read at that stride in an array.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceDesc1 {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+    pub mip_region: [u32; 3],
+}
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    #[must_use]
+    pub const fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
+
+/// [`allocation_info`] that also writes where each resource goes into `each` (null:
+/// not wanted; else room for `descs.len()` entries).
+fn allocation_info_each(out: *mut AllocationInfo, descs: &[ResourceDesc], each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let answer = place(descs.iter(), |i, one| {
+        if !each.is_null() {
+            // SAFETY: the title passes room for one entry per description.
+            unsafe { each.add(i).write(one) };
+        }
+    });
+    if !out.is_null() {
+        // SAFETY: the caller's room for the answer.
+        unsafe { out.write(answer) };
+    }
+    out
+}
+
+/// Device method `GetResourceAllocationInfo1(visible, count, descs, each)`:
+/// [`allocation_info`], also telling where each resource goes in the whole (its offset,
+/// alignment and size).
+pub extern "system" fn allocation_info1(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc, each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    allocation_info_each(out, descs, each)
+}
+
+/// Device method `GetResourceAllocationInfo2(visible, count, descs1, each)`:
+/// [`allocation_info1`] for the newer descriptions (the mip region changes nothing here:
+/// sampler-feedback maps are sized as their own format says).
+pub extern "system" fn allocation_info2(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc1, each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let plain: Vec<ResourceDesc> = if descs.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.iter().map(ResourceDesc1::plain).collect()
+    };
+    allocation_info_each(out, &plain, each)
+}
+
+/// The device methods this module answers besides those the device's own list places:
+/// (byte offset in the console's device table, method).
+#[must_use]
+pub fn device_methods() -> [(usize, *const ()); 2] {
+    [(0x2f8, allocation_info1 as *const ()), (0x360, allocation_info2 as *const ())]
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(RESOURCE, iid, object::is(iid, &RESOURCE_IIDS).then_some(this), out)
 }
@@ -720,6 +811,52 @@ mod tests {
         assert_eq!(info(&[big, a, a]), mb(8));
         assert_eq!(info(&[a, a, big]), mb(8));
         assert_eq!(info(&[a, texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "one refused: the whole refused");
+    }
+
+    fn desc1(d: ResourceDesc) -> ResourceDesc1 {
+        ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [4, 4, 1],
+        }
+    }
+
+    /// The newer allocation infos give the same whole as the plain one and say where
+    /// each resource goes; the newest reads its descriptions at their 64-byte stride.
+    #[test]
+    fn allocation_infos_with_each_resource_tell_where_each_goes() {
+        let descs = [buffer(100), texture(64, 64, 4, 0, RENDER_TARGET), texture(16, 16, 1, SMALL, 0)];
+        let whole = AllocationInfo { size: 12 << 20, alignment: MSAA };
+        let want = [
+            AllocationInfo1 { offset: 0, alignment: PAGE, size: PAGE },
+            AllocationInfo1 { offset: MSAA, alignment: MSAA, size: MSAA },
+            AllocationInfo1 { offset: 2 * MSAA, alignment: SMALL, size: SMALL },
+        ];
+        let blank = AllocationInfo1 { offset: 1, alignment: 1, size: 1 };
+        let (mut out, mut each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info1(&mut out, std::ptr::null(), 0, 3, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!((out, each), (whole, want));
+        let descs1 = descs.map(desc1);
+        (out, each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info2(&mut out, std::ptr::null(), 1, 3, descs1.as_ptr(), each.as_mut_ptr());
+        assert_eq!((out, each), (whole, want), "same answer from the newer descriptions");
+        (out, each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info2(&mut out, std::ptr::null(), 0, 3, descs1.as_ptr(), std::ptr::null_mut());
+        assert_eq!(out, whole, "each resource's info is optional");
+        let bad = [buffer(100), texture(16, 16, 1, 3 << 10, 0)].map(desc1);
+        allocation_info2(&mut out, std::ptr::null(), 0, 2, bad.as_ptr(), each.as_mut_ptr());
+        assert_eq!(out.size, u64::MAX);
+        assert_eq!(each[0], want[0]);
+        assert_eq!((each[1].offset, each[1].size), (u64::MAX, u64::MAX), "the refused one is told so");
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
