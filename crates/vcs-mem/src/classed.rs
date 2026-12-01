@@ -901,6 +901,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     fn forget_backing(&mut self, backing: Backing) {
         self.ranges
             .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
+        self.card
+            .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.in_flight.remove(&backing);
         self.fresh.remove(&backing);
         self.on_card.remove(&backing);
@@ -1245,6 +1247,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             if let Some(m) = self.on_card.get_mut(&Backing::Pages) {
                 m.remove(phys.span);
             }
+            self.card.forget(phys);
         }
         Ok(())
     }
@@ -1507,6 +1510,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(&(phys, _)) = labels.iter().find(|&&(p, _)| self.locked(p)) {
             return Err(MemError::Locked(phys.span));
         }
+
+        let mut views: Vec<(Span, PhysSpan)> = reads.iter().chain(&writes).copied().collect();
+        for (label, &(phys, _)) in sub.labels.iter().zip(&labels) {
+            views.push((Span::new(label.at, label.at + phys.span.len()), phys));
+        }
+        self.card.shown(&views);
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
         for &(va, phys) in reads.iter().chain(&writes) {

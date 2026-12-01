@@ -310,6 +310,8 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     fn forget_backing(&mut self, backing: Backing) {
         self.book.forget_backing(backing);
         self.in_flight.remove(&backing);
+        self.card
+            .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
     }
 }
 
@@ -325,6 +327,7 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         for (_, phys) in self.space.release(span) {
             if matches!(phys.backing, Backing::Private(_)) {
                 self.book.forget(phys);
+                self.card.forget(phys);
             }
         }
         self.attrs.remove(span);
@@ -369,6 +372,7 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
             if let Some(m) = self.in_flight.get_mut(&Backing::Pages) {
                 m.remove(phys.span);
             }
+            self.card.forget(phys);
         }
         Ok(())
     }
@@ -540,6 +544,12 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         if let Some(&(phys, _)) = labels.iter().find(|&&(p, _)| self.locked(p)) {
             return Err(MemError::Locked(phys.span));
         }
+
+        let mut views: Vec<(Span, PhysSpan)> = reads.iter().chain(&writes).copied().collect();
+        for (label, &(phys, _)) in sub.labels.iter().zip(&labels) {
+            views.push((Span::new(label.at, label.at + phys.span.len()), phys));
+        }
+        self.card.shown(&views);
 
         // Copy in each physical byte once, however many spans or views name it.
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
@@ -1001,5 +1011,83 @@ mod tests {
             0,
             "the section's records went with it"
         );
+    }
+
+    /// A card that notes what `mem` tells it of views and of memory gone.
+    #[derive(Default)]
+    struct Noting {
+        card: FakeCard,
+        shown: Vec<(Span, PhysSpan)>,
+        forgot: Vec<PhysSpan>,
+    }
+
+    impl CardMemory for Noting {
+        fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+            self.shown.extend_from_slice(views);
+        }
+        fn forget(&mut self, phys: PhysSpan) {
+            self.forgot.push(phys);
+        }
+        fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
+            self.card.upload(to, bytes)
+        }
+        fn execute(&mut self, s: &CardSubmission) -> Result<(), MemError> {
+            self.card.execute(s)
+        }
+        fn wait(&mut self, f: Fence) -> Result<(), MemError> {
+            self.card.wait(f)
+        }
+        fn read_back(&mut self, f: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+            self.card.read_back(f, from, out)
+        }
+        fn changed(&mut self, f: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+            self.card.changed(f, from)
+        }
+        fn release(&mut self, f: Fence) {
+            self.card.release(f);
+        }
+        fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+            self.card.read_now(from, out)
+        }
+    }
+
+    /// The card hears, before each submission's uploads, at which addresses it reaches
+    /// which physical bytes (reads, writes and labels, through whichever view the
+    /// submission named), and hears when memory is gone, so a card that mirrors title
+    /// addresses can map and unmap them.
+    #[test]
+    fn the_card_hears_the_views_a_submission_uses_and_memory_gone() {
+        let mut m = AlwaysCopy::new(FakeTitle::default(), Box::new(Noting::default()) as Box<Noting>);
+        m.section_created(SEC, 0x1_0000).unwrap();
+        m.map_view(s(A, A + 0x1_0000), SEC, 0, Protection::READ_WRITE).unwrap();
+        m.map_view(s(B, B + 0x1_0000), SEC, 0, Protection::READ).unwrap();
+        let mut with_label = sub(1, &[s(B + 0x100, B + 0x200)], &[s(A, A + 0x40)]);
+        with_label.labels.push(Label {
+            at: A + 0x800,
+            bytes: 8,
+            value: 3,
+        });
+        m.submit(&with_label).unwrap();
+        let sec = |a: u64, b: u64| PhysSpan::new(Backing::Section(SEC), s(a, b));
+        assert_eq!(
+            m.card().shown,
+            vec![
+                (s(B + 0x100, B + 0x200), sec(0x100, 0x200)),
+                (s(A, A + 0x40), sec(0, 0x40)),
+                (s(A + 0x800, A + 0x808), sec(0x800, 0x808)),
+            ]
+        );
+        m.retire(Fence(1)).unwrap();
+        // Private memory released, and a section gone once its last view is.
+        let p = 0x3000_0000;
+        m.allocate(s(p, p + 0x2_0000), Attrs::default()).unwrap();
+        m.release(s(p, p + 0x2_0000)).unwrap();
+        m.unmap(s(A, A + 0x1_0000)).unwrap();
+        m.unmap(s(B, B + 0x1_0000)).unwrap();
+        m.section_gone(SEC).unwrap();
+        let forgot = &m.card().forgot;
+        assert!(matches!(forgot[0].backing, Backing::Private(_)), "{forgot:?}");
+        assert_eq!(forgot[0].span, s(0, 0x2_0000));
+        assert_eq!(forgot.last(), Some(&PhysSpan::new(Backing::Section(SEC), s(0, u64::MAX))));
     }
 }

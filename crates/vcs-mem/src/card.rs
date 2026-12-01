@@ -87,6 +87,22 @@ impl Staging {
 /// The card keeps one copy per physical range, so two views of one page are one copy
 /// there too (the console's GPU sees physical memory through its own mappings).
 pub trait CardMemory {
+    /// The title addresses the next submission reaches its physical ranges at, each
+    /// address range with the physical range it shows, as `mem` resolved them (called
+    /// before that submission's uploads and its [`execute`](Self::execute)). A card that
+    /// mirrors the title's GPU addresses (in the game: one reserved buffer over the
+    /// title's graphics window, its 64 KiB tiles mapped onto the card's copy of each
+    /// physical page) maps them from here; one that keeps physical ranges only, as the
+    /// fakes do, has nothing to do.
+    fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+        let _ = views;
+    }
+    /// These physical bytes are gone (a section closed, private memory freed, physical
+    /// pages given back): the card may drop its copy of them. A span reaching
+    /// `u64::MAX` names the whole backing.
+    fn forget(&mut self, phys: PhysSpan) {
+        let _ = phys;
+    }
     /// Puts `bytes` at `to` on the card, ordered before the next [`execute`](Self::execute).
     fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError>;
     /// Copies a submission's staging to the card, ordered before the next
@@ -124,6 +140,40 @@ pub trait CardMemory {
     /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
     /// a readback buffer made when they are needed, not after every submission).
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
+}
+
+/// A card behind a box (the core picks the device's card or one in RAM at run time).
+impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
+    fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+        (**self).shown(views);
+    }
+    fn forget(&mut self, phys: PhysSpan) {
+        (**self).forget(phys);
+    }
+    fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
+        (**self).upload(to, bytes)
+    }
+    fn upload_staged(&mut self, staging: &Arc<Staging>) -> Result<(), MemError> {
+        (**self).upload_staged(staging)
+    }
+    fn execute(&mut self, submission: &CardSubmission) -> Result<(), MemError> {
+        (**self).execute(submission)
+    }
+    fn wait(&mut self, fence: Fence) -> Result<(), MemError> {
+        (**self).wait(fence)
+    }
+    fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        (**self).read_back(fence, from, out)
+    }
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        (**self).changed(fence, from)
+    }
+    fn release(&mut self, fence: Fence) {
+        (**self).release(fence);
+    }
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        (**self).read_now(from, out)
+    }
 }
 
 /// The title's side.
