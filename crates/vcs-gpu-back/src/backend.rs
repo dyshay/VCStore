@@ -189,6 +189,7 @@ pub struct Backend<H: Host, B: MemBridge> {
     presenter: Option<Box<dyn Presenter<H>>>,
     inbox: Arc<Inbox<H::List>>,
     counters: BackendCounters,
+    last_error: Option<String>,
 }
 
 impl<H: Host, B: MemBridge> Backend<H, B> {
@@ -213,6 +214,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             presenter: None,
             inbox: Arc::new(Inbox::new()),
             counters: BackendCounters::default(),
+            last_error: None,
         }
     }
 
@@ -234,6 +236,18 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
     #[must_use]
     pub const fn counters(&self) -> BackendCounters {
         self.counters
+    }
+
+    /// What the last error counted in [`BackendCounters::errors`] was.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn error(&mut self, what: String) {
+        self.counters.errors += 1;
+        tracing::error!("{what}");
+        self.last_error = Some(what);
     }
 
     /// The counters since the last call.
@@ -305,8 +319,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         match r {
             Ok(v) => Some(v),
             Err(e) => {
-                self.counters.errors += 1;
-                tracing::error!(error = %e, "host call failed");
+                self.error(format!("host call failed: {e}"));
                 None
             }
         }
@@ -456,14 +469,19 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         if queue == Queue::GRAPHICS {
             self.drain_inbox();
         }
-        let Some(s) = self.state(queue).ok() else {
-            self.counters.errors += 1;
-            return;
+        let s = match self.state(queue) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error(format!("no host queue for {queue:?}: {e}"));
+                return;
+            }
         };
         let kind = s.kind;
         if buffer.kind != kind {
-            tracing::error!(?queue, list = ?buffer.kind, ?kind, "a list recorded for another kind of queue");
-            self.counters.errors += 1;
+            self.error(format!(
+                "{queue:?}: a {:?} list on a {kind:?} queue",
+                buffer.kind
+            ));
         }
         let host = Arc::clone(&self.host);
         let plan = plan_stitch(self.model, stitch, kind, |r| host.resource_kind(r));
@@ -513,10 +531,8 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         if let Some(l) = buffer.list {
             lists.push(l);
         } else {
-            self.counters.errors += 1;
-            if let Some(e) = &buffer.error {
-                tracing::error!(error = %e, segment = ?buffer.segment, "a segment was not recorded");
-            }
+            let why = buffer.error.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.error(format!("{:?} was not recorded: {why}", buffer.segment));
         }
         if buffer.segment.is_some() {
             self.counters.segments += 1;

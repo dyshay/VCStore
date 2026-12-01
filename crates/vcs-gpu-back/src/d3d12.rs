@@ -207,7 +207,10 @@ impl D3d12Host {
         read(&self.fences)[fence.0 as usize].clone()
     }
 
-    /// A title resource's host resource, for barriers.
+    /// A title resource's host resource, for barriers. With enhanced barriers, a
+    /// texture made by the legacy calls must be in the common state when first given to
+    /// the graph (declared `State::COMMON`): D3D12 only lets such textures move between
+    /// the two barrier models through the common layout.
     pub fn register(&self, id: ResourceId, resource: &ID3D12Resource, kind: ResKind) {
         write(&self.resources).insert(id, (resource.clone(), kind));
     }
@@ -520,7 +523,12 @@ pub fn buffer(
             Quality: 0,
         },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
+        // Buffers on the card are title memory, which shaders write.
+        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
         ..Default::default()
     };
     let state = if heap == D3D12_HEAP_TYPE_UPLOAD {
@@ -928,7 +936,13 @@ impl SwapChain {
                 .SetMaximumFrameLatency(crate::pacing::MAX_IN_FLIGHT as u32)
                 .map_err(failed("SetMaximumFrameLatency"))?;
             let waitable = chain.GetFrameLatencyWaitableObject();
-            let output = texture(host.device(), width, height, format)?;
+            let output = texture(
+                host.device(),
+                width,
+                height,
+                format,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )?;
             Ok(Self {
                 chain,
                 output,
@@ -942,6 +956,19 @@ impl SwapChain {
     #[must_use]
     pub fn output(&self) -> &ID3D12Resource {
         &self.output
+    }
+
+    /// Lets the chain go once its queue has run everything up to and after its last
+    /// present. Releasing a chain whose presents are still queued ends the process on
+    /// the 4090 and on WARP alike, so a chain is closed this way, not dropped.
+    pub fn close(self, host: &D3d12Host, queue: HostQueueId) -> Result<(), HostError> {
+        let idle = host.create_fence(0)?;
+        host.signal(queue, idle, 1)?;
+        if !host.wait_cpu(&[(idle, 1)], Duration::from_secs(10))? {
+            return Err(HostError::Failed("the presenting queue did not go idle", 0));
+        }
+        drop(self);
+        Ok(())
     }
 
     /// Signalled when the chain can take another frame: what the HLE's frame event
@@ -961,12 +988,15 @@ impl Drop for SwapChain {
     }
 }
 
-/// A render-target texture.
+/// A render-target texture, made in `state`. A texture the graph tracks on an enhanced
+/// host must start in the common state: D3D12 lets legacy-made resources take enhanced
+/// barriers only from the common state or layout.
 pub fn texture(
     device: &ID3D12Device,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
 ) -> Result<ID3D12Resource, HostError> {
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -994,7 +1024,7 @@ pub fn texture(
             &raw const props,
             D3D12_HEAP_FLAG_NONE,
             &raw const desc,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            state,
             None,
             &raw mut out,
         )

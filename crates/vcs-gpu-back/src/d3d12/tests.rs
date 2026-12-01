@@ -83,7 +83,7 @@ fn work(accesses: &[(Subresource, State)]) -> Command {
 }
 
 fn texture_for_test(device: &ID3D12Device) -> ID3D12Resource {
-    texture(device, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM).expect("texture")
+    texture(device, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("texture")
 }
 
 /// One frame over three queues on the device: a render target read by compute (a lifted
@@ -96,7 +96,8 @@ fn frame_on_three_queues(force_legacy: bool) {
     let buf = ResourceId(2);
     let out = ResourceId(3);
     let shown = ResourceId(4);
-    // The texture starts as a render target (made so); the buffers are common.
+    // Everything starts common (the only state legacy-made textures may leave by
+    // enhanced barriers).
     host.register(tex, &texture_for_test(&device), ResKind::Texture);
     let b = super::buffer(&device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT).expect("buffer");
     host.register(buf, &b, ResKind::Buffer);
@@ -118,10 +119,10 @@ fn frame_on_three_queues(force_legacy: bool) {
             label_fence: false,
         },
     );
-    runner.declare(tex, 1, State::RENDER_TARGET);
+    runner.declare(tex, 1, State::COMMON);
     runner.declare(buf, 1, State::COMMON);
     runner.declare(out, 1, State::COMMON);
-    runner.declare(shown, 1, State::RENDER_TARGET);
+    runner.declare(shown, 1, State::COMMON);
 
     let t = Subresource::new(1, 0);
     let bsub = Subresource::new(2, 0);
@@ -169,7 +170,8 @@ fn frame_on_three_queues(force_legacy: bool) {
     assert!(backend.lander().wait_landed(last, Duration::from_secs(10)));
     assert_eq!(memory.value(0x2000), 7, "the fence in memory landed");
     let c = backend.counters();
-    assert_eq!(c.errors, 0, "{c:?}");
+    assert_eq!(c.errors, 0, "{c:?}: {:?}
+{:#?}", backend.last_error(), host.debug_errors());
     if host.model() == BarrierModel::Enhanced {
         assert!(c.lifts > 0, "render target to shader read is lifted off compute");
     }
@@ -211,7 +213,13 @@ fn device_uploads_a_staging_into_the_card_space() {
     for _ in 0..2 {
         let mut rec = host.open(HostKind::Direct).expect("open");
         host.upload(&mut rec, &st).expect("upload");
-        // SAFETY: buffers of ours; the card buffer decays to common between calls.
+        let list = host.close(rec).expect("close");
+        host.execute(q, vec![list]).expect("execute");
+        // The read back in a call of its own, as the backend runs uploads: the card
+        // buffer, promoted to a copy destination by the upload, decays to common at the
+        // boundary and is promoted to a copy source here.
+        let rec = host.open(HostKind::Direct).expect("open");
+        // SAFETY: buffers of ours.
         unsafe { rec.list.CopyBufferRegion(&back, 0, &card, 256, 4096) };
         let list = host.close(rec).expect("close");
         let v = host.execute(q, vec![list]).expect("execute");
@@ -261,9 +269,7 @@ fn device_presents_on_a_window() {
             "{outcome:?}"
         );
     }
-    let v = host.executed(q);
-    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
-    drop(chain);
+    chain.close(&host, q).expect("the chain closes once its queue is idle");
     // SAFETY: our window.
     unsafe {
         let _ = DestroyWindow(hwnd);
