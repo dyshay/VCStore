@@ -442,8 +442,20 @@ impl Mem for SharedHandle {
     fn submit(&mut self, submission: &Submission) -> Result<(), MemError> {
         self.0.with(|m| m.submit(submission))
     }
+    // Every method with a default body is forwarded too: the default here would answer
+    // for the core (a refused `retire_one`, unnamed writes taken as named ones).
+    fn submit_unnamed_writes(
+        &mut self,
+        submission: &Submission,
+        unnamed: &[Span],
+    ) -> Result<(), MemError> {
+        self.0.with(|m| m.submit_unnamed_writes(submission, unnamed))
+    }
     fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
         self.0.with(|m| m.retire(fence))
+    }
+    fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.0.with(|m| m.retire_one(fence))
     }
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
@@ -632,6 +644,18 @@ mod tests {
             "the second handle sees the first one's reservation"
         );
         assert!(!b.fault(0x10_0000, true).unwrap(), "always copy sets no guard");
+        // Submissions retire one by one through a handle, as the back end retires them.
+        for n in 1..=3 {
+            let sub = Submission {
+                fence: Fence(n),
+                ..Submission::default()
+            };
+            a.submit_unnamed_writes(&sub, &[]).unwrap();
+        }
+        b.retire_one(Fence(2)).unwrap();
+        b.retire_one(Fence(1)).unwrap();
+        b.retire_one(Fence(3)).unwrap();
+        assert_eq!(b.retire_one(Fence(4)), Err(MemError::FenceNotSubmitted(Fence(4))));
         drop((a, b));
         assert!(SharedMem::into_inner(shared).is_some());
     }

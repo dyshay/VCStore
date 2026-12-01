@@ -194,9 +194,20 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
             });
         }
         // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
-        if let Err(e) = self.mem().submit_unnamed_writes(&sub, &memory.unnamed) {
+        let mut mem = self.mem();
+        if let Err(e) = mem.submit_unnamed_writes(&sub, &memory.unnamed) {
             self.refused("a submission", &e);
+            // `mem` still takes the number (a refused submission changes nothing): every
+            // number the lander retires is one `mem` was told of.
+            let bare = Submission {
+                fence: Fence(seq),
+                ..Submission::default()
+            };
+            if let Err(e) = mem.submit(&bare) {
+                self.refused("a submission's fence", &e);
+            }
         }
+        drop(mem);
         self.taken.take()
     }
 
@@ -286,6 +297,36 @@ mod tests {
         bridge.passed(3, &[], &|_| 0);
         assert_eq!(bridge.errors(), 0);
         assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
+    }
+
+    /// The run's wiring: "always copy" behind the shared front, the bridge over a handle.
+    /// Every number the lander retires is one `mem` was told of: lists with no memory,
+    /// label-only submissions, and one `mem` refused.
+    #[test]
+    fn every_retire_names_a_submission_mem_was_told_of() {
+        use vcs_mem::{AlwaysCopy, SharedMem};
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let shared = SharedMem::new(Box::new(AlwaysCopy::new(FakeTitle::default(), tap)));
+        let mut h = shared.handle();
+        let span = Span::new(0x10_0000, 0x11_0000);
+        h.reserve(span).unwrap();
+        h.section_created(1, 0x1_0000).unwrap();
+        h.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
+        let bridge = MemOver::new(h, taken);
+        let label = WriteLabel::set(0x10_8000, Width::W64, 7);
+        let _ = bridge.submit(1, &MemUse::default(), &[]);
+        let _ = bridge.submit(2, &MemUse::default(), &[label]);
+        // Reads an unmapped range: refused, but its number is still taken.
+        let bad = MemUse {
+            reads: vec![Span::new(0x50_0000, 0x50_0100)],
+            ..MemUse::default()
+        };
+        let _ = bridge.submit(3, &bad, &[]);
+        assert_eq!(bridge.errors(), 1);
+        bridge.passed(2, &[label], &|_| 0);
+        bridge.passed(1, &[], &|_| 0);
+        bridge.passed(3, &[], &|_| 0);
+        assert_eq!(bridge.errors(), 1, "no retire refused");
     }
 
     /// A title memory of words, for late labels.
