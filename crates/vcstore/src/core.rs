@@ -161,7 +161,7 @@ impl Gpu {
         }
         // The title's view heaps on the host's (they need the card side for buffer views).
         let desc = card.as_ref().zip(host_heaps(&device)).and_then(|(c, heaps)| {
-            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host))
+            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host), crate::descs::guards_asked() && !classes_asked())
                 .inspect_err(|e| tracing::error!(%e, "no host view heap: descriptor tables are skipped"))
                 .ok()
         });

@@ -13,6 +13,15 @@
 //!   slots the title wrote since the last check are read (write-watch over the heap's
 //!   pages; a heap the system does not watch is read whole), decoded, and the direct ones
 //!   placed ([`DescBridge`]).
+//! - **A heap the system does not watch** (one placed in memory of physical pages, as
+//!   the title's 32-bit window is: such views cannot be write-watched) is read whole at
+//!   every check. `VCSTORE_DESC_GUARDS=1` (a path being measured: off by default, and
+//!   only with `mem` in "always copy", whose guards it shares the fault handler with)
+//!   guards its pages read-only instead: a write opens its page (`vcs-mem`'s fault
+//!   handler), and a check reads only the pages opened since the last one, guarding them
+//!   again first (a write after that faults again and is seen at the next check). Pages
+//!   the guard could not take (not mapped then) are read at every check and guarded
+//!   again. Not yet: a page the title maps again under the heap loses its guard unseen.
 //!
 //! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own), and
 //! descriptor tables bound by pipelines with no translation's binding (every title
@@ -29,7 +38,7 @@ use vcs_gpu_back::d3d12::D3d12Host;
 use vcs_gpu_back::{MemBridge, MemUse, ResKind};
 use vcs_gpu_front::{Objects, Skip};
 use vcs_graph::{TimeSource, WriteLabel};
-use vcs_mem::{Backing, Guards, PhysSpan, Span, Staging, TitleMemory};
+use vcs_mem::{Backing, Guard, Guards, PhysSpan, Span, Staging, TitleMemory};
 use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device};
 
 /// Staging views (made once per content, copied into the visible heap).
@@ -54,21 +63,76 @@ struct WatchedHeaps {
     by_os: HashSet<u64>,
     /// Heaps it does not: read whole at every check.
     unwatched: HashSet<u64>,
+    /// Heaps it does not watch, guarded read-only instead (`VCSTORE_DESC_GUARDS`).
+    guarded: HashSet<u64>,
+    /// Guard the heaps the system does not watch.
+    guard_unwatched: bool,
+}
+
+/// `VCSTORE_DESC_GUARDS=1`: guard the view heaps the system does not watch instead of
+/// reading them whole at every check (module documentation). A path being measured: off
+/// by default.
+#[must_use]
+pub fn guards_asked() -> bool {
+    std::env::var_os("VCSTORE_DESC_GUARDS").is_some_and(|v| v == "1")
+}
+
+impl WatchedHeaps {
+    /// The pages of `span` written since they were guarded (open now), and those the
+    /// guard does not hold (never taken): both are read, after being guarded again.
+    fn opened(&mut self, span: Span) -> Vec<Span> {
+        use vcs_mem::win::table::{self, Entry};
+        const PAGE: u64 = vcs_mem::guard::OS_PAGE;
+        let mut out: Vec<Span> = Vec::new();
+        let mut page = span.start & !(PAGE - 1);
+        while page < span.end {
+            if matches!(table::get(page), Entry::Open(_) | Entry::Free) {
+                let s = Span::new(page.max(span.start), (page + PAGE).min(span.end));
+                match out.last_mut() {
+                    Some(last) if last.end == s.start => last.end = s.end,
+                    _ => out.push(s),
+                }
+            }
+            page += PAGE;
+        }
+        for s in &out {
+            self.guards.set_guard(*s, Guard::ReadOnly);
+        }
+        out
+    }
+
+    /// The heap at `base`, of `span`, is gone: its guard is lifted.
+    fn forget(&mut self, base: u64, span: Span) {
+        self.by_os.remove(&base);
+        self.unwatched.remove(&base);
+        if self.guarded.remove(&base) {
+            self.guards.set_guard(span, Guard::Open);
+        }
+    }
 }
 
 impl vcs_desc::Interpreted for WatchedHeaps {
     fn written(&mut self, within: std::ops::Range<u64>) -> Vec<std::ops::Range<u64>> {
         let span = Span::new(within.start, within.end);
-        if !self.by_os.contains(&within.start) && !self.unwatched.contains(&within.start) {
+        if !self.by_os.contains(&within.start) && !self.unwatched.contains(&within.start) && !self.guarded.contains(&within.start) {
             if self.guards.start_watch(span) {
                 self.by_os.insert(within.start);
+            } else if self.guard_unwatched {
+                tracing::info!(slots = span.len() / 32, "a view heap the system does not watch: guarded, its written pages read (VCSTORE_DESC_GUARDS=1)");
+                self.guards.set_guard(span, Guard::ReadOnly);
+                self.guarded.insert(within.start);
+                // Read whole this once (what was written before the guard).
+                return vec![within];
             } else {
-                tracing::warn!(slots = span.len() / 32, "a view heap the system does not watch: read whole at every submission");
+                tracing::warn!(slots = span.len() / 32, "a view heap the system does not watch: read whole at every submission (VCSTORE_DESC_GUARDS=0)");
                 self.unwatched.insert(within.start);
             }
         }
         if self.unwatched.contains(&within.start) {
             return vec![within];
+        }
+        if self.guarded.contains(&within.start) {
+            return self.opened(span).into_iter().map(|s| s.start..s.end).collect();
         }
         self.guards.take_written(span).into_iter().map(|s| s.start..s.end).collect()
     }
@@ -110,11 +174,18 @@ unsafe impl Sync for DescRun {}
 
 impl DescRun {
     /// The host heaps laid out as `layout`, views made in the card's window buffer and in
-    /// the copies of the title's textures `host` keeps.
+    /// the copies of the title's textures `host` keeps. `guard_unwatched`: guard the
+    /// title's heaps the system does not watch ([`guards_asked`]).
     ///
     /// # Errors
     /// If the heaps cannot be made.
-    pub fn new(device: &ID3D12Device, layout: Layout, card: Arc<CardShared>, host: Arc<D3d12Host>) -> Result<Arc<Self>, String> {
+    pub fn new(
+        device: &ID3D12Device,
+        layout: Layout,
+        card: Arc<CardShared>,
+        host: Arc<D3d12Host>,
+        guard_unwatched: bool,
+    ) -> Result<Arc<Self>, String> {
         let textures: Arc<Textures> = Arc::new(move |address: u64| {
             let (id, info) = vcs_device::layer().registry.resource_at(address)?;
             if info.kind != ResKind::Texture {
@@ -144,6 +215,7 @@ impl DescRun {
                 host: dhost,
                 title: WatchedHeaps {
                     guards: vcs_mem::win::WinGuards::new(),
+                    guard_unwatched,
                     ..WatchedHeaps::default()
                 },
                 heaps: HashMap::new(),
@@ -196,10 +268,10 @@ impl DescRun {
                     changed = true;
                 }
                 Told::Gone(base) => {
-                    if let Some((id, _)) = inner.heaps.remove(&base) {
+                    if let Some((id, slots)) = inner.heaps.remove(&base) {
                         inner.heap.unregister(id);
-                        inner.title.by_os.remove(&base);
-                        inner.title.unwatched.remove(&base);
+                        let span = Span::new(base, base + u64::from(slots) * vcs_desc::heap::VIEW_SLOT_BYTES);
+                        inner.title.forget(base, span);
                         changed = true;
                     }
                 }
@@ -273,5 +345,64 @@ impl<B: MemBridge> MemBridge for DescBridge<B> {
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         self.inner.passed(seq, labels, clock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vcs_desc::Interpreted;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile};
+
+    use super::*;
+
+    const BYTES: u64 = 16 * 4096;
+
+    /// Pages of a section mapped in this process, as the title's physical pages are:
+    /// memory the system does not write-watch.
+    fn section_pages() -> u64 {
+        // SAFETY: a page-file-backed section of ours, mapped whole.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, BYTES as u32, None).expect("section");
+            MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, BYTES as usize).Value as u64
+        }
+    }
+
+    fn write(at: u64, byte: u8) {
+        // SAFETY: a byte of our own view; a guard's fault is answered by `vcs-mem`'s
+        // handler.
+        unsafe { (at as *mut u8).write_volatile(byte) };
+    }
+
+    #[test]
+    fn a_heap_the_system_does_not_watch_is_read_whole_without_the_guards() {
+        let base = section_pages();
+        let mut heaps = WatchedHeaps { guards: vcs_mem::win::WinGuards::new(), ..WatchedHeaps::default() };
+        for _ in 0..2 {
+            assert_eq!(heaps.written(base..base + BYTES), vec![base..base + BYTES]);
+        }
+    }
+
+    #[test]
+    fn a_guarded_heap_gives_only_the_pages_written_since_the_last_check() {
+        let base = section_pages();
+        let mut heaps = WatchedHeaps { guards: vcs_mem::win::WinGuards::new(), guard_unwatched: true, ..WatchedHeaps::default() };
+        let all = base..base + BYTES;
+        assert_eq!(heaps.written(all.clone()), vec![all.clone()], "the first check reads it whole");
+        assert!(heaps.written(all.clone()).is_empty(), "nothing written since");
+        write(base + 3 * 4096 + 8, 1);
+        write(base + 4 * 4096, 2);
+        write(base + 9 * 4096 + 100, 3);
+        assert_eq!(heaps.written(all.clone()), vec![base + 3 * 4096..base + 5 * 4096, base + 9 * 4096..base + 10 * 4096]);
+        assert!(heaps.written(all.clone()).is_empty(), "guarded again");
+        write(base + 3 * 4096, 4);
+        assert_eq!(heaps.written(all.clone()), vec![base + 3 * 4096..base + 4 * 4096], "a write after the check is seen at the next");
+        let mut b = [0u8; 1];
+        assert!(heaps.read(base + 9 * 4096 + 100, &mut b));
+        assert_eq!(b, [3]);
+        heaps.forget(base, Span::new(base, base + BYTES));
+        write(base, 5);
+        // SAFETY: our own view, no longer guarded.
+        unsafe { UnmapViewOfFile(windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ }) }.expect("unmap");
     }
 }
