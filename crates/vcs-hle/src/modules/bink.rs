@@ -421,6 +421,8 @@ impl ImportResolver for SkipMovies<'_> {
             // With `VCSTORE_TRACE_IMPORTS=1`, the host's and the HLE's functions go
             // through the import trace (`crate::trace`).
             (Resolution::Found { address, provenance: p @ (Provenance::Host | Provenance::Hle) }, ImportSymbol::Name { name, .. }) => {
+                // With `VCSTORE_SAMPLE=1`, the message calls are timed (`crate::sample`).
+                let address = crate::sample::messages::wrap(dll, name, address);
                 Resolution::Found { address: crate::trace::wrap(dll, name, address), provenance: p }
             }
             (found, _) => found,

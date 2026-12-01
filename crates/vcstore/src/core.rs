@@ -348,6 +348,9 @@ impl FrameThread {
                         // access violations the fault handler saw.
                         if let Some((samples, modules, pieces, waits)) = vcs_hle::sample::take() {
                             tracing::info!(samples, ?modules, ?pieces, "the title's main thread, sampled (module hits; most-hit 64 KiB pieces: module, offset, hits)");
+                            if let Some((calls, messages)) = vcs_hle::sample::messages::take() {
+                                tracing::info!(?calls, ?messages, "the title's message calls (name, calls, total ms, longest ms; messages seen: number, count)");
+                            }
                             if !waits.is_empty() {
                                 tracing::info!(?waits, "the title's main thread waiting in the system (caller module, caller offset, handle, time-out ms (-1 none), hits)");
                             }

@@ -38,6 +38,8 @@ struct Counts {
     modules: HashMap<String, u64>,
     /// By (module, 64 KiB piece).
     pieces: HashMap<(String, u64), u64>,
+    /// By (module, its base, the place's offset): the exact places, to name the hottest.
+    places: HashMap<(String, u64, u64), u64>,
     /// Samples in the system's library (`ntdll`, where a wait sits in its system call), by
     /// (the first return address on the stack outside the system's libraries: module and
     /// offset; the first argument register, the handle of a single-object wait; the time-out
@@ -58,6 +60,50 @@ pub fn main_thread_is_this_one() {
     tracing::info!(thread = id, "the title's main thread is sampled every millisecond (VCSTORE_SAMPLE)");
     if let Err(e) = std::thread::Builder::new().name("vcstore-sampler".into()).spawn(move || run(id)) {
         tracing::warn!(%e, "no sampler thread");
+    }
+}
+
+/// The bytes of the module at `base` (its image's size).
+fn module_size(base: u64) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
+    // SAFETY: a query of a module of our process into a structure of its size.
+    let ok = unsafe { GetModuleInformation(GetCurrentProcess(), base as _, &raw mut info, size_of::<MODULEINFO>() as u32) };
+    if ok == 0 { 0x1_0000 } else { u64::from(info.SizeOfImage) }
+}
+
+/// The export of the module at `base` at or below `rva`, and how far past it `rva` is:
+/// a name for a place in a system library.
+#[must_use]
+pub fn nearest_export(base: u64, rva: u64) -> Option<(String, u64)> {
+    // SAFETY: reads of a loaded module's own headers and export table, within its image.
+    unsafe {
+        let at = |o: u64| base + o;
+        let pe = u64::from((at(0x3C) as *const u32).read_unaligned());
+        let dir = at(pe + 24 + 112) as *const u32; // the export directory's entry
+        let (export_rva, export_len) = (u64::from(dir.read_unaligned()), u64::from(dir.add(1).read_unaligned()));
+        if export_rva == 0 || export_len == 0 {
+            return None;
+        }
+        let e = at(export_rva) as *const u32;
+        let names = e.add(6).read_unaligned() as usize; // NumberOfNames
+        let functions = u64::from(e.add(7).read_unaligned());
+        let name_table = u64::from(e.add(8).read_unaligned());
+        let ordinal_table = u64::from(e.add(9).read_unaligned());
+        let mut best: Option<(String, u64)> = None;
+        for i in 0..names {
+            let ordinal = u64::from((at(ordinal_table) as *const u16).add(i).read_unaligned());
+            let f = u64::from((at(functions) as *const u32).add(ordinal as usize).read_unaligned());
+            if f > rva || (export_rva..export_rva + export_len).contains(&f) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| rva - f < b.1) {
+                let name_at = at(u64::from((at(name_table) as *const u32).add(i).read_unaligned())) as *const std::ffi::c_char;
+                best = Some((std::ffi::CStr::from_ptr(name_at).to_string_lossy().into_owned(), rva - f));
+            }
+        }
+        best
     }
 }
 
@@ -132,7 +178,7 @@ fn run(id: u32) {
             None => match module_of(rip) {
                 Some((n, base)) => {
                     // A module's extent is not asked; 256 MiB from its base stands for it.
-                    bases.push((base, base + (256 << 20), n.clone()));
+                    bases.push((base, base + module_size(base), n.clone()));
                     (n, base)
                 }
                 None => ("(no module)".to_owned(), rip & !0xFFFF),
@@ -150,7 +196,7 @@ fn run(id: u32) {
                     Some((lo, _, n)) => (n.clone(), *lo),
                     None => {
                         let (m, base) = module_of(a)?;
-                        bases.push((base, base + (256 << 20), m.clone()));
+                        bases.push((base, base + module_size(base), m.clone()));
                         (m, base)
                     }
                 };
@@ -178,6 +224,7 @@ fn run(id: u32) {
             *c.waits.entry(w).or_default() += 1;
         }
         *c.modules.entry(name.clone()).or_default() += 1;
+        *c.places.entry((name.clone(), base, rip - base)).or_default() += 1;
         *c.pieces.entry((name, (rip - base) & !0xFFFF)).or_default() += 1;
     }
 }
@@ -197,6 +244,18 @@ pub fn take() -> Option<(u64, Vec<(String, u64)>, Vec<(String, u64, u64)>, Vec<(
     let mut pieces: Vec<(String, u64, u64)> = c.pieces.into_iter().map(|((m, off), n)| (m, off, n)).collect();
     pieces.sort_by_key(|p| std::cmp::Reverse(p.2));
     pieces.truncate(12);
+    // The hottest places, named by the export at or below them (system libraries).
+    let mut places: Vec<((String, u64, u64), u64)> = c.places.into_iter().collect();
+    places.sort_by_key(|p| std::cmp::Reverse(p.1));
+    let named: Vec<(String, u64, u64)> = places
+        .into_iter()
+        .take(4)
+        .map(|((m, base, off), n)| {
+            let export = nearest_export(base, off).map_or_else(|| format!("{m}+{off:#x}"), |(e, past)| format!("{m}!{e}+{past:#x}"));
+            (export, off, n)
+        })
+        .collect();
+    pieces.extend(named);
     Some((c.samples, modules, pieces, waits))
 }
 
@@ -240,6 +299,19 @@ mod tests {
         );
     }
 
+    /// A place in a system library is named by its export.
+    #[test]
+    fn a_system_function_is_named_by_its_export() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in a library every process has.
+        let f = unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"NtWaitForSingleObject".as_ptr().cast()) }.expect("found") as usize as u64;
+        let (name, base) = module_of(f + 4).expect("module");
+        assert!(name.eq_ignore_ascii_case("ntdll.dll"), "{name}");
+        assert!(module_size(base) > f - base);
+        let (export, past) = nearest_export(base, f + 4 - base).expect("an export");
+        assert!(export.ends_with("WaitForSingleObject") && past == 4, "{export}+{past}");
+    }
+
     /// A thread that spins in our code is sampled, and its samples land in our module.
     #[test]
     fn a_busy_thread_is_sampled_in_its_module() {
@@ -264,5 +336,166 @@ mod tests {
         assert!(samples > 20, "{samples}");
         let ours = modules.iter().find(|(m, _)| m.to_ascii_lowercase().ends_with(".exe")).map_or(0, |m| m.1);
         assert!(ours * 2 > samples, "mostly in the test's own code: {modules:?}");
+    }
+}
+
+/// The title's message calls, timed with the sampler (`VCSTORE_SAMPLE=1`): `PeekMessage`,
+/// `GetMessage` and `DispatchMessage` (either character set) go through wrappers that
+/// pass them on and count, per 5 s, their calls, time and longest call, and the messages
+/// they returned or dispatched.
+pub mod messages {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
+
+    const NAMES: [&str; 6] = ["PeekMessageA", "PeekMessageW", "GetMessageA", "GetMessageW", "DispatchMessageA", "DispatchMessageW"];
+    static ORIGINALS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+    #[derive(Default)]
+    struct Times {
+        /// Per call: calls, total, longest.
+        calls: BTreeMap<&'static str, (u64, Duration, Duration)>,
+        /// Messages returned or dispatched, by number.
+        messages: HashMap<u32, u64>,
+    }
+    static TIMES: Mutex<Option<Times>> = Mutex::new(None);
+
+    fn note(i: usize, took: Duration, message: Option<u32>) {
+        let mut t = TIMES.lock().unwrap_or_else(PoisonError::into_inner);
+        let t = t.get_or_insert_with(Times::default);
+        let e = t.calls.entry(NAMES[i]).or_default();
+        e.0 += 1;
+        e.1 += took;
+        e.2 = e.2.max(took);
+        if let Some(m) = message {
+            *t.messages.entry(m).or_default() += 1;
+        }
+    }
+
+    type Peek = extern "system" fn(*mut MSG, usize, u32, u32, u32) -> i32;
+    type Get = extern "system" fn(*mut MSG, usize, u32, u32) -> i32;
+    type Dispatch = extern "system" fn(*const MSG) -> isize;
+
+    fn original<F: Copy>(i: usize) -> F {
+        let at = ORIGINALS[i].load(Ordering::Acquire);
+        // SAFETY: bound only once its original is stored, with the original's type.
+        unsafe { std::mem::transmute_copy::<usize, F>(&at) }
+    }
+
+    fn peek(i: usize, msg: *mut MSG, hwnd: usize, min: u32, max: u32, remove: u32) -> i32 {
+        let since = Instant::now();
+        let r = original::<Peek>(i)(msg, hwnd, min, max, remove);
+        // SAFETY: the title's message structure, filled when a message is returned.
+        let m = (r != 0 && !msg.is_null()).then(|| unsafe { (*msg).message });
+        note(i, since.elapsed(), m);
+        r
+    }
+    extern "system" fn peek_a(msg: *mut MSG, hwnd: usize, min: u32, max: u32, remove: u32) -> i32 {
+        peek(0, msg, hwnd, min, max, remove)
+    }
+    extern "system" fn peek_w(msg: *mut MSG, hwnd: usize, min: u32, max: u32, remove: u32) -> i32 {
+        peek(1, msg, hwnd, min, max, remove)
+    }
+    fn get(i: usize, msg: *mut MSG, hwnd: usize, min: u32, max: u32) -> i32 {
+        let since = Instant::now();
+        let r = original::<Get>(i)(msg, hwnd, min, max);
+        // SAFETY: as above.
+        let m = (r > 0 && !msg.is_null()).then(|| unsafe { (*msg).message });
+        note(i, since.elapsed(), m);
+        r
+    }
+    extern "system" fn get_a(msg: *mut MSG, hwnd: usize, min: u32, max: u32) -> i32 {
+        get(2, msg, hwnd, min, max)
+    }
+    extern "system" fn get_w(msg: *mut MSG, hwnd: usize, min: u32, max: u32) -> i32 {
+        get(3, msg, hwnd, min, max)
+    }
+    fn dispatch(i: usize, msg: *const MSG) -> isize {
+        let since = Instant::now();
+        let r = original::<Dispatch>(i)(msg);
+        // SAFETY: the title's message.
+        let m = (!msg.is_null()).then(|| unsafe { (*msg).message });
+        note(i, since.elapsed(), m);
+        r
+    }
+    extern "system" fn dispatch_a(msg: *const MSG) -> isize {
+        dispatch(4, msg)
+    }
+    extern "system" fn dispatch_w(msg: *const MSG) -> isize {
+        dispatch(5, msg)
+    }
+
+    /// The address the title's import of `name` (from the system's user library) is bound
+    /// to: a timing wrapper for a message call, with the sampler on; else `address`.
+    pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+        wrap_with(super::asked(), dll, name, address)
+    }
+
+    fn wrap_with(on: bool, dll: &str, name: &str, address: usize) -> usize {
+        if !on || address == 0 || !dll.to_ascii_lowercase().starts_with("user32") {
+            return address;
+        }
+        let Some(i) = NAMES.iter().position(|&n| n == name) else { return address };
+        if ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire).is_err_and(|a| a != address) {
+            return address;
+        }
+        match i {
+            0 => peek_a as *const () as usize,
+            1 => peek_w as *const () as usize,
+            2 => get_a as *const () as usize,
+            3 => get_w as *const () as usize,
+            4 => dispatch_a as *const () as usize,
+            _ => dispatch_w as *const () as usize,
+        }
+    }
+
+    /// The message calls since the last call: per call (name, calls, total ms, longest
+    /// ms), and the messages seen (number, count), most first.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn take() -> Option<(Vec<(&'static str, u64, f64, f64)>, Vec<(u32, u64)>)> {
+        let t = TIMES.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let calls = t.calls.into_iter().map(|(k, (n, total, most))| (k, n, total.as_secs_f64() * 1e3, most.as_secs_f64() * 1e3)).collect();
+        let mut messages: Vec<(u32, u64)> = t.messages.into_iter().collect();
+        messages.sort_by_key(|m| std::cmp::Reverse(m.1));
+        messages.truncate(16);
+        Some((calls, messages))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A peek through the wrapper returns the message the real call does, and is
+        /// counted with it.
+        #[test]
+        fn a_peek_is_passed_on_and_counted() {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, LoadLibraryA, GetProcAddress};
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PostThreadMessageW, WM_USER};
+            // SAFETY: plain lookups in the system's user library.
+            let real = unsafe {
+                let _ = LoadLibraryA(c"user32.dll".as_ptr().cast());
+                GetProcAddress(GetModuleHandleA(c"user32.dll".as_ptr().cast()), c"PeekMessageW".as_ptr().cast())
+            }
+            .expect("found") as usize;
+            let w = wrap_with(true, "user32.dll", "PeekMessageW", real);
+            assert_ne!(w, real);
+            // SAFETY: the wrapper has the call's type.
+            let peek: Peek = unsafe { std::mem::transmute(w) };
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // A queue for this thread, then a message on it.
+            peek(&raw mut msg, 0, 0, 0, 0);
+            // SAFETY: a message to our own thread.
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_USER + 7, 0, 0) };
+            assert_eq!(peek(&raw mut msg, 0, 0, 0, PM_REMOVE), 1);
+            assert_eq!(msg.message, WM_USER + 7);
+            let (calls, messages) = take().expect("counted");
+            assert!(calls.iter().any(|c| c.0 == "PeekMessageW" && c.1 >= 2));
+            assert!(messages.contains(&(WM_USER + 7, 1)));
+        }
     }
 }
