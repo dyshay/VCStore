@@ -88,8 +88,19 @@ extern "system" fn completed(this: This) -> u64 {
     value_at(fence(this).value_at)
 }
 
-/// Events waiting for values: `(where the value lives, the value, the event)`.
-static WAITERS: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
+/// An event waiting for a value.
+struct Waiter {
+    /// Where the value lives.
+    at: u64,
+    wanted: u64,
+    event: usize,
+    since: Instant,
+    /// When it was last said to be still waiting.
+    told: Duration,
+}
+
+/// Events waiting for values.
+static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
 fn set_event(event: usize) {
@@ -100,10 +111,15 @@ fn set_event(event: usize) {
 /// Sets the events whose values were reached.
 fn look() -> bool {
     let mut w = WAITERS.lock().unwrap_or_else(PoisonError::into_inner);
-    w.retain(|&(at, wanted, event)| {
-        let reached = value_at(at) >= wanted;
+    w.retain_mut(|x| {
+        let current = value_at(x.at);
+        let reached = current >= x.wanted;
         if reached {
-            set_event(event);
+            set_event(x.event);
+        } else if x.since.elapsed() >= x.told + Duration::from_secs(5) {
+            // A title that waits with a time-out may end itself: say what it waited for.
+            x.told = x.since.elapsed();
+            tracing::warn!(wanted = x.wanted, current, waited = ?x.told, "a fence event is still waiting for its value");
         }
         !reached
     });
@@ -137,7 +153,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut s
     if event.is_null() {
         return block_until(at, value);
     }
-    WAITERS.lock().unwrap_or_else(PoisonError::into_inner).push((at, value, event as usize));
+    WAITERS.lock().unwrap_or_else(PoisonError::into_inner).push(Waiter {
+        at,
+        wanted: value,
+        event: event as usize,
+        since: Instant::now(),
+        told: Duration::ZERO,
+    });
     watch();
     S_OK
 }

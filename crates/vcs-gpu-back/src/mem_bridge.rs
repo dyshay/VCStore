@@ -413,6 +413,35 @@ mod tests {
         assert_eq!(bridge.errors(), 0);
     }
 
+    /// A fence the title reads in memory (a queue's signal): its value is there once the
+    /// signalling queue passes it, every time, even where the CPU wrote between signals,
+    /// and not before.
+    fn fence_values_in<M: FakeWords>(mem: M, taken: Taken) {
+        let bridge = MemOver::new(mapped(mem), taken);
+        let fence = BASE + 0x9000;
+        for (seq, value) in [(1, 1), (2, 2), (3, 2), (4, 7)] {
+            let signal = WriteLabel::set(fence, Width::W64, value);
+            bridge.submit(seq, &MemUse::default(), &[signal]);
+            assert_ne!(bridge.mem().word(fence), value, "not before the queue passes it");
+            bridge.passed(seq, &[signal], &|_| 0);
+            assert_eq!(bridge.mem().word(fence), value);
+            // The CPU's own signal between the GPU's.
+            bridge.mem().set_word(fence, 0);
+        }
+        assert_eq!(bridge.errors(), 0);
+    }
+
+    #[test]
+    fn fence_values_land_when_their_queue_passes_them() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        fence_values_in(vcs_mem::AlwaysCopy::new(FakeTitle::default(), tap), taken);
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        fence_values_in(
+            ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()),
+            taken,
+        );
+    }
+
     #[test]
     fn late_labels_are_performed_in_title_memory_when_they_pass() {
         let (tap, taken) = Tap::new(FakeCard::default(), true);
