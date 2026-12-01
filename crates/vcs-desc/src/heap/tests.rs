@@ -41,6 +41,11 @@ fn image(address: u64) -> [u32; 8] {
     .encode()
 }
 
+/// The usage a direct slot of these words is made with: raw for a buffer.
+fn direct_usage(words: [u32; 8]) -> Usage {
+    if matches!(decode_view(words), Ok(View::Buffer(_))) { Usage::SrvRaw } else { Usage::Srv }
+}
+
 /// What a visible slot should show for these words used as `usage`.
 fn expected(words: [u32; 8], usage: Usage) -> Option<Made> {
     match decode_view(words) {
@@ -180,7 +185,7 @@ fn first_check_places_every_direct_slot() {
     let r = w.check();
     assert_eq!(r.read, 24);
     assert_eq!(r.invalid, 1);
-    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::Srv)));
+    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::SrvRaw)));
     assert_eq!(w.host.at(3), Some(expected(image(0x20_0000), Usage::Srv)));
     assert_eq!(w.host.at(4), Some(None));
     assert_eq!(w.host.at(1), Some(None));
@@ -191,16 +196,13 @@ fn first_check_places_every_direct_slot() {
     assert_eq!(w.host.at(20), None);
 }
 
-/// With the direct region's buffer slots raw, a buffer slot is placed as a raw view and an
-/// image slot as before; turning it on makes the direct slots again.
+/// The direct region's buffer slots are raw views (translated shaders read buffers as
+/// bytes); image slots are shader-resource views.
 #[test]
-fn direct_buffer_slots_can_be_raw_views() {
+fn direct_buffer_slots_are_raw_views() {
     let mut w = world(24, 32);
     w.put(0, buffer(0x1000));
     w.put(3, image(0x20_0000));
-    w.check();
-    assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::Srv)));
-    w.heap.set_direct_raw(true);
     w.check();
     assert_eq!(w.host.at(0), Some(expected(buffer(0x1000), Usage::SrvRaw)));
     assert_eq!(w.host.at(3), Some(expected(image(0x20_0000), Usage::Srv)));
@@ -247,7 +249,7 @@ fn unreadable_slots_read_null() {
     let mut w = world(4096, 32);
     w.put(3, buffer(0x1000));
     w.check();
-    assert_eq!(w.host.at(3), Some(expected(buffer(0x1000), Usage::Srv)));
+    assert_eq!(w.host.at(3), Some(expected(buffer(0x1000), Usage::SrvRaw)));
     w.title.unmap(BASE..BASE + PAGE);
     w.check();
     assert_eq!(w.host.at(3), Some(None));
@@ -504,7 +506,7 @@ fn random_load_never_shows_a_wrong_view() {
                 for i in 0..16u32 {
                     assert_eq!(
                         w.host.at(i),
-                        Some(expected(reg.shadow[i as usize], Usage::Srv)),
+                        Some(expected(reg.shadow[i as usize], direct_usage(reg.shadow[i as usize]))),
                         "direct slot {i}"
                     );
                 }
