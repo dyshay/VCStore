@@ -648,7 +648,11 @@ fn a_sampler_written_by_the_title_path_samples_on_the_card() {
         }
     });
     let got = floats(&rig.read(&out, 32));
-    assert_eq!(&got[..4], &border, "the border colour outside");
+    // The card returns the border colour at the texture format's precision (8 bits per
+    // channel here: 0.25 comes back as 64/255), so compare within one step of it.
+    for (g, b) in got[..4].iter().zip(&border) {
+        assert!((g - b).abs() <= 1.0 / 255.0, "the border colour outside: {:?} vs {border:?}", &got[..4]);
+    }
     let inside: Vec<u8> = got[4..].iter().map(|&f| unorm(f)).collect();
     assert_eq!(inside, texels[1], "texel (1, 0) inside");
 }
