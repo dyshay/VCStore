@@ -1,134 +1,84 @@
-//! The title's window: made on the main thread, which then pumps its messages until the
-//! title ends or the player closes it.
+//! The run's only window is the title's own, as on the console, where presents go to the
+//! title's screen.
 //!
-//! The swap chain (`vcs_gpu_back::d3d12::SwapChain`) presents into it. Keyboard, mouse
-//! and pad input reach the title through the HLE's input modules, which read the devices
-//! themselves; the menu's mouse wheel is handed to the HLE here.
+//! The HLE makes the title's top-level window when the title asks for one, fitted to the
+//! screen and captioned `VCStore` (`vcs_hle::modules::lifecycle`), and its window
+//! procedure carries everything a window does in a run: keyboard, mouse and pad input,
+//! Alt+Enter, and a close (the close button, Alt+F4, or another program's `WM_CLOSE`),
+//! which suspends the title the console way, logs the run's summaries and ends the
+//! process. `vcstore` makes no window of its own.
+//!
+//! The swap chain goes on that window ([`Screen`]): made at the first present after the
+//! title has made it (a present before then shows nothing), on the submitting thread. Its
+//! buffers keep the render size whatever the window's size; the system stretches them to
+//! the window, so resizing it needs nothing of ours.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-
-use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_MOUSEWHEEL, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-};
-use windows::core::w;
-
-/// Asks the window to close (from any thread).
-const WM_END: u32 = WM_APP + 1;
-
-static WINDOW: AtomicIsize = AtomicIsize::new(0);
-
-/// What a close message to our window does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Close {
-    /// The player (or another program) closed it while the title runs: the title ends as
-    /// when its own window is closed (suspended, the run's summaries logged, the process
-    /// ended), not under the title's live threads by the C runtime's exit.
-    EndTitle,
-    /// The title has ended ([`close`]): the window goes and the run returns.
-    Window,
+/// The swap chain (`C`) on the title's window, made when the window exists.
+pub struct Screen<C> {
+    /// The chain, and the window it presents to.
+    chain: Option<(isize, C)>,
+    /// The window a chain could not be made on (not tried again on it).
+    failed_on: Option<isize>,
+    /// The run has ended: no chain is made any more.
+    closed: bool,
 }
 
-const fn close_of(msg: u32) -> Option<Close> {
-    match msg {
-        WM_CLOSE => Some(Close::EndTitle),
-        WM_END => Some(Close::Window),
-        _ => None,
-    }
-}
-
-extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match (msg, close_of(msg)) {
-        (WM_MOUSEWHEEL, _) => {
-            vcs_hle::seam::ui::push_settings_menu_wheel(((wparam.0 >> 16) & 0xffff) as u16 as i16);
-            LRESULT(0)
-        }
-        (_, Some(Close::EndTitle)) => {
-            vcs_hle::modules::lifecycle::close_requested("VCStore's window closed");
-            LRESULT(0)
-        }
-        (_, Some(Close::Window)) => {
-            // SAFETY: our own window, on its thread.
-            let _ = unsafe { DestroyWindow(hwnd) };
-            LRESULT(0)
-        }
-        (WM_DESTROY, _) => {
-            WINDOW.store(0, Ordering::Release);
-            // SAFETY: ends this thread's message loop.
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
-        // SAFETY: the system's default handling of a message of our window.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-/// Makes the window, its client area `width` x `height`.
-pub fn open(title: &str, width: u32, height: u32) -> Result<HWND> {
-    // SAFETY: plain window class and window creation on this thread.
-    unsafe {
-        let instance = GetModuleHandleW(None).context("GetModuleHandleW")?;
-        let class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(proc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("VCStoreTitle"),
-            ..Default::default()
-        };
-        RegisterClassW(&raw const class);
-        let mut rect = windows::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        let _ = AdjustWindowRect(&raw mut rect, WS_OVERLAPPEDWINDOW, false);
-        let name: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("VCStoreTitle"),
-            windows::core::PCWSTR(name.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .context("CreateWindowExW")?;
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        WINDOW.store(hwnd.0 as isize, Ordering::Release);
-        Ok(hwnd)
-    }
-}
-
-/// Pumps the window's messages until it is closed (by the player, or by [`close`]).
-pub fn pump() {
-    let mut msg = MSG::default();
-    // SAFETY: this thread's own message loop.
-    unsafe {
-        while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
+impl<C> Default for Screen<C> {
+    fn default() -> Self {
+        Self {
+            chain: None,
+            failed_on: None,
+            closed: false,
         }
     }
 }
 
-/// Closes the window from any thread (the title ended).
-pub fn close() {
-    let hwnd = WINDOW.load(Ordering::Acquire);
-    if hwnd != 0 {
-        // SAFETY: a message to our own window; ignored if it is gone.
-        let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_END, WPARAM(0), LPARAM(0)) };
+impl<C> Screen<C> {
+    /// The chain made on a window the title no longer presents to (it made another after
+    /// destroying the first), to be closed before one is made on `window`.
+    pub fn moved(&mut self, window: Option<isize>) -> Option<C> {
+        match (&self.chain, window) {
+            (Some((on, _)), Some(now)) if *on != now => self.chain.take().map(|(_, c)| c),
+            _ => None,
+        }
+    }
+
+    /// The chain to present with: made with `make` on `window` the first time it is
+    /// there. `None` while the title has no window (or the run has ended, or the chain
+    /// cannot be made on this window): the present shows nothing.
+    pub fn chain<E: std::fmt::Display>(
+        &mut self,
+        window: Option<isize>,
+        make: impl FnOnce(isize) -> Result<C, E>,
+    ) -> Option<&mut C> {
+        let window = window?;
+        if self.closed {
+            return None;
+        }
+        if self.chain.as_ref().is_some_and(|(on, _)| *on == window) {
+            return self.chain.as_mut().map(|(_, c)| c);
+        }
+        if self.chain.is_some() || self.failed_on == Some(window) {
+            return None;
+        }
+        match make(window) {
+            Ok(c) => {
+                tracing::info!(window = format_args!("{window:#x}"), "swap chain made on the title's window");
+                self.chain = Some((window, c));
+                self.chain.as_mut().map(|(_, c)| c)
+            }
+            Err(e) => {
+                tracing::error!(%e, window = format_args!("{window:#x}"), "no swap chain on the title's window: nothing is shown");
+                self.failed_on = Some(window);
+                None
+            }
+        }
+    }
+
+    /// The run ends: the chain (to be closed), and none is made after.
+    pub fn close(&mut self) -> Option<C> {
+        self.closed = true;
+        self.chain.take().map(|(_, c)| c)
     }
 }
 
@@ -136,11 +86,73 @@ pub fn close() {
 mod tests {
     use super::*;
 
+    /// Stands in for a swap chain: the window it was made on.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Chain(isize);
+
+    fn make(made: &mut Vec<isize>) -> impl FnOnce(isize) -> Result<Chain, String> + '_ {
+        |w| {
+            made.push(w);
+            Ok(Chain(w))
+        }
+    }
+
+    /// The title presents before it has made its window: nothing is made or shown; the
+    /// chain is made at the first present after the window exists, once.
     #[test]
-    fn closing_our_window_ends_the_title_and_the_titles_end_closes_it() {
-        assert_eq!(close_of(WM_CLOSE), Some(Close::EndTitle));
-        assert_eq!(close_of(WM_END), Some(Close::Window));
-        assert_eq!(close_of(WM_DESTROY), None);
-        assert_eq!(close_of(WM_MOUSEWHEEL), None);
+    fn a_present_before_the_titles_window_shows_nothing_and_the_chain_comes_with_it() {
+        let mut screen = Screen::default();
+        let mut made = Vec::new();
+        assert!(screen.chain(None, make(&mut made)).is_none());
+        assert!(screen.chain(None, make(&mut made)).is_none());
+        assert!(made.is_empty(), "no chain without the title's window");
+        assert_eq!(screen.chain(Some(0x40), make(&mut made)), Some(&mut Chain(0x40)));
+        assert_eq!(screen.chain(Some(0x40), make(&mut made)), Some(&mut Chain(0x40)));
+        assert_eq!(made, [0x40], "made once");
+    }
+
+    /// A chain that cannot be made on a window is not tried again on it (no attempt every
+    /// frame), but is on the next window the title makes.
+    #[test]
+    fn a_window_refused_is_not_tried_again() {
+        let mut screen: Screen<Chain> = Screen::default();
+        let mut tries = 0;
+        for _ in 0..3 {
+            assert!(screen.chain(Some(0x40), |_| { tries += 1; Err("refused") }).is_none());
+        }
+        assert_eq!(tries, 1);
+        let mut made = Vec::new();
+        assert_eq!(screen.chain(Some(0x50), make(&mut made)), Some(&mut Chain(0x50)));
+    }
+
+    /// The title destroys its window and makes another: the old chain is handed back to be
+    /// closed, and the next one is made on the new window. While it has none, nothing shows.
+    #[test]
+    fn a_new_window_of_the_titles_gets_a_new_chain() {
+        let mut screen = Screen::default();
+        let mut made = Vec::new();
+        let _ = screen.chain(Some(0x40), make(&mut made));
+        assert_eq!(screen.moved(None), None);
+        assert!(screen.chain(None, make(&mut made)).is_none(), "no window: nothing shown");
+        assert_eq!(screen.moved(Some(0x40)), None, "the same window keeps its chain");
+        assert_eq!(screen.moved(Some(0x60)), Some(Chain(0x40)));
+        assert_eq!(screen.chain(Some(0x60), make(&mut made)), Some(&mut Chain(0x60)));
+        assert_eq!(made, [0x40, 0x60]);
+    }
+
+    /// The run's end takes the chain to close it (before or after the window came), and no
+    /// present makes one after.
+    #[test]
+    fn the_end_of_the_run_closes_the_chain_and_makes_no_other() {
+        let mut screen = Screen::default();
+        let mut made = Vec::new();
+        let _ = screen.chain(Some(0x40), make(&mut made));
+        assert_eq!(screen.close(), Some(Chain(0x40)));
+        assert!(screen.chain(Some(0x40), make(&mut made)).is_none());
+        assert_eq!(made, [0x40]);
+
+        let mut early: Screen<Chain> = Screen::default();
+        assert_eq!(early.close(), None, "the title ended before it made its window");
+        assert!(early.chain(Some(0x40), make(&mut made)).is_none());
     }
 }

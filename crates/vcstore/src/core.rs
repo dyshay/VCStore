@@ -13,7 +13,9 @@
 //!    fault handler's sink, and shared with the back end's bridge.
 //! 3. **The title**, prepared, mapped and bound ([`crate::title`]).
 //! 4. **The device and the back end** ([`Gpu`]): a Direct3D 12 device, `gpu-back`'s
-//!    host, back end, lander and pacing, the window and its flip-model swap chain.
+//!    host, back end, lander and pacing, and the flip-model swap chain, made on the
+//!    title's own window at the first present after the title has made it
+//!    ([`crate::window`]): the run's only window.
 //!    `vcs-desc` ([`crate::descs`]) puts the title's view heaps on the host's
 //!    shader-visible heap, checked before each submission; lists are opened with it.
 //! 5. **`gpu-front`** ([`crate::plug`]), then the seams that need it: the HLE's GPU side,
@@ -22,9 +24,10 @@
 //!    run on the graphics queue).
 //! 6. **The frame thread**: takes each frame `gpu-front` hands over and runs it through
 //!    the work graph's runner (workers translate, one thread submits).
-//! 7. **The title's main thread**; the main thread pumps the window's messages until
-//!    the title ends or the window is closed. Then the frame thread stops and the swap
-//!    chain is closed once its queue is idle (`SwapChain::close`).
+//! 7. **The title's main thread**, waited for. Closing the title's window ends the title
+//!    the console way (the HLE suspends it, logs the run's summaries and ends the
+//!    process). When the title ends by itself, the frame thread stops and the swap chain
+//!    is closed once its queue is idle (`SwapChain::close`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,12 +38,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use vcs_gpu_back::backend::{Backend, BackendConfig};
 use vcs_gpu_back::card::{CardShared, D3d12Card};
-use vcs_gpu_back::d3d12::{D3d12Host, SwapChain};
+use vcs_gpu_back::d3d12::{CaptureSink, D3d12Host, SwapChain};
 use vcs_gpu_back::mem_bridge::Taken;
 use vcs_gpu_back::{FrameClockHandle, HostQueueId, MemOver, PresentOutcome, Presenter, Recorder, Tap};
 use vcs_device::StreamFront;
 use vcs_graph::{Front, Plane, Queue, Runner};
 use vcs_mem::{AlwaysCopy, CardMemory, ClassMem, FakeCard, SharedHandle, SharedMem, Span};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -50,6 +54,7 @@ use crate::plug::{self, FrontContext};
 use crate::runfolder::RunFolder;
 use crate::title;
 use crate::waits::{self, CpuWaits};
+use crate::window::Screen;
 
 /// The card's side of `mem` with no device (`--no-gpu`, or a card that cannot mirror the
 /// title's window): the card's copy kept in RAM. With no device no submission is made.
@@ -88,12 +93,35 @@ fn memory(card: Option<&Arc<CardShared>>) -> (Arc<SharedMem>, Taken, &'static st
     (SharedMem::new(mem), taken, what)
 }
 
+/// The swap chain on the title's window, and what the next one made is given.
+struct Presenting {
+    screen: Screen<SwapChain>,
+    /// The frames to capture, until a chain takes them.
+    sink: Option<Box<dyn CaptureSink>>,
+    /// The chain's buffers: the render size.
+    size: (u32, u32),
+}
+
 /// The presenter, shared so the chain can be closed (not dropped) at the end.
-struct SharedChain(Arc<Mutex<Option<SwapChain>>>);
+struct SharedChain(Arc<Mutex<Presenting>>);
 
 impl Presenter<D3d12Host> for SharedChain {
     fn present(&mut self, host: &D3d12Host, queue: HostQueueId, planes: &[Plane]) -> PresentOutcome {
-        match self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        let mut p = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Presenting { screen, sink, size } = &mut *p;
+        let window = vcs_hle::modules::lifecycle::title_window();
+        if let Some(mut old) = screen.moved(window) {
+            *sink = old.take_capture();
+            if let Err(e) = old.close(host, queue) {
+                tracing::error!("closing the swap chain of the title's previous window: {e}");
+            }
+        }
+        let made = screen.chain(window, |hwnd| {
+            let mut chain = SwapChain::new(host, queue, HWND(hwnd as *mut _), size.0, size.1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            chain.set_capture(sink.take());
+            Ok::<_, vcs_gpu_back::HostError>(chain)
+        });
+        match made {
             Some(chain) => chain.present(host, queue, planes),
             None => PresentOutcome::Skipped,
         }
@@ -139,7 +167,7 @@ struct Gpu {
     desc: Option<Arc<DescRun>>,
     backend: Option<Backend<D3d12Host, Bridge>>,
     queue: HostQueueId,
-    chain: Arc<Mutex<Option<SwapChain>>>,
+    chain: Arc<Mutex<Presenting>>,
     waits: Arc<CpuWaits>,
     captures: Mutex<Option<crate::capture::Captures>>,
 }
@@ -151,7 +179,6 @@ impl Gpu {
         card: Option<Arc<CardShared>>,
         mem: &Arc<SharedMem>,
         taken: Taken,
-        title: &str,
         folder: &RunFolder,
     ) -> Result<Self> {
         let host = Arc::new(D3d12Host::new(&device, false).map_err(|e| anyhow::anyhow!("{e}"))?);
@@ -181,21 +208,19 @@ impl Gpu {
         let queue = backend
             .host_queue(Queue::GRAPHICS)
             .map_err(|e| anyhow::anyhow!("the graphics queue: {e}"))?;
-        let (w, h) = run.size;
-        let hwnd = crate::window::open(title, w, h)?;
-        let mut chain = SwapChain::new(&host, queue, hwnd, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)
-            .map_err(|e| anyhow::anyhow!("swap chain: {e}"))?;
-        let captures = match crate::capture::Captures::start(Arc::clone(&host), folder.path()) {
-            Ok((c, sink)) => {
-                chain.set_capture(Some(sink));
-                Some(c)
-            }
+        // The chain is made on the title's window at the first present after it exists.
+        let (captures, sink) = match crate::capture::Captures::start(Arc::clone(&host), folder.path()) {
+            Ok((c, sink)) => (Some(c), Some(sink)),
             Err(e) => {
                 tracing::warn!(%e, "no frame captures");
-                None
+                (None, None)
             }
         };
-        let chain = Arc::new(Mutex::new(Some(chain)));
+        let chain = Arc::new(Mutex::new(Presenting {
+            screen: Screen::default(),
+            sink,
+            size: run.size,
+        }));
         backend.set_presenter(Box::new(SharedChain(Arc::clone(&chain))));
         let waits = CpuWaits::spawn(waits::title_reader());
         let w = Arc::clone(&waits);
@@ -227,7 +252,7 @@ impl Gpu {
 
     /// Closes the swap chain once its queue is idle.
     fn close(&self) {
-        let chain = self.chain.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let chain = self.chain.lock().unwrap_or_else(PoisonError::into_inner).screen.close();
         // The last image, captured before the chain goes.
         if let Some(c) = self.captures.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let last = chain.as_ref().filter(|_| c.room()).and_then(|ch| ch.capture_now(&self.host, self.queue));
@@ -429,19 +454,17 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     title_frame(&cfg, &loaded.exe)?;
     vcs_hle::runtime::set_title_args(run.title_args.clone());
 
-    // The window is ours: its caption names the program, never the title.
-    let name = vcs_hle::modules::lifecycle::WINDOW_TITLE;
     let mut gpu = if let Some(device) = device {
-        Some(Gpu::start(run, device, card, &mem, taken, name, folder)?)
+        Some(Gpu::start(run, device, card, &mem, taken, folder)?)
     } else {
-        tracing::info!("no device (--no-gpu): no window, no back end");
+        tracing::info!("no device (--no-gpu): nothing presented, no back end");
         None
     };
     let ctx = gpu.as_ref().and_then(|g| g.context(&mem));
     let plugged = plug::gpu_front(ctx.as_ref());
     tracing::info!("gpu-front: {}", plugged.front.name());
-    // The counters close the log however the run ends: here, or when a closed window ends
-    // the suspended title (which ends the process before this function returns).
+    // The counters close the log however the run ends: here, or when the closed title's
+    // window ends the suspended title (which ends the process before this function returns).
     let _ = AT_END.set((Arc::clone(&mem), Arc::clone(&plugged.front)));
     vcs_hle::modules::kernel::at_exit(log_at_end);
     vcs_hle::seam::gpu::install(plugged.gpu_side);
@@ -486,21 +509,9 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     let _awake = if vcs_hle::awake::asked() { vcs_hle::awake::hold() } else { None };
     // SAFETY: imports are bound; from here on title code runs.
     let main = unsafe { Arc::clone(&loaded.image).spawn_main(loaded.dlls)? };
-    let result: Arc<Mutex<Option<Result<u32>>>> = Arc::new(Mutex::new(None));
-    let r = Arc::clone(&result);
-    let watcher = std::thread::Builder::new()
-        .name("vcstore-title-watch".into())
-        .spawn(move || {
-            let code = main.join().map_err(|_| anyhow::anyhow!("the title's main thread panicked")).and_then(|c| c);
-            *r.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
-            crate::window::close();
-        })
-        .context("watching the title's main thread")?;
-    if run.gpu {
-        crate::window::pump();
-    } else {
-        let _ = watcher.join();
-    }
+    // The title's thread runs its window. Closing it never returns here: the HLE ends the
+    // suspended title's process once the run's summaries are logged.
+    let ended = main.join().map_err(|_| anyhow::anyhow!("the title's main thread panicked")).and_then(|c| c);
 
     if let Some(f) = frames.as_mut() {
         f.stop();
@@ -511,11 +522,80 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     }
     // Logs "at the end" (`log_at_end`) with the other summaries.
     vcs_hle::modules::kernel::exiting();
-    let ended = result.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(code) = ended {
-        code
-    } else {
-        tracing::info!("the window was closed while the title ran: the run ends here");
-        Ok(0)
+    ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vcs_gpu_back::d3d12::Readback;
+    use vcs_gpu_back::{Host, HostKind, HostPriority};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+
+    /// Keeps the captures the chain takes.
+    struct Keep(Arc<Mutex<Vec<Readback>>>);
+
+    impl CaptureSink for Keep {
+        fn wanted(&mut self) -> bool {
+            true
+        }
+        fn taken(&mut self, r: Readback) {
+            self.0.lock().unwrap().push(r);
+        }
+    }
+
+    /// The presenter shows nothing before the title has made its window, makes its chain
+    /// on that window (made through the HLE, as the title makes it) at the next present,
+    /// presents and captures there, keeps presenting at the render size when the window is
+    /// resized, and closes at the end. Only with `VCSTORE_TEST_DEVICE` set (`1`: the
+    /// default adapter, `warp`: WARP).
+    #[test]
+    fn device_presents_and_captures_on_the_titles_window() {
+        let Ok(v) = std::env::var("VCSTORE_TEST_DEVICE") else {
+            return;
+        };
+        let device = vcs_gpu_back::d3d12::create_device(v.eq_ignore_ascii_case("warp"), false).expect("a device");
+        let host = D3d12Host::new(&device, false).expect("host");
+        let queue = host.create_queue(HostKind::Direct, HostPriority::Normal).expect("queue");
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Mutex::new(Presenting {
+            screen: Screen::default(),
+            sink: Some(Box::new(Keep(Arc::clone(&kept)))),
+            size: (64, 32),
+        }));
+        let mut presenter = SharedChain(Arc::clone(&shared));
+        assert_eq!(vcs_hle::modules::lifecycle::title_window(), None, "no window of the title's yet");
+        assert_eq!(presenter.present(&host, queue, &[]), PresentOutcome::Skipped);
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        let made = vcs_hle::modules::lifecycle::CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 200, 100, null, null, null, std::ptr::null());
+        assert!(!made.is_null());
+        let hwnd = HWND(made);
+        assert_eq!(vcs_hle::modules::lifecycle::title_window(), Some(made as isize));
+        assert!(matches!(presenter.present(&host, queue, &[]), PresentOutcome::Shown { .. }));
+        // SAFETY: our window, on this thread.
+        unsafe { SetWindowPos(hwnd, None, 0, 0, 333, 177, SWP_NOMOVE | SWP_NOZORDER) }.expect("resized");
+        assert!(matches!(presenter.present(&host, queue, &[]), PresentOutcome::Shown { .. }));
+
+        let chain = shared.lock().unwrap().screen.close().expect("a chain was made");
+        let end = chain.capture_now(&host, queue).expect("the capture at the end");
+        let mut captures = std::mem::take(&mut *kept.lock().unwrap());
+        assert_eq!(captures.len(), 2, "the sink went to the chain made on the window");
+        captures.push(end);
+        for r in &captures {
+            assert_eq!((r.width, r.height), (64, 32), "the render size, whatever the window's");
+            let start = Instant::now();
+            while host.queue_completed(r.queue) < r.value {
+                assert!(start.elapsed() < Duration::from_secs(10), "the copy finishes");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(r.rgba().map(|p| p.len()), Some(64 * 32 * 4));
+        }
+        chain.close(&host, queue).expect("the chain closes once its queue is idle");
+        assert_eq!(presenter.present(&host, queue, &[]), PresentOutcome::Skipped, "none made after the end");
+        // SAFETY: our window.
+        unsafe { DestroyWindow(hwnd) }.expect("destroyed");
+        assert_eq!(vcs_hle::modules::lifecycle::title_window(), None);
     }
 }

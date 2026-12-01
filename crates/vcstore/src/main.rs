@@ -9,8 +9,9 @@
 //!
 //! `vcstore run` loads the title (`vcs-loader`), installs every seam of the HLE and of the
 //! resource side with the parts that exist ([`core`]), starts the work graph and the
-//! Direct3D 12 back end with a window, and runs the title's main thread until it ends or
-//! the window is closed. Each run logs to a folder of its own,
+//! Direct3D 12 back end, and runs the title's main thread until it ends or its window is
+//! closed. The title's own window is the run's only one: the swap chain presents into it
+//! ([`window`]). Each run logs to a folder of its own,
 //! `%LOCALAPPDATA%\vcstore\runs\<date-time>` (or `VCSTORE_HOME\runs`), never inside the
 //! repository ([`runfolder`]).
 //!
