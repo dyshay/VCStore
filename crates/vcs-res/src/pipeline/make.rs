@@ -1887,13 +1887,31 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
-        let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        // Its own key: other tests mark the empty shader list's key used,
+        // in parallel, which put it on the early list too soon.
+        let shaders = || {
+            vec![Arc::new(Shader {
+                stage: "compute",
+                hash: "synthetic_made_ready_01".to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+            })]
+        };
+        let first = adopt(Pending::new(shaders(), None));
+        let again = adopt(Pending::new(shaders(), None));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(Pending::new(shaders(), None));
+        let title = adopt(Pending::new(shaders(), None));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 
