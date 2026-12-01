@@ -64,14 +64,19 @@ impl Taken {
 }
 
 /// A `CardMemory` that keeps each staging `mem` uploads, for the backend to copy on the
-/// queue of the segment that needs it, and passes every call to `inner`.
+/// queue of the segment that needs it, and passes every other call to `inner`.
 ///
-/// With `forward` off, stagings are not given to `inner` (the backend's copies are the
-/// card's uploads); on, they are too (a fake card that must see the bytes).
+/// With `forward` off, uploads are not given to `inner`: the backend's copies are the
+/// card's uploads. Stagings go to the backend as they are, and single uploads (`mem`'s
+/// "always copy" copies range by range) are gathered into one staging per submission,
+/// handed over when the submission executes. With `forward` on, `inner` gets every upload
+/// too (a fake card that must see the bytes).
 pub struct Tap<C> {
     pub inner: C,
     taken: Taken,
     forward: bool,
+    /// Single uploads since the last submission (`forward` off).
+    gathered: Staging,
 }
 
 impl<C: CardMemory> Tap<C> {
@@ -83,6 +88,7 @@ impl<C: CardMemory> Tap<C> {
                 inner,
                 taken: taken.clone(),
                 forward,
+                gathered: Staging::new(Fence(0)),
             },
             taken,
         )
@@ -90,8 +96,21 @@ impl<C: CardMemory> Tap<C> {
 }
 
 impl<C: CardMemory> CardMemory for Tap<C> {
+    fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+        self.inner.shown(views);
+    }
+
+    fn forget(&mut self, phys: PhysSpan) {
+        self.inner.forget(phys);
+    }
+
     fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
-        self.inner.upload(to, bytes)
+        if self.forward {
+            self.inner.upload(to, bytes)
+        } else {
+            self.gathered.push(to, bytes);
+            Ok(())
+        }
     }
 
     fn upload_staged(&mut self, staging: &Arc<Staging>) -> Result<(), MemError> {
@@ -103,6 +122,11 @@ impl<C: CardMemory> CardMemory for Tap<C> {
     }
 
     fn execute(&mut self, submission: &CardSubmission) -> Result<(), MemError> {
+        if !self.gathered.is_empty() {
+            let mut st = std::mem::replace(&mut self.gathered, Staging::new(Fence(0)));
+            st.fence = submission.fence;
+            lock(&self.taken.0).push(Arc::new(st));
+        }
         self.inner.execute(submission)
     }
 
@@ -285,6 +309,26 @@ mod tests {
         bridge.passed(3, &[], &|_| 0);
         assert_eq!(bridge.errors(), 0);
         assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
+    }
+
+    /// With the device's card, "always copy"'s uploads (one range at a time) reach the
+    /// backend as one staging per submission, owned by it, and the card sees none.
+    #[test]
+    fn single_uploads_reach_the_backend_as_one_staging_per_submission() {
+        let (tap, taken) = Tap::new(FakeCard::default(), false);
+        let mem = mapped(vcs_mem::AlwaysCopy::new(FakeTitle::default(), tap));
+        let bridge = MemOver::new(mem, taken);
+        let reads = MemUse {
+            reads: vec![Span::new(BASE, BASE + 0x100), Span::new(BASE + 0x8000, BASE + 0x8010)],
+            ..MemUse::default()
+        };
+        let st = bridge.submit(1, &reads, &[]);
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].fence, Fence(1));
+        assert_eq!(st[0].len(), 0x110);
+        assert_eq!(st[0].slices().count(), 2);
+        assert_eq!(bridge.mem().card().inner.uploaded, 0, "the backend's copies are the card's uploads");
+        assert!(bridge.submit(2, &MemUse::default(), &[]).is_empty());
     }
 
     /// The run's wiring: "always copy" behind the shared front, the bridge over a handle.

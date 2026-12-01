@@ -7,7 +7,8 @@
 //! 1. **The interface** ([`Mem`]) the HLE and the work graph call.
 //! 2. **"Always copy"** ([`AlwaysCopy`]): the first implementation and the oracle. The
 //!    card is behind [`CardMemory`], the title's pages behind [`TitleMemory`]; fakes of
-//!    both ([`FakeCard`], [`FakeTitle`]) run everything on the CPU.
+//!    both ([`FakeCard`], [`FakeTitle`]) run everything on the CPU. The card of a run is
+//!    `vcs-gpu-back`'s `card::D3d12Card` (the title's addresses mirrored on the device).
 //! 3. **The class model as data** ([`class`]): six classes, records per physical range per
 //!    epoch, explicit transitions, per-class counters. No mechanism yet.
 //! 4. **Traces** ([`trace`]) of the interface calls, with no title bytes, and a **replay**
@@ -97,8 +98,6 @@
 //!   `title_memory_by_range`): host process policy, not the memory model.
 //! - **Several queues**: one in-order fence timeline for now; per-queue
 //!   fences come with the graph.
-//! - **The game's [`CardMemory`]**: D3D12 buffers with a readback after each submission
-//!   (the core runs with the CPU-side card of `vcstore` until then).
 
 pub mod card;
 pub mod class;

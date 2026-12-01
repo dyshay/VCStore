@@ -531,6 +531,12 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         // `mem` first: the segment goes to the card now.
         let seq = self.lander.push(Vec::new());
         let stagings = self.bridge.submit(seq, &buffer.memory, &[]);
+        // Title memory the submission reaches is mapped on the card before its uploads.
+        let hq = self.state(queue).map(|s| s.host).ok();
+        if let Some(hq) = hq {
+            self.host.card_map(hq);
+        }
+        let reads_back = self.host.card_reads_back(seq);
         if !stagings.is_empty() {
             let rec = self.host.open(kind);
             if let Some(mut rec) = self.note(rec) {
@@ -544,6 +550,19 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
                 let list = self.host.close(rec);
                 if let (true, Some(list)) = (ok, self.note(list)) {
                     // Copies in a call of their own: its boundary makes them visible.
+                    self.flush(queue);
+                    self.run(queue, vec![list], &[]);
+                }
+            }
+        }
+        // What the submission writes, as it is before it runs: a call of its own after
+        // the uploads (the copies read what they wrote).
+        if reads_back {
+            let rec = self.host.open(kind);
+            if let Some(mut rec) = self.note(rec) {
+                self.host.card_before(&mut rec, seq);
+                let list = self.host.close(rec);
+                if let Some(list) = self.note(list) {
                     self.flush(queue);
                     self.run(queue, vec![list], &[]);
                 }
@@ -587,7 +606,32 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
                 tracing::error!(?queue, kind = ?op.kind, "a DMA operation with no host path");
             }
         }
-        if self.config.batch {
+        // What the submission wrote, copied out right after it; it passes after the copy.
+        let after = if reads_back {
+            let rec = self.host.open(kind);
+            self.note(rec).and_then(|mut rec| {
+                self.host.card_after(&mut rec, seq);
+                let list = self.host.close(rec);
+                self.note(list)
+            })
+        } else {
+            None
+        };
+        if let Some(after) = after {
+            // In a call of its own: its boundary makes the segment's writes visible to
+            // the copy (batched, it joins the batch).
+            if self.config.batch {
+                let s = self.queues.get_mut(&queue).expect("made above");
+                s.batch.extend(lists);
+                s.batch.push(after);
+                s.batch_seqs.push(seq);
+            } else {
+                if !lists.is_empty() {
+                    self.run(queue, lists, &[]);
+                }
+                self.run(queue, vec![after], &[seq]);
+            }
+        } else if self.config.batch {
             let s = self.queues.get_mut(&queue).expect("made above");
             s.batch.extend(lists);
             s.batch_seqs.push(seq);

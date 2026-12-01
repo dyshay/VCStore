@@ -115,6 +115,22 @@ pub trait Host: Send + Sync + 'static {
     fn barriers(&self, rec: &mut Self::Recording, barriers: &[HostBarrier]);
     /// Records copies of a staging's slices into the card's copy of title memory.
     fn upload(&self, rec: &mut Self::Recording, staging: &Arc<Staging>) -> Result<(), HostError>;
+    /// `mem`'s card side changed where title memory lies on the card (pages mapped or
+    /// unmapped since the last call): those changes are made before `queue` runs
+    /// anything further. Called before a submission's uploads. Default: no card side.
+    fn card_map(&self, _queue: HostQueueId) {}
+    /// Whether the card side copies out what submission `seq` writes, as it was before
+    /// the submission ([`card_before`](Self::card_before)) and after it
+    /// ([`card_after`](Self::card_after)), so `mem` lands only the bytes it changed.
+    fn card_reads_back(&self, _seq: u64) -> bool {
+        false
+    }
+    /// Records the copy of what `seq` writes as it is before `seq` runs (after its
+    /// uploads, in a call of its own).
+    fn card_before(&self, _rec: &mut Self::Recording, _seq: u64) {}
+    /// Records the copy of what `seq` wrote, run in a call of its own right after it;
+    /// `seq` passes once that call has.
+    fn card_after(&self, _rec: &mut Self::Recording, _seq: u64) {}
     /// Closes a list.
     fn close(&self, rec: Self::Recording) -> Result<Self::List, HostError>;
 

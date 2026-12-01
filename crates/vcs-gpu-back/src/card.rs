@@ -1,0 +1,857 @@
+//! `mem`'s card side on Direct3D 12 ([`D3d12Card`]): the title's GPU addresses mirrored on
+//! the card.
+//!
+//! **One buffer over the title's graphics window.** The card's copy of title memory is a
+//! reserved (tiled) buffer as long as the window the title places graphics memory in, so
+//! a title address is a fixed offset in it ([`CardShared::gpu_address`]): the encoder
+//! binds root views, vertex, index and constant buffers at `base + (address - window
+//! start)` when it records, without asking where the bytes are. Nothing is behind the
+//! buffer at first (the window is far larger than the card's memory); its 64 KiB tiles are
+//! mapped from heaps of 64 MiB as submissions reach them, so only pages the title committed
+//! and the card uses take card memory ([`CardShared::mapped_bytes`], logged every 5 s by
+//! the core).
+//!
+//! **Aliasing.** The console maps one physical page at several addresses. The card keeps
+//! one tile per physical page, and maps every address tile that shows the page to it: a
+//! write through one view is read through the others, as on the console. Private memory
+//! (never aliased) is keyed by its address tile, so allocations smaller than a tile that
+//! share one share its tile. A view of a section or of physical pages whose address and
+//! offset are not equal modulo 64 KiB cannot be shown by tiles: it is not mapped, and
+//! counted ([`CardCounters::misaligned`]).
+//!
+//! **Order.** Tile mappings change on a queue of the card's own, which the submission's
+//! queue then waits for on the card ([`CardSpace::map_on`]), before the submission's
+//! uploads. Uploads (staged by `mem`, copied by the host from its upload ring) and the
+//! copies out run in lists of their own, ahead of and after the segment: the buffer is
+//! title memory, in one state between calls.
+//!
+//! **Landing only what changed.** For each submission that writes title memory, the card
+//! copies the bytes it may write to a readback buffer before the submission (after its
+//! uploads) and after it; [`CardMemory::changed`] compares the two, so `mem` lands only
+//! the bytes the card wrote, and the title's stores to the others, made while the
+//! submission was in flight, stay. Labels are values the card side keeps: their bytes are
+//! the value, landed whole.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use vcs_mem::{Backing, CardMemory, CardSubmission, Fence, MemError, PAGE_64K, PhysSpan, Span};
+// The D3D12 namespace is used by many names here.
+#[allow(clippy::wildcard_imports)]
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+use crate::d3d12::{CardSpace, buffer, wait_fence};
+use crate::mem_bridge::lock;
+
+/// Bytes of a tile.
+pub const TILE: u64 = PAGE_64K;
+/// Tiles per heap (64 MiB).
+pub const TILES_PER_HEAP: u32 = 1024;
+/// How long a landing waits for a submission's copies out before refusing.
+const WAIT: Duration = Duration::from_secs(10);
+/// Readback buffers kept for reuse.
+const POOL: usize = 32;
+
+/// What a card tile holds the card's copy of.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Key {
+    /// Private memory, by its address tile.
+    Private(u64),
+    /// A physical page of a section or of the physical pages, by its number.
+    Page(Backing, u64),
+}
+
+/// A card tile and the address tiles mapped to it.
+struct Tile {
+    id: u32,
+    vas: BTreeSet<u64>,
+    /// The private allocations it holds bytes of ([`Key::Private`]).
+    owners: BTreeSet<u64>,
+}
+
+/// A readback buffer, mapped for its life.
+struct Readback {
+    buffer: ID3D12Resource,
+    size: u64,
+    mapped: *const u8,
+}
+
+/// A write target of a submission: its bytes as they were before (`at`) and after
+/// (`at + half`), and the parts the card holds (offset in the target, length, offset in
+/// the window buffer).
+struct Target {
+    phys: PhysSpan,
+    at: u64,
+    pieces: Vec<(u64, u64, u64)>,
+}
+
+/// What the card does for one submission.
+struct Plan {
+    targets: Vec<Target>,
+    labels: Vec<(PhysSpan, u64)>,
+    back: Option<Readback>,
+    /// Bytes of each half of `back`.
+    half: u64,
+    /// The call its copies out ran in, once executed.
+    done: Option<(ID3D12Fence, u64)>,
+}
+
+#[derive(Default)]
+struct State {
+    heaps: Vec<ID3D12Heap>,
+    free: Vec<u32>,
+    made: u32,
+    tiles: HashMap<Key, Tile>,
+    /// Address tile (absolute, address / 64 KiB) to what it shows.
+    va: HashMap<u64, Key>,
+    /// Private allocation to the address of its byte 0.
+    private_base: HashMap<u64, u64>,
+    /// Tiles of each backing, for forgetting.
+    private_tiles: HashMap<u64, BTreeSet<u64>>,
+    pages: HashMap<Backing, BTreeSet<u64>>,
+    /// Mapping changes not made yet: address tile, card tile (`None`: unmapped).
+    pending: HashMap<u64, Option<u32>>,
+    plans: HashMap<u64, Plan>,
+    pool: Vec<Readback>,
+    said_misaligned: bool,
+    said_full: bool,
+}
+
+/// What the card side counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardCounters {
+    /// Card bytes mapped now.
+    pub mapped: u64,
+    /// Tile mapping calls made.
+    pub map_calls: u64,
+    /// Views outside the window (not on the card).
+    pub outside: u64,
+    /// Views of sections or pages whose address and offset differ modulo 64 KiB.
+    pub misaligned: u64,
+    /// Address tiles that showed one thing and were mapped to another.
+    pub remapped: u64,
+    /// Bytes copied out (before and after).
+    pub read_back: u64,
+    /// Landings that found their copies not run in time.
+    pub late: u64,
+}
+
+/// The card side shared by `mem` (through [`D3d12Card`]), the host ([`CardSpace`]) and
+/// the encoder ([`CardShared::gpu_address`]).
+pub struct CardShared {
+    device: ID3D12Device,
+    window: Span,
+    buffer: ID3D12Resource,
+    gpu_base: u64,
+    state: Mutex<State>,
+    cv: Condvar,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: Mutex<u64>,
+    mapped: AtomicU64,
+    map_calls: AtomicU64,
+    outside: AtomicU64,
+    misaligned: AtomicU64,
+    remapped: AtomicU64,
+    read_back: AtomicU64,
+    late: AtomicU64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; readback pointers are read only after the
+// card has finished writing them, under the state's mutex.
+unsafe impl Send for CardShared {}
+// SAFETY: as above.
+unsafe impl Sync for CardShared {}
+
+fn card_error(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| format!("{what}: {e}")
+}
+
+impl CardShared {
+    /// The card side over title addresses `window` (both ends 64 KiB aligned).
+    ///
+    /// # Errors
+    /// If the card has no tiled resources of tier 2 (unmapped tiles must read zero), or
+    /// the buffer, the queue or the fence cannot be made.
+    pub fn new(device: &ID3D12Device, window: Span) -> Result<Arc<Self>, String> {
+        if !window.start.is_multiple_of(TILE) || !window.end.is_multiple_of(TILE) || window.is_empty() {
+            return Err(format!("a window not on 64 KiB tiles: {window:?}"));
+        }
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a feature structure of its size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut o).cast(),
+                size_of_val(&o) as u32,
+            )
+        }
+        .map_err(card_error("CheckFeatureSupport(OPTIONS)"))?;
+        if o.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 {
+            return Err(format!("tiled resources tier {} (2 needed)", o.TiledResourcesTier.0));
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: window.len(),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain resource creation.
+        unsafe { device.CreateReservedResource(&raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &raw mut res) }
+            .map_err(card_error("CreateReservedResource(title window)"))?;
+        let buffer = res.ok_or("CreateReservedResource gave nothing")?;
+        // SAFETY: plain object creation and queries.
+        let (queue, fence, gpu_base) = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(card_error("CreateCommandQueue(card)"))?;
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .map_err(card_error("CreateFence(card)"))?;
+            (queue, fence, buffer.GetGPUVirtualAddress())
+        };
+        tracing::info!(
+            start = format_args!("{:#x}", window.start),
+            gib = window.len() >> 30,
+            "title memory on the card: one reserved buffer over the window, tiles mapped as used"
+        );
+        Ok(Arc::new(Self {
+            device: device.clone(),
+            window,
+            buffer,
+            gpu_base,
+            state: Mutex::new(State::default()),
+            cv: Condvar::new(),
+            queue,
+            fence,
+            value: Mutex::new(0),
+            mapped: AtomicU64::new(0),
+            map_calls: AtomicU64::new(0),
+            outside: AtomicU64::new(0),
+            misaligned: AtomicU64::new(0),
+            remapped: AtomicU64::new(0),
+            read_back: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+        }))
+    }
+
+    /// The title addresses mirrored.
+    #[must_use]
+    pub const fn window(&self) -> Span {
+        self.window
+    }
+
+    /// The buffer over the window.
+    #[must_use]
+    pub const fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    /// The host GPU address of title address `addr`, if it lies in the window.
+    #[must_use]
+    pub fn gpu_address(&self, addr: u64) -> Option<u64> {
+        (self.window.start..self.window.end)
+            .contains(&addr)
+            .then(|| self.gpu_base + (addr - self.window.start))
+    }
+
+    /// The buffer and offset of title bytes `[addr, addr + len)`, if they lie in the
+    /// window.
+    #[must_use]
+    pub fn locate_title(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        let end = addr.checked_add(len)?;
+        (addr >= self.window.start && end <= self.window.end).then(|| (self.buffer.clone(), addr - self.window.start))
+    }
+
+    /// Card bytes mapped now.
+    #[must_use]
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mapped.load(Ordering::Relaxed)
+    }
+
+    /// What the card side counted.
+    #[must_use]
+    pub fn counters(&self) -> CardCounters {
+        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        CardCounters {
+            mapped: r(&self.mapped),
+            map_calls: r(&self.map_calls),
+            outside: r(&self.outside),
+            misaligned: r(&self.misaligned),
+            remapped: r(&self.remapped),
+            read_back: r(&self.read_back),
+            late: r(&self.late),
+        }
+    }
+
+    /// The card tile of `key`, made if new.
+    fn tile_of(&self, st: &mut State, key: Key) -> Option<u32> {
+        if let Some(t) = st.tiles.get(&key) {
+            return Some(t.id);
+        }
+        let id = if let Some(id) = st.free.pop() {
+            id
+        } else {
+            if st.made.is_multiple_of(TILES_PER_HEAP) {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: u64::from(TILES_PER_HEAP) * TILE,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Alignment: TILE,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain heap creation.
+                let made = unsafe { self.device.CreateHeap(&raw const desc, &raw mut heap) };
+                match (made, heap) {
+                    (Ok(()), Some(h)) => st.heaps.push(h),
+                    (r, _) => {
+                        if !st.said_full {
+                            st.said_full = true;
+                            tracing::error!(?r, mapped = self.mapped_bytes(), "no card memory for title memory: pages left unmapped");
+                        }
+                        return None;
+                    }
+                }
+            }
+            st.made += 1;
+            st.made - 1
+        };
+        st.tiles.insert(key, Tile { id, vas: BTreeSet::new(), owners: BTreeSet::new() });
+        match key {
+            Key::Private(_) => {}
+            Key::Page(b, page) => {
+                st.pages.entry(b).or_default().insert(page);
+            }
+        }
+        self.mapped.fetch_add(TILE, Ordering::Relaxed);
+        Some(id)
+    }
+
+    /// Address tile `va` shows `key` from now on.
+    fn show(&self, st: &mut State, va: u64, key: Key) {
+        if st.va.get(&va) == Some(&key) {
+            return;
+        }
+        let Some(id) = self.tile_of(st, key) else { return };
+        if let Some(old) = st.va.insert(va, key) {
+            self.remapped.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = st.tiles.get_mut(&old) {
+                t.vas.remove(&va);
+            }
+        }
+        if let Some(t) = st.tiles.get_mut(&key) {
+            t.vas.insert(va);
+        }
+        st.pending.insert(va, Some(id));
+    }
+
+    /// Drops `key`'s tile: its address tiles are unmapped and it is free again.
+    fn drop_key(&self, st: &mut State, key: Key) {
+        let Some(t) = st.tiles.remove(&key) else { return };
+        for va in t.vas {
+            if st.va.get(&va) == Some(&key) {
+                st.va.remove(&va);
+                st.pending.insert(va, None);
+            }
+        }
+        st.free.push(t.id);
+        self.mapped.fetch_sub(TILE, Ordering::Relaxed);
+    }
+
+    /// Where the card's copy of `phys` starts in the window buffer, and how many bytes
+    /// from there lie in a row (up to the end of `phys`).
+    fn place(st: &State, window: Span, phys: PhysSpan) -> Option<(u64, u64)> {
+        let len = phys.span.len();
+        match phys.backing {
+            Backing::Private(n) => {
+                let va = st.private_base.get(&n)? + phys.span.start;
+                let t = va / TILE;
+                (st.va.get(&t) == Some(&Key::Private(t)) && va >= window.start).then(|| {
+                    // Private bytes lie in a row as far as their tiles are mapped.
+                    let mut run = TILE - va % TILE;
+                    while run < len && st.va.get(&((va + run) / TILE)) == Some(&Key::Private((va + run) / TILE)) {
+                        run += TILE;
+                    }
+                    (va - window.start, run.min(len))
+                })
+            }
+            b => {
+                let page = phys.span.start / TILE;
+                let tile = st.tiles.get(&Key::Page(b, page))?;
+                let va = *tile.vas.first()? * TILE + phys.span.start % TILE;
+                Some((va - window.start, (TILE - phys.span.start % TILE).min(len)))
+            }
+        }
+    }
+
+    /// The parts of `phys` the card holds: (offset in `phys`, length, offset in the
+    /// window buffer).
+    fn pieces(st: &State, window: Span, phys: PhysSpan) -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = phys.span.start;
+        while at < phys.span.end {
+            let rest = PhysSpan::new(phys.backing, Span::new(at, phys.span.end));
+            match Self::place(st, window, rest) {
+                Some((off, n)) => {
+                    out.push((at - phys.span.start, n, off));
+                    at += n;
+                }
+                // Not on the card: to the next tile.
+                None => at = ((at / TILE) + 1) * TILE,
+            }
+        }
+        out
+    }
+
+    /// A readback buffer of at least `size` bytes.
+    fn readback(&self, st: &mut State, size: u64) -> Option<Readback> {
+        if let Some(i) = st.pool.iter().position(|r| r.size >= size) {
+            return Some(st.pool.swap_remove(i));
+        }
+        let size = size.next_power_of_two().max(TILE);
+        let buffer = buffer(&self.device, size, D3D12_HEAP_TYPE_READBACK).ok()?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a readback buffer of ours, mapped for its life.
+        unsafe { buffer.Map(0, None, Some(&raw mut p)) }.ok()?;
+        Some(Readback { buffer, size, mapped: p.cast_const().cast() })
+    }
+
+    fn copies(&self, list: &ID3D12GraphicsCommandList, seq: u64, after: bool) {
+        let st = lock(&self.state);
+        let Some(plan) = st.plans.get(&seq) else { return };
+        let Some(back) = plan.back.as_ref() else { return };
+        let base = if after { plan.half } else { 0 };
+        let mut bytes = 0;
+        for t in &plan.targets {
+            for &(within, n, off) in &t.pieces {
+                // SAFETY: an open list; both ranges lie in their buffers.
+                unsafe { list.CopyBufferRegion(&back.buffer, base + t.at + within, &self.buffer, off, n) };
+                bytes += n;
+            }
+        }
+        self.read_back.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes of `plan`'s readback, `half` 0 (before) or 1 (after).
+    fn bytes_of<'a>(plan: &'a Plan, t: &Target, half: u64, within: u64, n: u64) -> &'a [u8] {
+        let back = plan.back.as_ref().expect("a plan with targets has a readback");
+        let at = (half * plan.half + t.at + within) as usize;
+        // SAFETY: the readback is mapped for its life, `size` bytes long, and the card
+        // finished writing it (the caller waited).
+        unsafe { std::slice::from_raw_parts(back.mapped.add(at), n as usize) }
+    }
+
+    /// Waits until `seq`'s copies out have run.
+    fn wait_for(&self, seq: u64) -> Result<(), MemError> {
+        let end = Instant::now() + WAIT;
+        let mut st = lock(&self.state);
+        loop {
+            let Some(plan) = st.plans.get(&seq) else { return Ok(()) };
+            if plan.back.is_none() {
+                return Ok(());
+            }
+            if let Some((f, v)) = plan.done.clone() {
+                drop(st);
+                return match wait_fence(&f, v, end.saturating_duration_since(Instant::now())) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        self.late.fetch_add(1, Ordering::Relaxed);
+                        Err(MemError::Card("a submission's copies out did not finish in time"))
+                    }
+                    Err(_) => Err(MemError::Card("the device was lost")),
+                };
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.late.fetch_add(1, Ordering::Relaxed);
+                return Err(MemError::Card("a submission's copies out were never run"));
+            }
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+impl CardSpace for CardShared {
+    fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)> {
+        let st = lock(&self.state);
+        Self::place(&st, self.window, phys).map(|(off, _)| (self.buffer.clone(), off))
+    }
+
+    fn contiguous(&self, phys: PhysSpan) -> u64 {
+        let st = lock(&self.state);
+        Self::place(&st, self.window, phys).map_or_else(|| (TILE - phys.span.start % TILE).min(phys.span.len()), |(_, n)| n)
+    }
+
+    fn map_on(&self, queue: &ID3D12CommandQueue) {
+        let pending: Vec<(u64, Option<u32>)> = {
+            let mut st = lock(&self.state);
+            if st.pending.is_empty() {
+                return;
+            }
+            let mut p: Vec<_> = st.pending.drain().collect();
+            p.sort_unstable();
+            p
+        };
+        let heaps = lock(&self.state).heaps.clone();
+        let first = self.window.start / TILE;
+        // One call per heap mapped from, and one for the tiles unmapped.
+        let mut by_heap: HashMap<Option<usize>, Vec<(u32, u32)>> = HashMap::new();
+        for (va, tile) in pending {
+            let coord = (va - first) as u32;
+            match tile {
+                Some(id) => by_heap
+                    .entry(Some((id / TILES_PER_HEAP) as usize))
+                    .or_default()
+                    .push((coord, id % TILES_PER_HEAP)),
+                None => by_heap.entry(None).or_default().push((coord, 0)),
+            }
+        }
+        for (heap, tiles) in by_heap {
+            let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = tiles
+                .iter()
+                .map(|&(x, _)| D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: 0, Z: 0, Subresource: 0 })
+                .collect();
+            let sizes = vec![D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), Width: 1, Height: 1, Depth: 1 }; tiles.len()];
+            let counts = vec![1u32; tiles.len()];
+            let starts: Vec<u32> = tiles.iter().map(|&(_, s)| s).collect();
+            let (flags, h) = match heap {
+                Some(i) => (vec![D3D12_TILE_RANGE_FLAG_NONE; tiles.len()], heaps.get(i).cloned()),
+                None => (vec![D3D12_TILE_RANGE_FLAG_NULL; tiles.len()], None),
+            };
+            if heap.is_some() && h.is_none() {
+                continue;
+            }
+            let n = tiles.len() as u32;
+            // SAFETY: arrays of `n` entries each, alive over the call; tiles inside the
+            // buffer and the heap.
+            unsafe {
+                self.queue.UpdateTileMappings(
+                    &self.buffer,
+                    n,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    h.as_ref(),
+                    n,
+                    Some(flags.as_ptr()),
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            self.map_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut v = lock(&self.value);
+        *v += 1;
+        // SAFETY: queues and a fence of ours.
+        unsafe {
+            if let Err(e) = self.queue.Signal(&self.fence, *v) {
+                tracing::error!(%e, "card mapping signal");
+            }
+            if let Err(e) = queue.Wait(&self.fence, *v) {
+                tracing::error!(%e, "a queue's wait for the card's mappings");
+            }
+        }
+    }
+
+    fn reads_back(&self, seq: u64) -> bool {
+        lock(&self.state).plans.get(&seq).is_some_and(|p| p.back.is_some())
+    }
+
+    fn record_before(&self, list: &ID3D12GraphicsCommandList, seq: u64) {
+        self.copies(list, seq, false);
+    }
+
+    fn record_after(&self, list: &ID3D12GraphicsCommandList, seq: u64) {
+        self.copies(list, seq, true);
+    }
+
+    fn executed(&self, seqs: &[u64], fence: &ID3D12Fence, value: u64) {
+        let mut st = lock(&self.state);
+        for s in seqs {
+            if let Some(p) = st.plans.get_mut(s) {
+                p.done = Some((fence.clone(), value));
+            }
+        }
+        drop(st);
+        self.cv.notify_all();
+    }
+}
+
+/// The runs where `a` and `b` differ: (start, end) byte offsets.
+#[must_use]
+pub fn differ(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n {
+        // Eight bytes at a time where they are equal.
+        if i + 8 <= n && a[i..i + 8] == b[i..i + 8] {
+            i += 8;
+            continue;
+        }
+        if a[i] != b[i] {
+            match out.last_mut() {
+                Some((_, end)) if *end == i => *end = i + 1,
+                _ => out.push((i, i + 1)),
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// [`CardMemory`] on the device: what `mem` holds (module documentation).
+pub struct D3d12Card(pub Arc<CardShared>);
+
+impl CardMemory for D3d12Card {
+    fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+        let c = &*self.0;
+        let mut st = lock(&c.state);
+        for &(va, phys) in views {
+            if va.is_empty() {
+                continue;
+            }
+            if va.start < c.window.start || va.end > c.window.end {
+                c.outside.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let (first, last) = (va.start / TILE, (va.end - 1) / TILE);
+            match phys.backing {
+                Backing::Private(n) => {
+                    st.private_base.insert(n, va.start - phys.span.start);
+                    for t in first..=last {
+                        c.show(&mut st, t, Key::Private(t));
+                        if let Some(tile) = st.tiles.get_mut(&Key::Private(t)) {
+                            tile.owners.insert(n);
+                        }
+                        st.private_tiles.entry(n).or_default().insert(t);
+                    }
+                }
+                b => {
+                    if va.start.wrapping_sub(phys.span.start) % TILE != 0 {
+                        c.misaligned.fetch_add(1, Ordering::Relaxed);
+                        if !st.said_misaligned {
+                            st.said_misaligned = true;
+                            tracing::warn!(?b, "a view whose address and offset differ modulo 64 KiB: not on the card (counted)");
+                        }
+                        continue;
+                    }
+                    let delta = va.start - phys.span.start;
+                    for t in first..=last {
+                        c.show(&mut st, t, Key::Page(b, (t * TILE - delta) / TILE));
+                    }
+                }
+            }
+        }
+    }
+
+    fn forget(&mut self, phys: PhysSpan) {
+        let c = &*self.0;
+        let mut st = lock(&c.state);
+        match phys.backing {
+            Backing::Private(n) => {
+                let Some(base) = st.private_base.get(&n).copied() else { return };
+                let (lo, hi) = (base.saturating_add(phys.span.start), base.saturating_add(phys.span.end));
+                let tiles: Vec<u64> = st
+                    .private_tiles
+                    .get(&n)
+                    .map(|s| s.iter().copied().filter(|&t| t * TILE < hi && (t + 1) * TILE > lo).collect())
+                    .unwrap_or_default();
+                for t in tiles {
+                    if let Some(s) = st.private_tiles.get_mut(&n) {
+                        s.remove(&t);
+                    }
+                    let gone = st.tiles.get_mut(&Key::Private(t)).is_some_and(|tile| {
+                        tile.owners.remove(&n);
+                        tile.owners.is_empty()
+                    });
+                    if gone {
+                        c.drop_key(&mut st, Key::Private(t));
+                    }
+                }
+                // Its last tile gone, the allocation is.
+                if st.private_tiles.get(&n).is_none_or(BTreeSet::is_empty) {
+                    st.private_tiles.remove(&n);
+                    st.private_base.remove(&n);
+                }
+            }
+            b => {
+                // Whole pages only.
+                let (lo, hi) = (phys.span.start.div_ceil(TILE), phys.span.end / TILE);
+                let pages: Vec<u64> = st.pages.get(&b).map(|s| s.range(lo..hi).copied().collect()).unwrap_or_default();
+                for p in pages {
+                    if let Some(s) = st.pages.get_mut(&b) {
+                        s.remove(&p);
+                    }
+                    c.drop_key(&mut st, Key::Page(b, p));
+                }
+            }
+        }
+    }
+
+    fn upload(&mut self, _to: PhysSpan, _bytes: &[u8]) -> Result<(), MemError> {
+        // The backend copies `mem`'s uploads (the bridge's tap gathers them).
+        Err(MemError::Card("uploads to the device's card go through the backend"))
+    }
+
+    fn execute(&mut self, sub: &CardSubmission) -> Result<(), MemError> {
+        let c = &*self.0;
+        let mut st = lock(&c.state);
+        let mut targets = Vec::with_capacity(sub.writes.len());
+        let mut half = 0;
+        for &w in &sub.writes {
+            let pieces = CardShared::pieces(&st, c.window, w);
+            targets.push(Target { phys: w, at: half, pieces });
+            half += w.span.len().next_multiple_of(16);
+        }
+        let any = targets.iter().any(|t| !t.pieces.is_empty());
+        let back = if any { c.readback(&mut st, half * 2) } else { None };
+        if any && back.is_none() {
+            return Err(MemError::Card("no readback buffer for a submission's writes"));
+        }
+        st.plans.insert(sub.fence.0, Plan { targets, labels: sub.labels.clone(), back, half, done: None });
+        Ok(())
+    }
+
+    fn wait(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.0.wait_for(fence.0)
+    }
+
+    fn read_back(&mut self, fence: Fence, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        let st = lock(&self.0.state);
+        let plan = st.plans.get(&fence.0).ok_or(MemError::Card("no readback for this fence"))?;
+        let mut found = false;
+        if let Some(t) = plan.targets.iter().find(|t| t.phys.backing == from.backing && t.phys.span.contains(from.span)) {
+            found = true;
+            out.fill(0);
+            for &(within, n, _) in &t.pieces {
+                let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
+                if let Some(part) = piece.intersect(from.span) {
+                    let bytes = CardShared::bytes_of(plan, t, 1, part.start - t.phys.span.start, part.len());
+                    let at = (part.start - from.span.start) as usize;
+                    out[at..at + bytes.len()].copy_from_slice(bytes);
+                }
+            }
+        }
+        // Labels are written after the writes.
+        for &(l, value) in &plan.labels {
+            if l.backing != from.backing {
+                continue;
+            }
+            if let Some(part) = l.span.intersect(from.span) {
+                found = true;
+                let v = value.to_le_bytes();
+                let src = &v[(part.start - l.span.start) as usize..(part.end - l.span.start) as usize];
+                let at = (part.start - from.span.start) as usize;
+                out[at..at + src.len()].copy_from_slice(src);
+            }
+        }
+        if found { Ok(()) } else { Err(MemError::Card("not written by this submission")) }
+    }
+
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        let st = lock(&self.0.state);
+        let plan = st.plans.get(&fence.0).ok_or(MemError::Card("no readback for this fence"))?;
+        if plan.labels.iter().any(|(l, _)| l.backing == from.backing && l.span.contains(from.span)) {
+            return Ok(vec![from.span]);
+        }
+        let t = plan
+            .targets
+            .iter()
+            .find(|t| t.phys.backing == from.backing && t.phys.span.contains(from.span))
+            .ok_or(MemError::Card("not written by this submission"))?;
+        let mut out: Vec<Span> = Vec::new();
+        for &(within, n, _) in &t.pieces {
+            let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
+            let Some(part) = piece.intersect(from.span) else { continue };
+            let off = part.start - t.phys.span.start;
+            let before = CardShared::bytes_of(plan, t, 0, off, part.len());
+            let after = CardShared::bytes_of(plan, t, 1, off, part.len());
+            for (a, b) in differ(before, after) {
+                let s = Span::new(part.start + a as u64, part.start + b as u64);
+                match out.last_mut() {
+                    Some(last) if last.end == s.start => last.end = s.end,
+                    _ => out.push(s),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn release(&mut self, fence: Fence) {
+        let mut st = lock(&self.0.state);
+        if let Some(plan) = st.plans.remove(&fence.0)
+            && let Some(back) = plan.back
+            && st.pool.len() < POOL
+        {
+            st.pool.push(back);
+        }
+    }
+
+    fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        let card = &*self.0;
+        out.fill(0);
+        let pieces = CardShared::pieces(&lock(&card.state), card.window, from);
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        let size = from.span.len().max(16);
+        let back = buffer(&card.device, size, D3D12_HEAP_TYPE_READBACK).map_err(|_| MemError::Card("a readback buffer"))?;
+        // SAFETY: a list of our own on our queue; the copies lie in both buffers; the
+        // readback is read after its fence passed.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = card
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|_| MemError::Card("a command allocator"))?;
+            let list: ID3D12GraphicsCommandList = card
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>)
+                .map_err(|_| MemError::Card("a command list"))?;
+            for &(within, len, off) in &pieces {
+                list.CopyBufferRegion(&back, within, &card.buffer, off, len);
+            }
+            list.Close().map_err(|_| MemError::Card("closing a list"))?;
+            let target = {
+                let mut value = lock(&card.value);
+                *value += 1;
+                card.queue.ExecuteCommandLists(&[list.cast::<ID3D12CommandList>().ok()]);
+                card.queue.Signal(&card.fence, *value).map_err(|_| MemError::Card("Signal"))?;
+                *value
+            };
+            if !wait_fence(&card.fence, target, WAIT).map_err(|_| MemError::Card("the device was lost"))? {
+                return Err(MemError::Card("reading the card now did not finish in time"));
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&raw mut mapped)).map_err(|_| MemError::Card("Map"))?;
+            let src = std::slice::from_raw_parts(mapped.cast::<u8>(), from.span.len() as usize);
+            for &(within, len, _) in &pieces {
+                let (lo, hi) = (within as usize, (within + len) as usize);
+                out[lo..hi].copy_from_slice(&src[lo..hi]);
+            }
+            back.Unmap(0, None);
+        }
+        card.read_back.fetch_add(from.span.len(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

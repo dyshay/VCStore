@@ -12,7 +12,9 @@
 //!   ships), legacy `ResourceBarrier` otherwise.
 //! - **Uploads**: a staging's slices are copied into an upload ring
 //!   ([`crate::ring`]) and from there into the card's copy of title memory, located by
-//!   [`CardSpace`] (`mem`'s card side; until it is installed, uploads are refused).
+//!   [`CardSpace`] (`mem`'s card side, [`crate::card`]; until it is installed, uploads
+//!   are refused). The card side also maps title memory before a submission's uploads,
+//!   and copies out what a submission writes before and after it, in lists of their own.
 //! - **Timers** for the bench ([`timing`]): time inside `ExecuteCommandLists`, and GPU
 //!   timestamps around each list once [`D3d12Host::time_lists`] asks for them.
 
@@ -80,10 +82,54 @@ const fn kind_index(kind: HostKind) -> usize {
 }
 
 /// Where `mem`'s card side keeps the card's copy of a physical range: a buffer and the
-/// offset of the range's first byte in it. One range given to `locate` lies within one
-/// buffer.
+/// offset of the range's first byte in it. A range given to `locate` lies within one
+/// buffer for [`contiguous`](Self::contiguous) bytes from its start.
+///
+/// The rest is what the card side does around a submission, each called by the host
+/// where the backend asks for it ([`Host::card_map`], [`Host::card_before`],
+/// [`Host::card_after`]); by default it does nothing.
 pub trait CardSpace: Send + std::marker::Sync {
     fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)>;
+    /// Bytes from `phys`'s start that lie one after another where `locate` puts it.
+    fn contiguous(&self, phys: PhysSpan) -> u64 {
+        phys.span.len()
+    }
+    /// Makes the mapping changes since the last call before `queue` runs anything further.
+    fn map_on(&self, _queue: &ID3D12CommandQueue) {}
+    /// Whether submission `seq` has writes to copy out.
+    fn reads_back(&self, _seq: u64) -> bool {
+        false
+    }
+    /// Records the copy of `seq`'s writes as they are before it.
+    fn record_before(&self, _list: &ID3D12GraphicsCommandList, _seq: u64) {}
+    /// Records the copy of `seq`'s writes after it.
+    fn record_after(&self, _list: &ID3D12GraphicsCommandList, _seq: u64) {}
+    /// The copies after `seqs` ran in a call that ends when `fence` reaches `value`.
+    fn executed(&self, _seqs: &[u64], _fence: &ID3D12Fence, _value: u64) {}
+}
+
+impl<T: CardSpace + ?Sized> CardSpace for Arc<T> {
+    fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)> {
+        (**self).locate(phys)
+    }
+    fn contiguous(&self, phys: PhysSpan) -> u64 {
+        (**self).contiguous(phys)
+    }
+    fn map_on(&self, queue: &ID3D12CommandQueue) {
+        (**self).map_on(queue);
+    }
+    fn reads_back(&self, seq: u64) -> bool {
+        (**self).reads_back(seq)
+    }
+    fn record_before(&self, list: &ID3D12GraphicsCommandList, seq: u64) {
+        (**self).record_before(list, seq);
+    }
+    fn record_after(&self, list: &ID3D12GraphicsCommandList, seq: u64) {
+        (**self).record_after(list, seq);
+    }
+    fn executed(&self, seqs: &[u64], fence: &ID3D12Fence, value: u64) {
+        (**self).executed(seqs, fence, value);
+    }
 }
 
 struct HostQ {
@@ -115,6 +161,8 @@ pub struct D3d12Rec {
     regions: Vec<u64>,
     /// Its timestamps' first slot, when lists are timed.
     stamp: Option<u32>,
+    /// Submissions whose writes this list copies out.
+    card_seqs: Vec<u64>,
 }
 
 /// A closed list.
@@ -123,6 +171,7 @@ pub struct D3d12List {
     pub alloc: ID3D12CommandAllocator,
     pub kind: HostKind,
     regions: Vec<u64>,
+    card_seqs: Vec<u64>,
 }
 
 // SAFETY: a list is recorded by one thread at a time (it moves between threads, it is
@@ -729,6 +778,7 @@ impl Host for D3d12Host {
             list7,
             regions: Vec::new(),
             stamp,
+            card_seqs: Vec::new(),
         })
     }
 
@@ -751,7 +801,7 @@ impl Host for D3d12Host {
         if let Some(up) = guard.as_mut() {
             up.ring.free(|f| self.completed(f));
         }
-        for (to, bytes) in staging.slices() {
+        for (to, bytes) in staging.slices().flat_map(|(to, bytes)| pieces(&**card, to, bytes)) {
             let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
                 "a staged range the card space does not hold",
             ))?;
@@ -794,6 +844,29 @@ impl Host for D3d12Host {
         Ok(())
     }
 
+    fn card_map(&self, queue: HostQueueId) {
+        if let Some(card) = read(&self.card).as_ref() {
+            card.map_on(&self.queue(queue).queue);
+        }
+    }
+
+    fn card_reads_back(&self, seq: u64) -> bool {
+        read(&self.card).as_ref().is_some_and(|c| c.reads_back(seq))
+    }
+
+    fn card_before(&self, rec: &mut D3d12Rec, seq: u64) {
+        if let Some(card) = read(&self.card).as_ref() {
+            card.record_before(&rec.list, seq);
+        }
+    }
+
+    fn card_after(&self, rec: &mut D3d12Rec, seq: u64) {
+        if let Some(card) = read(&self.card).as_ref() {
+            card.record_after(&rec.list, seq);
+            rec.card_seqs.push(seq);
+        }
+    }
+
     fn close(&self, rec: D3d12Rec) -> Result<D3d12List, HostError> {
         self.timers.end(&rec.list, rec.kind, rec.stamp);
         // SAFETY: an open list of ours.
@@ -803,6 +876,7 @@ impl Host for D3d12Host {
             alloc: rec.alloc,
             kind: rec.kind,
             regions: rec.regions,
+            card_seqs: rec.card_seqs,
         })
     }
 
@@ -824,6 +898,12 @@ impl Host for D3d12Host {
             self.timers.executed(since);
             *v
         };
+        let seqs: Vec<u64> = lists.iter().flat_map(|l| l.card_seqs.iter().copied()).collect();
+        if !seqs.is_empty()
+            && let Some(card) = read(&self.card).as_ref()
+        {
+            card.executed(&seqs, &q.fence, value);
+        }
         if lists.iter().any(|l| !l.regions.is_empty())
             && let Some(up) = lock(&self.upload).as_mut()
         {
@@ -925,8 +1005,31 @@ impl Host for D3d12Host {
     }
 }
 
+/// A staged slice cut where the card space's buffer stops being contiguous.
+fn pieces<'a>(
+    card: &'a dyn CardSpace,
+    to: PhysSpan,
+    bytes: &'a [u8],
+) -> impl Iterator<Item = (PhysSpan, &'a [u8])> + 'a {
+    let mut done = 0u64;
+    std::iter::from_fn(move || {
+        let len = to.span.len();
+        if done >= len {
+            return None;
+        }
+        let start = to.span.start + done;
+        let rest = PhysSpan::new(to.backing, vcs_mem::Span::new(start, to.span.end));
+        let n = card.contiguous(rest).clamp(1, len - done);
+        let piece = PhysSpan::new(to.backing, vcs_mem::Span::new(start, start + n));
+        // A staging of a side that keeps versions carries no bytes.
+        let b = bytes.get(done as usize..(done + n) as usize).unwrap_or_default();
+        done += n;
+        Some((piece, b))
+    })
+}
+
 /// Waits on the CPU for `fence` to reach `value`.
-fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<bool, HostError> {
+pub(crate) fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<bool, HostError> {
     // SAFETY: an event of our own for this wait, closed before returning.
     unsafe {
         let c = fence.GetCompletedValue();
@@ -1470,6 +1573,7 @@ impl vcs_res::seam::Submission for ResSubmission {
                 alloc: l.allocator.clone(),
                 kind: HostKind::Direct,
                 regions: Vec::new(),
+                card_seqs: Vec::new(),
             }
         });
         let ticket = self.inbox.push(closed.collect::<Vec<_>>());
