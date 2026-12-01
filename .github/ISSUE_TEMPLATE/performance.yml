@@ -1,0 +1,32 @@
+name: Performance
+description: Low frame rate, stutters, high memory use.
+labels: ["type: performance", "needs triage"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you measured
+      description: Frame time or fps, where, for how long, and how (the run's summary is best).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VCStore version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: pc
+    attributes:
+      label: PC
+      description: CPU, graphics card, driver version, RAM, Windows version.
+    validations:
+      required: true
+  - type: checkboxes
+    id: policy
+    attributes:
+      label: Nothing from the game
+      description: See docs/asset-policy.md.
+      options:
+        - label: This issue holds no game files, saves, shader dumps, frames from a capture tool, or logs with the title's data (crop or describe them instead).
+          required: true

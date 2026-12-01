@@ -1,0 +1,73 @@
+# Classifies new and edited issues by type with keyword rules (no external service).
+# Issues opened from a form already carry their type; this fills in the others.
+# It also flags issues that may hold game data (docs/asset-policy.md).
+name: Issue triage
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const text = `${issue.title}\n${issue.body || ''}`.toLowerCase();
+            const has = new Set(issue.labels.map(l => l.name));
+
+            // Type rules, in priority order: the first type that matches wins.
+            const types = [
+              ['type: crash', /\b(crash(es|ed)?|hang(s|ing)?|freez(e|es|ing)|frozen|device (removed|hung|lost)|dxgi_error|access violation|exception|panic(ked)?|stops? (at|on|while|during)|closes? (itself|by itself)|black screen and)\b/],
+              ['type: graphics', /\b(flicker(s|ing)?|black (textures?|spots?|squares?|blocks?)|missing (textures?|geometry|shadows?|objects?)|artifacts?|corrupt(ed)? (picture|image|textures?)|wrong colou?rs?|shadows?|lighting|reflections?|water|picture|render(ing)? (bug|issue|wrong))\b/],
+              ['type: performance', /\b(fps|frame ?rate|frame ?time|stutter(s|ing)?|slow(er|ly)?|lag(s|gy)?|performance|ms\/frame|cpu (bound|usage|wall)|gpu (bound|usage)|vram|memory use|ram usage|out of memory)\b/],
+              ['type: compatibility', /\b(amd|radeon|rdna|intel|arc|nvidia|geforce|rtx \d{4}|gtx|driver|steam ?deck|linux|proton|wine|windows 10|resizable bar|rebar)\b/],
+              ['type: enhancement', /\b(feature|request|would be (nice|great)|suggest(ion)?|add (support|an? option)|could you add|please add|idea)\b/],
+              ['type: question', /(\?\s*$|\b(how (do|can|to)|is it possible|does it (work|support)|why does|what is)\b)/m],
+              ['type: documentation', /\b(readme|docs?|documentation|typo|guide)\b/],
+            ];
+            const typeLabels = types.map(t => t[0]);
+            const hasType = [...has].some(l => typeLabels.includes(l));
+
+            const add = [];
+            if (!hasType) {
+              const hit = types.find(([, re]) => re.test(text));
+              add.push(hit ? hit[0] : 'needs triage');
+              if (hit && !has.has('needs triage')) add.push('needs triage');
+            }
+
+            // Possible game data: file dumps, saves, executables, big hex blobs.
+            const gameData = /\b(\.rpf|\.ysc|\.xex|\.exe\b.*attach|save ?(file|game) attached|shader dump|\.dxbc|\.sb\b|memory dump|\.dmp)\b|(?:[0-9a-f]{2}[ \t]){64,}/i;
+            if (gameData.test(text)) add.push('check: asset policy');
+
+            const fresh = [...new Set(add)].filter(l => !has.has(l));
+            if (fresh.length === 0) return;
+
+            // Create missing labels once, with fixed colours.
+            const colours = {
+              'type: crash': 'b60205', 'type: graphics': 'd93f0b', 'type: performance': 'fbca04',
+              'type: compatibility': '5319e7', 'type: enhancement': 'a2eeef', 'type: question': 'd876e3',
+              'type: documentation': '0075ca', 'needs triage': 'ededed', 'check: asset policy': '000000',
+            };
+            for (const name of fresh) {
+              try {
+                await github.rest.issues.getLabel({ ...context.repo, name });
+              } catch {
+                await github.rest.issues.createLabel({ ...context.repo, name, color: colours[name] || 'ededed' });
+              }
+            }
+            await github.rest.issues.addLabels({ ...context.repo, issue_number: issue.number, labels: fresh });
+
+            if (fresh.includes('check: asset policy')) {
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: issue.number,
+                body: 'This issue may hold data from the game (a dump, a save, a file of the title or a long hex blob). ' +
+                      'Nothing from any game may be stored in this repository, issues included (docs/asset-policy.md). ' +
+                      'Please remove it and describe what it showed instead; a maintainer will check.',
+              });
+            }

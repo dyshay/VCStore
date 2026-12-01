@@ -1,0 +1,37 @@
+name: Wrong picture
+description: Missing, black, flickering or wrongly coloured parts of the picture.
+labels: ["type: graphics", "needs triage"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong
+      description: Where in the game, what you expected, what you see.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VCStore version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: pc
+    attributes:
+      label: PC
+      description: CPU, graphics card, driver version, RAM, Windows version.
+    validations:
+      required: true
+  - type: textarea
+    id: switches
+    attributes:
+      label: VCSTORE_* switches set
+      render: text
+  - type: checkboxes
+    id: policy
+    attributes:
+      label: Nothing from the game
+      description: See docs/asset-policy.md.
+      options:
+        - label: This issue holds no game files, saves, shader dumps, frames from a capture tool, or logs with the title's data (crop or describe them instead).
+          required: true
