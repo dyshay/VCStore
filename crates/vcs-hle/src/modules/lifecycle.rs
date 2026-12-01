@@ -772,17 +772,6 @@ fn caption_asked(asked: *const u16) -> bool {
     true
 }
 
-/// `VCSTORE_KEEP_FOCUS=1` (a path being measured: off by default): the title's window
-/// keeps input focus as the title sees it. On the console a title in front has focus;
-/// here an unattended run's window may never get it, and the title, told it lost focus
-/// (`WM_ACTIVATEAPP` 0, `WM_ACTIVATE` inactive, `WM_KILLFOCUS`), pauses what it plays (its
-/// intro movie stayed paused). With the switch those messages are not passed to the
-/// title, and its top-level window is told it is active once made.
-fn keep_focus() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_KEEP_FOCUS").is_some_and(|v| v == "1"))
-}
-
 const fn is_focus_message(message: u32) -> bool {
     matches!(message, wm::WM_ACTIVATE | wm::WM_ACTIVATEAPP | wm::WM_KILLFOCUS | wm::WM_SETFOCUS)
 }
@@ -835,13 +824,6 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
-        }
-        // With `VCSTORE_KEEP_FOCUS=1`, the title's top-level window is told it is active,
-        // as a title in front on the console is, whether or not the host gives it focus.
-        if keep_focus() && wm::GetParent(hwnd).is_null() {
-            wm::PostMessageW(hwnd, wm::WM_ACTIVATEAPP, 1, 0);
-            wm::PostMessageW(hwnd, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize, 0);
-            wm::PostMessageW(hwnd, wm::WM_SETFOCUS, 0, 0);
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
@@ -1167,15 +1149,12 @@ extern "system" fn window_proc(
         pos.y = OFFSCREEN;
         pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
-    // Focus as the title sees it: said (the first 32), and, with `VCSTORE_KEEP_FOCUS=1`, a
-    // loss of it is not passed on.
+    // Focus as the title sees it (the first 32 messages): a title pauses what it plays
+    // when it loses focus.
     if is_focus_message(message) {
         static SAID: AtomicUsize = AtomicUsize::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
-            tracing::info!(message = focus_message_name(message), wparam, kept = keep_focus(), "the title's window: a focus message");
-        }
-        if keep_focus() && is_focus_loss(message, wparam) {
-            return 0;
+            tracing::info!(message = focus_message_name(message), wparam, lost = is_focus_loss(message, wparam), "the title's window: a focus message");
         }
     }
     // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
