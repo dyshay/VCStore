@@ -1,0 +1,87 @@
+# Taken from VIctory (GPL-3.0), crates/victory-hle/Cargo.toml at 3126bff1, adapted for VCStore.
+[package]
+name = "vcs-hle"
+description = "Our implementation of the Xbox system API surface the title imports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vcs-core.workspace = true
+vcs-mem.workspace = true
+vcs-loader.workspace = true
+vcs-pe.workspace = true
+vcs-formats.workspace = true
+opus-pure.workspace = true
+zlib-rs.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Whether Windows has an audio output (`modules::audio::output`), and in
+# diagnostics builds recording our own audio (`modules::audio::capture`).
+# WIC decoding of the window icon (`modules::icon`).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+# `#[implement]` names it.
+windows-core = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
+# Tests read our command line back as the host does (`CommandLineToArgvW`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
+
+[features]
+# Debugging switches (scripted keys and the like).
+diagnostics = ["vcs-loader/diagnostics"]
+# The A/B switches in a build without the rest of diagnostics (`seam::bench`).
+ab = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+# Tuple-heavy signatures and indexed loops, as in VIctory.
+type_complexity = "allow"
+needless_range_loop = "allow"
+undocumented_unsafe_blocks = "allow"
