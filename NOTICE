@@ -7,8 +7,8 @@ Code taken from VIctory
 =====================================================================
 
 The crates under crates/ (vcs-core, vcs-pe, vcs-loader, vcs-formats,
-vcs-shader, vcs-pipeline, and the files of vcs-res that name VIctory on
-their first line), tests/fixtures/hle-probe, vcstore.example.toml (VIctory's
+vcs-shader, vcs-pipeline, vcs-hle, and the files of vcs-res that name VIctory on
+their first line), tests/fixtures/hle-probe, bindings.ini, vcstore.example.toml (VIctory's
 victory.example.toml), and the
 workspace settings in Cargo.toml, rust-toolchain.toml and rustfmt.toml are
 taken from VIctory (GPL-3.0-or-later), at commit
@@ -20,58 +20,73 @@ The program's names were changed too: VICTORY_* switches -> VCSTORE_*,
 %LOCALAPPDATA%\victory -> %LOCALAPPDATA%\vcstore, victory.toml -> vcstore.toml.
 Not taken (see docs/import-map.md): VIctory's GPL-2.0-only module
 console_insn*.rs, files holding data derived from one title (places,
-digests, shader hashes and names), and the BCPack binary tables.
+digests, shader hashes and names), and the BCPack binary tables. vcs-hle
+also takes two files of VIctory's victory-gpu (console.rs whole, and the
+COM ids and result codes of object.rs as com.rs); it does not take
+VIctory's mousehook.rs (hooks at fixed places of one title's code), its
+XG oracle bench (an NDA library as oracle), nor what belonged to its GPU
+crate's memory bridge (see docs/import-map.md).
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):
 
   0x4e454f, 0xkn0wh3r3, 101Leafy, 1mosce, 73N1X, 9hvn9yt2vk-netizen,
-  Abdellah K., adam, adhd-speed, Advait Palve, adwen-007, AlanQiang0418,
-  alessiodeia, Alilou92, AnoHunted, artor410, AscilCH,
-  aventureroestelar-source, AwkGrep256, Aws, Babu Akhil,
-  BackseatDrivers-Unbound, ballsimulation, banaanpapa, Barbital11111,
-  BastienRdz, Biskwit, BlackBookOfficial, BlueKaiman, borntofrag, Bruno
-  Magalhães, Burak Bayraktaroglu, bvtterbroot, Caillou, Cannnabis,
-  Capt-Speed, Carlos Sant'Anna, cccw, CDworks-Design, chaseb64, Chris
-  James, cnuonr, codec_d, compaccount1-coder, cosminn1337, CowboyBingus,
-  CuteBooty, cwWwWwW, cxccxc, cxchhh, Czer0xx, dakisback2, Damokles2,
-  Dathinel, Davide, dcastell1, Demos974, derkoch1337, DexNom,
-  dheerajc8073, Diego, Diego Casares, DocBlack89, Dominik Fuchs,
-  duckey-dev, DueTonight, Duff, dys, dyshay, EatCodeSleep2, Eduardo
-  Oliveira, egehan9129, ElectroBroskie, Elijah Rosen, Enzo Souza Duarte,
-  erax4193, Erwan Leboucher, ESAT, EspressU, Ethan Anderson, Exorion, Fama
-  Roman, fever308, FIocker, fox-5090, fromrivertothesea, fuzeofficial,
-  fxceless, Gauss999, Gaussian, ghptc, Gilles, gilmar-sales, grosterr,
-  HailLucifer666, Harnoor Singh, harrisotiropoulos-jpg, henriazz10,
-  Henrique Bueno, heromike405-arch, hophaver, icdmkg2, ifBars,
-  illuminatedfellow, invismann, IronMan, ismailchaka1, James, JARVIX,
+  Abdellah K., Abolfazl Montazer, ACSchafer, adam, adhd-speed,
+  Advait Palve, adwen-007, Afutuga, aidanthehorrible, AlanQiang0418,
+  alessiodeia, Alilou92, Andrea Casale, Andrei Turcan, AnoHunted,
+  artor410, AscilCH, ashrafsdrop, aventureroestelar-source, AwkGrep256,
+  Aws, Babu Akhil, BackseatDrivers-Unbound, BaggyALPHA, ballsimulation,
+  banaanpapa, Barbital11111, BastienRdz, Biskwit, BlackBookOfficial,
+  Blitzball996, BlueKaiman, borntofrag, Burak Bayraktaroglu, bvtterbroot,
+  Caillou, Calvix2k, Cannnabis, Capt-Speed, Carlos Sant'Anna, cccw,
+  CDworks-Design, chaseb64, Chris   James, cnuonr, codec_d,
+  compaccount1-coder, cosminn1337, CowboyBingus, CuteBooty, cwWwWwW,
+  cxccxc, cxchhh, Czer0xx, dakisback2, Damokles2, Dathinel, Davide,
+  dcastell1, Demos974, DenseCow, derkoch1337, DexNom, dheerajc8073,
+  Diego, Diego Casares, divyeshganta, DocBlack89, Dominik Fuchs,
+  duckey-dev, DueTonight, Duff, dys, dyshay, EatCodeSleep2,
+  Eduardo   Oliveira, egehan9129, ElectroBroskie, Elijah Rosen, elsi06,
+  Enzo Souza Duarte, erax4193, Erwan Leboucher, ESAT, EspressU,
+  Ethan Anderson, Exorion, Fama   Roman, fever308, FIocker,
+  fluffyflattershy-afk, fox-5090, fromrivertothesea, fuzeofficial,
+  fxceless, Gauss999, Gaussian, ghptc, Gilles, gilmar-sales,
+  Giuseppe Rainone, grosterr, HailLucifer666, Harnoor Singh,
+  harrisotiropoulos-jpg, henriazz10, Henrique Bueno, heromike405-arch,
+  hophaver, icdmkg2, ifBars, illuminatedfellow, imjustprism, invismann,
+  IronMan, ismailchaka1, ItsMK1, itsRevela, James, JARVIX,
   jaschinski97-ops, JCreecher, Jeremy Goldberg, Jeremy Ruiz,
-  Jesper-Andersson, JoeY54, joeypercia, John, Jose, JRamos1993, k0ma,
-  Kajcsi, kc01-8, KelvinSilvaDev, Kikoarl, KoLolX3, kp, krofty, Kyle
-  Soderlund, L-696, lameloball2813-ui, LaunchDoesntCode, ldanyyl,
-  Leslie-d-a, LF2000 Builder, local, Local engineering, lordon1a, Louis
-  Faust, Luca121, LucaruluDev, LUIS LARIOS, Luiz Gustavo Benicio Neves,
-  Luiz Neves, Luiz Otavio Mello de Campos, Lyrnc, Machad3x, Maledetto,
-  Manley.B, Manuel Pérez, Maraco91, Marvis, masteraapjes, Mateo, Mateus
-  Biegalski, Melow-code, Mericas77, mgunes1311-lab, Michael Strassburger,
-  Mikael Järvinen, mikan123pro, mikey, mint17, Mit1123, mizzied, MMaddoux,
-  Nazzgy, NemesisDawn, nidea1, nino-exe, Noname0202, Nosheboo, Nostyxx,
-  NotADonky43, notquiteog, nyxctura, oddiums, Ondra97, P2GR, Pedro Castro,
-  Pedro Fortunato, pes7, Peter Großmann, pgm1207, pharos-off, Pietro,
+  Jesper-Andersson, Jineggegg, JoeY54, joeypercia, John, Jose,
+  JRamos1993, JuanF007, justrealyme, k0ma, Kajcsi, kc01-8,
+  KelvinSilvaDev, Kikoarl, KoLolX3, kp, krofty, Kyle   Soderlund,
+  Kyle Soderlund, L-696, lameloball2813-ui, LaunchDoesntCode, ldanyyl,
+  Leslie-d-a, LF2000 Builder, local, Local engineering, lordon1a,
+  Louis   Faust, Louis Faust, Luca121, LucaruluDev, LUIS LARIOS,
+  Luiz Gustavo Benicio Neves, Luiz Neves, Luiz Otavio Mello de Campos,
+  Lyrnc, Machad3x, Maledetto, Manley.B, Maraco91, marquezini, Marvis,
+  masteraapjes, Mateo, Mateus   Biegalski, Melow-code, meower, Mericas77,
+  mgunes1311-lab, Michael Strassburger, mikan123pro, mikey, mint17,
+  Mit1123, mizzied, MMaddoux, moe-miau, mstrmoos, Mumogg, nathanbzrr,
+  Nazzgy, NemesisDawn, nidea1, nino-exe, Nixitov, noahp, Noname0202,
+  Nosheboo, Nostyxx, NotADonky43, notquiteog, nyxctura, oddiums, Ondra97,
+  P2GR, Pedro Castro, Pedro Fortunato, pes7, pgm1207, pharos-off, Pietro,
   psttt432454, PsyloZ, qlfu, quaternion, r4., raffclar, RanoGames,
-  readmet3xt-lab, regiumlepidi, remijn, RVZO6, Sadounet01, Saitken91,
-  saltdam36, Santiago Quiceno Puerta, seabed-dev, Sebastian, Shawn, shawn,
-  shym_v, simbaui4life, SkivHisink, SmallDevBigNothing, spacede,
+  RB-404, readmet3xt-lab, regiumlepidi, remijn, Richard, RVZO6,
+  Sadounet01, Saitken91, saltdam36, sansj24k, Santiago Quiceno Puerta,
+  sdelectron, seabed-dev, Sebastian, sharan104, Shawn, shawn, shreezzz,
+  shym_v, simbaui4life, SkivHisink, SmallDevBigNothing, spacede, spook40,
   Starchaser1024, Stas Darevskiy, steven-seagull27, superboynick, t90,
-  tedin7, Tex, TG0000, tharun-37, tikD1337, timorjay, Togicx, Tolko,
-  Travis Johnson, Trillazill, Tristan1019-user, trustno1-code,
-  trustno1-coder, tyr0nsur, uiliannn, unueberlegt, upipibi, Vanthys, VI
-  Personal, VIctory contributor, VIctory performance research,
-  victory-4060, Victorywillbeours222, vilaris, VIREX, Vladimir, vvzxcvv,
-  Vyacheslav Venglovsky, Walking Sim Game, Wazzabeee, whoalin1, wike1701,
-  Wiktorxd-1, wish131400, wrq2007, xiepeixuan, xss3009, Yaekai, yanggx98,
-  yeedgrthfgv, Yorivel, Yoruiopz, Yoshi-233, Yuanzer, yujqitm, Yumaste,
-  yumaste, ZazaJr24, 李雨峰, 给伊莉雅补魔
+  tedin7, Tex, TG0000, tharun-37, theOleksiyHoncharov, tikD1337,
+  timorjay, Togicx, Tolko, Travis Johnson, Trillazill, Tristan1019-user,
+  trustno1-code, trustno1-coder, tyr0nsur, uiliannn, unueberlegt,
+  upipibi, Vanthys, Vax, VI   Personal, VI Personal, VIctory contributor,
+  VIctory performance research, victory-4060, Victorywillbeours222,
+  vilaris, VIREX, Vladimir, Vladislav, vvzxcvv, Vyacheslav Venglovsky,
+  Walking Sim Game, warmooff-ops, Wazzabeee, whoalin1, wike1701,
+  Wiktorxd-1, wish131400, wrq2007, Xiaobonor, xiepeixuan, xss3009,
+  Yaekai, yanggx98, yeedgrthfgv, Yorivel, Yoruiopz, Yoshi-233, Yuanzer,
+  yujqitm, Yumaste, yumaste, Yve, ZazaJr24, Bruno   Magalhães,
+  Bruno Magalhães, Manuel Pérez, Mikael Järvinen, Peter Großmann, 李雨峰,
+  给伊莉雅补魔, 蜃晞芒
 
 Code that VIctory itself credits to other VIctory forks, kept with its
 credit lines in the files: fxceless/victory-fork, Leslie-d-a's
@@ -83,6 +98,11 @@ from aki-runtime via ProjectLeonida/mandy (GPL-3.0-or-later).
 vcs-res holds no title data: the lists of program hashes and names that
 VIctory kept in the taken files are read at run time from a per-title
 profile outside the repository (crates/vcs-res/src/profile.rs).
+
+In vcs-hle, credited in its files: C-GDev's Bink wrapper as carried in CuteBooty/victory-8gb, the
+PlayStation pad reader ported from FrancescoGelosoEterea/VIscosity
+(by marquezini, GPL-3.0), and changes after Marvisak's, AnyXboxX's and
+trustno1-coder's forks.
 
 =====================================================================
 Third-party material inside the taken code

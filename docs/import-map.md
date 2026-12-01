@@ -24,7 +24,43 @@ the data folder is `%LOCALAPPDATA%\vcstore` (`VCSTORE_HOME`), the settings file 
 `vcstore.toml`. Comments that name VIctory, its crates (`victory-gpu`, `victory-hle`) or
 its forks say where code came from and keep those names.
 
-`victory-hle` is **not** taken yet: it depends on `victory-gpu` (see below).
+## Step 3: `vcs-hle`
+
+`vcs-hle` is `crates/victory-hle` (same origin line, same renames), plus two files of
+`victory-gpu`: `console.rs` whole, and the COM ids and result codes of `object.rs` as
+`com.rs`. `bindings.ini` (the default mouse and keyboard bindings) comes with it.
+
+Its 105 `victory_gpu::` paths are gone. Each became a call into a **seam**
+(`crates/vcs-hle/src/seam/`), new code whose doc comments say what the other side must
+provide:
+
+| Seam | Provided by | Stands for |
+|---|---|---|
+| `seam::mem` | `vcs-mem` (`Mem`, installed by the host) | every write and change to title memory: `title_memory_*`, `title_placeholder_reserved`, `kernel_writing`, `kernel_will_write`, `stream_memory_written`, `Remapping`/`title_memory_remapping*`, `set_range_lock`, `procmem::*` |
+| `seam::gpu` | the work graph (`vcs-graph`) | device creation and `D3D12ConfigureVirtualMemoryX`, root signature entry points, shader and pipeline caches, `note_runtime_build`, `on_failure` and the resource allocator hooks, screenshots, movie notes, frame counters, `trim_spare_chunks`, wrapped host imports (`titlewrite`, `heap_hooks`, `timeline::import`) |
+| `seam::desc` | `vcs-desc` | hardware descriptors handed to the title (XG's `GetTextureViewDescriptor`): real RDNA2 image descriptors, where VIctory refused because its heaps held tagged records |
+| `seam::bench` | `bench` | `timeline::span`, `ab_pick`, `ab_on_change`, `switched` |
+| `seam::ui` | the host's F1 menu | `SETTINGS_MENU_OPEN`, `MNK_BINDINGS_CHANGED`, `settings_pad_*`, `push_settings_menu_wheel` |
+| `seam::host` | the host process (`cores.rs` when taken) | `place_process`, `keep_off_the_frames_cores`, `off_the_frames_cores` |
+| `seam::title_ui` | a title profile outside the repository | what `mousehook.rs` read from the title's code |
+
+A seam nothing installed does nothing, so the HLE runs and its tests pass on the CPU. The
+HLE stops at `d3d12_xs.dll`'s entry points: command lists and submissions go from the
+title to the device the graph made, never through the HLE.
+
+What `vcs-mem` lacks, kept behind `seam::mem` for now: a shared front (the HLE holds the
+`Mem` behind one mutex) and a batch call for many views at once.
+
+Not taken from `victory-hle`, and why:
+
+| Path | Reason |
+|---|---|
+| `src/mousehook.rs` | hooks one title's code at fixed image addresses and checks its bytes: title data. Its readers are `seam::title_ui`, answering "no such screen". |
+| `src/modules/xg_oracle.rs` | a test bench that needs a console texture library we do not ship. |
+| `src/modules/fidelityfx.rs`, `fidelityfx/pc.rs` | DLSS, frame generation and host FidelityFX through `victory-gpu`'s Streamline: GPU side, after milestone A. Without it the title's FidelityFX imports bind to its own DLL. |
+| `src/modules/xboxbvh.rs` | the title's ray-tracing builder on `victory-gpu`'s DXR: after milestone A. |
+| in `xmem.rs`: lazy views (`VICTORY_LAZY_VIEWS`), soft views (`VICTORY_SOFT_VIEWS`), renderer port 1 (`VICTORY_PORT_CONSTANTS`, `arrange`), `VICTORY_RANGE_LOCK`, `VICTORY_STREAM_NOTICE`/`VICTORY_PAGE_WRITES`, the `VirtualQuery` override | parts of `victory-gpu`'s memory bridge (fault handler, guards, in-place heaps, write notes); all were off by default or only chose between its watch modes. `mem` replaces them. |
+| title file names in comments and tests (archive names) | title metadata: replaced by neutral names. |
 
 ## Not taken, and why
 
