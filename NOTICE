@@ -106,7 +106,7 @@ credit lines in the files: fxceless/victory-fork, Leslie-d-a's
 VIctory-NVIDIA-HWRT (original work by dakisback2), rorodev6's
 victory-nvidia-megafork, powplusplus and desplmfao; in vcs-res also
 CuteBooty/victory-8gb, JMAN730/victory, and a saturate in compose.rs
-from aki-runtime via ProjectLeonida/mandy (GPL-3.0-or-later).
+from aki-runtime via the mandy fork (GPL-3.0-or-later).
 
 vcs-res holds no title data: the lists of program hashes and names that
 VIctory kept in the taken files are read at run time from a per-title
@@ -137,7 +137,7 @@ Third-party material inside the taken code
 - The BCPack lane scheduling in bcpack.rs: a port of Microsoft's
   silicon-rans (mdu_minirans.v, revision 2f6827d), MIT licence:
   Copyright (c) Microsoft Corporation; adapted via Xbox2Windows and Mandy
-  (ProjectLeonida/mandy, GPL-3.0-or-later).
+  (the mandy fork, GPL-3.0-or-later).
 
 The MIT licence text, as it applies to the two MIT items above:
 
