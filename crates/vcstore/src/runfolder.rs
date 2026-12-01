@@ -48,13 +48,9 @@ impl RunFolder {
     pub fn make(command_line: &[String]) -> Result<Self> {
         let root = runs_root()?;
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let base = stamp(secs);
-        let path = (1..1000)
-            .map(|n| if n == 1 { root.join(&base) } else { root.join(format!("{base}-{n}")) })
-            .find(|p| !p.exists())
-            .context("no free run folder name")?;
-        vcs_core::ensure_outside_repo(&path)?;
-        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
+        // The policy check looks at the folder's ancestors, the same for every candidate.
+        vcs_core::ensure_outside_repo(&root.join("run"))?;
+        let path = claim(&root, &stamp(secs))?;
         let folder = Self { path };
         folder.write("settings.txt", &settings(command_line, std::env::vars()))?;
         Ok(folder)
@@ -87,6 +83,24 @@ impl RunFolder {
             eprintln!("vcstore: {e:#}");
         }
     }
+}
+
+/// Creates and returns the first free folder `base`, `base-2`, `base-3`, ... under `root`.
+///
+/// Each candidate is claimed with `create_dir`, which fails if the folder already exists,
+/// so two launches in the same second never share a folder (an `exists` check followed by
+/// `create_dir_all` let both take the same one).
+fn claim(root: &Path, base: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    for n in 1..1000 {
+        let path = if n == 1 { root.join(base) } else { root.join(format!("{base}-{n}")) };
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+    anyhow::bail!("no free run folder name under {}", root.display())
 }
 
 /// The command line and the `VCSTORE_*` variables of `vars`.
@@ -123,5 +137,27 @@ mod tests {
         assert!(s.contains("command line: vcstore run\n"));
         assert!(s.contains("VCSTORE_AB=10,X\nVCSTORE_LOG=info\n"), "{s}");
         assert!(!s.contains("PATH"));
+    }
+
+    #[test]
+    fn concurrent_claims_get_distinct_folders() {
+        let root = std::env::temp_dir().join(format!("vcstore-runfolder-test-{}", std::process::id())).join("runs");
+        let _ = std::fs::remove_dir_all(&root);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(48));
+        let threads: Vec<_> = (0..48)
+            .map(|_| {
+                let (root, start) = (root.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    claim(&root, "20261201-134507").unwrap()
+                })
+            })
+            .collect();
+        let mut paths: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 48, "two launches shared a run folder");
+        assert!(paths.iter().all(|p| p.is_dir()));
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }
