@@ -61,6 +61,10 @@ pub struct FillCounters {
     pub unsupported: u64,
     /// Fills put off: the title's bytes could not be read.
     pub unread: u64,
+    /// Filled copies checked for changes (hashed), their bytes, and those found changed.
+    pub checked: u64,
+    pub checked_bytes: u64,
+    pub changed: u64,
 }
 
 struct Entry {
@@ -270,6 +274,9 @@ impl ReadOnly {
                 continue;
             }
             if let Some((t, bytes, d)) = read(&mut st, id) {
+                st.counters.checked += 1;
+                st.counters.checked_bytes += bytes.len() as u64;
+                st.counters.changed += u64::from(d != old);
                 if d == old {
                     let left = st.hot.get_mut(&id).map_or(0, |n| {
                         *n = n.saturating_sub(1);
@@ -299,6 +306,9 @@ impl ReadOnly {
             }
             if let Some((t, bytes, d)) = read(&mut st, id) {
                 checked += bytes.len() as u64;
+                st.counters.checked += 1;
+                st.counters.checked_bytes += bytes.len() as u64;
+                st.counters.changed += u64::from(d != old);
                 if d != old {
                     st.hot.insert(id, HOT);
                     todo.push((id, t, bytes, d, true));
@@ -328,6 +338,12 @@ impl ReadOnly {
                     st.counters.fills += 1;
                     st.counters.bytes += bytes.len() as u64;
                     st.counters.refills += u64::from(again);
+                    // The first fill of a large copy (a frame, a screen) is said, to follow
+                    // what a run shows.
+                    if !again && bytes.len() >= 1 << 20 {
+                        let desc = st.entries.get(&id).map(|e| e.desc);
+                        tracing::info!(id = id.0, ?desc, bytes = bytes.len(), "a read-only texture's copy filled first (1 MiB or more)");
+                    }
                 }
                 Err(why) => {
                     if let Some(e) = st.entries.get_mut(&id) {

@@ -796,6 +796,20 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             });
         let query = if looking { probe::begin(host, rec) } else { None };
         let recorded = self.record_work(host, rec, work);
+        // A copy or fill into the title bytes of a resource the host keeps a copy of: the
+        // copy does not see it (said for the first 32 resources).
+        if recorded.is_ok() && matches!(work.op, Call::CopyMemory { .. } | Call::FillMemory { .. }) {
+            static SAID: std::sync::Mutex<std::collections::BTreeSet<u32>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            for a in accesses.iter().filter(|a| a.state == vcs_graph::State::COPY_DEST) {
+                let r = a.sub.resource;
+                if host.resource(r).is_some() {
+                    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if said.len() < 32 && said.insert(r.0) {
+                        tracing::info!(resource = r.0, op = ?work.op, list = ?rec.kind, "a copy or fill into the title bytes of a texture the host keeps a copy of: its copy does not see it");
+                    }
+                }
+            }
+        }
         if let Some(heap) = query {
             let args: Vec<(u32, RootValue)> = work.state.root_args(Bind::Graphics).iter().map(|(k, v)| (*k, v.clone())).collect();
             let mut bytes: Vec<(String, u64, u64)> = work
