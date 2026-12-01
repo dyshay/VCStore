@@ -13,7 +13,7 @@
 use vcs_gpu_back::ResKind;
 use vcs_graph::{Declared, ResourceId, State};
 use vcs_mem::{Span, UseHint};
-use vcs_res::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This, guid};
+use vcs_res::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_FALSE, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType};
 
@@ -209,6 +209,8 @@ struct Resource {
     id: ResourceId,
     /// Memory taken for it (committed resources).
     owned: Option<MemType>,
+    /// Formats its views may take besides its own (`DXGI_FORMAT`s), as created.
+    castable: Box<[u32]>,
 }
 
 impl Drop for Resource {
@@ -250,7 +252,28 @@ pub fn shown(this: This) -> Option<(ResourceId, u32, u32)> {
     Some((r.id, u32::try_from(r.desc.width).unwrap_or(u32::MAX), r.desc.height))
 }
 
+/// The formats a resource's views may take besides its own, as it was created with
+/// them (empty: none named).
+#[must_use]
+pub fn castable_formats<'a>(this: This) -> &'a [u32] {
+    if this.is_null() { &[] } else { &resource(this).castable }
+}
+
 fn make(desc: &ResourceDesc, properties: HeapProperties, address: u64, owned: Option<MemType>, state: u32, iid: *const Iid, out: *mut This) -> HRESULT {
+    make_castable(desc, properties, address, owned, state, Box::default(), iid, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_castable(
+    desc: &ResourceDesc,
+    properties: HeapProperties,
+    address: u64,
+    owned: Option<MemType>,
+    state: u32,
+    castable: Box<[u32]>,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     let size = size_of_resource(desc);
     let buffer = desc.dimension == BUFFER;
     let kind = if buffer { ResKind::Buffer } else { ResKind::Texture };
@@ -280,6 +303,7 @@ fn make(desc: &ResourceDesc, properties: HeapProperties, address: u64, owned: Op
         size,
         id,
         owned,
+        castable,
     });
     object::hand_out(RESOURCE, r, iid, &RESOURCE_IIDS, out)
 }
@@ -296,15 +320,54 @@ pub extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    committed(properties, desc, state, Box::default(), iid, out)
+}
+
+/// A committed resource: its own block of title memory, of the heap type's memory type.
+fn committed(properties: *const HeapProperties, desc: *const ResourceDesc, state: u32, castable: Box<[u32]>, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: the title passes a description and properties (null is tolerated).
     let (Some(desc), props) = (unsafe { desc.as_ref() }, unsafe { properties.as_ref() }.copied().unwrap_or_default()) else {
         return E_INVALIDARG;
     };
+    if out.is_null() && object::is(iid, &RESOURCE_IIDS) {
+        // Asked only whether creation would succeed: nothing is made.
+        return S_FALSE;
+    }
     let kind = mem_type(props.kind);
     let Some(address) = memory::alloc(size_of_resource(desc), kind, 16, false) else {
         return E_OUTOFMEMORY;
     };
-    make(desc, props, address, Some(kind), state, iid, out)
+    make_castable(desc, props, address, Some(kind), state, castable, iid, out)
+}
+
+/// Device method `CreateCommittedResource3(heap properties, heap flags, desc1, initial
+/// layout, clear, protected session, castable format count, castable formats, iid, out)`:
+/// a committed resource created in a layout rather than a state (the work graph starts
+/// every resource in the common state either way). The newer description is the older
+/// one with a sampler-feedback mip region after its flags, not used here, so only the
+/// older one's fields are read. The formats its views may be cast to are kept with it. A
+/// protected session means nothing here: content protection is not emulated.
+pub extern "system" fn create_committed3(
+    _: This,
+    properties: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc,
+    layout: u32,
+    _clear: *const u8,
+    _protected: This,
+    castable_count: u32,
+    castable: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let castable: Box<[u32]> = if castable.is_null() || castable_count == 0 {
+        Box::default()
+    } else {
+        // SAFETY: the title passes `castable_count` formats.
+        unsafe { std::slice::from_raw_parts(castable, castable_count as usize) }.into()
+    };
+    tracing::trace!(layout, castable = castable.len(), "committed resource in a layout");
+    committed(properties, desc, 0, castable, iid, out)
 }
 
 /// Device method `CreatePlacedResource(heap, offset, desc, state, clear, iid, out)`.
@@ -455,6 +518,37 @@ mod tests {
         assert_eq!(size_of_resource(&tex), 256 * 256 * 4);
         let bc1 = ResourceDesc { format: 71, ..tex };
         assert_eq!(size_of_resource(&bc1), PAGE, "32 KiB of blocks, a page");
+    }
+
+    /// The newer committed creation reads the newer description (the older one, then a
+    /// mip region), keeps the castable formats, and answers a capability test (no out
+    /// pointer) without making anything.
+    #[test]
+    fn committed_resources_in_a_layout_keep_their_castable_formats() {
+        #[repr(C)]
+        struct Desc1 {
+            fields: [u8; 52],
+            mip_region: [u32; 3],
+        }
+        let d = buffer(3000);
+        let mut desc1 = Desc1 { fields: [0; 52], mip_region: [7, 7, 7] };
+        // SAFETY: the older description's first 52 bytes are its fields.
+        desc1.fields.copy_from_slice(unsafe { &std::slice::from_raw_parts((&raw const d).cast::<u8>(), 56)[..52] });
+        let props = HeapProperties { kind: 1, ..HeapProperties::default() };
+        let castable = [28u32, 29];
+        let (p, dp) = (&raw const props, (&raw const desc1).cast::<ResourceDesc>());
+        let mut r = std::ptr::null();
+        let hr = create_committed3(std::ptr::null(), p, 0, dp, 0, std::ptr::null(), std::ptr::null(), 2, castable.as_ptr(), &RESOURCE_IIDS[0], &mut r);
+        assert_eq!(hr, S_OK);
+        assert_ne!(gpu_address(r), 0);
+        assert_eq!(resource(r).desc.width, 3000);
+        assert_eq!(resource(r).size, 3000);
+        assert_eq!(castable_formats(r), &castable);
+        assert_eq!(release(r), 0);
+        let hr = create_committed3(std::ptr::null(), p, 0, dp, 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), &RESOURCE_IIDS[0], std::ptr::null_mut());
+        assert_eq!(hr, S_FALSE);
+        let hr = create_committed3(std::ptr::null(), p, 0, std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r);
+        assert_eq!(hr, E_INVALIDARG);
     }
 
     #[test]

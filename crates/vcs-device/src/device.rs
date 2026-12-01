@@ -255,7 +255,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 37] = [
+        let ours: [(usize, *const ()); 38] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -290,6 +290,7 @@ fn table() -> &'static Table<160> {
             (0x278, frame::schedule as *const ()),
             (0x280, frame::wait as *const ()),
             (0x288, frame::statistics as *const ()),
+            (0x3f8, resource::create_committed3 as *const ()),
             (0x428, resource::create_at_address as *const ()),
             (0x228, object::ignore as *const ()),
             (0x08, object::add_ref as *const ()),
@@ -445,6 +446,7 @@ mod tests {
             (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
             (0x248, list::create_x as *const (), "CreateCommandListX"),
             (0x280, frame::wait as *const (), "WaitFrameEventX"),
+            (0x3f8, resource::create_committed3 as *const (), "CreateCommittedResource3"),
         ] {
             assert_eq!(at(offset), method, "{name} at {offset:#x}");
         }
