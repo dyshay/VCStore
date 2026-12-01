@@ -23,3 +23,7 @@ windows = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+# Device tests compile their compute shaders with the system's compiler.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }

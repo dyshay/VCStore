@@ -1,9 +1,16 @@
 //! The host heaps on D3D12: the shader-visible view heap, the staging heap, the
 //! shader-visible sampler heap, the probe of the card's view limit.
 //!
-//! Making a view or a sampler from a console description is the resource side's
-//! ([`D3d12Maker`]): it knows which host resource an address names and its host format,
-//! and how the console's sampler fields map to the host's.
+//! Making a view or a sampler from a console description needs the resource side
+//! ([`D3d12Maker`]): it knows which host resource an address names. [`ViewMaker`] is the
+//! maker over the card's words: the resource side only says which host resource holds an
+//! address ([`Resolve`]); the view follows from the words ([`crate::views`]).
+
+mod make;
+#[cfg(test)]
+mod views_tests;
+
+pub use make::{Resolve, ViewMaker, create_view, sampler_desc, srv_desc, uav_desc};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,

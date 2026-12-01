@@ -1,0 +1,337 @@
+//! Host views and samplers from the card's words, on D3D12.
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV,
+    D3D12_BUFFER_UAV_FLAG_NONE, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPARISON_FUNC,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_FILTER, D3D12_SAMPLER_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
+    D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX1D_ARRAY_SRV, D3D12_TEX1D_ARRAY_UAV,
+    D3D12_TEX1D_SRV, D3D12_TEX1D_UAV, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV,
+    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEX2DMS_ARRAY_SRV, D3D12_TEX2DMS_SRV, D3D12_TEX3D_SRV,
+    D3D12_TEX3D_UAV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_TEXTURE_ADDRESS_MODE,
+    D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use super::D3d12Maker;
+use crate::decode::{Sampler, View};
+use crate::formats::dxgi;
+use crate::host::{MakeError, Usage};
+use crate::views::{HostDim, HostResource, HostSampler, HostView, host_sampler, host_view};
+
+/// What the resource side answers for a view's address: the host resource that holds
+/// it. The address may lie inside the resource (buffers, stencil planes).
+pub trait Resolve {
+    /// The host resource holding `address`.
+    fn resolve(&self, address: u64) -> Option<(ID3D12Resource, HostResource)>;
+    /// See [`crate::Host::generation`].
+    fn generation(&self, _view: &View) -> u32 {
+        0
+    }
+}
+
+/// [`D3d12Maker`] from the card's words: host views and samplers that read what the
+/// title's descriptors name ([`crate::views`]), in the resources [`Resolve`] names.
+pub struct ViewMaker<R> {
+    /// The resource side.
+    pub resolve: R,
+}
+
+impl<R: Resolve> D3d12Maker for ViewMaker<R> {
+    fn generation(&self, view: &View) -> u32 {
+        self.resolve.generation(view)
+    }
+
+    fn make(
+        &mut self,
+        device: &ID3D12Device,
+        view: &View,
+        usage: Usage,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Result<(), MakeError> {
+        let address = match view {
+            View::Null => return Err(MakeError("a null view has no host view")),
+            View::Buffer(b) => b.address,
+            View::Image(i) => i.address,
+        };
+        let (resource, info) = self
+            .resolve
+            .resolve(address)
+            .ok_or(MakeError("no host resource holds the address"))?;
+        let h = host_view(view, usage, &info)?;
+        create_view(device, &resource, &h, at);
+        Ok(())
+    }
+
+    fn make_sampler(
+        &mut self,
+        device: &ID3D12Device,
+        sampler: &Sampler,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Result<(), MakeError> {
+        let desc = sampler_desc(&host_sampler(sampler));
+        // SAFETY: a sampler into a slot of the caller's sampler heap.
+        unsafe { device.CreateSampler(&raw const desc, at) };
+        Ok(())
+    }
+}
+
+/// `D3D12_SAMPLER_DESC` of a host sampler.
+#[must_use]
+pub fn sampler_desc(h: &HostSampler) -> D3D12_SAMPLER_DESC {
+    let mode = |m: u32| D3D12_TEXTURE_ADDRESS_MODE(m as i32);
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(h.filter as i32),
+        AddressU: mode(h.address[0]),
+        AddressV: mode(h.address[1]),
+        AddressW: mode(h.address[2]),
+        MipLODBias: h.mip_lod_bias,
+        MaxAnisotropy: h.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(h.comparison as i32),
+        BorderColor: h.border,
+        MinLOD: h.min_lod,
+        MaxLOD: h.max_lod,
+    }
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` of a host view used as a shader resource.
+#[must_use]
+pub fn srv_desc(h: &HostView) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let (first, mips, layers, clamp) = (h.first_mip, h.mips, h.layers, h.min_lod);
+    let (dimension, anonymous) = match h.dim {
+        HostDim::Buffer => (
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: h.first_element,
+                    NumElements: h.elements,
+                    StructureByteStride: h.stride,
+                    Flags: if h.format == dxgi::R32_TYPELESS {
+                        D3D12_BUFFER_SRV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_SRV_FLAG_NONE
+                    },
+                },
+            },
+        ),
+        HostDim::Tex1d => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::Tex1dArray => (
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    FirstArraySlice: h.first_layer,
+                    ArraySize: layers,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::Tex2d => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    PlaneSlice: h.plane,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::Tex2dArray => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    FirstArraySlice: h.first_layer,
+                    ArraySize: layers,
+                    PlaneSlice: h.plane,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::Tex2dMs => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+            },
+        ),
+        HostDim::Tex2dMsArray => (
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                    FirstArraySlice: h.first_layer,
+                    ArraySize: layers,
+                },
+            },
+        ),
+        HostDim::Tex3d => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::Cube => (
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+        HostDim::CubeArray => (
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: first,
+                    MipLevels: mips,
+                    First2DArrayFace: h.first_layer,
+                    NumCubes: layers / 6,
+                    ResourceMinLODClamp: clamp,
+                },
+            },
+        ),
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(h.format as i32),
+        ViewDimension: dimension,
+        Shader4ComponentMapping: h.mapping,
+        Anonymous: anonymous,
+    }
+}
+
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC` of a host view used for unordered access.
+#[must_use]
+pub fn uav_desc(h: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mip = h.first_mip;
+    let (dimension, anonymous) = match h.dim {
+        HostDim::Buffer => (
+            D3D12_UAV_DIMENSION_BUFFER,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: h.first_element,
+                    NumElements: h.elements,
+                    StructureByteStride: h.stride,
+                    CounterOffsetInBytes: 0,
+                    Flags: if h.format == dxgi::R32_TYPELESS {
+                        D3D12_BUFFER_UAV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_UAV_FLAG_NONE
+                    },
+                },
+            },
+        ),
+        HostDim::Tex1d => (
+            D3D12_UAV_DIMENSION_TEXTURE1D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_UAV { MipSlice: mip },
+            },
+        ),
+        HostDim::Tex1dArray => (
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                    MipSlice: mip,
+                    FirstArraySlice: h.first_layer,
+                    ArraySize: h.layers,
+                },
+            },
+        ),
+        HostDim::Tex2d => (
+            D3D12_UAV_DIMENSION_TEXTURE2D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: mip,
+                    PlaneSlice: h.plane,
+                },
+            },
+        ),
+        HostDim::Tex3d => (
+            D3D12_UAV_DIMENSION_TEXTURE3D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: mip,
+                    FirstWSlice: 0,
+                    WSize: u32::MAX,
+                },
+            },
+        ),
+        // `views` gives unordered access no cube or multisampled dimension.
+        _ => (
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                    MipSlice: mip,
+                    FirstArraySlice: h.first_layer,
+                    ArraySize: h.layers,
+                    PlaneSlice: h.plane,
+                },
+            },
+        ),
+    };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT(h.format as i32),
+        ViewDimension: dimension,
+        Anonymous: anonymous,
+    }
+}
+
+/// Makes host view `h` of `resource` at `at`, a slot of a view heap.
+pub fn create_view(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    h: &HostView,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    match h.usage {
+        Usage::Cbv => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                // SAFETY: a query of the caller's buffer.
+                BufferLocation: unsafe { resource.GetGPUVirtualAddress() } + h.first_element,
+                SizeInBytes: h.elements,
+            };
+            // SAFETY: a view of a live buffer into a slot of the caller's heap.
+            unsafe { device.CreateConstantBufferView(Some(&raw const desc), at) };
+        }
+        Usage::Uav | Usage::UavRaw => {
+            let desc = uav_desc(h);
+            // SAFETY: as above.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    resource,
+                    None::<&ID3D12Resource>,
+                    Some(&raw const desc),
+                    at,
+                );
+            }
+        }
+        Usage::Srv | Usage::SrvRaw => {
+            let desc = srv_desc(h);
+            // SAFETY: as above.
+            unsafe { device.CreateShaderResourceView(resource, Some(&raw const desc), at) };
+        }
+    }
+}
