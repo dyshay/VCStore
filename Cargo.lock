@@ -199,6 +199,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -520,6 +526,25 @@ version = "0.1.0"
 [[package]]
 name = "vcs-graph"
 version = "0.1.0"
+
+[[package]]
+name = "vcs-hle"
+version = "0.1.0"
+dependencies = [
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "vcs-core",
+ "vcs-formats",
+ "vcs-loader",
+ "vcs-mem",
+ "vcs-pe",
+ "windows",
+ "windows-core",
+ "windows-sys",
+ "zlib-rs",
+]
 
 [[package]]
 name = "vcs-loader"

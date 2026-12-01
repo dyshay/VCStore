@@ -25,6 +25,7 @@ vcs-graph = { path = "crates/vcs-graph" }
 vcs-pipeline = { path = "crates/vcs-pipeline" }
 vcs-res = { path = "crates/vcs-res" }
 vcs-desc = { path = "crates/vcs-desc" }
+vcs-hle = { path = "crates/vcs-hle" }
 
 # External crates (same versions as VIctory's tree, so the two share a lock)
 anyhow = "1.0.104"
@@ -36,10 +37,13 @@ toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
+windows-core = "0.62.2"
 blake3 = "1.8.7"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
+# Pure-Rust Opus decoder (the console's audio codec for voice).
+opus-pure = "0.2.4"
 
 # The strict set, for new code. The vcs-* crates taken from VIctory do not inherit it
 # yet: each carries its own relaxed [lints] table (clippy::all plus the style allowances
