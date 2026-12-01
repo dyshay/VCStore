@@ -672,6 +672,53 @@ fn placed(h: This, offset: u64, desc: Option<ResourceDesc>, state: u32, castable
     make_castable(&desc, heap.desc.properties, heap.address + offset, None, state, castable, iid, out)
 }
 
+/// Device method `CreateReservedResource(desc, state, clear, iid, out)`: on the console a
+/// range of graphics addresses with no memory behind it until the title maps tiles of
+/// a heap into it (the queue's tile mappings).
+///
+/// **Shortcut, until tile mappings are answered**: the range is given its own memory, as
+/// a committed resource of the default heap type is, so the resource reads and writes
+/// as plain memory; tiles the title maps into it from a heap do not alias that heap.
+/// Its memory is counted as a committed resource's would be.
+pub extern "system" fn create_reserved(_: This, desc: *const ResourceDesc, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    reserved(desc, state, Box::default(), iid, out)
+}
+
+fn reserved(desc: *const ResourceDesc, state: u32, castable: Box<[u32]>, iid: *const Iid, out: *mut This) -> HRESULT {
+    const DEFAULT: u32 = 1;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the title passes a description (null is tolerated).
+    if let Some(d) = unsafe { desc.as_ref() } {
+        SAID.call_once(|| tracing::warn!(?d, "a reserved resource, given memory of its own: tile mappings into it are not followed (first of them)"));
+    }
+    let props = HeapProperties { kind: DEFAULT, ..HeapProperties::default() };
+    committed(&raw const props, desc, state, castable, iid, out)
+}
+
+/// Device method `CreateReservedResource1(desc, state, clear, protected session, iid,
+/// out)`: [`create_reserved`] with a protected session, which means nothing here.
+pub extern "system" fn create_reserved1(_: This, desc: *const ResourceDesc, state: u32, _clear: *const u8, _protected: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    reserved(desc, state, Box::default(), iid, out)
+}
+
+/// Device method `CreateReservedResource2(desc, initial layout, clear, protected session,
+/// castable format count, castable formats, iid, out)`: [`create_reserved`] in a layout
+/// rather than a state, keeping the formats its views may be cast to.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_reserved2(
+    _: This,
+    desc: *const ResourceDesc,
+    _layout: u32,
+    _clear: *const u8,
+    _protected: This,
+    castable_count: u32,
+    castable: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    reserved(desc, 0, castable_list(castable_count, castable), iid, out)
+}
+
 /// Device method `CreatePlacedResource1(heap, offset, desc1, state, clear, iid, out)`:
 /// [`create_placed`] for the newer description.
 #[allow(clippy::too_many_arguments)]
@@ -1016,22 +1063,25 @@ pub extern "system" fn copyable_footprints1(
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 14] {
+pub fn device_methods() -> [(usize, *const ()); 17] {
     [
+        (0xf0, create_reserved as *const ()),
         (0x130, copyable_footprints as *const ()),
         (0x160, create_at_address as *const ()),
         (0x168, create_component_placed as *const ()),
         (0x268, create_component_placed as *const ()),
-        (0x370, create_placed1 as *const ()),
-        (0x400, create_placed2 as *const ()),
-        (0x430, create_component_placed2 as *const ()),
         (0x2b8, open_heap_at as *const ()),
         (0x2e0, create_committed1 as *const ()),
         (0x2e8, create_heap1 as *const ()),
+        (0x2f0, create_reserved1 as *const ()),
         (0x2f8, allocation_info1 as *const ()),
         (0x360, allocation_info2 as *const ()),
         (0x368, create_committed2 as *const ()),
+        (0x370, create_placed1 as *const ()),
         (0x380, copyable_footprints1 as *const ()),
+        (0x400, create_placed2 as *const ()),
+        (0x408, create_reserved2 as *const ()),
+        (0x430, create_component_placed2 as *const ()),
     ]
 }
 
@@ -1287,6 +1337,37 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// Reserved resources of every version are made with memory of their own (the
+    /// module's shortcut), the newest with its castable formats; a capability test makes
+    /// nothing and no description is refused.
+    #[test]
+    fn reserved_resources_are_given_memory_of_their_own() {
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let tex = texture(256, 256, 1, 0, 0);
+        let mut r = null;
+        assert_eq!(create_reserved(null, &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((resource(r).size, resource(r).owned), (256 << 10, Some(MemType::GraphicsWriteCombined)));
+        assert_ne!(gpu_address(r), 0);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_reserved1(null, &tex, 0, clear, null, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(release(r), 0);
+        let castable = [28u32, 29];
+        assert_eq!(create_reserved2(null, &tex, 0, clear, null, 2, castable.as_ptr(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(castable_formats(r), &castable);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_reserved(null, &tex, 0, clear, &RESOURCE_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_reserved(null, std::ptr::null(), 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+    }
+
+    /// The module's device methods each have a slot of their own, in the console's
+    /// table.
+    #[test]
+    fn device_methods_have_slots_of_their_own() {
+        let offsets: Vec<usize> = device_methods().iter().map(|m| m.0).collect();
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]), "sorted, none twice: {offsets:x?}");
+        assert!(offsets.iter().all(|&o| o % 8 == 0 && o / 8 < object::console_slots::DEVICE));
     }
 
     /// Heaps take the alignment their description asks (64 KiB when none, 4 MiB for
