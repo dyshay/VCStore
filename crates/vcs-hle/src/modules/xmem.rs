@@ -139,14 +139,47 @@ fn note_gpu_protection(at: usize, size: usize, asked: u32) {
     let Some((at, size)) = page_aligned_range(at, size) else {
         return;
     };
-    // GPU bits alone leave the CPU's protection as it is.
-    if asked & HOST_PROTECTION != 0 {
-        mem::protected(at, size, mem::protection(asked));
+    // Only committed pages have a protection. A placeholder's pages (a reservation of
+    // 64 KiB pages, which physical pages are mapped into later) have none until a view
+    // is mapped there: `mem` has the placeholder reserved, with nothing mapped to
+    // protect or describe, and refuses both (the title's 32-bit window, re-protected
+    // or split before its pages are mapped).
+    for (at, size) in committed_parts(at, size) {
+        // GPU bits alone leave the CPU's protection as it is.
+        if asked & HOST_PROTECTION != 0 {
+            mem::protected(at, size, mem::protection(asked));
+        }
+        // GPU bits that only say "no access" leave what `mem` was told before.
+        if classify_gpu_protection(asked) != GpuProtection::Keep {
+            mem::described(at, size, mem::attrs(asked, UseHint::Unknown));
+        }
     }
-    // GPU bits that only say "no access" leave what `mem` was told before.
-    if classify_gpu_protection(asked) != GpuProtection::Keep {
-        mem::described(at, size, mem::attrs(asked, UseHint::Unknown));
+}
+
+/// The committed parts of `[at, at + size)`, as the host lists them, in address order.
+fn committed_parts(at: usize, size: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(size);
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut from = at;
+    while from < end {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe { VirtualQueryEx(GetCurrentProcess(), from as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if n == 0 || next <= from {
+            break;
+        }
+        if info.State == MEM_COMMIT {
+            let piece = (from, next.min(end) - from);
+            match parts.last_mut() {
+                Some(last) if last.0 + last.1 == piece.0 => last.1 += piece.1,
+                _ => parts.push(piece),
+            }
+        }
+        from = next;
     }
+    parts
 }
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
@@ -4146,6 +4179,47 @@ mod tests {
         assert_ne!(title_virtual_free(tail, 0, MEM_RELEASE), 0);
         assert_eq!(query(base).host.State, MEM_FREE);
         assert_eq!(query(tail).host.State, MEM_FREE);
+    }
+
+    /// A reservation of 64 KiB pages is a placeholder: `mem` is told it is reserved, and
+    /// a part the title splits off or re-protects before any page is mapped there has no
+    /// protection or description to tell (`mem` would refuse them: nothing is mapped).
+    /// Committed memory still has its protection and description told.
+    #[test]
+    fn placeholders_without_pages_take_no_protection() {
+        use crate::seam::mem::testing::{Recorder, Told, serial};
+        let _serial = serial();
+        let recorder = Recorder::default();
+        crate::seam::mem::install(Box::new(recorder.clone()));
+        let asked = PAGE_READWRITE | 0x400 | PAGE_GRAPHICS_READWRITE;
+        let window = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!window.is_null(), "{}", io::Error::last_os_error());
+        assert!((window as usize) < 1 << 32, "{window:p}");
+        // Split off its first page and reserve it again, then re-protect the second.
+        assert_ne!(title_virtual_free(window, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        let part = XMemVirtualAlloc(window, PAGE, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K, GRAPHICS | ADDRESS_32BIT, asked);
+        assert_eq!(part, window);
+        let mut old = 0;
+        title_virtual_protect(window.wrapping_byte_add(PAGE), PAGE, PAGE_GRAPHICS_READONLY, &mut old);
+        // Committed memory next to it is protected and described as before.
+        let committed = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        assert!(!committed.is_null());
+        title_virtual_protect(committed, PAGE, 0x02 /* read-only */ | PAGE_GRAPHICS_READONLY, &mut old);
+        crate::seam::mem::uninstall();
+        let span = |at: *mut c_void, len: usize| vcs_mem::Span::at(at as u64, len as u64).unwrap();
+        let told = recorder.told();
+        assert!(told.contains(&Told::Reserve(span(window, 4 * PAGE))), "{told:?}");
+        let window_span = span(window, 4 * PAGE);
+        let touched = |s: &vcs_mem::Span| s.start < window_span.end && window_span.start < s.end;
+        assert!(
+            !told.iter().any(|t| matches!(t, Told::Protect(s, _) | Told::Describe(s, _) if touched(s))),
+            "{told:?}"
+        );
+        assert!(told.iter().any(|t| matches!(t, Told::Protect(s, _) if *s == span(committed, PAGE))), "{told:?}");
+        assert!(told.iter().any(|t| matches!(t, Told::Describe(s, _) if *s == span(committed, PAGE))), "{told:?}");
+        title_virtual_free(committed, 0, MEM_RELEASE);
+        title_virtual_free(window, 0, MEM_RELEASE);
+        title_virtual_free(window.wrapping_byte_add(PAGE), 0, MEM_RELEASE);
     }
 
     /// The system's memory status reports the title's limit as the total,
