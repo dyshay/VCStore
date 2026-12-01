@@ -662,11 +662,177 @@ pub extern "system" fn allocation_info2(out: *mut AllocationInfo, _: This, _visi
     allocation_info_each(out, &plain, each)
 }
 
+/// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`: where a subresource lies in a buffer, and its
+/// format, size in texels and row pitch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedFootprint {
+    pub offset: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+/// The console's row-pitch and placement alignments of subresources in buffers (both
+/// 256 bytes, where a PC asks 512 for placement).
+const PITCH: u64 = 256;
+const PLACEMENT: u64 = 256;
+/// The most subresources a resource may have.
+const MAX_SUBRESOURCES: u32 = 30_720;
+const R32_TYPELESS: u32 = 39;
+const R16_TYPELESS: u32 = 53;
+const R8_TYPELESS: u32 = 60;
+
+/// A texture format's planes as copies see them: the format each plane copies as. Depth
+/// with stencil has two (the depth plane, then the stencil plane at a byte a texel);
+/// every other format one, itself.
+fn planes(format: u32) -> ([u32; 2], u32) {
+    match format {
+        19..=22 | 44..=47 => ([R32_TYPELESS, R8_TYPELESS], 2),
+        118..=120 => ([R16_TYPELESS, R8_TYPELESS], 2),
+        _ => ([format, 0], 1),
+    }
+}
+
+/// One subresource's footprint (at offset 0), its row count and its unpadded row size;
+/// `None` for an index past the resource's subresources or a format with no element.
+fn subresource(d: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
+    if d.dimension == BUFFER {
+        let footprint = PlacedFootprint {
+            offset: 0,
+            format: 0,
+            width: u32::try_from(d.width).ok()?,
+            height: 1,
+            depth: 1,
+            row_pitch: u32::try_from(d.width.checked_next_multiple_of(PITCH)?).ok()?,
+        };
+        return (index == 0).then_some((footprint, 1, d.width));
+    }
+    if !(2..=TEXTURE_3D).contains(&d.dimension) || d.width == 0 || d.height == 0 {
+        return None;
+    }
+    let mips = mip_count(d);
+    let layers = if d.dimension == TEXTURE_3D { 1 } else { u32::from(d.depth_or_array_size.max(1)) };
+    let ([depth_plane, stencil_plane], count) = planes(d.format);
+    let mip = index % mips;
+    let format = match index / mips / layers {
+        0 => depth_plane,
+        1 if count == 2 => stencil_plane,
+        _ => return None,
+    };
+    let (bytes, bw, bh) = element(format)?;
+    let width = (d.width >> mip).max(1).next_multiple_of(bw);
+    let height = (u64::from(d.height) >> mip).max(1).next_multiple_of(bh);
+    let depth = if d.dimension == TEXTURE_3D { (u32::from(d.depth_or_array_size) >> mip).max(1) } else { 1 };
+    let row_size = width / bw * bytes;
+    let footprint = PlacedFootprint {
+        offset: 0,
+        format,
+        width: u32::try_from(width).ok()?,
+        height: u32::try_from(height).ok()?,
+        depth,
+        row_pitch: u32::try_from(row_size.checked_next_multiple_of(PITCH)?).ok()?,
+    };
+    Some((footprint, u32::try_from(height / bh).ok()?, row_size))
+}
+
+/// Subresources `first..first + count` of a resource laid out one after another in a
+/// buffer from `base`, as the console's copyable footprints give them: rows at a 256-byte
+/// pitch, each subresource at the next multiple of 256 bytes past `base`, the total the
+/// bytes from `base` to the end of the last one's last row. Each out array is null or
+/// holds `count` entries. A description or range it refuses fills every output with all
+/// ones (the console's failure).
+#[allow(clippy::too_many_arguments)]
+fn footprints(d: Option<&ResourceDesc>, first: u32, count: u32, base: u64, layouts: *mut PlacedFootprint, rows: *mut u32, row_sizes: *mut u64, total: *mut u64) {
+    let all: Option<Vec<_>> = d.filter(|_| first.checked_add(count).is_some_and(|end| end <= MAX_SUBRESOURCES)).and_then(|d| {
+        let mut end = 0u64;
+        (first..first + count)
+            .map(|s| {
+                let (mut footprint, row_count, row_size) = subresource(d, s)?;
+                let offset = end.next_multiple_of(PLACEMENT);
+                footprint.offset = base.checked_add(offset)?;
+                let lines = u64::from(row_count) * u64::from(footprint.depth);
+                end = offset.checked_add(u64::from(footprint.row_pitch).checked_mul(lines.saturating_sub(1))?)?.checked_add(row_size)?;
+                Some((footprint, row_count, row_size, end))
+            })
+            .collect()
+    });
+    let none = PlacedFootprint { offset: u64::MAX, format: u32::MAX, width: u32::MAX, height: u32::MAX, depth: u32::MAX, row_pitch: u32::MAX };
+    if all.is_none() {
+        tracing::warn!(?d, first, count, "copyable footprints: a description refused");
+    }
+    for i in 0..count as usize {
+        let (layout, row_count, row_size) = all.as_ref().map_or((none, u32::MAX, u64::MAX), |a| (a[i].0, a[i].1, a[i].2));
+        // SAFETY: each output is null or holds `count` entries.
+        unsafe {
+            if !layouts.is_null() {
+                layouts.add(i).write(layout);
+            }
+            if !rows.is_null() {
+                rows.add(i).write(row_count);
+            }
+            if !row_sizes.is_null() {
+                row_sizes.add(i).write(row_size);
+            }
+        }
+    }
+    if !total.is_null() {
+        let bytes = all.map_or(u64::MAX, |a| a.last().map_or(0, |l| l.3));
+        // SAFETY: checked non-null.
+        unsafe { total.write(bytes) };
+    }
+}
+
+/// Device method `GetCopyableFootprints(desc, first, count, base, layouts, rows, row
+/// sizes, total)` ([`footprints`]).
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn copyable_footprints(
+    _: This,
+    desc: *const ResourceDesc,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title passes a description (null is tolerated).
+    footprints(unsafe { desc.as_ref() }, first, count, base, layouts, rows, row_sizes, total);
+}
+
+/// Device method `GetCopyableFootprints1`: [`copyable_footprints`] for the newer
+/// description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn copyable_footprints1(
+    _: This,
+    desc: *const ResourceDesc1,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title passes a description (null is tolerated).
+    let plain = unsafe { desc.as_ref() }.map(ResourceDesc1::plain);
+    footprints(plain.as_ref(), first, count, base, layouts, rows, row_sizes, total);
+}
+
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 2] {
-    [(0x2f8, allocation_info1 as *const ()), (0x360, allocation_info2 as *const ())]
+pub fn device_methods() -> [(usize, *const ()); 4] {
+    [
+        (0x130, copyable_footprints as *const ()),
+        (0x2f8, allocation_info1 as *const ()),
+        (0x360, allocation_info2 as *const ()),
+        (0x380, copyable_footprints1 as *const ()),
+    ]
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -857,6 +1023,70 @@ mod tests {
         assert_eq!(out.size, u64::MAX);
         assert_eq!(each[0], want[0]);
         assert_eq!((each[1].offset, each[1].size), (u64::MAX, u64::MAX), "the refused one is told so");
+    }
+
+    struct Footprints {
+        layouts: Vec<PlacedFootprint>,
+        rows: Vec<u32>,
+        row_sizes: Vec<u64>,
+        total: u64,
+    }
+
+    fn footprints_of(d: &ResourceDesc, first: u32, count: u32, base: u64) -> Footprints {
+        let blank = PlacedFootprint { offset: 7, format: 7, width: 7, height: 7, depth: 7, row_pitch: 7 };
+        let n = count as usize;
+        let mut f = Footprints { layouts: vec![blank; n], rows: vec![7; n], row_sizes: vec![7; n], total: 7 };
+        copyable_footprints(std::ptr::null(), d, first, count, base, f.layouts.as_mut_ptr(), f.rows.as_mut_ptr(), f.row_sizes.as_mut_ptr(), &mut f.total);
+        f
+    }
+
+    /// Copyable footprints at the console's alignments: rows at a 256-byte pitch,
+    /// subresources at 256-byte multiples past the base, blocks whole, a total that
+    /// stops at the last row's end.
+    #[test]
+    fn copyable_footprints_use_the_consoles_alignments() {
+        let b = footprints_of(&buffer(1000), 0, 1, 16);
+        assert_eq!(b.layouts[0], PlacedFootprint { offset: 16, format: 0, width: 1000, height: 1, depth: 1, row_pitch: 1024 });
+        assert_eq!((b.rows[0], b.row_sizes[0], b.total), (1, 1000, 1000));
+        // 100x10 RGBA8, 3 mips: rows of 400, 200, 100 bytes.
+        let t = ResourceDesc { dimension: 3, width: 100, height: 10, mip_levels: 3, format: 28, ..buffer(0) };
+        let f = footprints_of(&t, 0, 3, 0);
+        let at = |offset, width, height, row_pitch| PlacedFootprint { offset, format: 28, width, height, depth: 1, row_pitch };
+        assert_eq!(f.layouts, [at(0, 100, 10, 512), at(5120, 50, 5, 256), at(6400, 25, 2, 256)]);
+        assert_eq!((f.rows, f.row_sizes), (vec![10, 5, 2], vec![400, 200, 100]));
+        assert_eq!(f.total, 6400 + 256 + 100, "a pitch per row but the last");
+        assert_eq!(f.layouts[1].offset % PLACEMENT, 0, "256-byte placement, not 512");
+        // BC1 10x10: 3x3 blocks of 8 bytes, the footprint in whole blocks.
+        let bc = footprints_of(&ResourceDesc { width: 10, format: 71, mip_levels: 1, ..t }, 0, 1, 0);
+        assert_eq!((bc.layouts[0].width, bc.layouts[0].height, bc.layouts[0].row_pitch), (12, 12, 256));
+        assert_eq!((bc.rows[0], bc.row_sizes[0], bc.total), (3, 24, 2 * 256 + 24));
+        // A volume: each slice its rows, slices one after another.
+        let v = footprints_of(&ResourceDesc { dimension: TEXTURE_3D, width: 64, height: 4, depth_or_array_size: 3, mip_levels: 1, format: 28, ..buffer(0) }, 0, 1, 0);
+        assert_eq!((v.layouts[0].depth, v.rows[0], v.total), (3, 4, 256 * 11 + 256));
+    }
+
+    /// Depth with stencil copies as two planes, each with all mips and slices; an array
+    /// slice or mip picks its subresource from the first asked for.
+    #[test]
+    fn copyable_footprints_split_depth_and_stencil_and_count_subresources() {
+        let ds = ResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 2, mip_levels: 1, format: 45, ..buffer(0) };
+        let f = footprints_of(&ds, 0, 4, 0);
+        let formats: Vec<u32> = f.layouts.iter().map(|l| l.format).collect();
+        assert_eq!(formats, [R32_TYPELESS, R32_TYPELESS, R8_TYPELESS, R8_TYPELESS]);
+        assert_eq!(f.row_sizes, [256, 256, 64, 64]);
+        let d16 = footprints_of(&ResourceDesc { format: 118, ..ds }, 2, 1, 0);
+        assert_eq!((d16.layouts[0].format, d16.row_sizes[0]), (R8_TYPELESS, 64), "the console's 16-bit depth: its stencil plane");
+        assert_eq!(footprints_of(&ResourceDesc { format: 118, ..ds }, 0, 1, 0).row_sizes[0], 128, "and its 16-bit depth plane");
+        // Past the last subresource, or no description: everything all ones.
+        let past = footprints_of(&ResourceDesc { format: 28, ..ds }, 1, 2, 0);
+        assert_eq!((past.total, past.rows[0], past.layouts[1].offset), (u64::MAX, u32::MAX, u64::MAX));
+        let mut total = 0;
+        copyable_footprints(std::ptr::null(), std::ptr::null(), 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total);
+        assert_eq!(total, u64::MAX);
+        // The newer description gives the same.
+        let mut total1 = 0;
+        copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
+        assert_eq!(total1, f.total);
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
