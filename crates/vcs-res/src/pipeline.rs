@@ -1284,6 +1284,10 @@ pub(crate) extern "system" fn deserialize_compute(
         // SAFETY: the title's out pointer.
         unsafe { *out = std::ptr::null() };
     }
+    // SAFETY: the title passes a description (null is tolerated).
+    if let Some(d) = unsafe { desc.as_ref() } {
+        dump_description(desc.cast(), std::slice::from_ref(&d.cs), &["cs"]);
+    }
     if !deserialize_compute_on() {
         return { let _ = this; crate::seam::device().unknown_pipeline(0x218, desc.cast(), iid, out) };
     }
@@ -1321,11 +1325,21 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         tracing::warn!("DeserializeComputePipelineStateX: a part is missing");
         return E_INVALIDARG;
     };
-    let container = fspx_container_parts([packet, metadata, code, code_metadata]);
-    if let Err(e) = vcs_shader::native::fspx_program(&container[0x2c..]) {
-        tracing::warn!(%e, "DeserializeComputePipelineStateX: the program does not read");
-        return E_INVALIDARG;
-    }
+    // The title's own pipelines carry the registers, the code and stage
+    // metadata of the shorter forms (`vcs_shader::loose_metadata`); the
+    // upscaler's, the metadata of its `FSPX` blobs. Either becomes the
+    // container of an `FSPX` program.
+    let container = match vcs_shader::loose_compute(packet, code, code_metadata) {
+        Ok(container) => container,
+        Err(loose) => {
+            let container = fspx_container_parts([packet, metadata, code, code_metadata]);
+            if let Err(e) = vcs_shader::native::fspx_program(&container[0x2c..]) {
+                tracing::warn!(%e, %loose, "DeserializeComputePipelineStateX: the program does not read");
+                return E_INVALIDARG;
+            }
+            container
+        }
+    };
     hand_out(
         vec![shader("compute", &container)],
         #[cfg(windows)]
@@ -1335,6 +1349,112 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         iid,
         out,
     )
+}
+
+/// What device method 0x1c8 (`DeserializeGraphicsPipelineStateX`) takes: the
+/// root signature, the pipeline's register packet and metadata, then seven
+/// stages ([`GRAPHICS_BLOB_STAGES`]), each its native code and metadata.
+#[repr(C)]
+pub(crate) struct DeserializeGraphics {
+    root: This,
+    packet: *const u8,
+    packet_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+    stages: [DeserializedStage; 7],
+}
+
+/// The stages of a serialized graphics pipeline, in description order:
+/// pixel, vertex, geometry, export, hull, local, fetch.
+const GRAPHICS_BLOB_STAGES: [&str; 7] = ["ps", "vs", "gs", "es", "hs", "ls", "fs"];
+
+/// Device method 0x1c8 `DeserializeGraphicsPipelineStateX(desc, iid, out)`:
+/// a graphics pipeline from the parts the console's offline tools
+/// serialized. The console loads them without compiling anything, and
+/// refuses parts made for another release of its runtime (the title then
+/// goes without the pipeline, or makes it from its shader containers).
+///
+/// shortcut: refused, always, with `out` null. Such parts are the driver's
+/// own: a register packet (388 bytes in the title seen) holding the blend,
+/// rasterizer, depth and target state in a layout not decoded, pipeline
+/// metadata naming the input elements, and per stage native code (the
+/// vertex stage fetches its own vertices) with metadata that gives the root
+/// layout but not the stage's inputs and outputs, which the translator
+/// needs to link the stages. `VCSTORE_DESERIALIZE_DUMP=<dir>` saves each
+/// description's parts so the layouts can be worked out
+/// ([`dump_description`]).
+pub(crate) extern "system" fn deserialize_graphics(
+    _: This,
+    desc: *const DeserializeGraphics,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    if let Some(d) = unsafe { desc.as_ref() } {
+        dump_description(desc.cast(), &d.stages, &GRAPHICS_BLOB_STAGES);
+    }
+    crate::seam::device().unknown_pipeline(0x1c8, desc.cast(), iid, out)
+}
+
+/// `VCSTORE_DESERIALIZE_DUMP=<dir>` (off by default; a tool for working out
+/// the layouts of serialized pipelines, never for a run that is measured):
+/// each distinct deserialize description's parts go into a folder of their
+/// own under `dir`, named by the BLAKE3 of the parts, as `packet`,
+/// `metadata`, `<stage>.code` and `<stage>.meta`. At most 4,096 folders.
+/// Title data: `dir` must lie outside the repository.
+///
+/// `desc` is the description: the root signature, then the packet and
+/// metadata as (address, size) pairs, then `stages`.
+fn dump_description(desc: *const u8, stages: &[DeserializedStage], names: &[&str]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static SAVED: AtomicU32 = AtomicU32::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VCSTORE_DESERIALIZE_DUMP").map(Into::into)) else {
+        return;
+    };
+    if SAVED.load(Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    if dump_into(dir, desc, stages, names) {
+        SAVED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`dump_description`]'s saving: whether a new folder was written.
+fn dump_into(dir: &std::path::Path, desc: *const u8, stages: &[DeserializedStage], names: &[&str]) -> bool {
+    let read = |at: *const u8, size: usize| -> Vec<u8> {
+        if at.is_null() || size == 0 || size > MAX_LOOSE_PART {
+            return Vec::new();
+        }
+        let mut bytes = vec![0u8; size];
+        if crate::seam::memory().read(at, &mut bytes) { bytes } else { Vec::new() }
+    };
+    // SAFETY: the packet and metadata pairs follow the root signature in
+    // every deserialize description.
+    let pairs = unsafe { desc.add(8).cast::<[(*const u8, usize); 2]>().read_unaligned() };
+    let mut files = vec![("packet".to_owned(), read(pairs[0].0, pairs[0].1)), ("metadata".to_owned(), read(pairs[1].0, pairs[1].1))];
+    for (stage, name) in stages.iter().zip(names) {
+        files.push((format!("{name}.code"), read(stage.code, stage.code_size)));
+        files.push((format!("{name}.meta"), read(stage.metadata, stage.metadata_size)));
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (name, bytes) in &files {
+        hasher.update(name.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let folder = dir.join(&hasher.finalize().to_hex()[..16]);
+    if folder.exists() || std::fs::create_dir_all(&folder).is_err() {
+        return false;
+    }
+    for (name, bytes) in files.iter().filter(|(_, b)| !b.is_empty()) {
+        let _ = std::fs::write(folder.join(name), bytes);
+    }
+    true
 }
 
 /// `DXGI_ERROR_UNSUPPORTED`.
@@ -2046,8 +2166,9 @@ mod tests {
             load_compute(&whole, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
-        let expected = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
-        assert_eq!(shaders(p), [("compute", expected)]);
+        let programs = pipeline(p).shaders[0].programs().expect("reads");
+        let [program] = programs.as_slice() else { panic!("{} programs", programs.len()) };
+        assert_eq!(program.code, parts[2]);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
 
         let mut q = std::ptr::dangling();
@@ -2065,6 +2186,79 @@ mod tests {
             E_INVALIDARG
         );
         assert!(r.is_null());
+    }
+
+    /// The title's own serialized compute pipelines carry the shorter stage
+    /// metadata (version 2 here, the records from +0x10): they load too, as
+    /// a container whose program is that code.
+    #[test]
+    fn serialized_compute_pipelines_of_the_short_form_load() {
+        let parts = compute_parts();
+        let mut meta = [0u8; 0x10 + 32];
+        meta[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let size = (meta.len() - 0xc) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        meta[8..12].copy_from_slice(&2u32.to_le_bytes());
+        meta[12] = 0x40;
+        meta[0x10] = 0x43;
+        let desc = DeserializeCompute {
+            root: std::ptr::null(),
+            packet: parts[0].as_ptr(),
+            packet_size: parts[0].len(),
+            metadata: parts[1].as_ptr(),
+            metadata_size: parts[1].len(),
+            cs: DeserializedStage { code: parts[2].as_ptr(), code_size: parts[2].len(), metadata: meta.as_ptr(), metadata_size: meta.len() },
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(load_compute(&desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        let programs = pipeline(p).shaders[0].programs().expect("reads");
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].code, parts[2]);
+        assert_eq!(release_pipeline(p), 0);
+    }
+
+    /// Serialized graphics pipelines are refused with `out` null (their
+    /// layouts are not known).
+    #[test]
+    fn serialized_graphics_pipelines_are_refused() {
+        let blank = || DeserializedStage { code: std::ptr::null(), code_size: 0, metadata: std::ptr::null(), metadata_size: 0 };
+        let desc = DeserializeGraphics {
+            root: std::ptr::null(),
+            packet: std::ptr::null(),
+            packet_size: 0,
+            metadata: std::ptr::null(),
+            metadata_size: 0,
+            stages: [blank(), blank(), blank(), blank(), blank(), blank(), blank()],
+        };
+        let mut p = std::ptr::dangling();
+        assert_ne!(deserialize_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert!(p.is_null());
+    }
+
+    /// The dump of a description: one folder per distinct description, the
+    /// parts as files, nothing for a part that is absent.
+    #[test]
+    fn deserialize_descriptions_are_dumped_once() {
+        let parts = compute_parts();
+        let desc = DeserializeCompute {
+            root: std::ptr::null(),
+            packet: parts[0].as_ptr(),
+            packet_size: parts[0].len(),
+            metadata: std::ptr::null(),
+            metadata_size: 0,
+            cs: DeserializedStage { code: parts[2].as_ptr(), code_size: parts[2].len(), metadata: parts[3].as_ptr(), metadata_size: parts[3].len() },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let stages = std::slice::from_ref(&desc.cs);
+        assert!(dump_into(dir.path(), (&raw const desc).cast(), stages, &["cs"]));
+        assert!(!dump_into(dir.path(), (&raw const desc).cast(), stages, &["cs"]), "the same description once");
+        let folders: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(folders.len(), 1);
+        let folder = folders[0].path();
+        assert_eq!(std::fs::read(folder.join("packet")).unwrap(), parts[0]);
+        assert_eq!(std::fs::read(folder.join("cs.code")).unwrap(), parts[2]);
+        assert_eq!(std::fs::read(folder.join("cs.meta")).unwrap(), parts[3]);
+        assert!(!folder.join("metadata").exists());
     }
 
     /// Every `FSPX` blob in the title's FidelityFX upscaler, taken apart

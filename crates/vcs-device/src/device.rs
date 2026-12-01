@@ -236,11 +236,6 @@ pub extern "system" fn custom_heap_properties(out: *mut HeapProperties, _: This,
     out
 }
 
-/// `DeserializeGraphicsPipelineStateX`: the resource side's refusal.
-extern "system" fn deserialize_graphics(_: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
-    vcs_res::seam::ConsoleDevice::unknown_pipeline(&ConsoleDevice, 0x1c8, desc, iid, out)
-}
-
 type CreateSignature = extern "system" fn(This, *const u8, This, *const Iid, *mut This) -> HRESULT;
 
 /// `CreateCommandSignature(desc, root, iid, out)`: the resource side makes it; the
@@ -270,7 +265,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 46] = [
+        let ours: [(usize, *const ()); 45] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -298,7 +293,6 @@ fn table() -> &'static Table<160> {
             (0x138, query::create as *const ()),
             (0x148, create_signature as *const ()),
             (0x180, queue::create_x as *const ()),
-            (0x1c8, deserialize_graphics as *const ()),
             (0x170, heap::create_srv_x as *const ()),
             (0x178, heap::create_uav_x as *const ()),
             (0x1e8, heap::create_sampler_x as *const ()),
@@ -552,7 +546,7 @@ mod tests {
     fn pipeline_creation_slots_are_answered() {
         let methods = vcs_res::device_methods();
         for slot in [0x50, 0x58, 0x80, 0x1b8, 0x1c0, 0x1c8, 0x1e0, 0x1f0, 0x1f8, 0x210, 0x218, 0x298, 0x2b0] {
-            assert!(slot == 0x1c8 || methods.iter().any(|m| m.0 == slot), "{slot:#x}");
+            assert!(methods.iter().any(|m| m.0 == slot), "{slot:#x}");
             assert_ne!(at(slot), object::missing_table::<{ object::DEVICE }, 160>()[slot / 8], "{slot:#x}");
         }
     }
