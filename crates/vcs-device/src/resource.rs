@@ -15,7 +15,7 @@ use vcs_graph::{Declared, ResourceId, State};
 use vcs_mem::{Span, UseHint};
 use vcs_res::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_FALSE, S_OK, Table, This, guid};
 
-use crate::memory::{self, MemType};
+use crate::memory::{self, MemType, ObjectType};
 
 pub const RESOURCE_IIDS: [Iid; 6] = [
     guid(0x6964_42be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]),
@@ -136,7 +136,7 @@ struct Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        memory::free(self.address, self.kind, 16, false, self.desc.size);
+        memory::free_as(ObjectType::Resource, self.address, self.kind, 16, false, self.desc.size);
     }
 }
 
@@ -156,7 +156,7 @@ pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const I
         return E_INVALIDARG;
     };
     let kind = mem_type(desc.properties.kind);
-    let Some(address) = memory::alloc(desc.size, kind, 16, false) else {
+    let Some(address) = memory::alloc_as(ObjectType::Resource, desc.size, kind, 16, false) else {
         return E_OUTOFMEMORY;
     };
     let h = Box::new(Heap {
@@ -217,7 +217,7 @@ impl Drop for Resource {
     fn drop(&mut self) {
         crate::layer().registry.remove_resource(self.id);
         if let Some(kind) = self.owned {
-            memory::free(self.address, kind, 16, false, self.size);
+            memory::free_as(ObjectType::Resource, self.address, kind, 16, false, self.size);
         }
     }
 }
@@ -343,7 +343,7 @@ fn committed(properties: *const HeapProperties, desc: *const ResourceDesc, state
         return S_FALSE;
     }
     let kind = mem_type(props.kind);
-    let Some(address) = memory::alloc(size_of_resource(desc), kind, 16, false) else {
+    let Some(address) = memory::alloc_as(ObjectType::Resource, size_of_resource(desc), kind, 16, false) else {
         return E_OUTOFMEMORY;
     };
     make_castable(desc, props, address, Some(kind), state, castable, iid, out)
