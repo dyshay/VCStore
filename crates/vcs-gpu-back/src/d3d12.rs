@@ -1181,7 +1181,7 @@ pub fn title_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let desc = D3D12_RESOURCE_DESC {
+    let mut desc = D3D12_RESOURCE_DESC {
         Dimension: dimension,
         Width: d.width,
         Height: d.height.max(1),
@@ -1193,23 +1193,40 @@ pub fn title_texture(
             Quality: 0,
         },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAGS(d.host_flags() as i32),
         ..Default::default()
     };
-    let mut out: Option<ID3D12Resource> = None;
-    // SAFETY: plain resource creation.
-    unsafe {
-        device.CreateCommittedResource(
-            &raw const props,
-            D3D12_HEAP_FLAG_NONE,
-            &raw const desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &raw mut out,
-        )
+    let tries = d.host_flag_tries();
+    let mut refused = None;
+    for (i, &flags) in tries.iter().enumerate() {
+        desc.Flags = D3D12_RESOURCE_FLAGS(flags as i32);
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain resource creation.
+        let made = unsafe {
+            device.CreateCommittedResource(
+                &raw const props,
+                D3D12_HEAP_FLAG_NONE,
+                &raw const desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut out,
+            )
+        };
+        match (made, out) {
+            (Ok(()), Some(r)) => {
+                if i > 0 {
+                    // Work that uses it the way the host refused finds no such use and
+                    // is skipped (its views check the copy's flags).
+                    tracing::warn!(format = d.format, wanted = tries[0], made = flags, "a title texture's host copy without a use the host refused for its format");
+                }
+                return Ok(r);
+            }
+            (Err(e), _) => refused = Some(e),
+            (Ok(()), None) => {}
+        }
     }
-    .map_err(failed("CreateCommittedResource(title texture)"))?;
-    out.ok_or(HostError::Failed("CreateCommittedResource(title texture)", 0))
+    Err(refused.map_or(HostError::Failed("CreateCommittedResource(title texture)", 0), |e| {
+        failed("CreateCommittedResource(title texture)")(e)
+    }))
 }
 
 impl crate::resources::TitleResources for D3d12Host {

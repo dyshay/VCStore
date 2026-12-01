@@ -37,6 +37,7 @@ pub const HOST_FLAGS: u32 = 0xF;
 const RENDER_TARGET: u32 = 0x1;
 const DEPTH_STENCIL: u32 = 0x2;
 const UNORDERED_ACCESS: u32 = 0x4;
+const DENY_SHADER_RESOURCE: u32 = 0x8;
 const BUFFER: u32 = 1;
 
 impl TitleResourceDesc {
@@ -49,10 +50,34 @@ impl TitleResourceDesc {
             && self.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) != 0
     }
 
-    /// The host's flags.
+    /// The host's flags. The console makes depth buffers that are also written as
+    /// unordered access (or drawn to as colour); the host takes a depth-stencil texture
+    /// only alone (and "no shader resource" only with it), so a depth buffer's copy is a
+    /// depth buffer: work that names it otherwise finds no such use and is skipped.
     #[must_use]
     pub const fn host_flags(&self) -> u32 {
-        self.flags & HOST_FLAGS
+        let f = self.flags & HOST_FLAGS;
+        if f & DEPTH_STENCIL != 0 {
+            f & !(RENDER_TARGET | UNORDERED_ACCESS)
+        } else {
+            f & !DENY_SHADER_RESOURCE
+        }
+    }
+
+    /// The flags to try, in order, when the host refuses the full set for the format
+    /// (a format the host cannot write as unordered access, or draw to): the full set,
+    /// then without unordered access, then without render target.
+    #[must_use]
+    pub fn host_flag_tries(&self) -> Vec<u32> {
+        let full = self.host_flags();
+        let mut tries = vec![full];
+        for drop in [UNORDERED_ACCESS, RENDER_TARGET | UNORDERED_ACCESS] {
+            let f = full & !drop;
+            if f != *tries.last().expect("one") && f & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) != 0 {
+                tries.push(f);
+            }
+        }
+        tries
     }
 }
 
@@ -118,6 +143,24 @@ mod tests {
         };
         assert!(!buffer.host_made(), "buffers live in mem's card copy");
         assert_eq!(tex(0x2_0001).host_flags(), RENDER_TARGET, "console-only flags dropped");
+    }
+
+    /// The host refuses a depth-stencil texture that is also a render target or written
+    /// as unordered access (invalid argument), which the console makes.
+    #[test]
+    fn a_depth_buffer_is_a_depth_buffer_alone_on_the_host() {
+        let depth_uav = tex(0x8030_0000 | DEPTH_STENCIL | UNORDERED_ACCESS);
+        assert!(depth_uav.host_made());
+        assert_eq!(depth_uav.host_flags(), DEPTH_STENCIL);
+        assert_eq!(tex(DEPTH_STENCIL | DENY_SHADER_RESOURCE).host_flags(), DEPTH_STENCIL | DENY_SHADER_RESOURCE);
+        assert_eq!(tex(RENDER_TARGET | DENY_SHADER_RESOURCE).host_flags(), RENDER_TARGET, "only with depth");
+        assert_eq!(depth_uav.host_flag_tries(), [DEPTH_STENCIL]);
+        assert_eq!(
+            tex(0x30_0000 | RENDER_TARGET | UNORDERED_ACCESS).host_flag_tries(),
+            [RENDER_TARGET | UNORDERED_ACCESS, RENDER_TARGET],
+        );
+        assert_eq!(tex(UNORDERED_ACCESS).host_flag_tries(), [UNORDERED_ACCESS]);
+        assert_eq!(tex(RENDER_TARGET).host_flag_tries(), [RENDER_TARGET]);
     }
 
     #[test]
