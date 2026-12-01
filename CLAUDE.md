@@ -43,3 +43,10 @@ never add plans or design notes here. README.md says where each part stands.
    can do, or brings new measurements updates the "Where it stands" table
    and the "Next" line of `README.md` in the same PR, and the "How it works"
    diagram when a part changes its role or the data flow.
+
+## Skills
+
+`.claude/skills/` holds the ways of working on this repository: `vcstore-change`
+(scope, tests, switches, README), `vcstore-take-from-victory` (provenance),
+`vcstore-run-triage` (reading a run folder) and `vcstore-no-title-data` (the check
+before every commit).
