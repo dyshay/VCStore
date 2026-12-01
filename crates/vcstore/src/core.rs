@@ -344,6 +344,17 @@ impl FrameThread {
                         if let Some(d) = &desc {
                             tracing::info!("desc: {}", d.line());
                         }
+                        // The exceptions the crash handler saw (an instruction this CPU lacks
+                        // traps on each use): by place, most first.
+                        let (exceptions, full) = vcs_loader::take_exceptions();
+                        if !exceptions.is_empty() {
+                            let line: Vec<String> = exceptions
+                                .iter()
+                                .take(8)
+                                .map(|(code, _, at, bytes, rax, n)| format!("{n} x {code:#x} at {at} (bytes {bytes:08x}, rax {rax:#x})"))
+                                .collect();
+                            tracing::info!(places = exceptions.len(), table_full = full, "exceptions in the last 5 s: {}", line.join("; "));
+                        }
                         // Where the title's main thread is (`VCSTORE_SAMPLE=1`), and the
                         // access violations the fault handler saw.
                         if let Some((samples, modules, pieces, waits)) = vcs_hle::sample::take() {

@@ -479,7 +479,71 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Exceptions the handler saw since the last [`take_exceptions`], by place: a fixed
+/// table, filled without a lock (the handler runs on any thread, inside the exception);
+/// a place that finds it full is counted apart.
+mod seen {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    pub(super) const SLOTS: usize = 64;
+    pub(super) static RIP: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    pub(super) static CODE: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    /// The first bytes of the instruction (little-endian), and `rax` at the last one.
+    pub(super) static BYTES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    pub(super) static RAX: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    pub(super) static COUNT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    pub(super) static OTHER: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note(code: u32, rip: u64, bytes: u32, rax: u64) {
+        let start = (rip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+        for k in 0..SLOTS {
+            let i = (start + k) % SLOTS;
+            let at = RIP[i].load(Ordering::Relaxed);
+            if at == rip || (at == 0 && RIP[i].compare_exchange(0, rip, Ordering::AcqRel, Ordering::Relaxed).is_ok()) {
+                CODE[i].store(code, Ordering::Relaxed);
+                BYTES[i].store(bytes, Ordering::Relaxed);
+                RAX[i].store(rax, Ordering::Relaxed);
+                COUNT[i].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if RIP[i].load(Ordering::Relaxed) == rip {
+                COUNT[i].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        OTHER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The exceptions the handler saw since the last call, most first: (code, the address
+/// that raised it, its module and offset, the instruction's first 4 bytes, `rax` at the
+/// last one, count), and how many found the table full. For a run's 5-second line.
+#[must_use]
+pub fn take_exceptions() -> (Vec<(u32, u64, String, u32, u64, u64)>, u64) {
+    use std::sync::atomic::Ordering;
+    let mut out = Vec::new();
+    for i in 0..seen::SLOTS {
+        let n = seen::COUNT[i].swap(0, Ordering::Relaxed);
+        let rip = seen::RIP[i].swap(0, Ordering::AcqRel);
+        if n > 0 && rip != 0 {
+            out.push((seen::CODE[i].load(Ordering::Relaxed), rip, locate(rip as usize), seen::BYTES[i].load(Ordering::Relaxed), seen::RAX[i].load(Ordering::Relaxed), n));
+        }
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.5));
+    (out, seen::OTHER.swap(0, Ordering::Relaxed))
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // Counted by place (`take_exceptions`): the instruction's first bytes are read only
+    // inside its page (the CPU just fetched them).
+    // SAFETY: the system passes valid exception pointers for the exception at hand.
+    unsafe {
+        let record = &*(*info).ExceptionRecord;
+        let context = &*(*info).ContextRecord;
+        let rip = context.Rip;
+        let bytes = if rip & 0xfff <= 0xffc { (rip as *const u32).read_unaligned() } else { 0 };
+        seen::note(record.ExceptionCode as u32, rip, bytes, context.Rax);
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -958,6 +1022,23 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exceptions are counted by place, with the last instruction bytes and `rax`, and
+    /// taken once.
+    #[test]
+    fn exceptions_are_counted_by_place() {
+        let rip = exceptions_are_counted_by_place as *const () as u64;
+        for rax in [1, 2, 3] {
+            seen::note(0xc000_001d, rip, 0x00fb_010f, rax);
+        }
+        seen::note(0xc000_001d, rip + 16, 0x00fc_010f, 9);
+        let (got, full) = take_exceptions();
+        assert_eq!(full, 0);
+        let first = got.iter().find(|e| e.1 == rip).expect("counted");
+        assert_eq!((first.0, first.3, first.4, first.5), (0xc000_001d, 0x00fb_010f, 3, 3));
+        assert!(got.iter().any(|e| e.1 == rip + 16 && e.5 == 1));
+        assert!(take_exceptions().0.iter().all(|e| e.1 != rip), "taken");
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
