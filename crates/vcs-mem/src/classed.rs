@@ -1422,6 +1422,34 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.settle_and_land(&pieces)
     }
 
+    fn update_label(
+        &mut self,
+        at: Addr,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let span = crate::iface::label_span(at, bytes)?;
+        let pieces = self.space.resolve(span)?;
+        let &[(_, phys)] = pieces.as_slice() else {
+            return Err(MemError::BadLabel(at));
+        };
+        if self.locked(phys) {
+            return Err(MemError::Locked(span));
+        }
+        // A submission still in flight over it finishes after this label in the card's
+        // order: its bytes land over these, and no wait for it (another queue may wait
+        // for the CPU, which may wait for this label).
+        if self.in_flight_over(phys) {
+            return self.title.update(at, phys, bytes, f);
+        }
+        // Else the value is the newest of the title's and the card's.
+        self.settle_and_land(&pieces)?;
+        let value = self.title.update(at, phys, bytes, f)?;
+        // Written past the guards: as a kernel write, the card's copy is stale.
+        self.kernel_wrote(span)?;
+        Ok(value)
+    }
+
     fn counters(&self) -> ClassCounters {
         self.ranges.book().counters()
     }

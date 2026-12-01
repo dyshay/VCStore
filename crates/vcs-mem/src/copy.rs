@@ -615,6 +615,27 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         self.settle_pieces(&pieces)
     }
 
+    fn update_label(
+        &mut self,
+        at: Addr,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let span = crate::iface::label_span(at, bytes)?;
+        let pieces = self.space.resolve(span)?;
+        let &[(_, phys)] = pieces.as_slice() else {
+            return Err(MemError::BadLabel(at));
+        };
+        if self.locked(phys) {
+            return Err(MemError::Locked(span));
+        }
+        // No wait for a submission still in flight over it (on another queue, perhaps
+        // waiting for the CPU, which may wait for this label): it finishes after this
+        // label in the card's order, so its bytes land over these, as they would on the
+        // console. Every submission copies what it reads: the next one sees the value.
+        self.title.update(at, phys, bytes, f)
+    }
+
     fn counters(&self) -> ClassCounters {
         self.book.counters()
     }

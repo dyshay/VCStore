@@ -143,6 +143,37 @@ pub trait TitleMemory {
     fn carries_bytes(&self) -> bool {
         true
     }
+    /// Replaces the little-endian value of `bytes` (4 or 8) bytes at `at` with `f` of it,
+    /// and returns the new value: a label whose value depends on the one there. Sides
+    /// that can, do it as one atomic read-modify-write against the title's own atomics;
+    /// by default it is a read then a write.
+    fn update(
+        &mut self,
+        at: Addr,
+        phys: PhysSpan,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let n = usize::from(bytes);
+        if !self.carries_bytes() || !matches!(n, 4 | 8) {
+            return Err(MemError::BadLabel(at));
+        }
+        let mut buf = [0u8; 8];
+        self.read(at, phys, &mut buf[..n])?;
+        let new = f(u64::from_le_bytes(buf)) & width_mask(bytes);
+        self.write(at, phys, &new.to_le_bytes()[..n])?;
+        Ok(new)
+    }
+}
+
+/// The bits of a value `bytes` wide (4 or 8).
+#[must_use]
+pub const fn width_mask(bytes: u8) -> u64 {
+    if bytes >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (bytes as u32 * 8)) - 1
+    }
 }
 
 /// The length of a buffer for `len` bytes: none when the sides keep versions.

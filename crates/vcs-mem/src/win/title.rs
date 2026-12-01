@@ -12,6 +12,7 @@
 //! more copy to the card, never a missed one).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -103,6 +104,52 @@ impl TitleMemory for ProcessTitle {
         }
         Ok(())
     }
+
+    /// One atomic read-modify-write in place: the title's own atomics on the label see it
+    /// whole. A page a guard of ours closes is opened for it, as for a landing.
+    fn update(
+        &mut self,
+        at: Addr,
+        phys: PhysSpan,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let aligned = matches!(bytes, 4 | 8) && at.is_multiple_of(u64::from(bytes)) && at != 0;
+        if !aligned {
+            return Err(MemError::BadLabel(at));
+        }
+        let _ = phys;
+        let Some(was) = protection_of(at) else {
+            return Err(unmapped(at, usize::from(bytes)));
+        };
+        let page = at & !(OS_PAGE - 1);
+        // A label never crosses a page (aligned to its width): a guard of ours over it is
+        // opened for the update and put back.
+        let open = allows(was, Access::Read) && allows(was, Access::Write);
+        if !open && !protect(page, OS_PAGE, 0x04) {
+            return Err(unmapped(at, usize::from(bytes)));
+        }
+        let mut new = 0;
+        if bytes == 4 {
+            // SAFETY: committed, readable and writable now, aligned to its width.
+            let a = unsafe { AtomicU32::from_ptr(at as *mut u32) };
+            let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                new = f(u64::from(v)) & 0xFFFF_FFFF;
+                Some(new as u32)
+            });
+        } else {
+            // SAFETY: as above.
+            let a = unsafe { AtomicU64::from_ptr(at as *mut u64) };
+            let _ = a.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                new = f(v);
+                Some(new)
+            });
+        }
+        if !open {
+            protect(page, OS_PAGE, was);
+        }
+        Ok(new)
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +183,40 @@ mod tests {
         let mut back = [0u8; 32];
         t.read(base + 0xff0, phys, &mut back).unwrap();
         assert_eq!(&back[..], &bytes[..]);
+        // SAFETY: ours, from above.
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn labels_update_open_and_closed_pages() {
+        // SAFETY: two fresh pages of our own, freed at the end.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(base, 0);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 0x2000));
+        let mut t = ProcessTitle;
+        t.write(base + 8, phys, &0b001u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            t.update(base + 8, phys, 4, &mut |v| v | 0b100).unwrap(),
+            0b101,
+            "open: atomic"
+        );
+        assert!(protect(base + 0x1000, 0x1000, PAGE_NOACCESS));
+        t.write(base + 0x1000, phys, &u64::MAX.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            t.update(base + 0x1000, phys, 8, &mut |v| v.wrapping_add(2))
+                .unwrap(),
+            1,
+            "closed: opened for it"
+        );
+        assert_eq!(protection_now(base + 0x1000), Some(PAGE_NOACCESS));
+        assert!(
+            t.update(base + 2, phys, 4, &mut |v| v).is_err(),
+            "misaligned"
+        );
+        assert!(protect(base + 0x1000, 0x1000, PAGE_READWRITE));
         // SAFETY: ours, from above.
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }

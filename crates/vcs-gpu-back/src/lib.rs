@@ -54,7 +54,6 @@ pub mod timeline;
 pub use backend::{Backend, BackendConfig, BackendCounters};
 pub use barrier::{BarrierModel, HostBarrier};
 pub use host::{Host, HostError, HostFenceId, HostKind, HostPriority, HostQueueId, ResKind};
-pub use labels::{InPlace, TitleValues};
 pub use lander::Lander;
 pub use mem_bridge::{MemBridge, MemOver, MemUse, Tap};
 pub use pacing::{BadPeriod, FrameClockHandle, Frames, Pacer, PresentRefusal};

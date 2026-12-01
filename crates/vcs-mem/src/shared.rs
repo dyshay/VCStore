@@ -460,6 +460,14 @@ impl Mem for SharedHandle {
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
     }
+    fn update_label(
+        &mut self,
+        at: Addr,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        self.0.with(|m| m.update_label(at, bytes, f))
+    }
     fn counters(&self) -> ClassCounters {
         self.0.with(|m| m.counters())
     }

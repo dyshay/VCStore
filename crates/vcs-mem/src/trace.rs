@@ -1064,6 +1064,21 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
         self.inner.settle(span)
     }
 
+    /// Traced as what it is to a replay: the CPU writing the label's bytes once what is
+    /// in flight over them has landed (the value is the title's, never traced).
+    fn update_label(
+        &mut self,
+        at: Addr,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let value = self.inner.update_label(at, bytes, f)?;
+        let span = Span::new(at, at + u64::from(bytes));
+        self.log(Event::Settle(span));
+        self.log(Event::KernelWrote(span));
+        Ok(value)
+    }
+
     fn counters(&self) -> ClassCounters {
         self.inner.counters()
     }

@@ -200,6 +200,15 @@ pub struct Label {
     pub value: u64,
 }
 
+/// The bytes of a label at `at`: 4 bytes 4-aligned or 8 bytes 8-aligned, as the console
+/// writes them.
+pub(crate) fn label_span(at: Addr, bytes: u8) -> Result<Span, MemError> {
+    let sized = matches!(bytes, 4 | 8) && at.is_multiple_of(u64::from(bytes));
+    Span::at(at, u64::from(bytes))
+        .filter(|_| sized)
+        .ok_or(MemError::BadLabel(at))
+}
+
 /// What one submission does to title memory, as the graph declares it.
 ///
 /// A submission here is a segment of the graph: the work of one list between
@@ -417,6 +426,28 @@ pub trait Mem {
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
     /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;
+    /// A label whose value depends on the value there (set bits, clear bits, add) or on a
+    /// clock, performed when its submission has passed: the `bytes` (4 or 8, aligned to
+    /// their size) at `at` in title memory become `f` of the value there, and later
+    /// submissions read the new bytes. Returns the value written.
+    ///
+    /// It waits for no other submission: one still in flight over the label finishes
+    /// after it in the card's order, so its bytes land over the label's later (its queue
+    /// may wait for the CPU, which may wait for this label).
+    ///
+    /// The console performs these on the GPU at the label's point in its queue; the host
+    /// performs them in title memory at the same point, on the value there then.
+    ///
+    /// The default refuses: a `mem` with no way into title memory says so.
+    fn update_label(
+        &mut self,
+        at: Addr,
+        bytes: u8,
+        f: &mut dyn FnMut(u64) -> u64,
+    ) -> Result<u64, MemError> {
+        let _ = (bytes, f);
+        Err(MemError::BadLabel(at))
+    }
 
     // --- Measuring ----------------------------------------------------------------------
 

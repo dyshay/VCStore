@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use vcs_graph::{LabelOp, TimeSource, WriteLabel};
+use vcs_graph::{TimeSource, WriteLabel};
 use vcs_mem::{
     CardMemory, CardSubmission, Fence, Label, Mem, MemError, PhysSpan, Span, Staging, Submission,
 };
@@ -130,15 +130,16 @@ impl<C: CardMemory> CardMemory for Tap<C> {
 /// [`MemBridge`] over a `vcs_mem::Mem` whose card is a [`Tap`].
 ///
 /// The backend's sequence numbers are `mem`'s fences, retired one by one as their queues
-/// pass them. Labels that set a value become `mem` labels; labels that combine with the
-/// value there (bits, adds) and timestamps are not card writes: they are performed in
-/// title memory when they pass ([`crate::labels`]), through [`MemOver::with_title`], and
-/// `mem` is told the bytes changed.
+/// pass them. Labels that set a value become `mem` labels, landed after the data. Labels
+/// that combine with the value there (bits, adds) and timestamps are not card writes:
+/// they are performed in title memory when they pass ([`crate::labels`]), through `mem`
+/// ([`Mem::update_label`]), on the value there then. A submission
+/// with any of those has all its labels performed that way, in its order, so a set and an
+/// add at one address keep theirs.
 pub struct MemOver<M> {
     mem: Mutex<M>,
     taken: Taken,
     errors: AtomicU64,
-    title: Option<Arc<dyn crate::labels::TitleValues>>,
 }
 
 impl<M: Mem + Send + 'static> MemOver<M> {
@@ -147,16 +148,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             mem: Mutex::new(mem),
             taken,
             errors: AtomicU64::new(0),
-            title: None,
         }
-    }
-
-    /// Where late labels are performed. Without it they are refused (counted in
-    /// [`errors`](Self::errors)), never landed as stale bytes.
-    #[must_use]
-    pub fn with_title(mut self, title: Arc<dyn crate::labels::TitleValues>) -> Self {
-        self.title = Some(title);
-        self
     }
 
     /// `mem`, for the HLE's calls and for tests.
@@ -176,6 +168,12 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 }
 
+/// Whether a submission's labels are all performed when it passes (any of them reads
+/// memory or a clock), rather than landed by `mem` as values.
+fn performed_on_pass(labels: &[WriteLabel]) -> bool {
+    labels.iter().any(WriteLabel::performed_late)
+}
+
 impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
     fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
         let mut sub = Submission {
@@ -185,8 +183,9 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
             labels: Vec::new(),
         };
         // Labels that combine with the value there, and timestamps, are performed in title
-        // memory when they pass, not by the card.
-        for l in labels.iter().filter(|l| l.op == LabelOp::Set) {
+        // memory when they pass, not by the card (and the set labels beside them too).
+        let late = performed_on_pass(labels);
+        for l in labels.iter().filter(|_| !late) {
             sub.labels.push(Label {
                 at: l.addr,
                 bytes: l.width.bytes() as u8,
@@ -216,28 +215,15 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);
         }
-        for l in labels.iter().filter(|l| l.op != LabelOp::Set) {
-            let Some(title) = &self.title else {
-                self.refused(
-                    "a label that reads memory",
-                    &vcs_mem::MemError::Card("no title access"),
-                );
-                continue;
-            };
-            let done = title.update(l.addr, l.width, &mut |v| {
+        if !performed_on_pass(labels) {
+            return;
+        }
+        for l in labels {
+            let r = mem.update_label(l.addr, l.width.bytes() as u8, &mut |v| {
                 crate::labels::perform(l, v, clock)
             });
-            if done.is_none() {
-                self.refused(
-                    "a label that reads memory",
-                    &vcs_mem::MemError::BadLabel(l.addr),
-                );
-                continue;
-            }
-            // The bytes changed outside the card: `mem` copies them again before a
-            // submission reads them.
-            if let Err(e) = mem.kernel_wrote(Span::new(l.addr, l.addr + l.width.bytes())) {
-                self.refused("a label's bytes", &e);
+            if let Err(e) = r {
+                self.refused("a label that reads memory", &e);
             }
         }
     }
@@ -246,7 +232,9 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
 #[cfg(test)]
 mod tests {
     use vcs_graph::{LabelOp, TimeSource, Width};
-    use vcs_mem::{Attrs, ClassMem, FakeCard, FakeOs, FakeTitle, GpuAccess, Protection};
+    use vcs_mem::{
+        Attrs, ClassMem, FakeCard, FakeOs, FakeTitle, GpuAccess, Protection, TitleMemory,
+    };
 
     use super::*;
 
@@ -329,29 +317,45 @@ mod tests {
         assert_eq!(bridge.errors(), 1, "no retire refused");
     }
 
-    /// A title memory of words, for late labels.
-    #[derive(Default)]
-    struct Words(Mutex<std::collections::HashMap<u64, u64>>);
+    /// The fake title's bytes behind either `mem`.
+    trait FakeWords: Mem + Send + 'static {
+        fn title(&mut self) -> &mut FakeTitle;
 
-    impl crate::labels::TitleValues for Words {
-        fn update(&self, addr: u64, width: Width, f: &mut dyn FnMut(u64) -> u64) -> Option<u64> {
-            let mut m = lock(&self.0);
-            let v = width.cut(f(m.get(&addr).copied().unwrap_or(0)));
-            m.insert(addr, v);
-            Some(v)
+        fn word(&mut self, at: u64) -> u64 {
+            let phys = PhysSpan::new(
+                vcs_mem::Backing::Section(1),
+                Span::new(at - BASE, at - BASE + 8),
+            );
+            let mut b = [0u8; 8];
+            self.title().read(at, phys, &mut b).unwrap();
+            u64::from_le_bytes(b)
+        }
+
+        fn set_word(&mut self, at: u64, v: u64) {
+            let phys = PhysSpan::new(
+                vcs_mem::Backing::Section(1),
+                Span::new(at - BASE, at - BASE + 8),
+            );
+            self.title().write(at, phys, &v.to_le_bytes()).unwrap();
         }
     }
 
-    #[test]
-    fn late_labels_are_performed_in_title_memory_when_they_pass() {
-        let (tap, taken) = Tap::new(FakeCard::default(), true);
-        let mut mem = ClassMem::new(
-            FakeTitle::default(),
-            tap,
-            FakeOs::default(),
-            vcs_mem::Config::default(),
-        );
-        let span = Span::new(0x10_0000, 0x11_0000);
+    impl FakeWords for vcs_mem::AlwaysCopy<FakeTitle, Tap<FakeCard>> {
+        fn title(&mut self) -> &mut FakeTitle {
+            self.title_mut()
+        }
+    }
+
+    impl FakeWords for ClassMem<FakeTitle, Tap<FakeCard>, FakeOs> {
+        fn title(&mut self) -> &mut FakeTitle {
+            self.title_mut()
+        }
+    }
+
+    const BASE: u64 = 0x10_0000;
+
+    fn mapped<M: Mem>(mut mem: M) -> M {
+        let span = Span::new(BASE, BASE + 0x1_0000);
         mem.reserve(span).unwrap();
         mem.section_created(1, 0x1_0000).unwrap();
         mem.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
@@ -363,39 +367,65 @@ mod tests {
             },
         )
         .unwrap();
-        let words = Arc::new(Words::default());
-        let flags = 0x10_8000;
-        let stamp = 0x10_8008;
-        lock(&words.0).insert(flags, 0b001);
-        let bridge = MemOver::new(mem, taken).with_title(words.clone());
+        mem
+    }
+
+    /// Late labels read the value in title memory through `mem` when they pass, in every
+    /// mode, in their submission's order, after what an earlier submission wrote there.
+    fn late_labels_in<M: FakeWords>(mem: M, taken: Taken) {
+        let bridge = MemOver::new(mapped(mem), taken);
+        let flags = BASE + 0x8000;
+        let stamp = BASE + 0x8008;
+        let other = BASE + 0x8010;
+        bridge.mem().set_word(flags, 0b001);
         let or = WriteLabel::with_op(flags, Width::W32, LabelOp::SetBits, 0b100);
         let clear = WriteLabel::with_op(flags, Width::W32, LabelOp::ClearBits, 0b001);
         let ts = WriteLabel::with_op(stamp, Width::W64, LabelOp::Timestamp(TimeSource::Gpu), 0);
         bridge.submit(1, &MemUse::default(), &[or]);
         bridge.submit(2, &MemUse::default(), &[clear, ts]);
         // Not performed at submission: the title's CPU store after it counts.
-        lock(&words.0).insert(flags, 0b011);
+        bridge.mem().set_word(flags, 0b011);
         bridge.passed(1, &[or], &|_| 0);
-        assert_eq!(lock(&words.0)[&flags], 0b111);
+        assert_eq!(bridge.mem().word(flags) & 0xFFFF_FFFF, 0b111);
         bridge.passed(2, &[clear, ts], &|_| 0xABC);
-        assert_eq!(lock(&words.0)[&flags], 0b110);
+        assert_eq!(bridge.mem().word(flags) & 0xFFFF_FFFF, 0b110);
         assert_eq!(
-            lock(&words.0)[&stamp],
+            bridge.mem().word(stamp),
             0xABC,
             "the host's clock at the pass"
         );
+        // A set then an add at one address, in one submission: in that order.
+        let set = WriteLabel::set(other, Width::W64, 40);
+        let add = WriteLabel::with_op(other, Width::W64, LabelOp::Add, 2);
+        bridge.submit(3, &MemUse::default(), &[set, add]);
+        bridge.passed(3, &[set, add], &|_| 0);
+        assert_eq!(bridge.mem().word(other), 42);
+        // A set label landed by `mem` (submission 4), then an add that passes before it
+        // (another queue): the add does not wait for it, and the set, which finishes
+        // later, lands over it.
+        let set = WriteLabel::set(other, Width::W64, 100);
+        bridge.submit(4, &MemUse::default(), &[set]);
+        bridge.submit(5, &MemUse::default(), &[add]);
+        bridge.passed(5, &[add], &|_| 0);
+        assert_eq!(bridge.mem().word(other), 44);
+        bridge.passed(4, &[set], &|_| 0);
+        assert_eq!(bridge.mem().word(other), 100);
         assert_eq!(bridge.errors(), 0);
+    }
 
-        // Without title access they are refused, not landed stale.
+    #[test]
+    fn late_labels_are_performed_in_title_memory_when_they_pass() {
         let (tap, taken) = Tap::new(FakeCard::default(), true);
-        let mem = ClassMem::new(
-            FakeTitle::default(),
-            tap,
-            FakeOs::default(),
-            vcs_mem::Config::default(),
+        late_labels_in(vcs_mem::AlwaysCopy::new(FakeTitle::default(), tap), taken);
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        late_labels_in(
+            ClassMem::new(
+                FakeTitle::default(),
+                tap,
+                FakeOs::default(),
+                vcs_mem::Config::default(),
+            ),
+            taken,
         );
-        let bridge = MemOver::new(mem, taken);
-        bridge.passed(1, &[or], &|_| 0);
-        assert!(bridge.errors() >= 1);
     }
 }
