@@ -767,7 +767,21 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 .state
                 .colors
                 .iter()
-                .map(|c| (c.sub.resource.0, format!("{} into sub {} as format {}", crate::encode::kind(&work.op), c.sub.index, c.format)))
+                .map(|c| {
+                    (
+                        c.sub.resource.0,
+                        format!(
+                            "{} into sub {} as format {}, pipeline {:?}, viewport {:?}, scissor {:?} ({} set)",
+                            crate::encode::kind(&work.op),
+                            c.sub.index,
+                            c.format,
+                            work.state.pipeline,
+                            work.state.viewports.first().map(|v| (v.x, v.y, v.width, v.height)),
+                            work.state.scissors.first().map(|r| (r.left, r.top, r.right, r.bottom)),
+                            work.state.scissors.len()
+                        ),
+                    )
+                })
                 .collect(),
             Call::ClearTarget { view, color } => vec![(view.sub.resource.0, format!("clear of sub {} to {color:?}", view.sub.index))],
             Call::CopyResource { dst, .. } => vec![(dst.0, "a copy of a whole resource".to_owned())],
