@@ -71,7 +71,7 @@ flowchart LR
 | Device layer | `vcs-device` | **New.** The device the title makes, its queues (one graphics, compute on the console's pipe and slot, one copy), command lists (put limits zero so every call comes to the table; the pipeline shadow, root header tables and CPU state where the inlined code writes them), copy lists as the console's DMA lists, fences whose values live in GPU-uncached title memory, descriptor heaps in the 32-bit window (hinted Interpreted), constant-buffer views as the console writes them, committed and placed resources, frame events and presents on the back end's pacer. List calls go to `vcs-gpu-front`'s stream; lists executed before their close go as open lists with their kickoffs and close. Not yet: image, unordered-access and sampler views (written null), descriptor tables, exact texture sizes, queries, texture copies, bundles. Tested on the CPU. |
 | Descriptors | `vcs-desc` | **New.** Console descriptors on the host's capped view heap (NVIDIA: about 1,000,000 views); samplers. `vcs-mem`'s `ClassMem` answers what it asks of the Interpreted class; one fence type with `vcs-mem`. |
 | Program | `vcstore` | **New.** `vcstore run <title>` loads the title, installs every seam (each one nothing fills yet is named in the run's log), starts the work graph and the Direct3D 12 back end with a window and a flip-model swap chain, and runs the title; each run logs to `%LOCALAPPDATA%\vcstore\runs\<date-time>`. `mem` is "always copy" on the title's own pages (`VCSTORE_MEM_CLASSES=1`: the classes with the Windows guards, being measured). The command translator plugs in at one place (`crates/vcstore/src/plug.rs`): `vcs-device`'s device layer and front, `vcs-gpu-front`'s Direct3D 12 encoder (its works skipped and counted until the resource side's host pipelines, `mem`'s card side on Direct3D 12 and `vcs-desc`'s tables answer it); the frame thread takes the title's calls a few at a time and declares its queues. The card's side of `mem` is kept in RAM until the Direct3D 12 one exists. Frame captures for sharing progress: the first presented frame and the last image, and one every `VCSTORE_CAPTURE_EVERY_S` seconds (off by default), at most 200, as PNGs in the run folder's `frames\` (read back from our own swap chain). Tested on the CPU (the no-title smoke test); not run on a title yet. |
-| Measurement | `bench` | **New.** Probes on the card; `replay-trace` replays a recorded run through `vcs-mem` on the CPU. |
+| Measurement | `bench` | **New.** Probes on the card; `replay-trace` replays a recorded run through `vcs-mem` on the CPU; `probe-faults` times a guard fault, a re-arm, a write-watch ask and a copy through `vcs-mem`'s Windows guards. |
 
 Measured so far (RTX 4090): the census of the title's memory
 (`docs/census-2026-11-30.md`), probe #2 for hot constants (design
@@ -80,8 +80,14 @@ part 1), and the replay of a 10-minute trace of the title
 what "always copy" copies (139 GB against 2,436 GB; 505 GB before the
 follow-up) and land 46 % (373 GB against 815 GB; 661 GB before), with
 no difference, for twice the faults (603,000 against 302,000 in 606 s).
+On the CPU (`docs/faults-2026-12-01.md`, `bench probe-faults`), one fault
+through `vcs-mem`'s Windows guards costs 1.5 to 2.0 µs (p99 under 130 µs
+with 16 threads faulting at once), against the 33 to 48 µs at which the
+copies saved would pay for it; but re-arming a block costs 3.1 ms, because
+`set_guard` asks `VirtualQuery` for each page, against 0.8 µs for the
+`VirtualProtect` alone.
 
-**Next:** the first boot of a title on VCStore (`vcstore run`), which should reach its first frames with nothing drawn; then the resource side's host pipelines and root signatures, `mem`'s card side on Direct3D 12 and `vcs-desc`'s tables behind the encoder, image and sampler descriptors, and the console's texture layouts.
+**Next:** re-arm guards without `VirtualQuery` (the page's own protection kept while it is open), then copy blocks that fault at most uses; the first boot of a title on VCStore (`vcstore run`), which should reach its first frames with nothing drawn; then the resource side's host pipelines and root signatures, `mem`'s card side on Direct3D 12 and `vcs-desc`'s tables behind the encoder, image and sampler descriptors, and the console's texture layouts.
 
 **Cards:** NVIDIA first (RTX 4090 for measurements); correctness checked on
 WARP and by AMD testers. Hardware ray tracing and DLSS come after
