@@ -72,6 +72,9 @@ pub struct Options {
     pub out: Option<PathBuf>,
     /// Every preset with both `mem`s, each in a child process.
     pub all: bool,
+    /// The workload options given on the command line (`--draws`, `--target`, ...), as
+    /// given: `--all` passes them to every child, on top of its preset.
+    pub overrides: Vec<String>,
 }
 
 impl Options {
@@ -86,13 +89,19 @@ impl Options {
         let mut lean = true;
         let mut coalesce = false;
         let mut set: Vec<(String, u32)> = Vec::new();
+        let mut overrides = Vec::new();
+        let (mut preset_given, mut mem_given) = (false, false);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
             let num = |v: String| v.parse::<u32>().map_err(|_| format!("{a}: not a number: {v}"));
             match a.as_str() {
-                "--preset" => preset = val()?,
+                "--preset" => {
+                    preset = val()?;
+                    preset_given = true;
+                }
                 "--mem" => {
+                    mem_given = true;
                     mem = match val()?.as_str() {
                         "copy" => MemKind::Copy,
                         "classes" => MemKind::Classes,
@@ -110,6 +119,7 @@ impl Options {
                     let (w, h) = v.split_once('x').ok_or(format!("--target WxH, not {v}"))?;
                     set.push(("--width".into(), num(w.to_owned())?));
                     set.push(("--height".into(), num(h.to_owned())?));
+                    overrides.extend([a.clone(), v]);
                 }
                 "--card" => {
                     lean = match val()?.as_str() {
@@ -119,10 +129,15 @@ impl Options {
                     }
                 }
                 "--draws" | "--dispatches" | "--lists" | "--compute-queues" | "--uploads" | "--in-flight" => {
-                    set.push((a.clone(), num(val()?)?));
+                    let v = val()?;
+                    set.push((a.clone(), num(v.clone())?));
+                    overrides.extend([a.clone(), v]);
                 }
                 _ => return Err(format!("unknown option {a}")),
             }
+        }
+        if all && (preset_given || mem_given) {
+            return Err("--all runs every preset with both mems: it cannot take --preset or --mem".to_owned());
         }
         let mut shape = Shape::preset(&preset).ok_or(format!("--preset light|town|outdoor, not {preset}"))?;
         for (k, v) in set {
@@ -148,6 +163,7 @@ impl Options {
             workers: workers.max(1),
             out,
             all,
+            overrides,
         })
     }
 }
@@ -967,10 +983,14 @@ fn child_args(o: &Options, preset: &str, mem: &str, sub: &Path) -> Vec<OsString>
         &o.workers.to_string(),
         "--card",
         if o.lean { "lean" } else { "ram" },
-        "--out",
     ] {
         a.push(s.into());
     }
+    if o.coalesce {
+        a.push("--coalesce".into());
+    }
+    a.extend(o.overrides.iter().map(OsString::from));
+    a.push("--out".into());
     a.push(sub.into());
     a
 }
@@ -1083,6 +1103,67 @@ mod tests {
             let sub = dir.join(format!("{preset}-{mem}"));
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join("row.tsv"), "stale\n").unwrap();
+        }
+    }
+
+    fn strings(args: &[OsString]) -> Vec<String> {
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn parse(args: &str) -> Result<Options, String> {
+        Options::parse(&args.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn children_get_every_explicit_override_on_top_of_their_preset() {
+        let o = parse(concat!(
+            "--all --coalesce --draws 100 --lists 5 --compute-queues 2 --uploads 3 ",
+            "--in-flight 3 --target 1280x720 --frames 1 --warmup 0 --workers 2 --card ram",
+        ))
+        .unwrap();
+        let args = strings(&child_args(&o, "town", "classes", Path::new("sub")));
+        assert_eq!(
+            args.join(" "),
+            concat!(
+                "probe-submit --preset town --mem classes --frames 1 --warmup 0 --workers 2 --card ram --coalesce ",
+                "--draws 100 --lists 5 --compute-queues 2 --uploads 3 --in-flight 3 --target 1280x720 --out sub",
+            )
+        );
+        // What the child makes of them: the overrides, and the preset's own value for the
+        // option not given (--dispatches).
+        let child = Options::parse(&args[1..]).unwrap();
+        assert!(child.coalesce && !child.lean);
+        assert_eq!((child.preset.as_str(), child.mem.name()), ("town", "classes"));
+        let want = Shape {
+            draws: 100,
+            lists: 5,
+            compute_queues: 2,
+            uploads: 3,
+            in_flight: 3,
+            width: 1280,
+            height: 720,
+            ..Shape::preset("town").unwrap()
+        };
+        assert_eq!(child.shape, want);
+        assert_ne!(Shape::preset("town").unwrap().draws, 100, "the test overrides a real default");
+    }
+
+    #[test]
+    fn children_keep_their_presets_without_overrides() {
+        let o = parse("--all --frames 1").unwrap();
+        for (preset, mem) in SWEEP {
+            let args = strings(&child_args(&o, preset, mem, Path::new("sub")));
+            let child = Options::parse(&args[1..]).unwrap();
+            assert_eq!(child.shape, Shape::preset(preset).unwrap(), "{preset}");
+            assert!(!child.coalesce);
+        }
+    }
+
+    #[test]
+    fn a_sweep_refuses_options_it_cannot_honour() {
+        for bad in ["--all --preset town", "--mem classes --all"] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("cannot take --preset or --mem"), "{bad}: {e}");
         }
     }
 

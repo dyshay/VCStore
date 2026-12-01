@@ -35,7 +35,8 @@ usage: bench probe-inplace [--warp] [--draws N] [--region-mb M] [--rewrite-pct K
   guards). Per frame: median, p90, p99 of each thread's busy time, translation,
   ExecuteCommandLists, mem staging and landing, the card's busy and idle time,
   counts. Defaults: outdoor, copy, 600 frames after 120. --all: every preset
-  with both mems, one child process each; fails if any child fails, and
+  with both mems, one child process each, with the other options given on
+  top of each preset (not --preset or --mem); fails if any child fails, and
   all.tsv holds only the rows of this sweep's children that succeeded.
   Uses the card: run it alone.
   Output: %LOCALAPPDATA%\\vcstore\\bench\\probe-submit-<preset>-<mem>-<time>\\";
