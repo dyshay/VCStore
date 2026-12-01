@@ -346,8 +346,11 @@ impl FrameThread {
                         }
                         // Where the title's main thread is (`VCSTORE_SAMPLE=1`), and the
                         // access violations the fault handler saw.
-                        if let Some((samples, modules, pieces)) = vcs_hle::sample::take() {
+                        if let Some((samples, modules, pieces, waits)) = vcs_hle::sample::take() {
                             tracing::info!(samples, ?modules, ?pieces, "the title's main thread, sampled (module hits; most-hit 64 KiB pieces: module, offset, hits)");
+                            if !waits.is_empty() {
+                                tracing::info!(?waits, "the title's main thread waiting in the system (caller module, caller offset, handle, time-out ms (-1 none), hits)");
+                            }
                         }
                         let [gaps, opened, answered, again, passed] = vcs_mem::win::handler::take_fault_counts();
                         if gaps + opened + answered + again + passed > 0 {
