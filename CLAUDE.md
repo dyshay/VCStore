@@ -40,4 +40,5 @@ Read `docs/plans/2026-11-30-vcstore-design.md` first.
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 9. **Keep the README current.** A PR that adds a part, changes what a part
    can do, or brings new measurements updates the "Where it stands" table
-   and the "Next" line of `README.md` in the same PR.
+   and the "Next" line of `README.md` in the same PR, and the "How it works"
+   diagram when a part changes its role or the data flow.

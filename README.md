@@ -8,6 +8,46 @@ memory in step between the CPU and a PC graphics card.
 their own; they do not run a title together yet. Design:
 `docs/plans/2026-11-30-vcstore-design.md` and `-design-2.md`.
 
+## How it works
+
+```mermaid
+flowchart LR
+    T["Title executable<br/>(your own copy)"] --> L["vcs-loader<br/>loads and binds it"]
+    L --> HLE["vcs-hle<br/>the console's APIs"]
+    HLE -- "command list calls" --> F["vcs-gpu-front<br/>decodes calls into works"]
+    HLE -- "memory changes<br/>(allocations, files, DirectStorage)" --> M
+    F --> G["vcs-graph<br/>segments between memory waits"]
+    G -- "each segment: reads, writes,<br/>unnamed writes" --> M["vcs-mem<br/>classes per range over time"]
+    S["vcs-shader<br/>RDNA2 → DXIL"] --> R["vcs-res / vcs-pipeline<br/>pipelines, textures, samplers"]
+    R --> B
+    D["vcs-desc<br/>console descriptors → host heap"] --> B
+    G --> B["vcs-gpu-back<br/>Direct3D 12 queues, barriers,<br/>pacing, presentation"]
+    M -- "staged uploads<br/>(only what changed)" --> B
+    B --> C[("Graphics card")]
+    C -- "landings<br/>(only what the card changed)" --> M
+```
+
+1. **Load.** `vcs-loader` maps the title's executable; `vcs-hle` answers its
+   calls to the console's system libraries.
+2. **Memory.** The console shares one memory between the CPU and the graphics
+   chip; a PC has two. `vcs-mem` gives every address range a class that can
+   change over time (card only, CPU→card hot or cold, card→CPU, read by us,
+   or shared) and moves only what each class needs: it copies changed pages
+   up before the work that reads them, and lands only the bytes the card
+   changed. Every write the HLE makes into title memory goes through it.
+3. **Commands.** The title records command lists; `vcs-gpu-front` decodes
+   them into works that say what they read and write, and `vcs-graph` cuts
+   them into segments at memory waits, translated on worker threads.
+4. **Shaders and resources.** `vcs-shader` translates the console's GPU
+   programs to DXIL once (cached, same key for preload and game);
+   `vcs-res` builds pipelines and detiles textures; `vcs-desc` maps the
+   descriptors the title writes in its memory onto the host's view heap.
+5. **Card.** `vcs-gpu-back` runs the segments on Direct3D 12 queues, in
+   order, with the barriers they need, lands labels and fences as their
+   queue passes them, and presents frames.
+6. **Measure.** `bench` replays recorded traces against an "always copy"
+   oracle and runs probes on the card.
+
 ## Where it stands
 
 | Part | Crate | State |
