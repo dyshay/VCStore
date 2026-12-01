@@ -561,10 +561,46 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        let me = std::ptr::from_ref(self) as usize;
+        let mut serials = serials();
+        if serials.get(&self.packet[5]) == Some(&me) {
+            serials.remove(&self.packet[5]);
+        }
+        drop(serials);
         if !self.source.is_null() {
             release(self.source);
         }
     }
+}
+
+/// The live pipelines by the serial their packet carries (dword 5), which
+/// is how a list's stream names them.
+fn serials() -> std::sync::MutexGuard<'static, HashMap<u32, usize>> {
+    static SERIALS: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+    SERIALS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The host pipeline of the title pipeline whose packet carries `serial`,
+/// and the root signature it was made under (one of ours, which its
+/// translated shaders' bindings define, not the title's): `None` while it is
+/// being made, when it cannot be made, or for a serial no live pipeline
+/// has. The first ask queues it on the pipeline workers; this never waits
+/// for a compile, so a recording thread may ask for every work.
+#[cfg(windows)]
+#[must_use]
+pub fn host_pipeline_of(
+    serial: u32,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12PipelineState, windows::Win32::Graphics::Direct3D12::ID3D12RootSignature)> {
+    let this = {
+        let serials = serials();
+        let this = *serials.get(&serial)? as This;
+        // Held under the lock: the pipeline cannot be freed meanwhile (its
+        // drop takes the lock to leave the map).
+        object::add_ref_alive(this).then_some(this)?
+    };
+    let made = make::made_or_start(&pipeline(this).host).map(|h| (h.pso.clone(), h.root.clone()));
+    release(this);
+    made
 }
 
 /// Stage names, in description order.
@@ -790,9 +826,13 @@ fn hand_out(
     });
     let address = std::ptr::from_ref(&*pipeline) as u64;
     pipeline.packet = packet(address, kinds);
+    let serial = pipeline.packet[5];
     #[cfg(windows)]
     let pointer = address as usize;
     let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    if result == crate::object::S_OK {
+        serials().insert(serial, address as usize);
+    }
     #[cfg(windows)]
     if let Some(trace) = trace {
         trace.record(if result == crate::object::S_OK { pointer } else { 0 }, result);
@@ -2488,6 +2528,58 @@ mod tests {
         assert_eq!(create_derived_graphics(std::ptr::null(), src, 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut e), E_INVALIDARG);
         assert_eq!(release_pipeline(d), 0);
         assert_eq!(release_pipeline(src), 0);
+    }
+
+    /// Pipelines are found by the serial of their packet while they live: a
+    /// pipeline with no host device has no host pipeline (asked without
+    /// waiting), and a released one is not found.
+    #[test]
+    fn pipelines_are_found_by_their_serial_while_they_live() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let cs = ComputeHead { root: std::ptr::null(), stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+        let mut p = std::ptr::null();
+        assert_eq!(create_compute(std::ptr::null(), &cs, &PIPELINE_IIDS[0], &mut p), S_OK);
+        let serial = crate::pipeline_serial(p);
+        assert_eq!(serials().get(&serial), Some(&(p as usize)));
+        let began = std::time::Instant::now();
+        if crate::host::host_made().is_none() {
+            assert!(host_pipeline_of(serial).is_none());
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "never waits");
+        assert!(object::is_alive(p), "the ask leaves the count as it was");
+        assert_eq!(release_pipeline(p), 0);
+        assert!(serials().get(&serial).is_none());
+        assert!(host_pipeline_of(serial).is_none());
+    }
+
+    /// Device test (`VCSTORE_TEST_DEVICE=warp`; returns at once without):
+    /// a console compute program, made into a pipeline by the title's call,
+    /// gets a real host pipeline and root signature on the device, made by a
+    /// worker after the first ask (asked again until it is there).
+    #[test]
+    fn a_console_compute_program_gets_a_host_pipeline_on_the_device() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let cs = ComputeHead { root: std::ptr::null(), stage: Bytecode { code: container.as_ptr(), size: container.len() } };
+        let mut p = std::ptr::null();
+        assert_eq!(create_compute_x(std::ptr::null(), &cs, 0, std::ptr::null(), &PIPELINE_IIDS[0], &mut p), S_OK);
+        let serial = crate::pipeline_serial(p);
+        let began = std::time::Instant::now();
+        let made = loop {
+            if let Some(made) = host_pipeline_of(serial) {
+                break Some(made);
+            }
+            if make::missing_now(&pipeline(p).host) || began.elapsed() > std::time::Duration::from_secs(60) {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(made.is_some(), "no host pipeline: {:?}", pipeline(p).shaders);
+        assert_eq!(release_pipeline(p), 0);
     }
 
     /// Serializing is refused with every blob null; the title's pipeline

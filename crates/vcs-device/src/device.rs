@@ -435,6 +435,20 @@ impl GpuSide for DeviceLayer {
         vcs_res::root::create_blob(size, out)
     }
 
+    /// Translated shaders in `dir`, the host pipeline library and the list of
+    /// pipelines to start early beside it (`pipelines`).
+    fn use_shader_cache(&self, dir: std::path::PathBuf) {
+        vcs_res::pipeline::known::use_library(dir);
+    }
+
+    fn precompile(&self, container: &[u8]) -> Result<bool, String> {
+        vcs_res::shader_cache::precompile(container)
+    }
+
+    fn save_pipeline_cache(&self) {
+        vcs_res::pipeline::save_pipeline_cache();
+    }
+
     fn frames_begun(&self) -> u64 {
         frame::presents()
     }

@@ -14,7 +14,8 @@
 //!    host, back end, lander and pacing, the window and its flip-model swap chain.
 //! 5. **`gpu-front`** ([`crate::plug`]), then the seams that need it: the HLE's GPU side,
 //!    the resource side's seams (descriptor heaps probed on the device, the frame clock,
-//!    the console device).
+//!    the console device) and its host device (host pipelines made on it, its own lists
+//!    run on the graphics queue).
 //! 6. **The frame thread**: takes each frame `gpu-front` hands over and runs it through
 //!    the work graph's runner (workers translate, one thread submits).
 //! 7. **The title's main thread**; the main thread pumps the window's messages until
@@ -353,6 +354,15 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             device: plugged.device,
             ..Default::default()
         });
+        // The resource side makes host pipelines (and its own passes) on this device;
+        // its lists run on the graphics queue through the back end's inbox.
+        if let Some(b) = g.backend.as_ref() {
+            let submission = vcs_gpu_back::d3d12::ResSubmission::new(Arc::clone(&g.host), Arc::clone(b.inbox()));
+            let adapter = vcs_res::host::adapter_of(&g.device);
+            if let Err(e) = vcs_res::host::install(g.device.clone(), adapter, Box::new(submission)) {
+                tracing::warn!(%e, "the resource side has no host device: no host pipelines");
+            }
+        }
         let backend = g.backend.take().context("the back end")?;
         let recorder = Recorder::new(Arc::clone(&g.host), plugged.encoder);
         let runner = Runner::new(Arc::new(recorder), backend, Arc::clone(&g.waits), vcs_graph::Config::default());

@@ -94,6 +94,18 @@ pub fn install(
         .map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "the host was installed already"))
 }
 
+/// The adapter `device` was made on, for [`install`]; `None` if the system
+/// does not name it.
+#[must_use]
+pub fn adapter_of(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid).ok()
+    }
+}
+
 /// The host if it has been installed. In tests with
 /// `VCSTORE_TEST_DEVICE=warp`, a WARP device on a queue of its own
 /// ([`crate::seam::fake::OwnQueue`]) the first time it is asked for.

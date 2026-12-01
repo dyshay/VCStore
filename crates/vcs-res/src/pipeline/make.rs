@@ -630,6 +630,12 @@ pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
 }
 
+/// Whether `p` is settled without a host pipeline (refused or untranslated).
+#[cfg(test)]
+pub(crate) fn missing_now(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)

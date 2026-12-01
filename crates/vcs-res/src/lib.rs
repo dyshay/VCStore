@@ -92,6 +92,9 @@ pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
     signature::layout(this).map(|(s, a)| (s, a.to_vec()))
 }
 
+#[cfg(windows)]
+pub use pipeline::host_pipeline_of;
+
 /// The serial a pipeline's packet carries (dword 5), which names it in a
 /// list's stream; 0 for null.
 #[cfg(windows)]
