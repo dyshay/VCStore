@@ -507,6 +507,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcs-desc"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "vcs-formats"
 version = "0.1.0"
 
