@@ -562,6 +562,7 @@ dependencies = [
  "vcs-gpu-back",
  "vcs-graph",
  "vcs-mem",
+ "vcs-shader",
  "windows",
 ]
 

@@ -543,3 +543,344 @@ fn clears_of_title_targets_are_recorded() {
         });
     }
 }
+
+/// A work as it reaches the encoder in a run: the title's calls written into a list's
+/// stream, decoded, gathered into the work's state, and read back from its words.
+fn from_stream(calls: &[Call], bind: Bind, op: &Call) -> Work {
+    let mut stream = Vec::new();
+    for c in calls {
+        crate::stream::put(&mut stream, c);
+    }
+    let decoded = crate::stream::decode(&stream).unwrap_or_else(|_| panic!("the stream decodes"));
+    let mut state = State::default();
+    for (_, c) in &decoded.calls {
+        state.apply(c);
+    }
+    Work::read(&Work::words(&state, Some(bind), op, &Footprint::default())).expect("the work reads back")
+}
+
+/// A compute program as the console's compiler hands it over (registers, code,
+/// metadata): one wave32 thread that stores the two root constants in s2-s3 at bytes 0
+/// and 4 of the root read-write view whose address is in s0-s1.
+fn console_store_program() -> Vec<u8> {
+    let code: [u32; 12] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0301, // s_mov_b32 s5, s1
+        0xBE86_03C1, // s_mov_b32 s6, -1
+        0xBE87_03FF, // s_mov_b32 s7, (a raw buffer's last word)
+        0x1101_4FAC,
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x7E04_0203, // v_mov_b32 v2, s3
+        0xE070_0000, // buffer_store_dword v1, off, s[4:7], 0
+        0x8001_0100,
+        0xE070_0004, // buffer_store_dword v2, off, s[4:7], 0 offset:4
+        0x8001_0200,
+        0xBF81_0000, // s_endpgm
+    ];
+    let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // Registers: one thread, wave32, four user registers.
+    let mut packet = vec![0u8; 0x1c];
+    packet[0x0c..0x0e].copy_from_slice(&1u16.to_le_bytes());
+    packet[0x0e..0x10].copy_from_slice(&1u16.to_le_bytes());
+    packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    packet[0x12..0x14].copy_from_slice(&(1u16 << 4).to_le_bytes());
+    packet[0x18..0x1c].copy_from_slice(&(4u32 << 1).to_le_bytes());
+    // Metadata (version 3): a root read-write view at root parameter 0 (s0-s1), two
+    // root constants at parameter 1 (s2-s3).
+    let record = |kind: u8, root: u8, dwords: u8, user: u8, slot: u8| {
+        let mut r = [0u8; 32];
+        r[0] = 0x41;
+        r[4] = kind;
+        r[5] = root;
+        r[16..20].copy_from_slice(&4u32.to_le_bytes());
+        r[20] = dwords;
+        r[21] = user;
+        r[22] = slot;
+        r[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        r
+    };
+    let mut meta = vec![0u8; 0x38];
+    meta[0] = 3;
+    meta.extend(record(3, 1, 4, 0, 0));
+    meta.extend(record(2, 0, 2, 2, 1));
+    let mut end = [0u8; 32];
+    end[0] = 0x43;
+    meta.extend(end);
+    let size = (meta.len() - 0x14) as u32;
+    meta[4..8].copy_from_slice(&size.to_le_bytes());
+    vcs_shader::loose_compute(&packet, &code, &meta).expect("a container")
+}
+
+/// Where the translator's own test host's root signature takes the arguments: user
+/// data of each stage at its own parameter (in stage order), root views after them as
+/// root descriptors, by slot then kind (`vcs_shader::emit::host::Host::root_signature_for`).
+fn test_host_binding(stages: &[&vcs_shader::emit::HostShader]) -> crate::binding::Binding {
+    use crate::binding::{Binding, RootView, StageBinding, UserWord, ViewKind, ViewUse, Word};
+    let mut views: Vec<(u8, u8)> = stages
+        .iter()
+        .flat_map(|s| {
+            s.root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(s.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(s.root_uavs.iter().map(|&r| (r, 2)))
+        })
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    let first_view = stages.len() as u32;
+    Binding {
+        stages: stages
+            .iter()
+            .enumerate()
+            .map(|(i, s)| StageBinding {
+                user: Some((i as u32, s.user_data_dwords().max(1))),
+                words: s
+                    .user_data
+                    .iter()
+                    .map(|u| UserWord {
+                        index: u.index,
+                        slot: u32::from(u.slot),
+                        dword: u.dword,
+                        word: match u.root {
+                            vcs_shader::RootType::Constants => Word::Constant,
+                            vcs_shader::RootType::Table => Word::Table,
+                            _ => Word::Zero,
+                        },
+                    })
+                    .collect(),
+                views: views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (slot, kind))| match kind {
+                        0 => s.root_cbvs.contains(slot),
+                        1 => s.root_srvs.contains(slot),
+                        _ => s.root_uavs.contains(slot),
+                    })
+                    .map(|(n, &(slot, kind))| RootView {
+                        slot: u32::from(slot),
+                        param: first_view + n as u32,
+                        kind: [ViewKind::Cbv, ViewKind::Srv, ViewKind::Uav][usize::from(kind)],
+                        table: false,
+                        biased: false,
+                        use_: ViewUse::Title,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        rects: false,
+        mesh: false,
+    }
+}
+
+/// A dispatch of a translated console program, from the title's calls in a list's
+/// stream: its root constants reach the program's user data and its root read-write
+/// view the card's copy of title memory, where the program writes them.
+#[test]
+fn a_translated_dispatch_writes_title_memory_through_a_root_uav() {
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let cs = vcs_shader::emit::translate(&console_store_program()).expect("the program translates");
+    assert_eq!(cs.root_uavs, [0], "parameter 0 is a root read-write view");
+    let host = vcs_shader::emit::host::Host { device: device.clone() };
+    let (root, pipeline) = host.compute_pipeline(&cs).expect("a host pipeline");
+    let commands = D3d12Commands::new(Objects {
+        memory: memory.clone(),
+        root: Some(root),
+        pipeline: Some(pipeline),
+        binding: Some(std::sync::Arc::new(test_host_binding(&[&cs]))),
+    });
+    let w = from_stream(
+        &[
+            Call::SetPipeline(PipelineId(9)),
+            Call::SetRoot { bind: Bind::Compute, slot: 0, value: RootValue::Uav(BASE + 0x300) },
+            Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Constants { offset: 1, values: vec![0xB0B0_0002] } },
+            Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Constants { offset: 0, values: vec![0xA0A0_0001] } },
+            // Graphics arguments do not reach a dispatch.
+            Call::SetRoot { bind: Bind::Graphics, slot: 1, value: RootValue::Constants { offset: 0, values: vec![7, 7] } },
+        ],
+        Bind::Compute,
+        &Call::Dispatch { x: 1, y: 1, z: 1 },
+    );
+    rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+    let bytes = rig.read_buffer(&memory, 0x300, 8);
+    assert_eq!(&bytes[..4], &0xA0A0_0001u32.to_le_bytes());
+    assert_eq!(&bytes[4..], &0xB0B0_0002u32.to_le_bytes());
+}
+
+/// A pixel stage in the translated shaders' binding scheme: its colour is user data
+/// (`b0` in space 0), dwords 0-3 of the title's root constants at parameter 2.
+const USER_PS: &str = r"
+cbuffer UserData : register(b0, space0) { uint4 colour; };
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps() : SV_Target { return asfloat(colour); }
+";
+
+/// A draw from the title's calls in a list's stream, into the host copy of a render
+/// target the title made: the pipeline's own root signature (user data per stage, as
+/// translated shaders take it), the title's root constants put where the pixel stage
+/// reads them, the target, viewport and scissor; the colour lands in the title's target.
+#[test]
+fn a_draw_with_user_data_fills_a_title_render_target() {
+    use vcs_gpu_back::{TitleResourceDesc, TitleResources};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    // The stages as the translator describes them: the vertex stage reads no user data,
+    // the pixel stage four dwords of root parameter 2.
+    let stage = |stage, words: u32| vcs_shader::emit::HostShader {
+        stage,
+        dxil: Vec::new(),
+        user_data: (0..words)
+            .map(|i| vcs_shader::emit::UserData { index: i, slot: 2, root: vcs_shader::RootType::Constants, dword: i })
+            .collect(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        ray_queries: vcs_shader::emit::RayQueries::default(),
+    };
+    let (vs_s, ps_s) = (stage(vcs_shader::HwStage::Vs, 0), stage(vcs_shader::HwStage::Ps, 4));
+    let host = vcs_shader::emit::host::Host { device: device.clone() };
+    let root = host
+        .root_signature_for(&[(&vs_s, D3D12_SHADER_VISIBILITY_VERTEX), (&ps_s, D3D12_SHADER_VISIBILITY_PIXEL)])
+        .expect("root signature");
+    let vs = compile(USER_PS, "vs", "vs_5_1");
+    let ps = compile(USER_PS, "ps", "ps_5_1");
+    // SAFETY: plain object creation; the root signature outlives the call.
+    let pipeline = unsafe {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&raw const desc).expect("pipeline")
+    };
+    let commands = D3d12Commands::new(Objects {
+        memory,
+        root: Some(root),
+        pipeline: Some(pipeline),
+        binding: Some(std::sync::Arc::new(test_host_binding(&[&vs_s, &ps_s]))),
+    });
+    // The title's render target, as the device layer tells the host of it.
+    let id = 21;
+    rig.host
+        .created(
+            ResourceId(id),
+            &TitleResourceDesc {
+                dimension: 3,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+                sample_count: 1,
+                flags: 0x1,
+            },
+        )
+        .expect("made");
+    let rt = rig.host.resource(ResourceId(id)).expect("registered");
+    let view = TargetView { sub: Subresource::new(id, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    let w = from_stream(
+        &[
+            Call::SetPipeline(PipelineId(3)),
+            Call::SetRoot {
+                bind: Bind::Graphics,
+                slot: 2,
+                value: RootValue::Constants { offset: 0, values: [0.0f32, 1.0, 1.0, 1.0].map(f32::to_bits).to_vec() },
+            },
+            Call::SetTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32),
+            Call::SetTargets { colors: vec![view], depth: None },
+            Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+            Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+        ],
+        Bind::Graphics,
+        &Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 },
+    );
+    rig.run(|r| {
+        // The graph's barrier from the common state the title's resources start in.
+        // SAFETY: an open list of ours; the resource is live.
+        unsafe { r.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
+        commands.record(&rig.host, r, &w, &[]).expect("recorded");
+    });
+    let pixels = read_texture(&rig, &rt, 16, 16);
+    assert_eq!(&pixels[..4], &[0, 255, 255, 255]);
+    assert_eq!(&pixels[256 * 12 + 4 * 12..256 * 12 + 4 * 12 + 4], &[0, 255, 255, 255]);
+}
+
+/// A work whose pipeline the host does not have, whose root view has no card copy, or
+/// whose root view the title did not set, is skipped with its reason.
+#[test]
+fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
+    use crate::binding::{Binding, RootView, StageBinding, ViewKind, ViewUse};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let none = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });
+    let dispatch = |calls: &[Call]| from_stream(calls, Bind::Compute, &Call::Dispatch { x: 1, y: 1, z: 1 });
+    let code = compile(CS, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        (root, device.CreateComputePipelineState::<ID3D12PipelineState>(&raw const desc).expect("pipeline"))
+    };
+    let binding = Binding {
+        stages: vec![StageBinding {
+            user: Some((0, 1)),
+            words: Vec::new(),
+            views: vec![RootView { slot: 3, param: 1, kind: ViewKind::Uav, table: false, biased: false, use_: ViewUse::Title }],
+        }],
+        rects: false,
+        mesh: false,
+    };
+    let some = D3d12Commands::new(Objects {
+        memory,
+        root: Some(root),
+        pipeline: Some(pipeline),
+        binding: Some(std::sync::Arc::new(binding)),
+    });
+    let mut rec = rig.host.open(HostKind::Direct).expect("open");
+    let pipeline_only = [Call::SetPipeline(PipelineId(1))];
+    assert_eq!(none.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[]), Err(Skip::Missing("pipeline")));
+    let outside = [
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot { bind: Bind::Compute, slot: 3, value: RootValue::Uav(BASE + LEN + 64) },
+    ];
+    assert_eq!(some.record(&rig.host, &mut rec, &dispatch(&outside), &[]), Err(NO_CARD_COPY));
+    assert_eq!(
+        some.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[]),
+        Err(Skip::Missing("a root view the shader reads (not set)"))
+    );
+    drop(rig.host.close(rec).expect("close"));
+}
+
+/// The console program of the dispatch test translates (no device needed): its root
+/// read-write view is a host root view, its constants two dwords of user data.
+#[test]
+fn the_console_store_program_translates() {
+    let cs = vcs_shader::emit::translate(&console_store_program()).expect("the program translates");
+    assert_eq!(cs.root_uavs, [0]);
+    let words: Vec<_> = cs.user_data.iter().map(|u| (u.slot, u.dword, u.root)).collect();
+    assert!(words.contains(&(1, 0, vcs_shader::RootType::Constants)), "{words:?}");
+    assert!(words.contains(&(1, 1, vcs_shader::RootType::Constants)), "{words:?}");
+}

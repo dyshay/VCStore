@@ -23,5 +23,10 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# Device tests draw and dispatch with translated shaders and the translator's host
+# pipelines.
+[target.'cfg(windows)'.dev-dependencies]
+vcs-shader = { workspace = true, features = ["host"] }
+
 [lints]
 workspace = true
