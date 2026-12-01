@@ -60,7 +60,7 @@ struct World {
     id: HeapId,
 }
 
-/// A visible heap of 64 views (direct 16, ring 16..63, null 63) and a title heap of
+/// A visible heap of 64 views (direct 16, guard 16, ring 17..63, null 63) and a title heap of
 /// `slots` slots at `BASE`, bound.
 fn world(slots: u32, staging: u32) -> World {
     let mut title = FakeTitle::new();
@@ -99,16 +99,73 @@ impl World {
 fn layout_regions() {
     let l = Layout::new(Layout::NVIDIA_VIEWS, Layout::DIRECT_DEFAULT).unwrap();
     assert_eq!(l.null_slot(), 999_999);
-    assert_eq!(l.ring(), 720_896..999_999);
-    assert_eq!(l.ring().len(), 279_103);
-    assert_eq!(Layout::new(10, 9), Err(LayoutError::NoRing));
-    assert!(Layout::new(10, 8).is_ok());
+    assert_eq!(l.guard(), 720_896);
+    assert_eq!(l.ring(), 720_897..999_999);
+    assert_eq!(l.ring().len(), 279_102);
+    assert_eq!(Layout::new(10, 8), Err(LayoutError::NoRing));
+    assert!(Layout::new(10, 7).is_ok());
 }
 
 #[test]
-fn null_slot_is_written_at_start() {
+fn null_and_guard_slots_are_written_at_start() {
     let w = world(8, 8);
     assert_eq!(w.host.at(63), Some(None));
+    assert_eq!(w.host.at(16), Some(None));
+}
+
+#[test]
+fn the_guard_is_never_given_to_a_table_and_stays_null() {
+    // The translator clamps a computed whole-heap index to the guard: it must read null
+    // whatever the ring holds.
+    let mut w = world(24, 64);
+    for s in 0..24 {
+        w.put(s, buffer(0x1000 * u64::from(s + 1)));
+    }
+    w.check();
+    for fence in 1..=40u64 {
+        match w.table(fence as u32 % 20, &[Usage::Uav; 5], fence) {
+            Ok(Bound::Ring(at)) => assert!(at > 16 && at + 5 <= 63, "{at}"),
+            Ok(Bound::Direct(_)) => unreachable!(),
+            Err(DescError::RingFull { wait_for }) => w.heap.retire(wait_for),
+            Err(e) => panic!("{e:?}"),
+        }
+        assert_eq!(w.host.at(16), Some(None));
+    }
+    // A direct heap rebound keeps it null too.
+    w.heap.set_direct(None);
+    w.check();
+    assert_eq!(w.host.at(16), Some(None));
+}
+
+#[test]
+fn a_resource_placed_again_makes_its_direct_slots_again() {
+    let mut w = world(24, 32);
+    w.put(1, buffer(0x1_0000));
+    w.put(2, image(0x1_0000));
+    w.put(3, buffer(0x2_0000));
+    w.check();
+    assert_eq!(w.host.at(1).unwrap().unwrap().generation, 0);
+    let made = w.host.made;
+    // The core places a new resource over 0x1_0000..0x1_8000: new generation, then the call.
+    w.host.generation = 1;
+    assert_eq!(w.heap.resource_moved(0x1_0000..0x1_8000), 2);
+    // Nothing happens until the check that precedes the next submission.
+    assert_eq!(w.host.at(1).unwrap().unwrap().generation, 0);
+    w.check();
+    assert_eq!(w.host.at(1).unwrap().unwrap().generation, 1);
+    assert_eq!(w.host.at(2).unwrap().unwrap().generation, 1);
+    // The slot naming another resource keeps its view.
+    assert_eq!(w.host.at(3).unwrap().unwrap().generation, 0);
+    assert_eq!(w.host.made, made + 2);
+    assert_eq!(w.heap.counters().moved, 2);
+    // A slot rewritten to name another address is no longer found by the old one.
+    w.put(1, buffer(0x9_0000));
+    w.check();
+    assert_eq!(w.heap.resource_moved(0x1_0000..0x1_0001), 1);
+    assert_eq!(w.heap.resource_moved(0x9_0000..0x9_0001), 1);
+    // Nothing names an empty range or a range nothing views.
+    assert_eq!(w.heap.resource_moved(0x5_0000..0x6_0000), 0);
+    assert_eq!(w.heap.resource_moved(0x1_0000..0x1_0000), 0);
 }
 
 #[test]

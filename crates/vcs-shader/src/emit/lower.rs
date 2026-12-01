@@ -9460,7 +9460,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.direct_clamp(a.param, sampler, index))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9500,7 +9501,24 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.direct_clamp(a.param, sampler, index))
+    }
+
+    /// `index`, read through root parameter `param`, clamped to the direct region's guard
+    /// when the parameter is a whole heap ([`super::shader::direct_bounds`]): the program
+    /// computed it, and past the direct region the host keeps per-submission tables.
+    fn direct_clamp(&mut self, param: usize, sampler: bool, index: V) -> V {
+        let [views, samplers] = super::shader::direct_bounds();
+        let bound = match self.x.native.layout.get(param).map(|p| p.root) {
+            Some(RootType::ResourceHeap) if !sampler => views,
+            Some(RootType::SamplerHeap) if sampler => samplers,
+            _ => 0,
+        };
+        if bound == 0 {
+            return index;
+        }
+        self.s.clamp_direct(self.cur, index, bound)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

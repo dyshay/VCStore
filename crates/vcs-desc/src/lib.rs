@@ -14,24 +14,34 @@
 //! - [`cache`]: host views made once per content (words, generation, usage) in a staging
 //!   heap, evicted least recently used first, never while in use this frame.
 //! - [`ring`]: the ring's runs, freed in order by fence.
+//! - [`samplers`]: the title's samplers on the host's sampler heap (2,048): a direct
+//!   region, a guard, and tables by content; "ran out" is said, never aliased.
 //! - [`host`]: the one trait behind which D3D12 sits ([`host::Host`]), and a fake.
 //! - [`d3d12`] (Windows): the heaps on a device and the probe of the view limit.
 //!
 //! # The view limit
 //!
-//! The resource side asks for the host's view heap limit once, at start, before any
-//! translation ([`ProbedLimit`]; `vcs-res`'s `seam::Descriptors::probe_view_limit`).
-//! The null slot it gives is the one translated shaders clamp view indices to.
+//! The resource side asks for the host's heaps once, at start, before any translation
+//! ([`ProbedLimit`]; `vcs-res`'s `seam::Descriptors::probe_view_limit`, which returns
+//! [`HostHeaps`]). They enter the translation key, and translated shaders clamp to them:
+//! an index into the view heap past its end reads the null slot, and an index a program
+//! computes into a whole heap reads at most the guard right after its direct region
+//! ([`Layout::guard`], [`SamplerLayout::guard`]), never the tables past it.
+//!
+//! # What the core must call
+//!
+//! - At start: probe ([`d3d12::probe_view_limit`]), choose the layouts, give them to
+//!   `vcs-res`'s `Descriptors` seam.
+//! - Per submission: [`DescHeap::check_at_submission`] and
+//!   [`SamplerHeap::check_at_submission`], then tables; [`DescHeap::retire`] and
+//!   [`SamplerHeap::retire`] as fences pass.
+//! - When a resource is placed again at an address the title's views name: bump the
+//!   generation [`Host::generation`] gives for it, then [`DescHeap::resource_moved`].
 //!
 //! # Left for later
 //!
-//! - **Samplers on the host.** They decode ([`decode::Sampler`]) but are not placed: the
-//!   host's shader-visible sampler heap holds 2,048, the console's far more.
 //! - **Content dedup** is cut from milestone A by the design; [`cache`] is here because
 //!   staging views must live somewhere, and keying them by content costs nothing more.
-//! - **Generations**: the core must tell `desc` when a resource is placed again at an
-//!   address a direct slot names, so the slot is made again (the table path already keys
-//!   by generation).
 
 pub mod cache;
 pub mod decode;
@@ -39,16 +49,55 @@ pub mod heap;
 pub mod host;
 pub mod interp;
 pub mod ring;
+pub mod samplers;
 
 #[cfg(windows)]
 pub mod d3d12;
 
 pub use cache::{CacheCounters, CacheError, ViewCache, ViewKey};
 pub use decode::{BufferView, Dim, ImageView, Invalid, Sampler, Sel, View, decode_view};
-pub use heap::{Bound, CheckReport, Counters, DescError, DescHeap, HeapId, Layout, TitleHeap};
+pub use heap::{
+    Bound, CheckReport, Counters, DescError, DescHeap, HeapId, Layout, LayoutError, TitleHeap,
+};
 pub use host::{FakeHost, Host, HostSlot, MakeError, Staged, Usage};
 pub use interp::{FakeTitle, Interpreted};
 pub use ring::{Fence, Ring, RingError};
+pub use samplers::{
+    HOST_SAMPLERS, SamplerCounters, SamplerError, SamplerHeap, SamplerLayout, TitleSamplerHeap,
+};
+
+/// The host's heaps as translations depend on them: the view heap's layout (its size,
+/// hence its null slot, and its direct region) and the sampler heap's direct region.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HostHeaps {
+    /// The view heap.
+    pub views: Layout,
+    /// The sampler heap.
+    pub samplers: SamplerLayout,
+}
+
+impl HostHeaps {
+    /// The default layouts over a probed view limit.
+    ///
+    /// # Errors
+    /// If the limit leaves no room for the default direct region and a ring.
+    pub fn over(limit: ViewLimit) -> Result<Self, LayoutError> {
+        Ok(Self {
+            views: Layout::new(limit.views, Layout::DIRECT_DEFAULT)?,
+            samplers: SamplerLayout::default(),
+        })
+    }
+
+    /// What translated shaders clamp to: `[null slot, view guard, sampler guard]`.
+    #[must_use]
+    pub const fn clamps(&self) -> [u32; 3] {
+        [
+            self.views.null_slot(),
+            self.views.guard(),
+            self.samplers.guard(),
+        ]
+    }
+}
 
 use std::sync::OnceLock;
 
