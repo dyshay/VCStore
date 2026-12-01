@@ -5,12 +5,15 @@
 //! run, and it has a second to save) and then ends the process. Closing the
 //! title's window does the same here; a new launch then starts `vcstore`
 //! again, which waits for this process to be gone.
+//!
+//! The title's top-level window is also the run's only window: `vcstore` presents into
+//! it ([`title_window`]), as the console presents to the title's screen.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -190,12 +193,34 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     CONSTRAINED.unregister(registration);
 }
 
-/// The window procedure a title window had before ours. the GPU side's
-/// `title_window` looks for this property by its name too, to know the
-/// title's window from the others of the process.
+/// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("vcstore.wndproc");
 /// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
 const BACKDROP_PROP: PCWSTR = w!("vcstore.backdrop");
+
+/// The title's window ([`title_window`]): 0 until the title makes a top-level window.
+static TITLE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// The window the title presents to: the first top-level window it made that still
+/// exists (`None` before it makes one, or once that one is destroyed, until it makes
+/// another). It is the run's only window: `vcstore` makes its swap chain on it at the
+/// first present after it exists, and closing it ends the title ([`close_request`]).
+#[must_use]
+pub fn title_window() -> Option<isize> {
+    Some(TITLE_WINDOW.load(Ordering::Acquire)).filter(|&h| h != 0)
+}
+
+/// A window the title made: a top-level one becomes `slot`'s if `slot` holds none.
+fn note_created(slot: &AtomicIsize, hwnd: isize, top_level: bool) {
+    if top_level && hwnd != 0 {
+        let _ = slot.compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// A window of the title's is destroyed: `slot` lets it go if it held it.
+fn note_destroyed(slot: &AtomicIsize, hwnd: isize) {
+    let _ = slot.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+}
 
 /// Fullscreen, the English keyboard and the mouse capture are asked for
 /// (`=1`, or the F1 menu): left unset, the window and input stay as before.
@@ -778,6 +803,8 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
+    // SAFETY: a plain query on the window just made.
+    note_created(&TITLE_WINDOW, hwnd as isize, unsafe { wm::GetParent(hwnd) }.is_null());
 }
 
 fn client_xy(lparam: LPARAM) -> (i32, i32) {
@@ -925,6 +952,7 @@ extern "system" fn window_proc(
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
+            note_destroyed(&TITLE_WINDOW, hwnd as isize);
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
@@ -1131,13 +1159,6 @@ fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'stat
         wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
         _ => None,
     }
-}
-
-/// The player closed a window of the host's own (`vcstore run` presents into one beside
-/// the title's): the title ends as when its own window is closed ([`end_title`]), not
-/// by the C runtime's exit under its live threads, where its exit handlers assert.
-pub fn close_requested(why: &'static str) {
-    end_title(why, Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -1799,6 +1820,7 @@ mod tests {
     /// whatever name the title gives at creation or sets later.
     #[test]
     fn top_level_windows_are_captioned_vcstore() {
+        let _one = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(WINDOW_TITLE, "VCStore");
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(0, w!("STATIC"), w!("a title's own name"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
@@ -1822,6 +1844,7 @@ mod tests {
 
     #[test]
     fn hooked_windows_still_reach_the_title_procedure() {
+        let _one = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
@@ -1850,6 +1873,40 @@ mod tests {
         }
     }
 
+    /// Held by the tests that make windows through the hook: each sees no other.
+    static WINDOWS: Mutex<()> = Mutex::new(());
+
+    /// The first top-level window the title makes is the one presented to, until it is
+    /// destroyed; child windows and later top-level ones never take its place.
+    #[test]
+    fn the_first_top_level_window_is_the_titles_until_it_goes() {
+        let slot = AtomicIsize::new(0);
+        note_created(&slot, 0x10, false); // a child window
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+        note_created(&slot, 0x20, true);
+        note_created(&slot, 0x30, true); // a second top-level window
+        assert_eq!(slot.load(Ordering::Acquire), 0x20);
+        note_destroyed(&slot, 0x30);
+        assert_eq!(slot.load(Ordering::Acquire), 0x20, "another window's end changes nothing");
+        note_destroyed(&slot, 0x20);
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+        note_created(&slot, 0x40, true);
+        assert_eq!(slot.load(Ordering::Acquire), 0x40, "a window made after it takes its place");
+    }
+
+    /// A top-level window made through the hook is known as the title's while it lives.
+    #[test]
+    fn a_hooked_top_level_window_is_presented_to() {
+        let _one = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(0, w!("STATIC"), w!("screen"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+        assert!(!hwnd.is_null());
+        assert_eq!(title_window(), Some(hwnd as isize), "no other window of the title's lives");
+        // SAFETY: our window.
+        unsafe { wm::DestroyWindow(hwnd) };
+        assert_ne!(title_window(), Some(hwnd as isize), "a destroyed window is never presented to");
+    }
+
     thread_local! {
         /// The system commands `recording` received, low four bits cleared.
         static COMMANDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1873,6 +1930,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_menu_never_reaches_the_title() {
+        let _one = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
