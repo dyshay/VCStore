@@ -203,6 +203,7 @@ impl FrameThread {
         mut runner: Runner<Recorder<D3d12Host, plug::AnyEncoder>, Backend<D3d12Host, Bridge>, CpuWaits>,
         mem: Arc<SharedMem>,
         waits: Arc<CpuWaits>,
+        encoded: Option<Arc<vcs_gpu_front::EncodeStats>>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -242,6 +243,11 @@ impl FrameThread {
                             waits = ?waits.counters(),
                             "every 5 s"
                         );
+                        // What the card ran of the title's works, and why the rest did not
+                        // run, by kind and reason.
+                        if let Some(e) = &encoded {
+                            tracing::info!("encoded: {e}");
+                        }
                     }
                 }
             })
@@ -371,6 +377,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             runner,
             Arc::clone(&mem),
             Arc::clone(&g.waits),
+            plugged.encoded.clone(),
         )?);
     }
     log_seams(run.gpu, mem_what);
