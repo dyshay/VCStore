@@ -896,7 +896,7 @@ fn the_console_store_program_translates() {
 fn a_composition_draws_its_plane_scaled_into_the_output() {
     let Some((device, _one)) = device() else { return };
     let rig = Rig::new(device.clone());
-    let plane = texture(&device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("plane");
+    let plane = texture(&device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("plane");
     let output = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("output");
     rig.host.register(ResourceId(1), &plane, ResKind::Texture);
     rig.host.set_output(Some(output.clone()));
@@ -911,13 +911,14 @@ fn a_composition_draws_its_plane_scaled_into_the_output() {
         let mut heap = ViewHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1).expect("rtv heap");
         let rtv = heap.take();
         let half = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 32 };
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::COMMON, vcs_graph::State::RENDER_TARGET)]);
         // SAFETY: an open list of ours; the plane is a render target.
         unsafe {
             device.CreateRenderTargetView(&plane, None, rtv);
             r.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
             r.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], Some(&[half]));
-            r.list.ResourceBarrier(&[transition(&plane, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
         }
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::RENDER_TARGET, vcs_graph::State::SHADER_RESOURCE)]);
     });
     let planes = [vcs_graph::Plane {
         sub: Subresource::new(1, 0),
@@ -926,7 +927,12 @@ fn a_composition_draws_its_plane_scaled_into_the_output() {
         scaling: vcs_graph::Scaling::Default,
         token: 0,
     }];
-    rig.run(|r| HostCommands::compose(&commands, &rig.host, r, vcs_graph::Queue::GRAPHICS, &planes));
+    // Nine compositions: the first's read-backs of the plane and the output (as the
+    // graph leaves a plane: a shader resource) are read at the ninth; the debug layer
+    // says nothing of their barriers.
+    for _ in 0..9 {
+        rig.run(|r| HostCommands::compose(&commands, &rig.host, r, vcs_graph::Queue::GRAPHICS, &planes));
+    }
     let row = read_texture(&rig, &output, 16, 16);
     assert_eq!(&row[..4], &[255, 0, 0, 255], "the left half: red");
     assert_eq!(&row[15 * 4..16 * 4], &[0, 255, 0, 255], "the right half: green");
@@ -963,17 +969,18 @@ fn a_composed_plane_is_what_the_capture_shows() {
     .expect("window");
     let mut chain = SwapChain::new(&rig.host, rig.queue, hwnd, 64, 32, DXGI_FORMAT_R8G8B8A8_UNORM).expect("swap chain");
     assert!(rig.host.output().is_some(), "the chain gives the host its output");
-    let plane = texture(&device, 128, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("plane");
+    let plane = texture(&device, 128, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("plane");
     rig.host.register(ResourceId(1), &plane, ResKind::Texture);
     rig.run(|r| {
         let mut heap = ViewHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1).expect("rtv heap");
         let rtv = heap.take();
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::COMMON, vcs_graph::State::RENDER_TARGET)]);
         // SAFETY: an open list of ours; the plane is a render target.
         unsafe {
             device.CreateRenderTargetView(&plane, None, rtv);
             r.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None);
-            r.list.ResourceBarrier(&[transition(&plane, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
         }
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::RENDER_TARGET, vcs_graph::State::SHADER_RESOURCE)]);
     });
     let commands = D3d12Commands::new(Objects {
         memory: buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory"),
@@ -1009,4 +1016,10 @@ fn a_composed_plane_is_what_the_capture_shows() {
     }
     let errors = rig.host.debug_errors();
     assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}
+
+/// Plane 1 from `before` to `after`, as the graph's barriers are made on this host.
+fn plane_to(rig: &Rig, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
+    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(Subresource::new(1, 0)), before, after };
+    vcs_gpu_back::barrier::translate(rig.host.model(), &b, ResKind::Texture, HostKind::Direct)
 }
