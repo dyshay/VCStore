@@ -556,7 +556,9 @@ pub extern "system" fn create_placed(
 }
 
 /// Device method `CreatePlacedResourceX(address, desc, state, clear, iid, out)`: at an
-/// address the title owns.
+/// address the title owns. Also `CreatePlacedResourceX1`, which passes the newer
+/// description (read here by its leading plain fields) and a layout where the state is
+/// (no layout value has the indirect-argument state's bit).
 pub extern "system" fn create_at_address(
     _: This,
     address: u64,
@@ -571,6 +573,84 @@ pub extern "system" fn create_at_address(
         return E_INVALIDARG;
     };
     make(desc, HeapProperties::default(), address, None, state, iid, out)
+}
+
+/// The formats a creation names its views may be cast to.
+fn castable_list(count: u32, formats: *const u32) -> Box<[u32]> {
+    if formats.is_null() || count == 0 {
+        Box::default()
+    } else {
+        // SAFETY: the title passes `count` formats.
+        unsafe { std::slice::from_raw_parts(formats, count as usize) }.into()
+    }
+}
+
+/// A placed resource at `offset` in heap `h`, from the plain description `desc` (null
+/// for none).
+#[allow(clippy::too_many_arguments)]
+fn placed(h: This, offset: u64, desc: Option<ResourceDesc>, state: u32, castable: Box<[u32]>, iid: *const Iid, out: *mut This) -> HRESULT {
+    let Some(desc) = desc else {
+        return E_INVALIDARG;
+    };
+    if h.is_null() {
+        return E_INVALIDARG;
+    }
+    let heap = heap(h);
+    make_castable(&desc, heap.desc.properties, heap.address + offset, None, state, castable, iid, out)
+}
+
+/// Device method `CreatePlacedResource1(heap, offset, desc1, state, clear, iid, out)`:
+/// [`create_placed`] for the newer description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_placed1(_: This, h: This, offset: u64, desc: *const ResourceDesc1, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    placed(h, offset, unsafe { desc.as_ref() }.map(ResourceDesc1::plain), state, Box::default(), iid, out)
+}
+
+/// Device method `CreatePlacedResource2(heap, offset, desc1, initial layout, clear,
+/// castable format count, castable formats, iid, out)`: [`create_placed1`] in a layout
+/// rather than a state (the work graph starts every resource in the common state either
+/// way), keeping the formats its views may be cast to.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_placed2(
+    _: This,
+    h: This,
+    offset: u64,
+    desc: *const ResourceDesc1,
+    _layout: u32,
+    _clear: *const u8,
+    castable_count: u32,
+    castable: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    placed(h, offset, unsafe { desc.as_ref() }.map(ResourceDesc1::plain), 0, castable_list(castable_count, castable), iid, out)
+}
+
+/// Device methods `CreateComponentPlacedResourceX(addresses, desc, state, clear, iid,
+/// out)` and `CreateComponentPlacedResourceX1` (the console's description: the plain one
+/// followed by colour-compression options, which change nothing here): a resource whose
+/// parts the title places at addresses of its own. Every form of the addresses starts
+/// with the samples' (or the whole resource's); the compression and hierarchical-depth
+/// metadata the others place are not emulated, so the resource lies at that first
+/// address.
+pub extern "system" fn create_component_placed(_: This, addresses: *const u64, desc: *const ResourceDesc, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes its addresses and a description (null is tolerated).
+    let (Some(&address), Some(desc)) = (unsafe { addresses.as_ref() }, unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make(desc, HeapProperties::default(), address, None, state, iid, out)
+}
+
+/// Device method `CreateComponentPlacedResourceX2(addresses, desc1, initial layout,
+/// clear, iid, out)`: [`create_component_placed`] for the newer description, in a layout.
+pub extern "system" fn create_component_placed2(_: This, addresses: *const u64, desc: *const ResourceDesc1, _layout: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes its addresses and a description (null is tolerated).
+    let (Some(&address), Some(desc)) = (unsafe { addresses.as_ref() }, unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make(&desc.plain(), HeapProperties::default(), address, None, 0, iid, out)
 }
 
 /// Bytes of the view description a raw view starts with: the standard shader-resource
@@ -863,9 +943,15 @@ pub extern "system" fn copyable_footprints1(
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 6] {
+pub fn device_methods() -> [(usize, *const ()); 12] {
     [
         (0x130, copyable_footprints as *const ()),
+        (0x160, create_at_address as *const ()),
+        (0x168, create_component_placed as *const ()),
+        (0x268, create_component_placed as *const ()),
+        (0x370, create_placed1 as *const ()),
+        (0x400, create_placed2 as *const ()),
+        (0x430, create_component_placed2 as *const ()),
         (0x2e0, create_committed1 as *const ()),
         (0x2f8, allocation_info1 as *const ()),
         (0x360, allocation_info2 as *const ()),
@@ -1126,6 +1212,43 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// The newer placed creations lie in their heap at their offset, from the newer
+    /// description, the newest with its castable formats; component-placed resources lie
+    /// at their first address; the plain address-placed one at its address.
+    #[test]
+    fn placed_resources_of_every_version_lie_where_they_are_placed() {
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let hd = HeapDesc { size: 4 << 20, properties: HeapProperties::default(), alignment: 0, flags: 0 };
+        let mut h = null;
+        assert_eq!(create_heap(null, &hd, &HEAP_IIDS[0], &mut h), S_OK);
+        let d1 = desc1(texture(64, 64, 1, 0, 0));
+        let mut r = null;
+        assert_eq!(create_placed1(null, h, PAGE, &d1, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((gpu_address(r), resource(r).desc.width), (heap_address(h) + PAGE, 64));
+        assert_eq!(release(r), 0);
+        let castable = [28u32];
+        assert_eq!(create_placed2(null, h, 2 * PAGE, &d1, 0, clear, 1, castable.as_ptr(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((gpu_address(r), castable_formats(r)), (heap_address(h) + 2 * PAGE, &castable[..]));
+        assert_eq!(release(r), 0);
+        assert_eq!(create_placed1(null, null, 0, &d1, 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG, "no heap");
+        assert_eq!(create_placed2(null, h, 0, std::ptr::null(), 0, clear, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+        // Depth samples, then hierarchical depth: the resource lies at the samples.
+        let at = heap_address(h);
+        let parts = [at + MSAA / 2, at + MSAA - PAGE];
+        let tex = texture(64, 64, 1, 0, DEPTH_STENCIL);
+        assert_eq!(create_component_placed(null, parts.as_ptr(), &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), parts[0]);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_component_placed2(null, parts.as_ptr(), &desc1(tex), 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), parts[0]);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_component_placed(null, std::ptr::null(), &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+        assert_eq!(create_at_address(null, at + 3 * PAGE, &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), at + 3 * PAGE);
+        assert_eq!(release(r), 0);
+        assert_eq!(heap_release(h), 0);
     }
 
     /// The committed creations with a protected session take the description of their
