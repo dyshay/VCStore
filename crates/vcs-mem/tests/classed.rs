@@ -85,7 +85,10 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
         script.records().into_iter().map(Ok),
         &mut test,
         &mut oracle,
-        Checks { at_retire: true },
+        Checks {
+            at_retire: true,
+            ..Checks::default()
+        },
     )
     .unwrap();
     assert!(report.agrees(), "{:#?}", report.divergences);

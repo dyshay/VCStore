@@ -21,7 +21,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use crate::card::{CardMemory, CardSubmission, FakeCard, FakeTitle, TitleMemory};
+use crate::card::{
+    CardMemory, CardSubmission, FakeCard, FakeTitle, TitleMemory, buffer_len, part_of,
+};
 use crate::class::{Cause, Class, ClassBook, ClassCounters};
 use crate::iface::{
     Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission,
@@ -147,16 +149,9 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
         self.last_writer(phys).is_some()
     }
 
-    /// The parts of `phys` a GPU write in flight covers.
-    pub(crate) fn in_flight_parts(&self, phys: PhysSpan) -> Vec<Span> {
-        self.in_flight
-            .get(&phys.backing)
-            .map_or_else(Vec::new, |m| {
-                m.overlapping(phys.span)
-                    .into_iter()
-                    .map(|(s, _)| s)
-                    .collect()
-            })
+    /// The GPU writes in flight over a backing, by the fence of their last writer.
+    pub(crate) fn in_flight_map(&self, backing: Backing) -> Option<&RangeMap<Fence>> {
+        self.in_flight.get(&backing)
     }
 
     fn last_writer(&self, phys: PhysSpan) -> Option<Fence> {
@@ -185,7 +180,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
             let piece = PhysSpan::new(phys.backing, part);
             let at = va + (part.start - phys.span.start);
             let t = Instant::now();
-            buf.resize(part.len() as usize, 0);
+            buf.resize(buffer_len(&self.title, part.len()), 0);
             self.title.read(at, piece, &mut buf)?;
             self.card.upload(piece, &buf)?;
             self.book.note_copy_in(piece, t.elapsed().as_nanos() as u64);
@@ -197,7 +192,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     /// Lands `phys` as submission `fence` left it, through a view of each part.
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
-        let mut buf = vec![0; phys.span.len() as usize];
+        let mut buf = vec![0; buffer_len(&self.title, phys.span.len())];
         self.card.read_back(fence, phys, &mut buf)?;
         // Each physical byte is written once, through the first view that shows it: the
         // others show the same bytes.
@@ -206,7 +201,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
             for part in done.gaps(piece.span) {
                 let from = (part.start - phys.span.start) as usize;
                 let at = va.start + (part.start - piece.span.start);
-                let bytes = &buf[from..from + part.len() as usize];
+                let bytes = part_of(&buf, from, part.len());
                 self.title
                     .write(at, PhysSpan::new(phys.backing, part), bytes)?;
                 done.insert(part, ());

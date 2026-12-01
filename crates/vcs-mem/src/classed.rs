@@ -41,7 +41,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::card::{
-    CardMemory, CardSubmission, DIGEST_START, FakeCard, FakeTitle, Staging, TitleMemory, digest,
+    CardMemory, CardSubmission, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs, Staging,
+    TitleMemory, buffer_len, part_of,
 };
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
@@ -438,7 +439,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for part in self.on_card_parts(phys) {
             let piece = PhysSpan::new(phys.backing, part);
             let t = Instant::now();
-            let mut buf = vec![0; part.len() as usize];
+            let mut buf = vec![0; buffer_len(&self.title, part.len())];
             self.card.read_now(piece, &mut buf)?;
             if let Some(m) = self.on_card.get_mut(&phys.backing) {
                 m.remove(part);
@@ -515,10 +516,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if want == b.guard {
             return;
         }
-        for (va, _) in self.space.views_of(block_phys(key)) {
+        for (va, phys) in self.space.views_of(block_phys(key)) {
             self.os.set_guard(va, want);
             if want != Guard::Open {
                 self.stats.guarded_bytes += va.len();
+                self.ranges.book_mut().note_watched(phys);
             }
         }
         if let Some(b) = self.blocks.get_mut(&key) {
@@ -541,6 +543,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 let at = va.start + (part.start - phys.span.start);
                 self.os.set_guard(Span::new(at, at + part.len()), guard);
                 self.stats.guarded_bytes += part.len();
+                self.ranges
+                    .book_mut()
+                    .note_watched(PhysSpan::new(phys.backing, part));
             }
         }
     }
@@ -552,6 +557,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for (va, phys) in self.space.views_of(block_phys(key)) {
             self.stats.watch_asks += 1;
             self.stats.watch_asked_bytes += va.len();
+            self.ranges.book_mut().note_watched(phys);
             for w in self.os.take_written(va) {
                 let start = phys.span.start + (w.start - va.start);
                 self.stale(PhysSpan::new(
@@ -773,7 +779,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let piece = PhysSpan::new(phys.backing, part);
             let at = va + (part.start - phys.span.start);
             let t = Instant::now();
-            buf.resize(part.len() as usize, 0);
+            buf.resize(buffer_len(&self.title, part.len()), 0);
             self.title.read(at, piece, &mut buf)?;
             staging.push(piece, &buf);
             self.ranges
@@ -788,7 +794,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Lands `phys` as submission `fence` left it.
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
-        let mut buf = vec![0; phys.span.len() as usize];
+        let mut buf = vec![0; buffer_len(&self.title, phys.span.len())];
         self.card.read_back(fence, phys, &mut buf)?;
         self.write_title(phys, &buf)?;
         // Newer than anything left on the card there.
@@ -807,7 +813,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             for part in done.gaps(piece.span) {
                 let from = (part.start - phys.span.start) as usize;
                 let at = va.start + (part.start - piece.span.start);
-                let bytes = &buf[from..from + part.len() as usize];
+                let bytes = part_of(buf, from, part.len());
                 self.title
                     .write(at, PhysSpan::new(phys.backing, part), bytes)?;
                 done.insert(part, ());
@@ -1400,7 +1406,9 @@ impl FakeClassMem {
             cfg,
         )
     }
+}
 
+impl<T: TitleMemory, C: CardMemory> ClassMem<T, C, FakeOs> {
     /// Takes the faults an access to `va` of this kind would take, as the OS would
     /// deliver them, until none is left. A fault that is not ours is the title's own: the
     /// fake lets the access through (the oracle has no guards to refuse it either).
@@ -1423,11 +1431,11 @@ impl FakeClassMem {
     }
 }
 
-impl Harness for FakeClassMem {
+impl<T: FakeTitleSide, C: FakeCardSide> Harness for ClassMem<T, C, FakeOs> {
     fn cpu_write(&mut self, span: Span, seed: u64) -> Result<(), MemError> {
         for (va, phys) in self.space.resolve(span)? {
             self.take_faults(va, true)?;
-            self.title.pages.fill(phys, seed);
+            self.title.fill(phys, seed);
             self.os.wrote(va);
         }
         Ok(())
@@ -1445,53 +1453,65 @@ impl Harness for FakeClassMem {
                 }
                 self.os.wrote(va);
             }
-            self.title.pages.fill(phys, seed);
+            self.title.fill(phys, seed);
         }
         Ok(())
     }
 
     fn phys_write(&mut self, phys: PhysSpan, seed: u64) {
-        self.title.pages.fill(phys, seed);
+        self.title.fill(phys, seed);
     }
 
     fn cpu_digest(&mut self, span: Span) -> Result<u64, MemError> {
-        let mut d = DIGEST_START;
+        let mut runs = Runs::new();
         for (va, phys) in self.space.resolve(span)? {
             self.take_faults(va, false)?;
-            let mut buf = vec![0; phys.span.len() as usize];
-            self.title.pages.read(phys, &mut buf);
-            d = digest(d, &buf);
+            self.title.runs(phys, &mut runs);
         }
-        Ok(d)
+        Ok(runs.digest())
     }
 
     fn card_digests(&self) -> &[(Fence, u64)] {
         self.card.digests()
     }
 
+    fn submit_unnamed(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        self.submit_with_unnamed(sub, unnamed)
+    }
+
+    fn in_flight_parts(&self, span: Span) -> Vec<Span> {
+        crate::replay::in_flight_parts(&self.space, span, |b| self.in_flight.get(&b))
+    }
+
     fn peek_all(&mut self) -> Vec<(Span, u64)> {
-        let (pages, card) = (&self.title.pages, &self.card.pages);
-        let on_card = &self.on_card;
-        let in_flight = &self.in_flight;
-        crate::replay::digests_of_space(&self.space, |phys, out| {
-            pages.read(phys, out);
+        crate::replay::digests_of_space(&self.space, |phys| {
+            let mut runs = Runs::new();
             // What the title would read there: a fault lands the card's bytes.
-            if let Some(m) = on_card.get(&phys.backing) {
-                for (part, ()) in m.overlapping(phys.span) {
-                    let at = (part.start - phys.span.start) as usize;
-                    card.read(
-                        PhysSpan::new(phys.backing, part),
-                        &mut out[at..at + part.len() as usize],
-                    );
-                }
-            }
-            if let Some(m) = in_flight.get(&phys.backing) {
-                for (part, _) in m.overlapping(phys.span) {
-                    let at = (part.start - phys.span.start) as usize;
-                    out[at..at + part.len() as usize].fill(0);
-                }
-            }
+            crate::replay::look(
+                &self.title,
+                &self.card,
+                phys,
+                self.on_card.get(&phys.backing),
+                self.in_flight.get(&phys.backing),
+                &mut runs,
+            );
+            runs.digest()
         })
+    }
+
+    fn peek(&mut self, span: Span) -> Option<u64> {
+        let mut runs = Runs::new();
+        for (_, phys) in self.space.resolve(span).ok()? {
+            crate::replay::look(
+                &self.title,
+                &self.card,
+                phys,
+                self.on_card.get(&phys.backing),
+                self.in_flight.get(&phys.backing),
+                &mut runs,
+            );
+        }
+        Some(runs.digest())
     }
 }
 
@@ -1551,7 +1571,10 @@ mod tests {
                 .map(|event| Ok(Record { nanos: 0, event })),
             mem,
             &mut FakeAlwaysCopy::fake(),
-            Checks { at_retire: true },
+            Checks {
+                at_retire: true,
+                ..Checks::default()
+            },
         )
         .unwrap()
     }

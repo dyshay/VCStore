@@ -39,7 +39,9 @@ pub struct CardSubmission {
 pub struct Staging {
     /// The submission that owns it.
     pub fence: Fence,
-    slices: Vec<(PhysSpan, usize)>,
+    /// Where each slice goes, where its bytes start and how many there are (none when the
+    /// sides keep versions, [`TitleMemory::carries_bytes`]).
+    slices: Vec<(PhysSpan, usize, usize)>,
     bytes: Vec<u8>,
 }
 
@@ -56,16 +58,15 @@ impl Staging {
 
     /// Adds `bytes`, to go to `to` on the card.
     pub fn push(&mut self, to: PhysSpan, bytes: &[u8]) {
-        self.slices.push((to, self.bytes.len()));
+        self.slices.push((to, self.bytes.len(), bytes.len()));
         self.bytes.extend_from_slice(bytes);
     }
 
     /// Each slice and its bytes, in the order pushed.
     pub fn slices(&self) -> impl Iterator<Item = (PhysSpan, &[u8])> + '_ {
-        self.slices.iter().map(|&(to, at)| {
-            let len = to.span.len() as usize;
-            (to, &self.bytes[at..at + len])
-        })
+        self.slices
+            .iter()
+            .map(|&(to, at, len)| (to, &self.bytes[at..at + len]))
     }
 
     /// Bytes held.
@@ -74,10 +75,10 @@ impl Staging {
         self.bytes.len()
     }
 
-    /// Whether it holds nothing.
+    /// Whether it holds no slice.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.slices.is_empty()
     }
 }
 
@@ -126,6 +127,93 @@ pub trait TitleMemory {
     fn read(&mut self, at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
     /// Writes `bytes` at `at`.
     fn write(&mut self, at: Addr, phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError>;
+    /// Whether the two sides move bytes. Sides that keep versions instead
+    /// ([`crate::versions`], for replaying a recorded run whose copies add up to terabytes)
+    /// say no: `mem` then hands them empty buffers, and they move what they keep between
+    /// themselves, by physical span.
+    fn carries_bytes(&self) -> bool {
+        true
+    }
+}
+
+/// The length of a buffer for `len` bytes: none when the sides keep versions.
+pub(crate) fn buffer_len<T: TitleMemory>(title: &T, len: u64) -> usize {
+    if title.carries_bytes() {
+        len as usize
+    } else {
+        0
+    }
+}
+
+/// `len` bytes of `buf` from `from`, or nothing when the sides keep versions (`buf` empty).
+pub(crate) fn part_of(buf: &[u8], from: usize, len: u64) -> &[u8] {
+    if buf.is_empty() {
+        &[]
+    } else {
+        &buf[from..from + len as usize]
+    }
+}
+
+/// What a fake side holds over a range, as runs of equal values (a byte, or a version):
+/// what the replay compares, without keeping the bytes. Equal contents give equal runs,
+/// however they were split.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Runs {
+    runs: Vec<(u64, u64)>,
+}
+
+impl Runs {
+    /// No run.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { runs: Vec::new() }
+    }
+
+    /// Appends `len` units of `value`, joined to the last run if it has the same value.
+    pub fn push(&mut self, len: u64, value: u64) {
+        if len == 0 {
+            return;
+        }
+        match self.runs.last_mut() {
+            Some((n, v)) if *v == value => *n += len,
+            _ => self.runs.push((len, value)),
+        }
+    }
+
+    /// The runs, in order: (length, value).
+    #[must_use]
+    pub fn runs(&self) -> &[(u64, u64)] {
+        &self.runs
+    }
+
+    /// A digest of the runs.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        let mut d = DIGEST_START;
+        for &(n, v) in &self.runs {
+            d = digest(d, &n.to_le_bytes());
+            d = digest(d, &v.to_le_bytes());
+        }
+        d
+    }
+}
+
+/// A fake side the replay can look into.
+pub trait Contents {
+    /// Appends what the side holds over `phys` to `out`; what was never written is 0.
+    fn runs(&self, phys: PhysSpan, out: &mut Runs);
+}
+
+/// A fake title side the replay can write ([`crate::replay::Harness`]).
+pub trait FakeTitleSide: TitleMemory + Contents {
+    /// Writes [`pattern`] bytes of `seed` over `phys` (or its version).
+    fn fill(&mut self, phys: PhysSpan, seed: u64);
+}
+
+/// A fake card side the replay can look into.
+pub trait FakeCardSide: CardMemory + Contents {
+    /// Per submission, the digest of what it read on the card, in its declared order.
+    fn digests(&self) -> &[(Fence, u64)];
 }
 
 const PAGE: u64 = 4096;
@@ -237,6 +325,41 @@ impl TitleMemory for FakeTitle {
     fn write(&mut self, _at: Addr, phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
         self.pages.write(phys, bytes);
         Ok(())
+    }
+}
+
+impl Pages {
+    /// The bytes of `phys` as runs.
+    fn runs(&self, phys: PhysSpan, out: &mut Runs) {
+        let mut buf = vec![0; phys.span.len() as usize];
+        self.read(phys, &mut buf);
+        for b in buf {
+            out.push(1, u64::from(b));
+        }
+    }
+}
+
+impl Contents for FakeTitle {
+    fn runs(&self, phys: PhysSpan, out: &mut Runs) {
+        self.pages.runs(phys, out);
+    }
+}
+
+impl FakeTitleSide for FakeTitle {
+    fn fill(&mut self, phys: PhysSpan, seed: u64) {
+        self.pages.fill(phys, seed);
+    }
+}
+
+impl Contents for FakeCard {
+    fn runs(&self, phys: PhysSpan, out: &mut Runs) {
+        self.pages.runs(phys, out);
+    }
+}
+
+impl FakeCardSide for FakeCard {
+    fn digests(&self) -> &[(Fence, u64)] {
+        &self.digests
     }
 }
 
@@ -377,6 +500,28 @@ mod tests {
         let mut zero = vec![1; 8];
         pages.read(p(100_000, 100_008), &mut zero);
         assert_eq!(zero, vec![0; 8], "unwritten bytes read as zero");
+    }
+
+    #[test]
+    fn runs_join_equal_values_however_split() {
+        let mut a = Runs::new();
+        a.push(3, 7);
+        a.push(2, 7);
+        a.push(0, 9);
+        a.push(1, 8);
+        let mut b = Runs::new();
+        b.push(5, 7);
+        b.push(1, 8);
+        assert_eq!(a, b);
+        assert_eq!(a.digest(), b.digest());
+        assert_eq!(a.runs(), &[(5, 7), (1, 8)]);
+        let mut st = Staging::new(Fence(1));
+        st.push(p(0, 16), &[]);
+        assert!(
+            !st.is_empty(),
+            "a slice with no bytes (versions) is still a slice"
+        );
+        assert_eq!(st.slices().next().map(|(_, b)| b.len()), Some(0));
     }
 
     #[test]

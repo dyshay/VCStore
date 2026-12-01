@@ -136,7 +136,10 @@ fn whole_memories_compare_at_every_retire() {
         TraceReader::new(bytes.as_slice()).unwrap(),
         &mut FakeAlwaysCopy::fake(),
         &mut FakeAlwaysCopy::fake(),
-        vcs_mem::Checks { at_retire: true },
+        vcs_mem::Checks {
+            at_retire: true,
+            ..vcs_mem::Checks::default()
+        },
     )
     .unwrap();
     assert!(report.agrees(), "{:#?}", report.divergences);

@@ -22,6 +22,13 @@
 //!    watched (write-watch, guards elsewhere) and the safety rule. Faults and protections
 //!    go through [`Guards`] ([`FakeOs`] in tests).
 //!
+//! Then a recorded run of the title replays through both (`bench replay-trace`):
+//!
+//! 7. **Trace version 2** ([`trace`]): unnamed card writes, accesses through an alias,
+//!    reads racing the card; the recorder's **side file** ([`side`]) merged in.
+//! 8. **Version sides** ([`versions`]): the fakes keep which write put each range's bytes
+//!    there instead of the bytes, so terabytes of copies replay in megabytes.
+//!
 //! # The interface, from `VIctory`'s HLE
 //!
 //! `VIctory`'s HLE reaches its GPU crate by 105 paths (`docs/import-map.md`). Those that
@@ -87,9 +94,6 @@
 //! - **Threads**: [`Mem`] takes `&mut self`; the shared front the HLE's threads and the
 //!   fault handler need (no lock the submitting thread holds) comes with the Windows
 //!   guards.
-//! - **An index from physical ranges to views**: [`AddressSpace::views_of`] scans every
-//!   view, enough for the oracle and the replay; [`ClassMem`] calls it to guard a block
-//!   on every view, so the real title needs the index.
 //! - **The game's [`TitleMemory`] and [`CardMemory`]**: a copy that fails instead of
 //!   faulting (`VIctory` `safecopy.rs` is a TAKE module) and D3D12 buffers with a readback
 //!   after each submission.
@@ -103,11 +107,16 @@ pub mod iface;
 pub mod range_map;
 pub mod ranges;
 pub mod replay;
+pub mod side;
 pub mod space;
 pub mod span;
 pub mod trace;
+pub mod versions;
 
-pub use card::{CardMemory, CardSubmission, FakeCard, FakeTitle, Staging, TitleMemory};
+pub use card::{
+    CardMemory, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
+    Staging, TitleMemory,
+};
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};
 pub use classed::{ClassMem, Config, FakeClassMem, MechStats, Phase};
 pub use copy::{AlwaysCopy, CopyStats, FakeAlwaysCopy};
@@ -119,6 +128,8 @@ pub use iface::{
 pub use range_map::{Piece, RangeMap};
 pub use ranges::{Ranges, Seen};
 pub use replay::{Checks, Harness, ReplayReport, replay, replay_against_oracle, replay_with};
+pub use side::{SideReader, SideSummary, WithSide};
 pub use space::AddressSpace;
 pub use span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
-pub use trace::{Event, Recorder, TraceReader, TraceWriter};
+pub use trace::{CpuAccess, Event, Recorder, TraceReader, TraceWriter};
+pub use versions::{VersionAlwaysCopy, VersionCard, VersionClassMem, VersionTitle, version_sides};
