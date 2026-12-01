@@ -296,8 +296,9 @@ fn range(first: u32, count: u32, total: u32) -> Result<(u32, u32), EncodeError> 
 
 /// The image words of `view` of `resource`.
 pub fn image(resource: &Resource, view: &ViewDesc) -> Result<ImageView, EncodeError> {
+    // A view that names no format reads a typeless resource as its family's usual member.
     let format = if view.format == 0 {
-        resource.format
+        formats::typed(resource.format)
     } else {
         view.format
     };

@@ -280,6 +280,23 @@ pub fn gpu_format(format: u32) -> Option<GpuFormat> {
     })
 }
 
+/// The typed format a view of a typeless format reads with when it names none (the
+/// texture layout library describes textures by their resource format, often typeless):
+/// the family's float or unsigned-normalised member; the format itself if typed.
+#[must_use]
+pub const fn typed(format: u32) -> u32 {
+    match format {
+        1 | 5 | 9 | 15 | 23 | 27 | 33 | 48 | 60 | 70 | 73 | 76 | 79 | 82 | 94 | 97 => format + 1,
+        19 => 21,
+        39 => 41,
+        44 => 46,
+        53 => 56,
+        90 => 87,
+        92 => 88,
+        _ => format,
+    }
+}
+
 /// A host format that reads what a GPU format stores, and which host channel holds each
 /// of the GPU's X..W (`channel[k]` for the GPU's channel k).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
