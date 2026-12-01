@@ -41,6 +41,12 @@ pub trait Resolve {
     fn generation(&self, _view: &View) -> u32 {
         0
     }
+    /// A host texture for an image view whose address no texture resource holds (the
+    /// title made the view from memory and a layout of its own, with no resource): one
+    /// made from the view's own description. Default: none.
+    fn image(&self, _view: &crate::decode::ImageView) -> Option<(ID3D12Resource, HostResource)> {
+        None
+    }
 }
 
 /// [`D3d12Maker`] from the card's words: host views and samplers that read what the
@@ -67,9 +73,16 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             View::Buffer(b) => b.address,
             View::Image(i) => i.address,
         };
-        let made = self
-            .resolve
-            .resolve(address)
+        let mut found = self.resolve.resolve(address);
+        // An image whose address lies in title memory but in no texture: a texture of the
+        // view's own description.
+        if let View::Image(i) = view
+            && found.as_ref().is_none_or(|(_, info)| info.texture.is_none())
+            && let Some(t) = self.resolve.image(i)
+        {
+            found = Some(t);
+        }
+        let made = found
             .ok_or(MakeError("no host resource holds the address"))
             .and_then(|(resource, info)| Ok((resource, host_view(view, usage, &info)?)));
         let (resource, h) = made.inspect_err(|e| note_unmade(e.0, address))?;

@@ -1054,7 +1054,12 @@ pub type Textures = dyn Fn(u64) -> Option<(ID3D12Resource, vcs_desc::views::Host
 pub struct CardResolve {
     pub card: Arc<CardShared>,
     pub textures: Option<Arc<Textures>>,
+    /// Host textures for image views no texture resource holds (made from the view).
+    pub images: Option<Arc<Images>>,
 }
+
+/// A host texture for an image view no texture resource holds.
+pub type Images = dyn Fn(&vcs_desc::ImageView) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> + Send + Sync;
 
 impl vcs_desc::d3d12::Resolve for CardResolve {
     fn resolve(&self, address: u64) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
@@ -1063,6 +1068,10 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
         }
         let (buffer, start, bytes) = self.card.view_buffer(address)?;
         Some((buffer, vcs_desc::views::HostResource { address: start, bytes, texture: None }))
+    }
+
+    fn image(&self, view: &vcs_desc::ImageView) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
+        self.images.as_ref().and_then(|f| f(view))
     }
 }
 

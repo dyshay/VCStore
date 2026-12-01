@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
 use vcs_desc::{DescHeap, HeapId, Layout, TitleHeap};
-use vcs_gpu_back::card::{CardResolve, CardShared, Textures};
+use vcs_gpu_back::card::{CardResolve, CardShared, Images, Textures};
 use vcs_gpu_back::d3d12::D3d12Host;
 use vcs_gpu_back::{MemBridge, MemUse, ResKind};
 use vcs_gpu_front::{Objects, Skip};
@@ -209,7 +209,17 @@ impl DescRun {
                 },
             ))
         });
-        let resolve = CardResolve { card, textures: Some(textures) };
+        // An image view the title made from memory, with no texture resource: a host
+        // texture of the view's own description, filled as the read-only ones are.
+        let made = Arc::clone(&kept);
+        let images: Arc<Images> = Arc::new(move |view: &vcs_desc::ImageView| {
+            let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
+            let (_, r) = made.view_texture(desc)?;
+            // SAFETY: a resource of ours.
+            let format = unsafe { r.GetDesc() }.Format.0 as u32;
+            Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
+        });
+        let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);

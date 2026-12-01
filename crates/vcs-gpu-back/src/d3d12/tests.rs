@@ -688,3 +688,65 @@ fn device_fills_the_copy_of_a_texture_the_card_only_reads() {
     host.released(ResourceId(9));
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
+
+/// An image view the title made from memory, with no texture resource: a host texture of
+/// the view's own description (size, format, tiling mode), filled from the title's bytes,
+/// detiled; the same description asked again is the same texture.
+#[test]
+fn device_makes_and_fills_a_texture_for_an_image_view_with_no_resource() {
+    use vcs_desc::encode::{ResDim, Resource, ViewDesc, view_words};
+    use vcs_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let (width, height) = (64u32, 64u32);
+    let mut texture = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width, height, depth_or_array: 1, mips: 1, format: 28, samples: 1, swizzle: Swizzle::SW_4KB_S }).expect("layout");
+    texture.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+    let linear: Vec<u8> = (0..width * height * 4).map(|i| (i as u8).wrapping_mul(13)).collect();
+    // Title memory: the tiled bytes at a 64 KiB boundary of a buffer of ours.
+    let mut memory = vec![0u8; texture.size as usize + 0x1_0000];
+    let skip = (memory.as_ptr() as usize).next_multiple_of(0x1_0000) - memory.as_ptr() as usize;
+    let at = &mut memory[skip..skip + texture.size as usize];
+    texture.planes[0].layout.tile(at, 0, 0, &linear, width as usize * 4, (width * height * 4) as usize).expect("tiles");
+    let address = at.as_ptr() as u64;
+    let r = Resource { address, dim: ResDim::Tex2d, width: u64::from(width), height, depth_or_array: 1, mips: 1, format: 28, samples: 1, tiling: Swizzle::SW_4KB_S.0 as u8, stencil_offset: None };
+    let words = view_words(&r, &ViewDesc::whole(&r)).expect("encoded");
+    let vcs_desc::View::Image(view) = vcs_desc::decode_view(words).expect("decoded") else { panic!("an image") };
+    let desc = fill::desc_of_view(&view).expect("described");
+    assert_eq!((desc.width, desc.height, desc.format, desc.layout, desc.address), (64, 64, 28, 0x100 | 5, address));
+    let (id, copy) = host.view_texture(desc).expect("made");
+    assert_eq!(host.view_texture(desc).expect("again").0, id, "one texture per description");
+    host.before_segment(q);
+    let back = super::buffer(&device, u64::from(256 * height), D3D12_HEAP_TYPE_READBACK).expect("readback");
+    let rec = host.open(HostKind::Direct).expect("open");
+    // SAFETY: an open list of ours; locations borrow live resources.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&back),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: width, Height: height, Depth: 1, RowPitch: 256 },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&copy),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None);
+    }
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a readback buffer of ours, after its copy finished.
+    unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+    // SAFETY: the mapped buffer's bytes.
+    let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), (256 * height) as usize) };
+    assert!(got == &linear[..], "filled, detiled");
+    assert_eq!(host.fill_counters().fills, 1);
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}

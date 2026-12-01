@@ -222,7 +222,17 @@ pub struct D3d12Host {
     timers: timing::Timers,
     /// The textures the card only reads, and the filling of their copies.
     read_only: fill::ReadOnly,
+    /// Host textures for image views made from memory, by description.
+    view_textures: Mutex<HashMap<ViewTextureKey, ResourceId>>,
 }
+
+/// An image view's texture: address, dimension, width, height, layers, mips, format,
+/// layout.
+type ViewTextureKey = (u64, u32, u64, u32, u16, u16, u32, u32);
+
+/// The first number of the host's own textures for image views made from memory (above
+/// the title's resources' numbers).
+pub const VIEW_TEXTURES: u32 = 0xC000_0000;
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
 // kept in the pools are only touched under their mutex; the upload ring's mapped
@@ -274,6 +284,7 @@ impl D3d12Host {
             released: Mutex::new(Vec::new()),
             timers: timing::Timers::default(),
             read_only: fill::ReadOnly::default(),
+            view_textures: Mutex::new(HashMap::new()),
         })
     }
 
@@ -358,6 +369,23 @@ impl D3d12Host {
                 None
             }
         }
+    }
+
+    /// A host texture for an image view the title made from memory, with no resource:
+    /// one per description (address, size, format, layout), made on first ask and filled
+    /// as the read-only textures' copies are, under a number of the host's own.
+    pub fn view_texture(&self, desc: crate::resources::TitleResourceDesc) -> Option<(ResourceId, ID3D12Resource)> {
+        let key = (desc.address, desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.layout);
+        let id = {
+            let mut v = lock(&self.view_textures);
+            let n = v.len() as u32;
+            *v.entry(key).or_insert_with(|| {
+                let id = ResourceId(VIEW_TEXTURES + n);
+                self.read_only.told(id, desc);
+                id
+            })
+        };
+        Some((id, self.read_only_copy(id)?))
     }
 
     /// What the fills of the read-only textures' copies did.

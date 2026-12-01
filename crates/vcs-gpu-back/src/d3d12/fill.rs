@@ -126,6 +126,35 @@ pub fn digest(bytes: &[u8]) -> u64 {
     h
 }
 
+/// The description of the texture an image view names, for a view made from memory with
+/// no resource: its dimension, size, layers, mips from 0 to the view's last, the host
+/// format that reads the card's, and the view's tiling mode as a layout.
+#[must_use]
+pub fn desc_of_view(i: &vcs_desc::ImageView) -> Option<TitleResourceDesc> {
+    use vcs_desc::Dim;
+    let (dimension, layers) = match i.dim {
+        Dim::D1 => (2, 1),
+        Dim::D1Array => (2, i.depth),
+        Dim::D2 => (3, 1),
+        Dim::D2Array | Dim::Cube => (3, i.depth),
+        Dim::D3 => (4, i.depth),
+        Dim::D2Msaa | Dim::D2MsaaArray => return None,
+    };
+    let format = vcs_desc::formats::host_format(i.format, None)?.format;
+    Some(TitleResourceDesc {
+        dimension,
+        width: u64::from(i.width),
+        height: i.height,
+        depth_or_array_size: u16::try_from(layers.max(1)).ok()?,
+        mip_levels: u16::from(i.last_level) + 1,
+        format,
+        sample_count: 1,
+        flags: 0,
+        layout: 0x100 | u32::from(i.tiling),
+        address: i.address,
+    })
+}
+
 /// The console layout of `d`, if the host copy can be filled from it: one data plane of a
 /// format the host keeps as it is, single-sampled, addressable; else why not.
 fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
