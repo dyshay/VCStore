@@ -383,6 +383,10 @@ extern "system" fn pause(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
     // first 16 calls).
     static SAID: AtomicUsize = AtomicUsize::new(0);
     let say = SAID.fetch_add(1, Ordering::Relaxed) < 16;
+    if a == 1 {
+        // What the title does after pausing a movie, until it resumes it.
+        crate::trace::trace_for(5, "a Bink movie paused");
+    }
     if say {
         tracing::info!(pause = a, thread = ?std::thread::current().id(), "Bink: the title pauses (1) or resumes (0) a movie");
     }
@@ -412,6 +416,11 @@ impl ImportResolver for SkipMovies<'_> {
                 address: wrap(dll, name, address),
                 provenance: Provenance::Title,
             },
+            // With `VCSTORE_TRACE_IMPORTS=1`, the host's and the HLE's functions go
+            // through the import trace (`crate::trace`).
+            (Resolution::Found { address, provenance: p @ (Provenance::Host | Provenance::Hle) }, ImportSymbol::Name { name, .. }) => {
+                Resolution::Found { address: crate::trace::wrap(dll, name, address), provenance: p }
+            }
             (found, _) => found,
         }
     }
