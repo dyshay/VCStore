@@ -250,7 +250,7 @@ const POPS_PACKER: u16 = 25;
 const POPS_EXITING: u8 = 239;
 
 /// Whether pixel float colour outputs are held to the console's HDR range
-/// `[-65024, 65024]` (`VCSTORE_HDR_CLAMP=0`: off). From aki-gta6/aki-runtime
+/// `[-65024, 65024]` (`VCSTORE_HDR_CLAMP=0`: off). From aki-runtime
 /// 01f6f31 via ProjectLeonida/mandy 1411b6c.
 fn hdr_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
