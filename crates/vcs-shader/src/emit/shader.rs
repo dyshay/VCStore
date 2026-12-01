@@ -342,8 +342,10 @@ thread_local! {
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's
-/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
-/// the translation: the shader cache keys on the switch.
+/// views must follow: the twin of every constant buffer's slot a raw view of its bytes; with
+/// no twins ([`raw_views`] 0) the slot itself is read raw, and the host makes the direct
+/// region's buffer slots raw views (`VCSTORE_DIRECT_RAW=1`). Part of the translation: the
+/// shader cache keys on the switch.
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
