@@ -716,9 +716,52 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
+/// The caption of every top-level window the title makes, whatever it asks for (its
+/// own name, or none): the program's name, not the title's.
+pub const WINDOW_TITLE: &str = "VCStore";
+
+/// [`WINDOW_TITLE`], NUL-terminated UTF-16.
+fn window_title_wide() -> &'static [u16] {
+    static WIDE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    WIDE.get_or_init(|| WINDOW_TITLE.encode_utf16().chain([0]).collect())
+}
+
+/// The title asked for `asked` as a top-level window's caption: logged the first time
+/// it asks for something else than [`WINDOW_TITLE`]. Returns whether it differs.
+fn caption_asked(asked: *const u16) -> bool {
+    let asked = if asked.is_null() {
+        String::new()
+    } else {
+        // SAFETY: a caption is NUL-terminated UTF-16.
+        let len = (0..).take_while(|&i| unsafe { *asked.add(i) } != 0).count();
+        // SAFETY: `len` units were just read.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(asked, len) })
+    };
+    if asked == WINDOW_TITLE {
+        return false;
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(asked = %asked, kept = WINDOW_TITLE, "the title named its window: the caption stays ours (logged once)");
+    }
+    true
+}
+
 fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
         return;
+    }
+    // SAFETY: a window this thread just created; its caption is set before our
+    // procedure is put in front of the title's.
+    unsafe {
+        if wm::GetParent(hwnd).is_null() {
+            let mut asked = [0u16; 256];
+            let n = wm::GetWindowTextW(hwnd, asked.as_mut_ptr(), asked.len() as i32);
+            asked[(n.max(0) as usize).min(asked.len() - 1)] = 0;
+            if caption_asked(asked.as_ptr()) {
+                wm::SetWindowTextW(hwnd, window_title_wide().as_ptr());
+            }
+        }
     }
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
@@ -806,6 +849,14 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
+    // A caption the title sets later (`SetWindowText`, which sends this message) goes on
+    // with ours in its place on its top-level window (it lives as long as the process).
+    // SAFETY: a plain query on our window.
+    let lparam = if message == wm::WM_SETTEXT && unsafe { wm::GetParent(hwnd) }.is_null() && caption_asked(lparam as *const u16) {
+        window_title_wide().as_ptr() as LPARAM
+    } else {
+        lparam
+    };
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
         tracing::debug!(big = wparam == wm::ICON_BIG as usize, "icon: the title set its own");
@@ -1702,6 +1753,31 @@ mod tests {
         assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, VK_F4 as usize, alt));
     }
 
+    /// The caption is one constant, and a top-level window the title makes carries it,
+    /// whatever name the title gives at creation or sets later.
+    #[test]
+    fn top_level_windows_are_captioned_vcstore() {
+        assert_eq!(WINDOW_TITLE, "VCStore");
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(0, w!("STATIC"), w!("a title's own name"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+        assert!(!hwnd.is_null());
+        let caption = || {
+            let mut text = [0u16; 32];
+            // SAFETY: our window; the buffer holds 32 characters.
+            let n = unsafe { wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32) };
+            String::from_utf16_lossy(&text[..n as usize])
+        };
+        assert_eq!(caption(), "VCStore");
+        // SAFETY: our window.
+        unsafe { wm::SetWindowTextW(hwnd, w!("renamed")) };
+        assert_eq!(caption(), "VCStore");
+        // SAFETY: our window.
+        unsafe { wm::SetWindowTextA(hwnd, c"renamed".as_ptr().cast()) };
+        assert_eq!(caption(), "VCStore");
+        // SAFETY: our window.
+        unsafe { wm::DestroyWindow(hwnd) };
+    }
+
     #[test]
     fn hooked_windows_still_reach_the_title_procedure() {
         let null = std::ptr::null_mut();
@@ -1726,7 +1802,7 @@ mod tests {
             assert_eq!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0, enabled("VCSTORE_FULLSCREEN"));
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), WINDOW_TITLE, "a top-level caption stays ours");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
         }

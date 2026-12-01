@@ -328,12 +328,10 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     title_frame(&cfg, &loaded.exe)?;
     vcs_hle::runtime::set_title_args(run.title_args.clone());
 
-    let name = format!(
-        "VCStore - {}",
-        loaded.exe.file_stem().unwrap_or_default().to_string_lossy()
-    );
+    // The window is ours: its caption names the program, never the title.
+    let name = vcs_hle::modules::lifecycle::WINDOW_TITLE;
     let mut gpu = if run.gpu {
-        Some(Gpu::start(run, &mem, taken, &name, folder)?)
+        Some(Gpu::start(run, &mem, taken, name, folder)?)
     } else {
         tracing::info!("no device (--no-gpu): no window, no back end");
         None
