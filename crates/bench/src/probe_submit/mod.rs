@@ -33,6 +33,7 @@ mod waits;
 pub mod workload;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -928,6 +929,52 @@ fn tsv_row(o: &Options, rows: &[FrameRow], mem: Option<&MemTotals>) -> String {
     v.join("\t") + "\n"
 }
 
+/// What one child of `--all` did.
+#[derive(Clone, Debug)]
+pub struct ChildRun {
+    /// It exited with success.
+    pub ok: bool,
+    /// Its exit status, for the report.
+    pub status: String,
+    /// What it printed (stdout, then stderr).
+    pub output: String,
+}
+
+/// The variants of `--all`, in order.
+const SWEEP: [(&str, &str); 6] = [
+    ("light", "copy"),
+    ("light", "classes"),
+    ("town", "copy"),
+    ("town", "classes"),
+    ("outdoor", "copy"),
+    ("outdoor", "classes"),
+];
+
+/// The command line of `--all`'s child for one variant, writing to `sub`.
+fn child_args(o: &Options, preset: &str, mem: &str, sub: &Path) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    for s in [
+        "probe-submit",
+        "--preset",
+        preset,
+        "--mem",
+        mem,
+        "--frames",
+        &o.frames.to_string(),
+        "--warmup",
+        &o.warmup.to_string(),
+        "--workers",
+        &o.workers.to_string(),
+        "--card",
+        if o.lean { "lean" } else { "ram" },
+        "--out",
+    ] {
+        a.push(s.into());
+    }
+    a.push(sub.into());
+    a
+}
+
 /// `--all`: every preset with both `mem`s, one child process each, one after the other;
 /// the table of their medians, p90 and p99.
 pub fn run_all(o: &Options) -> Result<String, String> {
@@ -935,28 +982,50 @@ pub fn run_all(o: &Options) -> Result<String, String> {
         Some(d) => d.clone(),
         None => default_dir("probe-submit-all")?,
     };
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    sweep(o, &dir, |args| {
+        let out = std::process::Command::new(&exe).args(args).output().map_err(|e| e.to_string())?;
+        let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+        output.push_str(&String::from_utf8_lossy(&out.stderr));
+        Ok(ChildRun { ok: out.status.success(), status: out.status.to_string(), output })
+    })
+}
+
+/// Runs `--all`'s children through `child` and writes `all.tsv` (the rows of the
+/// children that succeeded in this sweep) and `all.txt` (what every child printed).
+/// Fails, after writing both, if any child failed or wrote no row.
+fn sweep(
+    o: &Options,
+    dir: &Path,
+    mut child: impl FnMut(&[OsString]) -> Result<ChildRun, String>,
+) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut table = String::new();
     let mut texts = String::new();
-    for preset in ["light", "town", "outdoor"] {
-        for mem in ["copy", "classes"] {
-            let sub = dir.join(format!("{preset}-{mem}"));
-            let out = std::process::Command::new(&exe)
-                .args(["probe-submit", "--preset", preset, "--mem", mem])
-                .args(["--frames", &o.frames.to_string(), "--warmup", &o.warmup.to_string()])
-                .args(["--workers", &o.workers.to_string()])
-                .args(["--card", if o.lean { "lean" } else { "ram" }])
-                .arg("--out")
-                .arg(&sub)
-                .output()
-                .map_err(|e| e.to_string())?;
-            let _ = writeln!(texts, "== {preset} / {mem} (exit {})", out.status);
-            texts.push_str(&String::from_utf8_lossy(&out.stdout));
-            texts.push_str(&String::from_utf8_lossy(&out.stderr));
-            if let Ok(r) = std::fs::read_to_string(sub.join("row.tsv")) {
-                table.push_str(&r);
-            }
+    let mut failed = Vec::new();
+    for (preset, mem) in SWEEP {
+        let sub = dir.join(format!("{preset}-{mem}"));
+        // A row left by an earlier sweep into the same folder must not pass for this one's.
+        let row = sub.join("row.tsv");
+        match std::fs::remove_file(&row) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("removing {}: {e}", row.display())),
+        }
+        let run = child(&child_args(o, preset, mem, &sub)).unwrap_or_else(|e| ChildRun {
+            ok: false,
+            status: format!("not started: {e}"),
+            output: String::new(),
+        });
+        let _ = writeln!(texts, "== {preset} / {mem} (exit {})", run.status);
+        texts.push_str(&run.output);
+        if !run.ok {
+            failed.push(format!("{preset}/{mem} ({})", run.status));
+            continue;
+        }
+        match std::fs::read_to_string(&row) {
+            Ok(r) => table.push_str(&r),
+            Err(e) => failed.push(format!("{preset}/{mem} (no row: {e})")),
         }
     }
     let mut header = vec!["preset".to_owned(), "mem".to_owned()];
@@ -967,5 +1036,98 @@ pub fn run_all(o: &Options) -> Result<String, String> {
     let table = header.join("\t") + "\n" + &table;
     std::fs::write(dir.join("all.tsv"), &table).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("all.txt"), &texts).map_err(|e| e.to_string())?;
-    Ok(format!("{texts}\nrun folder: {}", dir.display()))
+    let report = format!("{texts}\nrun folder: {}", dir.display());
+    if failed.is_empty() {
+        Ok(report)
+    } else {
+        Err(format!("{report}\n{} of {} variants failed: {}", failed.len(), SWEEP.len(), failed.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vcstore-bench-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// The value after `flag` in a child's command line.
+    fn arg(args: &[OsString], flag: &str) -> String {
+        let i = args.iter().position(|a| a == flag).unwrap();
+        args[i + 1].to_string_lossy().into_owned()
+    }
+
+    fn options() -> Options {
+        Options::parse(&["--all".to_owned(), "--frames".to_owned(), "1".to_owned()]).unwrap()
+    }
+
+    /// A synthetic child: writes `<preset>\t<mem>\tfresh` as its row if `write`, and
+    /// exits as `ok` says.
+    #[allow(clippy::unnecessary_wraps, reason = "the shape `sweep` takes")]
+    fn synthetic(args: &[OsString], write: bool, ok: bool) -> Result<ChildRun, String> {
+        let sub = PathBuf::from(arg(args, "--out"));
+        if write {
+            std::fs::create_dir_all(&sub).unwrap();
+            let row = format!("{}\t{}\tfresh\n", arg(args, "--preset"), arg(args, "--mem"));
+            std::fs::write(sub.join("row.tsv"), row).unwrap();
+        }
+        let status = if ok { "exit code: 0" } else { "exit code: 1" };
+        Ok(ChildRun { ok, status: status.to_owned(), output: format!("child said {}\n", arg(args, "--preset")) })
+    }
+
+    fn plant_stale_rows(dir: &Path) {
+        for (preset, mem) in SWEEP {
+            let sub = dir.join(format!("{preset}-{mem}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("row.tsv"), "stale\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_children_fail_the_sweep_and_stale_rows_are_not_read() {
+        let dir = temp_dir("all-fail");
+        plant_stale_rows(&dir);
+        let e = sweep(&options(), &dir, |a| synthetic(a, false, false)).unwrap_err();
+        assert!(e.contains("6 of 6 variants failed"), "{e}");
+        let table = std::fs::read_to_string(dir.join("all.tsv")).unwrap();
+        assert_eq!(table.lines().count(), 1, "only the header: {table}");
+        assert!(!table.contains("stale"));
+        let texts = std::fs::read_to_string(dir.join("all.txt")).unwrap();
+        assert!(texts.contains("== town / classes (exit exit code: 1)"), "{texts}");
+        assert!(texts.contains("child said outdoor"), "{texts}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_rows_of_children_that_succeeded_are_kept() {
+        let dir = temp_dir("some-fail");
+        plant_stale_rows(&dir);
+        // town/classes writes a row and fails; light/copy succeeds without writing one.
+        let e = sweep(&options(), &dir, |a| match (arg(a, "--preset").as_str(), arg(a, "--mem").as_str()) {
+            ("town", "classes") => synthetic(a, true, false),
+            ("light", "copy") => synthetic(a, false, true),
+            _ => synthetic(a, true, true),
+        })
+        .unwrap_err();
+        assert!(e.contains("2 of 6 variants failed"), "{e}");
+        assert!(e.contains("town/classes") && e.contains("light/copy"), "{e}");
+        let table = std::fs::read_to_string(dir.join("all.tsv")).unwrap();
+        assert_eq!(table.lines().count(), 1 + 4, "{table}");
+        assert!(!table.contains("stale"), "{table}");
+        assert!(!table.contains("town\tclasses") && !table.contains("light\tcopy"), "{table}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clean_sweep_succeeds_with_every_row() {
+        let dir = temp_dir("clean");
+        let report = sweep(&options(), &dir, |a| synthetic(a, true, true)).unwrap();
+        assert!(report.contains("run folder:"));
+        let table = std::fs::read_to_string(dir.join("all.tsv")).unwrap();
+        assert_eq!(table.lines().count(), 1 + 6, "{table}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
