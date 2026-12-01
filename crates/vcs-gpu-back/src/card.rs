@@ -19,6 +19,16 @@
 //! offset are not equal modulo 64 KiB cannot be shown by tiles: it is not mapped, and
 //! counted ([`CardCounters::misaligned`]).
 //!
+//! **Views and copies: view buffers.** A buffer view's bytes, and a copy's, must lie
+//! within 4 GiB of their resource's start: the runtime checks views in 32 bits (the debug
+//! layer removes the device for one past it), and the RTX 4090 drops a copy's bytes past
+//! it without an error. Root views and vertex, index and constant buffers take an address
+//! and are not bound by it. So views and copies past the window's first 2 GiB go through
+//! view buffers ([`CardShared::view_buffer`]): reserved buffers of [`VIEW_BYTES`], one
+//! every [`VIEW_STEP`] of the window, whose tiles are mapped to the same card tiles as the
+//! window buffer's. They are made as the tiles they cover are first shown, or a view is
+//! asked for there.
+//!
 //! **Order.** Tile mappings change on a queue of the card's own, which the submission's
 //! queue then waits for on the card ([`CardSpace::map_on`]), before the submission's
 //! uploads. Uploads (staged by `mem`, copied by the host from its upload ring) and the
@@ -55,6 +65,13 @@ pub const TILES_PER_HEAP: u32 = 1024;
 const WAIT: Duration = Duration::from_secs(10);
 /// Readback buffers kept for reuse.
 const POOL: usize = 32;
+/// Bytes of a view buffer: a buffer view's bytes must end within 4 GiB of its resource's
+/// start (the runtime checks views in 32 bits; the debug layer removes the device for one
+/// past it, and without it the card would read elsewhere).
+pub const VIEW_BYTES: u64 = 3 << 30;
+/// A view buffer starts every this many bytes of the window: a view of up to
+/// `VIEW_BYTES - VIEW_STEP` bytes always fits in the one its start falls in.
+pub const VIEW_STEP: u64 = 1 << 30;
 /// Bytes a submission's writes may take to be copied out (twice that in readback).
 const MAX_COPIED_OUT: u64 = 256 << 20;
 
@@ -65,6 +82,24 @@ enum Key {
     Private(u64),
     /// A physical page of a section or of the physical pages, by its number.
     Page(Backing, u64),
+}
+
+/// A reserved buffer over part of the window, for views ([`CardShared::view_buffer`]).
+struct ViewBuffer {
+    buffer: ID3D12Resource,
+}
+
+/// `n` bytes from window offset `off`, cut so they lie in the one buffer
+/// [`CardShared::target`] picks for `off`.
+fn cap(off: u64, n: u64) -> u64 {
+    let end = if off < VIEW_BYTES - VIEW_STEP { VIEW_BYTES - VIEW_STEP } else { off / VIEW_STEP * VIEW_STEP + VIEW_BYTES };
+    n.min(end - off)
+}
+
+/// The window's tiles view buffer `k` shows: `[lo, hi)`, counted from the window's first.
+fn view_tiles(k: u64, window: Span) -> (u64, u64) {
+    let lo = k * VIEW_STEP / TILE;
+    (lo, (lo + VIEW_BYTES / TILE).min(window.len() / TILE))
 }
 
 /// A card tile and the address tiles mapped to it.
@@ -118,6 +153,8 @@ struct State {
     /// Mapping changes not made yet: address tile, card tile (`None`: unmapped).
     pending: HashMap<u64, Option<u32>>,
     plans: HashMap<u64, Plan>,
+    /// View buffers by index ([`CardShared::view_buffer`]).
+    views: HashMap<u64, ViewBuffer>,
     pool: Vec<Readback>,
     said_misaligned: bool,
     said_full: bool,
@@ -284,7 +321,18 @@ impl CardShared {
     #[must_use]
     pub fn locate_title(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         let end = addr.checked_add(len)?;
-        (addr >= self.window.start && end <= self.window.end).then(|| (self.buffer.clone(), addr - self.window.start))
+        if addr < self.window.start || end > self.window.end {
+            return None;
+        }
+        let off = addr - self.window.start;
+        if end - self.window.start <= VIEW_BYTES {
+            return Some((self.buffer.clone(), off));
+        }
+        // Past the first view buffer's reach: the view buffer it falls in, made if new
+        // (its tiles shown from the next submission's mappings on; the tiles a submission
+        // uses are made there before it, in `map_on`).
+        let (buffer, start, bytes) = self.view_buffer(addr)?;
+        (end - start <= bytes).then_some((buffer, addr - start))
     }
 
     /// Card bytes mapped now.
@@ -403,14 +451,16 @@ impl CardShared {
                     while run < len && st.va.get(&((va + run) / TILE)) == Some(&Key::Private((va + run) / TILE)) {
                         run += TILE;
                     }
-                    (va - window.start, run.min(len))
+                    let off = va - window.start;
+                    (off, cap(off, run.min(len)))
                 })
             }
             b => {
                 let page = phys.span.start / TILE;
                 let tile = st.tiles.get(&Key::Page(b, page))?;
                 let va = *tile.vas.first()? * TILE + phys.span.start % TILE;
-                Some((va - window.start, (TILE - phys.span.start % TILE).min(len)))
+                let off = va - window.start;
+                Some((off, cap(off, (TILE - phys.span.start % TILE).min(len))))
             }
         }
     }
@@ -455,8 +505,9 @@ impl CardShared {
         let mut bytes = 0;
         for t in &plan.targets {
             for &(within, n, off) in &t.pieces {
+                let Some((from, at)) = self.target(&st, off) else { continue };
                 // SAFETY: an open list; both ranges lie in their buffers.
-                unsafe { list.CopyBufferRegion(&back.buffer, base + t.at + within, &self.buffer, off, n) };
+                unsafe { list.CopyBufferRegion(&back.buffer, base + t.at + within, &from, at, n) };
                 bytes += n;
             }
         }
@@ -500,41 +551,20 @@ impl CardShared {
             st = self.cv.wait_timeout(st, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
     }
-}
 
-impl CardSpace for CardShared {
-    fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)> {
-        let st = lock(&self.state);
-        Self::place(&st, self.window, phys).map(|(off, _)| (self.buffer.clone(), off))
-    }
-
-    fn contiguous(&self, phys: PhysSpan) -> u64 {
-        let st = lock(&self.state);
-        Self::place(&st, self.window, phys).map_or_else(|| (TILE - phys.span.start % TILE).min(phys.span.len()), |(_, n)| n)
-    }
-
-    fn map_on(&self, queue: &ID3D12CommandQueue) {
-        let pending: Vec<(u64, Option<u32>)> = {
-            let mut st = lock(&self.state);
-            if st.pending.is_empty() {
-                return;
-            }
-            let mut p: Vec<_> = st.pending.drain().collect();
-            p.sort_unstable();
-            p
-        };
-        let heaps = lock(&self.state).heaps.clone();
-        let first = self.window.start / TILE;
+    /// Maps address tiles `tiles` (absolute address tile; card tile, or `None`: unmapped)
+    /// in `resource`, where `coord` gives an address tile's tile coordinate.
+    fn update(&self, resource: &ID3D12Resource, tiles: &[(u64, Option<u32>)], heaps: &[ID3D12Heap], coord: impl Fn(u64) -> Option<u32>) {
         // One call per heap mapped from, and one for the tiles unmapped.
         let mut by_heap: HashMap<Option<usize>, Vec<(u32, u32)>> = HashMap::new();
-        for (va, tile) in pending {
-            let coord = (va - first) as u32;
+        for &(va, tile) in tiles {
+            let Some(c) = coord(va) else { continue };
             match tile {
                 Some(id) => by_heap
                     .entry(Some((id / TILES_PER_HEAP) as usize))
                     .or_default()
-                    .push((coord, id % TILES_PER_HEAP)),
-                None => by_heap.entry(None).or_default().push((coord, 0)),
+                    .push((c, id % TILES_PER_HEAP)),
+                None => by_heap.entry(None).or_default().push((c, 0)),
             }
         }
         for (heap, tiles) in by_heap {
@@ -554,10 +584,10 @@ impl CardSpace for CardShared {
             }
             let n = tiles.len() as u32;
             // SAFETY: arrays of `n` entries each, alive over the call; tiles inside the
-            // buffer and the heap.
+            // resource and the heap.
             unsafe {
                 self.queue.UpdateTileMappings(
-                    &self.buffer,
+                    resource,
                     n,
                     Some(coords.as_ptr()),
                     Some(sizes.as_ptr()),
@@ -570,6 +600,138 @@ impl CardSpace for CardShared {
                 );
             }
             self.map_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The view buffer a view of title address `addr` is made in: its resource, the title
+    /// address of its byte 0 and its length (module documentation, "Views"). Made on
+    /// first use; its tiles are mapped as the window's from the next submission on.
+    /// `None` outside the window, or if it cannot be made.
+    pub fn view_buffer(&self, addr: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        if !(self.window.start..self.window.end).contains(&addr) {
+            return None;
+        }
+        let k = (addr - self.window.start) / VIEW_STEP;
+        let start = self.window.start + k * VIEW_STEP;
+        let len = VIEW_BYTES.min(self.window.end - start);
+        let buffer = self.ensure_view(&mut lock(&self.state), k)?;
+        Some((buffer, start, len))
+    }
+
+    /// View buffer `k`, made if new: what the window shows in its range now is put in
+    /// the pending mappings, so it shows it too from the next [`CardSpace::map_on`].
+    fn ensure_view(&self, st: &mut State, k: u64) -> Option<ID3D12Resource> {
+        if let Some(v) = st.views.get(&k) {
+            return Some(v.buffer.clone());
+        }
+        let start = self.window.start + k * VIEW_STEP;
+        let len = VIEW_BYTES.min(self.window.end.checked_sub(start)?);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain resource creation.
+        let made = unsafe { self.device.CreateReservedResource(&raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &raw mut res) };
+        let buffer = match (made, res) {
+            (Ok(()), Some(b)) => b,
+            (r, _) => {
+                if let Err(e) = &r {
+                    crate::removed::check("CreateReservedResource(view buffer)", e.code().0);
+                }
+                tracing::error!(?r, start = format_args!("{start:#x}"), "no view buffer: views and copies of title memory there are not made");
+                return None;
+            }
+        };
+        let (lo, hi) = view_tiles(k, self.window);
+        let first = self.window.start / TILE;
+        let shown: Vec<(u64, u32)> = st
+            .va
+            .iter()
+            .filter(|(va, _)| (lo..hi).contains(&(**va - first)))
+            .filter_map(|(va, key)| Some((*va, st.tiles.get(key)?.id)))
+            .collect();
+        for (va, id) in shown {
+            st.pending.entry(va).or_insert(Some(id));
+        }
+        st.views.insert(k, ViewBuffer { buffer: buffer.clone() });
+        Some(buffer)
+    }
+
+    /// The buffer a copy of window bytes from `off` goes through, and the offset in it:
+    /// the window buffer within its first [`VIEW_BYTES`], else the view buffer `off`
+    /// falls in (copies, like views, must lie within 4 GiB of their buffer's start: past
+    /// it the 4090 drops a copy's bytes without an error). Runs are cut to fit ([`cap`]).
+    fn target(&self, st: &State, off: u64) -> Option<(ID3D12Resource, u64)> {
+        if off < VIEW_BYTES - VIEW_STEP {
+            return Some((self.buffer.clone(), off));
+        }
+        let k = off / VIEW_STEP;
+        st.views.get(&k).map(|v| (v.buffer.clone(), off - k * VIEW_STEP))
+    }
+
+    /// View buffers made.
+    #[must_use]
+    pub fn view_buffers(&self) -> usize {
+        lock(&self.state).views.len()
+    }
+}
+
+impl CardSpace for CardShared {
+    fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)> {
+        let st = lock(&self.state);
+        Self::place(&st, self.window, phys).and_then(|(off, _)| self.target(&st, off))
+    }
+
+    fn contiguous(&self, phys: PhysSpan) -> u64 {
+        let st = lock(&self.state);
+        Self::place(&st, self.window, phys).map_or_else(|| (TILE - phys.span.start % TILE).min(phys.span.len()), |(_, n)| n)
+    }
+
+    fn map_on(&self, queue: &ID3D12CommandQueue) {
+        let (pending, heaps, views) = {
+            let mut st = lock(&self.state);
+            if st.pending.is_empty() {
+                return;
+            }
+            // Copies of a tile past the first 2 GiB go through a view buffer: it is made
+            // now, before this submission's uploads and copies.
+            let first = self.window.start / TILE;
+            let need: BTreeSet<u64> = st
+                .pending
+                .iter()
+                .filter(|(_, t)| t.is_some())
+                .map(|(va, _)| (va - first) * TILE)
+                .filter(|off| *off >= VIEW_BYTES - VIEW_STEP)
+                .map(|off| off / VIEW_STEP)
+                .collect();
+            for k in need {
+                self.ensure_view(&mut st, k);
+            }
+            let mut p: Vec<_> = st.pending.drain().collect();
+            p.sort_unstable();
+            let views: Vec<(u64, ID3D12Resource)> = st.views.iter().map(|(k, v)| (*k, v.buffer.clone())).collect();
+            (p, st.heaps.clone(), views)
+        };
+        let first = self.window.start / TILE;
+        // The window buffer, then each view buffer over its part of the window: every
+        // resource that shows an address tile is mapped alike.
+        self.update(&self.buffer, &pending, &heaps, |va| u32::try_from(va - first).ok());
+        for (k, buffer) in views {
+            let (lo, hi) = view_tiles(k, self.window);
+            let mine: Vec<(u64, Option<u32>)> =
+                pending.iter().copied().filter(|(va, _)| (lo..hi).contains(&(va - first))).collect();
+            if !mine.is_empty() {
+                self.update(&buffer, &mine, &heaps, |va| u32::try_from(va - first - lo).ok());
+            }
         }
         let mut v = lock(&self.value);
         *v += 1;
@@ -849,9 +1011,13 @@ impl CardMemory for D3d12Card {
                 .device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>)
                 .map_err(|_| MemError::Card("a command list"))?;
+            let st = lock(&card.state);
             for &(within, len, off) in &pieces {
-                list.CopyBufferRegion(&back, within, &card.buffer, off, len);
+                if let Some((src, at)) = card.target(&st, off) {
+                    list.CopyBufferRegion(&back, within, &src, at, len);
+                }
             }
+            drop(st);
             list.Close().map_err(|_| MemError::Card("closing a list"))?;
             let target = {
                 let mut value = lock(&card.value);
@@ -895,13 +1061,8 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
         if let Some(t) = self.textures.as_ref().and_then(|t| t(address)) {
             return Some(t);
         }
-        let w = self.card.window;
-        (w.start..w.end).contains(&address).then(|| {
-            (
-                self.card.buffer.clone(),
-                vcs_desc::views::HostResource { address: w.start, bytes: w.len(), texture: None },
-            )
-        })
+        let (buffer, start, bytes) = self.card.view_buffer(address)?;
+        Some((buffer, vcs_desc::views::HostResource { address: start, bytes, texture: None }))
     }
 }
 
