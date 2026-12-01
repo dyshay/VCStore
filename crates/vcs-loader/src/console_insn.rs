@@ -27,7 +27,7 @@
 //! |---|---|---|---|
 //! | `MONITORX` | `0F 01 FA` | vol. 3, ch. 3 "MONITORX" | no-op |
 //! | `MWAITX`   | `0F 01 FB` | vol. 3, ch. 3 "MWAITX"   | one `PAUSE` (an early wake-up) |
-//! | `CLZERO`   | `0F 01 FC` | vol. 3, ch. 3 "CLZERO"   | zeroes the 64-byte line at rAX |
+//! | `CLZERO`   | `0F 01 FC` | vol. 3, ch. 3 "CLZERO"   | zeroes the 64-byte line at rAX; a whole clearing loop in one exception ([`ClzeroLoop`]) |
 //! | `EXTRQ`    | `66 0F 78 /0 ib ib`, `66 0F 79 /r` | vol. 4, "EXTRQ" | exact |
 //! | `INSERTQ`  | `F2 0F 78 /r ib ib`, `F2 0F 79 /r` | vol. 4, "INSERTQ" | exact |
 //!
@@ -42,6 +42,10 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
     PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
+use windows_sys::Win32::System::ProcessStatus::{
+    K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_BLOCK, PSAPI_WORKING_SET_EX_INFORMATION,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// What a vectored exception handler returns when it does not handle the exception
 /// (`EXCEPTION_CONTINUE_SEARCH`).
@@ -57,6 +61,20 @@ const MAX_LEN: usize = 15;
 /// `CPUID Fn8000_0005_ECX[L1DcLineSize]`, which is 64 on Zen 2.
 const LINE: u64 = 64;
 
+/// The host's page, the unit of protection.
+const PAGE: u64 = 4096;
+
+/// Code bytes looked at from `Rip`: the longest instruction and the rest of a
+/// [`ClzeroLoop`] (`add` 4, `cmp` 3, `jb` 2 bytes).
+const WINDOW: usize = 32;
+
+/// Lines one exception clears at most in a [`ClzeroLoop`] (4 MiB), so the handler holds the
+/// thread for a bounded time; the loop's next pass faults again and goes on.
+const LOOP_LINES_MAX: u64 = 1 << 16;
+
+/// `EFLAGS.TF`: a debugger is single-stepping the thread, so each instruction must trap.
+const TRAP_FLAG: u32 = 1 << 8;
+
 /// Steps over the console-only instruction at the faulting thread's `Rip`, if it is one this
 /// module emulates, and returns [`EMULATED`] (`EXCEPTION_CONTINUE_EXECUTION`); otherwise
 /// leaves `context` as it was and returns [`NOT_EMULATED`] (`EXCEPTION_CONTINUE_SEARCH`).
@@ -67,6 +85,15 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
     let Some(decoded) = decode(|i| code.byte(i)) else {
         return NOT_EMULATED;
     };
+    if decoded.insn == (Insn::Clzero { addr32: false })
+        && context.EFlags & TRAP_FLAG == 0
+        && let Some(pass) = clzero_loop(|i| code.byte(i), decoded.len)
+        && run_clzero_loop(&pass, context)
+    {
+        return EMULATED;
+    }
+    // Not a loop, or not even one pass of it done: the instruction alone, which declines a
+    // line it may not write.
     if !execute(decoded.insn, context) {
         return NOT_EMULATED;
     }
@@ -327,26 +354,198 @@ fn insertq(dst: u64, src: u64, len: u8, idx: u8) -> u64 {
 /// to its size. The manual says the store is treated like a write for paging and protection
 /// (it raises `#PF` on a page that cannot be written) and is weakly ordered.
 ///
-/// A line never spans two pages, so one query covers it. When the page is not committed and
-/// writable we cannot raise the console's page fault from here, so we decline: the original
-/// `#UD` goes on to the rest of the handler and, failing that, to the crash report, which
-/// names this instruction — a loud failure in the place the console would fail. The write is
-/// eight volatile quadword stores, so other threads see zeroes or old values, never torn
-/// bytes inside a quadword; the console promises no more.
+/// A line never spans two pages, so one look at its page covers it ([`writable_from`]). When
+/// the page is not committed and writable we cannot raise the console's page fault from
+/// here, so we decline: the original `#UD` goes on to the rest of the handler and, failing
+/// that, to the crash report, which names this instruction — a loud failure in the place the
+/// console would fail.
 fn clzero(addr: u64) -> bool {
     let line = addr & !(LINE - 1);
-    if !writable(line) {
+    if writable_from(line).is_none() {
         return false;
     }
+    // SAFETY: the line is inside one committed, writable page (checked above).
+    unsafe { zero_line(line) };
+    true
+}
+
+/// Writes zeroes over the 64-byte line at `line` (aligned) as eight volatile quadword
+/// stores, so other threads see zeroes or old values, never torn bytes inside a quadword;
+/// the console promises no more.
+///
+/// # Safety
+/// The line is committed and writable.
+unsafe fn zero_line(line: u64) {
     let p = line as *mut u64;
     for i in 0..(LINE / 8) as usize {
-        // SAFETY: the line is inside one committed, writable page (checked above).
+        // SAFETY: the caller's line.
         unsafe { p.add(i).write_volatile(0) };
+    }
+}
+
+/// The loop compilers build around `CLZERO` to clear a buffer a line per pass:
+///
+/// ```text
+/// top: clzero              ; 0F 01 FC (a REX byte allowed, no 67/64/65)
+///      add  rax, step      ; REX.W 83 /0 ib, 0 < step < 128
+///      cmp  rax, limit     ; REX.W 39 /r or REX.W 3B /r, limit any register but rAX
+///      jb   top            ; 72 rel8, landing on the first byte of `clzero`
+/// ```
+///
+/// One exception does the passes the thread would fault on one by one, and leaves rAX,
+/// `Rip` and the status flags as the last pass done leaves them (see [`run_clzero_loop`]).
+/// The `add`'s flags are not kept: `cmp` writes all six status flags (APM vol. 3, "CMP")
+/// before anything reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClzeroLoop {
+    step: u64,
+    /// The register `cmp` compares rAX with (instruction numbering).
+    limit: u8,
+    /// Bytes from `clzero` to the instruction after `jb`.
+    len: usize,
+}
+
+/// Reads a [`ClzeroLoop`] whose `clzero` takes `at` bytes, from `byte(0)`, `byte(1)`, …
+fn clzero_loop(byte: impl Fn(usize) -> Option<u8>, at: usize) -> Option<ClzeroLoop> {
+    let b = |i: usize| byte(at + i);
+    // add rax, imm8 (APM vol. 3, "ADD": 83 /0 ib, sign-extended; REX.W for 64 bits, no REX.B).
+    if (b(0)?, b(1)?, b(2)?) != (0x48, 0x83, 0xc0) {
+        return None;
+    }
+    let step = b(3)?;
+    if step == 0 || step >= 0x80 {
+        return None;
+    }
+    // cmp rax, limit (APM vol. 3, "CMP": 39 /r is cmp r/m64, r64; 3B /r is cmp r64, r/m64;
+    // either way rAX - limit). REX.W is needed; mod must be 11b (a register).
+    let (rex, op, modrm) = (b(4)?, b(5)?, b(6)?);
+    if rex & 0xf8 != 0x48 || modrm >> 6 != 3 {
+        return None;
+    }
+    let reg = (modrm >> 3) & 7 | (rex & 4) << 1;
+    let rm = modrm & 7 | (rex & 1) << 3;
+    let limit = match op {
+        0x39 if rm == 0 => reg,
+        0x3b if reg == 0 => rm,
+        _ => return None,
+    };
+    if limit == 0 {
+        return None;
+    }
+    // jb rel8 back to the first byte of clzero (APM vol. 3, "Jcc": 72 cb, taken when CF = 1).
+    let len = at + 9;
+    if b(7)? != 0x72 || i64::from(b(8)? as i8) != -(len as i64) {
+        return None;
+    }
+    Some(ClzeroLoop {
+        step: u64::from(step),
+        limit,
+        len,
+    })
+}
+
+/// Runs the [`ClzeroLoop`] at `context.Rip` for as many passes as can be done here: until
+/// `rAX >= limit` (the thread then goes on after `jb`), a line whose page cannot be written
+/// (the thread is left at `clzero` for that line, which faults again and is declined alone,
+/// see [`clzero`]), a line over the loop's own code, or [`LOOP_LINES_MAX`] lines (left at
+/// `clzero` again). Returns `false`, with nothing done, when not even the first line can be
+/// cleared.
+///
+/// Each stopping point is an instruction boundary the real loop passes through with the same
+/// registers, memory and flags, so the thread cannot tell this from the CPU's own run: rAX
+/// is the next line to clear, the flags are those of the last `cmp` (rAX below the limit,
+/// or not when the loop is over).
+///
+/// Pages are looked at once each (cheaply, see [`writable_from`]), and an answer covers the
+/// range it was given for, for the rest of this exception: the same window between look and
+/// write that a single `CLZERO` has.
+fn run_clzero_loop(pass: &ClzeroLoop, context: &mut CONTEXT) -> bool {
+    let limit = *gpr(context, pass.limit);
+    let code = context.Rip;
+    let code_end = code.wrapping_add(pass.len as u64);
+    let mut rax = context.Rax;
+    // Lines in [known.0, known.1) are known writable in this exception.
+    let mut known = (0u64, 0u64);
+    let mut lines = 0u64;
+    let mut done = false;
+    while lines < LOOP_LINES_MAX {
+        let line = rax & !(LINE - 1);
+        if line < code_end && code < line.saturating_add(LINE) {
+            break; // the line holds the loop's own code
+        }
+        if !(known.0 <= line && line < known.1) {
+            match writable_from(line) {
+                Some(end) => known = (line, end),
+                None => break,
+            }
+        }
+        // SAFETY: the line's page is committed and writable (checked above).
+        unsafe { zero_line(line) };
+        lines += 1;
+        rax = rax.wrapping_add(pass.step);
+        if rax >= limit {
+            done = true;
+            break;
+        }
+    }
+    if lines == 0 {
+        return false;
+    }
+    context.Rax = rax;
+    context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(rax, limit);
+    if done {
+        context.Rip = code_end;
     }
     true
 }
 
-/// The region `VirtualQuery` reports for `addr`, if any.
+/// The general register numbered `n` as instructions encode it (APM vol. 3, "Register
+/// encodings": 0 rAX, 1 rCX, 2 rDX, 3 rBX, 4 rSP, 5 rBP, 6 rSI, 7 rDI, 8–15 r8–r15).
+fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+    match n & 15 {
+        0 => &mut context.Rax,
+        1 => &mut context.Rcx,
+        2 => &mut context.Rdx,
+        3 => &mut context.Rbx,
+        4 => &mut context.Rsp,
+        5 => &mut context.Rbp,
+        6 => &mut context.Rsi,
+        7 => &mut context.Rdi,
+        8 => &mut context.R8,
+        9 => &mut context.R9,
+        10 => &mut context.R10,
+        11 => &mut context.R11,
+        12 => &mut context.R12,
+        13 => &mut context.R13,
+        14 => &mut context.R14,
+        _ => &mut context.R15,
+    }
+}
+
+/// The six status flags `CMP` writes: CF (bit 0), PF (2), AF (4), ZF (6), SF (7), OF (11).
+const CMP_FLAGS: u32 = 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11;
+
+/// The status flags of `cmp a, b` on 64-bit operands (APM vol. 3, "CMP": the flags of
+/// `a - b`; the flags register in vol. 1, "Flags Register", for each flag): CF on a borrow,
+/// PF when the low byte of the result has an even number of ones, AF on a borrow out of
+/// bit 3, ZF on zero, SF from bit 63, OF when `a` and `b` differ in sign and the result's
+/// sign differs from `a`'s.
+fn cmp_flags(a: u64, b: u64) -> u32 {
+    let r = a.wrapping_sub(b);
+    let cf = u32::from(a < b);
+    let pf = u32::from(r as u8).count_ones() & 1 ^ 1;
+    let af = u32::from((a & 0xf) < (b & 0xf));
+    let zf = u32::from(r == 0);
+    let sf = (r >> 63) as u32;
+    let of = (((a ^ b) & (a ^ r)) >> 63) as u32;
+    cf | pf << 2 | af << 4 | zf << 6 | sf << 7 | of << 11
+}
+
+/// `VirtualQuery`'s answer for `addr`, if any.
+///
+/// Slow in a process with large reservations: to report `RegionSize` the system walks the
+/// pages after `addr` until one differs, milliseconds a call in a title's process (tens of
+/// GiB reserved). [`page_protection`] asks it only about pages that are not resident.
 fn query(addr: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid and VirtualQuery only writes it.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -356,21 +555,93 @@ fn query(addr: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     (got == size).then_some(info)
 }
 
-/// Whether the page holding `addr` can be written now without an exception.
-fn writable(addr: u64) -> bool {
-    query(addr).is_some_and(|m| {
-        m.State == MEM_COMMIT
-            && m.Protect & PAGE_GUARD == 0
-            && matches!(
-                m.Protect & 0xff,
-                PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-            )
+/// What is known of the page holding an address, now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageState {
+    /// Its protection (`PAGE_*`, with `PAGE_GUARD` and the caching bits), if committed.
+    protect: Option<u32>,
+    /// Where the answer stops holding: the page's end, or the end of the region of pages
+    /// alike when `VirtualQuery` was asked.
+    end: u64,
+}
+
+/// The page holding `addr`, asked about without walking its region.
+///
+/// The working-set query (`QueryWorkingSetEx`) looks at that one page: when it is resident
+/// (valid) it reports its protection as a `PAGE_*` value. A page that is not resident
+/// (committed but never touched, paged out, reserved, free, or a guard page) says nothing
+/// of its protection there, so `VirtualQuery` is asked instead; for a line to clear that
+/// happens about once per page, since the write that follows makes it resident.
+fn page_protection(addr: u64) -> PageState {
+    let page = addr & !(PAGE - 1);
+    let page_end = page.wrapping_add(PAGE);
+    let mut info = PSAPI_WORKING_SET_EX_INFORMATION {
+        VirtualAddress: page as *mut _,
+        VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK { Flags: 0 },
+    };
+    let size = std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32;
+    // SAFETY: one entry of ours, filled in by the call; any address may be asked about.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size) };
+    if ok != 0 {
+        // SAFETY: every bit pattern is a valid usize.
+        let flags = unsafe { info.VirtualAttributes.Flags };
+        // Valid in bit 0, the share count in bits 3:1, the protection in bits 14:4.
+        if flags & 1 != 0 {
+            return PageState {
+                protect: Some(((flags >> 4) & 0x7ff) as u32),
+                end: page_end,
+            };
+        }
+    }
+    match query(page) {
+        Some(m) => PageState {
+            protect: (m.State == MEM_COMMIT).then_some(m.Protect),
+            end: (m.BaseAddress as u64).wrapping_add(m.RegionSize as u64),
+        },
+        None => PageState {
+            protect: None,
+            end: page_end,
+        },
+    }
+}
+
+/// Whether a protection lets the thread write without an exception.
+fn allows_write(protect: u32) -> bool {
+    protect & PAGE_GUARD == 0
+        && matches!(
+            protect & 0xff,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+/// Whether a protection lets the thread read without an exception.
+fn allows_read(protect: u32) -> bool {
+    protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && protect & 0xff != 0
+}
+
+/// If the page holding `addr` can be written now without an exception: the end of the range
+/// that answer covers (past `addr`'s page at least).
+fn writable_from(addr: u64) -> Option<u64> {
+    let state = page_protection(addr);
+    let page_end = (addr & !(PAGE - 1)).wrapping_add(PAGE);
+    state.protect.is_some_and(allows_write).then(|| {
+        if state.end > addr {
+            state.end.max(page_end)
+        } else {
+            page_end
+        }
     })
 }
 
-/// The faulting instruction's bytes, readable as far as they lie in committed, readable
-/// memory (at most [`MAX_LEN`] bytes), so the decoder never faults inside the handler, even
-/// when the bytes run up to an unreadable page.
+/// The faulting instruction's bytes and those after it (at most [`WINDOW`]), readable as far
+/// as they lie in readable memory, so the decoder never faults inside the handler, even when
+/// the bytes run up to an unreadable page.
+///
+/// The bytes on `Rip`'s own page are read without asking: the CPU has just fetched the
+/// faulting instruction from it, so it is committed and readable (only a change of mapping
+/// made by another thread between the fault and this read could make it fault, and a title
+/// does not unmap the code it runs). The next page is asked about cheaply
+/// ([`page_protection`]).
 struct HostCode {
     start: u64,
     readable: usize,
@@ -378,18 +649,14 @@ struct HostCode {
 
 impl HostCode {
     fn at(start: u64) -> Self {
-        let mut readable = 0usize;
-        while readable < MAX_LEN {
-            let addr = start.wrapping_add(readable as u64);
-            let Some(m) = query(addr) else { break };
-            let ok = m.State == MEM_COMMIT
-                && m.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-                && m.Protect != 0;
-            if !ok {
-                break;
-            }
-            let end = (m.BaseAddress as u64).wrapping_add(m.RegionSize as u64);
-            readable = MAX_LEN.min(end.wrapping_sub(start) as usize);
+        let page_end = (start & !(PAGE - 1)).wrapping_add(PAGE);
+        let on_page = page_end.wrapping_sub(start) as usize;
+        let mut readable = WINDOW.min(on_page);
+        if readable < WINDOW
+            && page_end != 0
+            && page_protection(page_end).protect.is_some_and(allows_read)
+        {
+            readable = WINDOW;
         }
         HostCode { start, readable }
     }
@@ -945,6 +1212,487 @@ mod tests {
         assert!(page[128..].iter().all(|&b| b == 0xff));
         // SAFETY: our page, no longer used.
         assert_eq!(unsafe { VirtualFree(low, 0, MEM_RELEASE) }, 1);
+    }
+
+    /// Fresh read-write pages of ours, filled with 0xff, freed on drop.
+    struct Pages {
+        at: *mut u8,
+        len: usize,
+    }
+    impl Pages {
+        fn new(pages: usize) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, VirtualAlloc};
+            let len = pages * 4096;
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } as *mut u8;
+            assert!(!at.is_null());
+            // SAFETY: our committed pages.
+            unsafe { at.write_bytes(0xff, len) };
+            Pages { at, len }
+        }
+        fn addr(&self, offset: usize) -> u64 {
+            self.at as u64 + offset as u64
+        }
+        fn protect(&self, page: usize, protect: u32) {
+            use windows_sys::Win32::System::Memory::VirtualProtect;
+            let mut old = 0;
+            // SAFETY: a page of ours.
+            let ok =
+                unsafe { VirtualProtect(self.at.add(page * 4096).cast(), 4096, protect, &mut old) };
+            assert_eq!(ok, 1);
+        }
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: our committed pages (read only while readable in the tests).
+            unsafe { std::slice::from_raw_parts(self.at, self.len) }
+        }
+    }
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// `clzero; add rax, 0x40; cmp rax, r11; jb top` (cmp r/m64, r64 with REX.R).
+    const LOOP_R11: [u8; 12] = [
+        0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+    ];
+
+    /// Runs `code` (followed by INT3s) through [`emulate`] from its first byte; returns the
+    /// handler's answer and how far `Rip` moved.
+    fn emulate_code(code: &[u8], context: &mut CONTEXT) -> (i32, u64) {
+        let mut bytes = [0xcc_u8; 64];
+        bytes[..code.len()].copy_from_slice(code);
+        let start = bytes.as_ptr() as u64;
+        context.Rip = start;
+        let r = emulate(context);
+        (r, context.Rip - start)
+    }
+
+    #[test]
+    fn decodes_clzero_loops() {
+        let l = |c: &[u8]| {
+            let d = decode_bytes(c)?;
+            clzero_loop(|i| c.get(i).copied(), d.len)
+        };
+        assert_eq!(
+            l(&LOOP_R11),
+            Some(ClzeroLoop {
+                step: 0x40,
+                limit: 11,
+                len: 12
+            })
+        );
+        // cmp rax, rdx as 3B /r (cmp r64, r/m64), and a REX byte on clzero (rel8 -13).
+        assert_eq!(
+            l(&[
+                0x48, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x20, 0x48, 0x3b, 0xc2, 0x72, 0xf3
+            ]),
+            Some(ClzeroLoop {
+                step: 0x20,
+                limit: 2,
+                len: 13
+            })
+        );
+        // cmp rax, r9 as 3B /r with REX.B.
+        assert_eq!(
+            l(&[
+                0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x49, 0x3b, 0xc1, 0x72, 0xf4
+            ])
+            .map(|p| p.limit),
+            Some(9)
+        );
+        let not = |c: &[u8]| assert_eq!(l(c), None, "{c:02x?}");
+        // jb to elsewhere, jae, jbe; add of 0, of a negative step, without REX.W, to rcx.
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x72, 0xf3,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x73, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x76, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x00, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0xc0, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x40, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc1, 0x40, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+        ]);
+        // cmp r11, rax (the other way round), cmp rax, rax, a 32-bit cmp, a memory cmp.
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x49, 0x39, 0xc3, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x44, 0x39, 0xd8, 0x72, 0xf4,
+        ]);
+        not(&[
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0x10, 0x72, 0xf4,
+        ]);
+        // Cut short.
+        not(&LOOP_R11[..11]);
+    }
+
+    /// The loop one pass at a time, as the CPU runs it: the reference for the batched run.
+    fn reference_loop(
+        mem: &mut [u8],
+        base: u64,
+        mut rax: u64,
+        limit: u64,
+        step: u64,
+    ) -> (u64, u32) {
+        loop {
+            let line = (rax & !63) - base;
+            mem[line as usize..line as usize + 64].fill(0);
+            rax = rax.wrapping_add(step);
+            let flags = cmp_flags(rax, limit);
+            if flags & 1 == 0 {
+                return (rax, flags);
+            }
+        }
+    }
+
+    #[test]
+    fn a_clzero_loop_is_done_in_one_exception_as_the_cpu_would() {
+        let mut rng = Rng(0x10c);
+        for round in 0..200 {
+            let mem = Pages::new(5);
+            let start = rng.next() % 4096;
+            let lines = 1 + rng.next() % 100;
+            let step = [0x40, 0x40, 0x20, 0x7f][round % 4];
+            let mut c = context();
+            c.Rax = mem.addr(start as usize);
+            c.R11 = c.Rax + lines * step - rng.next() % step;
+            c.EFlags = 0x202 | 0x8d5; // all status flags set before
+            let limit = c.R11;
+            let mut expected = vec![0xff_u8; mem.len];
+            let (rax, flags) = reference_loop(&mut expected, mem.addr(0), c.Rax, limit, step);
+            let mut code = LOOP_R11;
+            code[6] = step as u8;
+            assert_eq!(emulate_code(&code, &mut c), (EMULATED, 12), "round {round}");
+            assert_eq!(c.Rax, rax);
+            assert_eq!(c.R11, limit, "limit untouched");
+            assert_eq!(c.EFlags, 0x202 | flags);
+            assert!(mem.bytes() == expected.as_slice(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_clzero_loop_stops_where_a_page_cannot_be_written() {
+        let mem = Pages::new(3);
+        mem.protect(1, windows_sys::Win32::System::Memory::PAGE_READONLY);
+        let mut c = context();
+        c.Rax = mem.addr(4096 - 128 + 3);
+        c.R11 = mem.addr(4096 + 512);
+        c.EFlags = 0x202;
+        // Two lines done, then the thread is back at clzero for the line on page 1.
+        assert_eq!(emulate_code(&LOOP_R11, &mut c), (EMULATED, 0));
+        assert_eq!(c.Rax, mem.addr(4096 + 3));
+        assert_eq!(c.EFlags, 0x202 | cmp_flags(c.Rax, c.R11));
+        assert_eq!(
+            c.EFlags & 1,
+            1,
+            "CF: rAX below the limit, as after the last cmp"
+        );
+        let bytes = mem.bytes();
+        assert!(bytes[..4096 - 128].iter().all(|&b| b == 0xff));
+        assert!(bytes[4096 - 128..4096].iter().all(|&b| b == 0));
+        assert!(bytes[4096..].iter().all(|&b| b == 0xff));
+        // That line, faulting again: declined, nothing moved.
+        assert_eq!(emulate_code(&LOOP_R11, &mut c), (NOT_EMULATED, 0));
+        assert_eq!(c.Rax, mem.addr(4096 + 3));
+        // Made writable again: the loop goes on to its end.
+        mem.protect(1, PAGE_READWRITE);
+        assert_eq!(emulate_code(&LOOP_R11, &mut c), (EMULATED, 12));
+        assert_eq!(c.Rax, mem.addr(4096 + 512 + 3));
+        assert!(mem.bytes()[4096..4096 + 512].iter().all(|&b| b == 0));
+        assert!(mem.bytes()[4096 + 512..].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn a_clzero_loop_is_not_batched_when_single_stepped_or_over_its_code() {
+        let mem = Pages::new(1);
+        let mut c = context();
+        c.Rax = mem.addr(256);
+        c.R11 = mem.addr(1024);
+        c.EFlags = 0x202 | TRAP_FLAG;
+        assert_eq!(
+            emulate_code(&LOOP_R11, &mut c),
+            (EMULATED, 3),
+            "one clzero only"
+        );
+        assert_eq!(c.Rax, mem.addr(256));
+        assert!(mem.bytes()[256..320].iter().all(|&b| b == 0));
+        assert!(mem.bytes()[320..].iter().all(|&b| b == 0xff));
+        // The loop's own code inside the range it clears: stops before that line.
+        let code_at = 640 + 10;
+        // SAFETY: our page.
+        unsafe {
+            mem.at
+                .add(code_at)
+                .copy_from_nonoverlapping(LOOP_R11.as_ptr(), 12)
+        };
+        c.EFlags = 0x202;
+        c.Rip = mem.addr(code_at);
+        assert_eq!(emulate(&mut c), EMULATED);
+        assert_eq!((c.Rip, c.Rax), (mem.addr(code_at), mem.addr(640)));
+        assert_eq!(emulate(&mut c), EMULATED, "the line alone, as one clzero");
+        assert_eq!(c.Rip, mem.addr(code_at + 3));
+    }
+
+    #[test]
+    fn a_long_clzero_loop_takes_several_exceptions() {
+        let lines = LOOP_LINES_MAX + 10;
+        let mem = Pages::new((lines * 64 / 4096 + 1) as usize);
+        let mut c = context();
+        c.Rax = mem.addr(0);
+        c.R11 = mem.addr((lines * 64) as usize);
+        assert_eq!(emulate_code(&LOOP_R11, &mut c), (EMULATED, 0));
+        assert_eq!(c.Rax, mem.addr((LOOP_LINES_MAX * 64) as usize));
+        assert_eq!(emulate_code(&LOOP_R11, &mut c), (EMULATED, 12));
+        assert_eq!(c.Rax, c.R11);
+        assert!(mem.bytes()[..(lines * 64) as usize].iter().all(|&b| b == 0));
+    }
+
+    /// The answer about a page is asked again each time: a protection changed between two
+    /// `CLZERO`s is seen, whether the page is resident (the cheap query) or not (the slow
+    /// one), and a guard page is declined.
+    #[test]
+    fn clzero_sees_protection_changes() {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY};
+        let mem = Pages::new(2);
+        let one = [0x0f, 0x01, 0xfc];
+        let mut c = context();
+        c.Rax = mem.addr(64);
+        assert_eq!(emulate_code(&one, &mut c), (EMULATED, 3));
+        for (protect, writes) in [
+            (PAGE_READONLY, false),
+            (PAGE_READWRITE, true),
+            (PAGE_EXECUTE_READ, false),
+            (PAGE_EXECUTE_READWRITE, true),
+            (PAGE_READWRITE | PAGE_GUARD, false),
+            (PAGE_NOACCESS, false),
+            (PAGE_READWRITE, true),
+        ] {
+            mem.protect(0, protect);
+            let state = page_protection(mem.addr(64));
+            assert_eq!(
+                state.protect.map(allows_write),
+                Some(writes),
+                "{protect:#x}"
+            );
+            let r = emulate_code(&one, &mut c);
+            assert_eq!(
+                r,
+                if writes {
+                    (EMULATED, 3)
+                } else {
+                    (NOT_EMULATED, 0)
+                },
+                "{protect:#x}"
+            );
+        }
+        // A committed page never touched (not resident): asked the slow way, still writable.
+        let fresh = {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, VirtualAlloc};
+            // SAFETY: a fresh allocation, freed below.
+            unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    4096,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+        };
+        assert!(!fresh.is_null());
+        c.Rax = fresh as u64 + 128;
+        assert_eq!(emulate_code(&one, &mut c), (EMULATED, 3));
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: ours.
+        assert_eq!(unsafe { VirtualFree(fresh, 0, MEM_RELEASE) }, 1);
+        // Freed: declined.
+        assert_eq!(emulate_code(&one, &mut c), (NOT_EMULATED, 0));
+    }
+
+    /// `cmp_flags` against the host's own `cmp`.
+    #[test]
+    fn cmp_flags_match_the_host() {
+        fn host(a: u64, b: u64) -> u32 {
+            let flags: u64;
+            // SAFETY: a compare and a read of the flags through the stack.
+            unsafe {
+                std::arch::asm!(
+                    "cmp {a}, {b}",
+                    "pushfq",
+                    "pop {f}",
+                    a = in(reg) a,
+                    b = in(reg) b,
+                    f = out(reg) flags,
+                );
+            }
+            flags as u32 & CMP_FLAGS
+        }
+        let mut rng = Rng(0xf1a6);
+        let edges = [
+            0,
+            1,
+            0x7f,
+            0x80,
+            0xf,
+            0x10,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX,
+            u64::MAX - 1,
+        ];
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(cmp_flags(a, b), host(a, b), "{a:#x} {b:#x}");
+            }
+        }
+        for _ in 0..100_000 {
+            let (a, b) = (rng.next(), rng.next());
+            let b = if a & 1 == 0 {
+                b
+            } else {
+                a.wrapping_add(b & 0xff)
+            };
+            assert_eq!(cmp_flags(a, b), host(a, b), "{a:#x} {b:#x}");
+        }
+    }
+
+    /// Cost of an emulated `CLZERO` in a process with a large reservation, the shape the
+    /// title's process has: 32 GiB reserved, 1 GiB of it committed in one piece (the lines
+    /// cleared lie at its start, the code at the start of a second committed piece), and
+    /// 4096 scattered single pages committed in the rest. Prints µs per line for the lone
+    /// instruction and for the `clzero; add rax, 0x40; cmp rax, r11; jb` loop.
+    ///
+    /// `cargo test -p vcs-loader --release -- --ignored --nocapture clzero_cost`
+    #[test]
+    #[ignore = "a measurement; run by hand"]
+    fn clzero_cost_with_a_large_reservation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+        const GIB: usize = 1 << 30;
+        const LINES: u64 = 10_000;
+        // SAFETY: a fresh reservation of ours, committed in parts and freed below.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 32 * GIB, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let b = base as usize;
+            let mut rng = Rng(0xb16);
+            for _ in 0..4096 {
+                let page = (rng.next() as usize % (32 * GIB)) & !0xfff;
+                if (8 * GIB..11 * GIB).contains(&page) {
+                    continue;
+                }
+                let p = VirtualAlloc((b + page) as *const _, 4096, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!p.is_null());
+                (p as *mut u8).write(1);
+            }
+            let data = VirtualAlloc((b + 8 * GIB) as *const _, GIB, MEM_COMMIT, PAGE_READWRITE);
+            let code = VirtualAlloc(
+                (b + 9 * GIB) as *const _,
+                GIB / 4,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            assert!(!data.is_null() && !code.is_null());
+            // Touch the whole first piece, so its pages are resident as a title's would be.
+            for at in (0..GIB).step_by(4096) {
+                (data as *mut u8).add(at).write(0xff);
+            }
+            let code = code as *mut u8;
+            let clzero_loop = [
+                0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd8, 0x72, 0xf4,
+            ];
+            code.copy_from_nonoverlapping(clzero_loop.as_ptr(), clzero_loop.len());
+            code.add(clzero_loop.len()).write_bytes(0xcc, 16);
+
+            let mut c = context();
+            // The lone instruction: the next bytes are not a loop (INT3s after CLZERO).
+            let lone = code.add(64);
+            lone.copy_from_nonoverlapping([0x0f, 0x01, 0xfc, 0xcc].as_ptr(), 4);
+            let t = std::time::Instant::now();
+            for i in 0..LINES {
+                c.Rip = lone as u64;
+                c.Rax = data as u64 + i * 64;
+                assert_eq!(emulate(&mut c), EMULATED);
+            }
+            let lone_us = t.elapsed().as_secs_f64() * 1e6 / LINES as f64;
+            // The loop, as many times as one exception takes it.
+            (data as *mut u8).write_bytes(0xff, (LINES * 64) as usize);
+            let t = std::time::Instant::now();
+            let mut exceptions = 0u64;
+            c.Rip = code as u64;
+            c.Rax = data as u64;
+            c.R11 = data as u64 + LINES * 64;
+            while c.Rip == code as u64 {
+                assert_eq!(emulate(&mut c), EMULATED);
+                exceptions += 1;
+                // Not batched: the thread would run add/cmp/jb itself and fault again.
+                if c.Rip == code as u64 + 3 {
+                    c.Rax += 64;
+                    c.Rip = if c.Rax < c.R11 {
+                        code as u64
+                    } else {
+                        code as u64 + 12
+                    };
+                }
+            }
+            let loop_us = t.elapsed().as_secs_f64() * 1e6 / LINES as f64;
+            let cleared = std::slice::from_raw_parts(data as *const u8, (LINES * 64) as usize);
+            assert!(cleared.iter().all(|&x| x == 0));
+            // Lines on committed pages never touched (not resident): the slow query, once a
+            // page for the lone instruction, once for the loop.
+            let fresh = VirtualAlloc(
+                (b + 10 * GIB) as *const _,
+                GIB / 2,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            assert!(!fresh.is_null());
+            let t = std::time::Instant::now();
+            for i in 0..LINES {
+                c.Rip = lone as u64;
+                c.Rax = fresh as u64 + i * 64;
+                assert_eq!(emulate(&mut c), EMULATED);
+            }
+            let fresh_lone_us = t.elapsed().as_secs_f64() * 1e6 / LINES as f64;
+            let t = std::time::Instant::now();
+            c.Rip = code as u64;
+            c.Rax = fresh as u64 + LINES * 64;
+            c.R11 = c.Rax + LINES * 64;
+            assert_eq!(emulate(&mut c), EMULATED);
+            assert_eq!(c.Rip, code as u64 + 12);
+            let fresh_loop_us = t.elapsed().as_secs_f64() * 1e6 / LINES as f64;
+            println!(
+                "clzero cost, 32 GiB reserved: lone {lone_us:.3} us/line; \
+                 loop {loop_us:.3} us/line in {exceptions} exception(s); \
+                 pages never touched: lone {fresh_lone_us:.3} us/line, \
+                 loop {fresh_loop_us:.3} us/line"
+            );
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), 1);
+        }
     }
 
     #[test]
