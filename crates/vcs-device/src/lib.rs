@@ -11,6 +11,7 @@
 //!   `gpu-front`'s stream), fences whose values live in title memory.
 //! - [`heap`], [`resource`]: descriptor heaps and descriptor calls; heaps and resources.
 //! - [`query`]: query heaps; resolves as the list's own writes.
+//! - [`page_pool`]: page pools and the queues' page-mapping copies from them.
 //! - [`frame`]: the console's frame pacing (interval, origin, tokens).
 //! - [`front`]: the queue calls as frames for the core (`vcs_graph::Front`).
 //! - [`registry`]: what the front asks the layer when it decodes a list.
@@ -22,8 +23,9 @@
 //! Views and samplers are the card's own words (`vcs-desc`'s encoder), but unordered-access
 //! counters are not carried; descriptor tables name no view (`vcs-desc` is not wired);
 //! texture sizes are estimates; query results are stand-ins ([`query`]); predication,
-//! texture copies, bundles, page-mapping copies and execution of a list before its close
-//! are not carried. Each such method logs its table offset once.
+//! texture copies and bundles are not carried; page-mapping copies are made when called,
+//! not at their place on the queue ([`page_pool`]). Each method not written logs its table
+//! offset once.
 
 // The methods are reached from the tables of objects the title holds and take the title's
 // pointers as the console defines them: they check what may be null and trust the rest, as
@@ -49,6 +51,8 @@ pub mod heap;
 pub mod list;
 #[cfg(windows)]
 pub mod memory;
+#[cfg(windows)]
+pub mod page_pool;
 #[cfg(windows)]
 pub mod query;
 #[cfg(windows)]

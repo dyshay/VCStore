@@ -18,7 +18,7 @@ use vcs_hle::seam::gpu::{DeviceHooks, GpuSide};
 use vcs_res::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType};
-use crate::{fence, frame, heap, list, query, queue, resource};
+use crate::{fence, frame, heap, list, page_pool, query, queue, resource};
 
 /// The device's interface ids: `ID3D12Device`, then `ID3D12Device1` to `11` (the
 /// Windows SDK's ids, which the console's share).
@@ -260,7 +260,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 43] = [
+        let ours: [(usize, *const ()); 46] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -293,6 +293,9 @@ fn table() -> &'static Table<160> {
             (0x178, heap::create_uav_x as *const ()),
             (0x1e8, heap::create_sampler_x as *const ()),
             (0x248, list::create_x as *const ()),
+            (0x250, page_pool::register as *const ()),
+            (0x258, page_pool::unregister as *const ()),
+            (0x3c0, page_pool::register2 as *const ()),
             (0x260, resource::create_committed as *const ()),
             (0x270, frame::set_interval as *const ()),
             (0x278, frame::schedule as *const ()),
@@ -462,6 +465,9 @@ mod tests {
             (0x138, query::create as *const (), "CreateQueryHeap"),
             (0x180, queue::create_x as *const (), "CreateCommandQueueX"),
             (0x248, list::create_x as *const (), "CreateCommandListX"),
+            (0x250, page_pool::register as *const (), "RegisterPagePoolX"),
+            (0x258, page_pool::unregister as *const (), "UnregisterPagePoolX"),
+            (0x3c0, page_pool::register2 as *const (), "RegisterPagePool2X"),
             (0x280, frame::wait as *const (), "WaitFrameEventX"),
             (0x230, resource::create_raw_srv as *const (), "CreatePlacedRawShaderResourceViewX"),
             (0x238, resource::create_raw_uav as *const (), "CreatePlacedRawUnorderedAccessViewX"),

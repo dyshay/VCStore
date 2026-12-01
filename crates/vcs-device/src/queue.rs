@@ -22,6 +22,7 @@ use vcs_graph::{
 };
 use vcs_res::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 
+use crate::page_pool::{self, Batch, Range};
 use crate::{fence, list, resource};
 
 pub const QUEUE_IIDS: [Iid; 4] = [
@@ -317,6 +318,38 @@ extern "system" fn desc(this: This, out: *mut QueueDesc0) {
     }
 }
 
+/// `CopyPageMappingsX(destination, count, ranges, pool, pool pages, flags)`: pool pages
+/// mapped at the destination ([`page_pool`]).
+extern "system" fn copy_page_mappings(this: This, destination: u64, count: u32, ranges: *const Range, pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
+    let ranges = page_pool::ranges(ranges, count);
+    page_pool::copy(queue(this).desc.kind, &[(destination, ranges)], pool, pool_pages, flags)
+}
+
+/// `ClearPageMappingsX(destination, pages, flags)`: a copy of one range of no pages.
+extern "system" fn clear_page_mappings(this: This, destination: u64, pages: u32, flags: u32) -> HRESULT {
+    if pages == 0 {
+        return E_INVALIDARG;
+    }
+    let null = [Range { kind: 2, start: 0, count: pages }];
+    page_pool::copy(queue(this).desc.kind, &[(destination, &null)], 0, 0, flags)
+}
+
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the batches' copies
+/// in order, checked as one ([`page_pool`]).
+extern "system" fn copy_page_mappings_batch(this: This, count: u32, batches: *const Batch, pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
+    if batches.is_null() && count > 0 {
+        return E_INVALIDARG;
+    }
+    let batches = if count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` batches.
+        unsafe { std::slice::from_raw_parts(batches, count as usize) }
+    };
+    let all: Vec<(u64, &[Range])> = batches.iter().map(|b| (b.destination, page_pool::ranges(b.ranges, b.count))).collect();
+    page_pool::copy(queue(this).desc.kind, &all, pool, pool_pages, flags)
+}
+
 /// `D3D12XBOX_PRESENT_PLANE_PARAMETERS`.
 #[repr(C)]
 struct PlaneParams {
@@ -440,6 +473,9 @@ static FUNCTIONS: Table<46> = {
     f[25] = signal_x as *const (); // 0xc8 SignalX
     f[27] = kickoff_x as *const (); // 0xd8 KickoffX
     f[28] = desc as *const (); // 0xe0 GetDesc
+    f[29] = copy_page_mappings as *const (); // 0xe8 CopyPageMappingsX
+    f[30] = clear_page_mappings as *const (); // 0xf0 ClearPageMappingsX
+    f[31] = copy_page_mappings_batch as *const (); // 0xf8 CopyPageMappingsBatchX
     f[32] = present as *const (); // 0x100 PresentX
     f[34] = signal2_x as *const (); // 0x110 Signal2X
     f[35] = execute_x as *const (); // 0x118 ExecuteCommandLists2X
@@ -469,6 +505,36 @@ mod tests {
             ..QueueDesc0::default()
         };
         assert_eq!(create(std::ptr::null(), &bad, &QUEUE_IIDS[0], &mut q), E_INVALIDARG);
+    }
+
+    /// The page-mapping copies sit at the console's places: a batch on the copy queue
+    /// from a registered pool reaches the mapper; a clear of no pages is refused.
+    #[test]
+    fn page_mapping_copies_sit_at_their_places() {
+        // A copy queue of its own (the set takes one, which another test may hold).
+        let desc = QueueDesc0 { kind: 3, ..QueueDesc0::default() };
+        let held = Box::new(CommandQueue { object: Object::new(&FUNCTIONS), kind: 3, desc, queue: Queue::COPY });
+        let q: This = std::ptr::from_ref(&*held).cast();
+        let at = |offset: usize| FUNCTIONS.0[offset / 8];
+        let mut h = 0usize;
+        let pool = 0x60_0000_0000;
+        assert_eq!(page_pool::register(std::ptr::null(), pool, 2, &mut h), S_OK);
+        let ranges = [Range { kind: 1, start: 1, count: 2 }];
+        let batch = [Batch { destination: 0x70_0000_0000, count: 1, ranges: ranges.as_ptr() }];
+        type CopyBatch = extern "system" fn(This, u32, *const Batch, u64, u32, u32) -> HRESULT;
+        // SAFETY: the slot's signature.
+        let copy: CopyBatch = unsafe { std::mem::transmute(at(0xf8)) };
+        assert_eq!(copy(q, 1, batch.as_ptr(), pool, 2, 0), S_OK);
+        let p = page_pool::PAGE;
+        assert_eq!(page_pool::tests::mapped(), vec![(0x70_0000_0000, pool + p, p), (0x70_0000_0000 + p, pool + p, p)]);
+        type Clear = extern "system" fn(This, u64, u32, u32) -> HRESULT;
+        // SAFETY: the slot's signature.
+        let clear: Clear = unsafe { std::mem::transmute(at(0xf0)) };
+        assert_eq!(clear(q, 0x70_0000_0000, 0, 0), E_INVALIDARG);
+        assert_eq!(clear(q, 0x70_0000_0000, 1, 0), S_OK);
+        assert_eq!(page_pool::tests::mapped(), vec![(0x70_0000_0000, 0, p)]);
+        assert_eq!(at(0xe8), copy_page_mappings as *const ());
+        assert_eq!(page_pool::unregister(std::ptr::null(), h), S_OK);
     }
 
     #[test]
