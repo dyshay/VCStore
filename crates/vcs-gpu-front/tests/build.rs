@@ -161,23 +161,17 @@ fn a_draw_uses_its_targets_inputs_and_views_and_names_what_it_writes() {
     assert!(m.reads.contains(&span(0x31_0000, 0x600)));
     assert!(m.reads.contains(&span(0x40_0100, 64 * 1024)), "a constant buffer reaches 64 KiB at most");
     assert!(m.reads.contains(&span(0x70_0000, 0x4000)));
-    assert_eq!(
-        m.writes,
-        vec![span(0x10_0000, 0x1_0000), span(0x20_0000, 0x1_0000)],
-        "targets are named writes"
-    );
+    assert!(m.writes.is_empty(), "texture targets are drawn in their host copies: {:?}", m.writes);
+    for t in [span(0x10_0000, 0x1_0000), span(0x20_0000, 0x1_0000), span(0x18_0000, 0x400)] {
+        assert!(!m.reads.contains(&t), "a texture target's title bytes are not copied to the card");
+    }
     assert_eq!(
         m.unnamed,
-        vec![
-            span(0x18_0000, 0x400),
-            span(0x60_1000, 0x1000),
-            span(0x80_0000, 0x100),
-            span(0x80_1000, 4)
-        ],
-        "the target's compression data, views picked from a root argument or a table (to \
-         their resource's end) and a view's append counter are unnamed"
+        vec![span(0x60_1000, 0x1000), span(0x80_0000, 0x100), span(0x80_1000, 4)],
+        "views picked from a root argument or a table (to their resource's end) and a \
+         view's append counter are unnamed"
     );
-    assert_eq!(built.counters.unnamed_bytes, 0x400 + 0x1000 + 0x100 + 4);
+    assert_eq!(built.counters.unnamed_bytes, 0x1000 + 0x100 + 4);
 }
 
 #[test]
@@ -441,11 +435,10 @@ fn copies_fills_and_clears_name_their_bytes() {
     );
     assert_eq!(ws[3].0.memory.writes, vec![span(0x60_0200, 0x40)]);
     assert_eq!(ws[4].1, vec![Access::new(Subresource::new(1, 0), State::RENDER_TARGET)]);
-    assert_eq!(ws[4].0.memory.writes, vec![span(0x10_0000, 0x1_0000)]);
-    assert_eq!(ws[4].0.memory.unnamed, vec![span(0x18_0000, 0x400)], "a clear writes compression data too");
+    assert!(ws[4].0.memory.is_empty(), "a texture target is cleared in its host copy");
     assert!(ws[..4].iter().all(|(w, _)| w.bind.is_none() && w.memory.unnamed.is_empty()));
     let all = segment_footprint(&b.list);
-    assert_eq!(all.writes.len(), 5);
+    assert_eq!(all.writes.len(), 4);
 }
 
 #[test]

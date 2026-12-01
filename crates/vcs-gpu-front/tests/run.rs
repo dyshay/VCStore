@@ -228,7 +228,10 @@ fn reads_writes_and_unnamed_writes_reach_mem() {
     let writes = all(|m| &m.writes);
     let unnamed = all(|m| &m.unnamed);
     assert!(reads.contains(&span(0x10_0000, 0x1_0000)), "the target read through the table");
-    assert!(writes.contains(&span(0x10_0000, 0x1_0000)), "the target drawn and cleared");
+    assert!(
+        !writes.contains(&span(0x10_0000, 0x1_0000)),
+        "the texture target is drawn and cleared in its host copy, not in title memory"
+    );
     assert!(writes.contains(&span(0x30_0000, 0x100)), "the copy's destination");
     assert_eq!(unnamed, vec![span(0x20_0000, 0x1000)], "the root read-write view, unnamed");
 }

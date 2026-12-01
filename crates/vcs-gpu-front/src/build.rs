@@ -406,14 +406,14 @@ impl Builder<'_> {
             Call::ClearTarget { view, .. } => {
                 u.access(view.sub, State::RENDER_TARGET);
                 if let Some(info) = o.resource(view.sub.resource) {
-                    u.target_written(&info);
+                    u.target(&info, false, true);
                 }
                 None
             }
             Call::ClearDepth { view, .. } => {
                 u.access(view.sub, State::DEPTH_WRITE);
                 if let Some(info) = o.resource(view.sub.resource) {
-                    u.target_written(&info);
+                    u.target(&info, false, true);
                 }
                 None
             }
@@ -427,8 +427,7 @@ impl Builder<'_> {
         for c in &self.state.colors {
             u.access(c.sub, State::RENDER_TARGET);
             if let Some(info) = o.resource(c.sub.resource) {
-                u.memory.reads.push(info.span);
-                u.target_written(&info);
+                u.target(&info, true, true);
             }
         }
         if let Some(d) = self.state.depth {
@@ -439,10 +438,7 @@ impl Builder<'_> {
             };
             u.access(d.view.sub, state);
             if let Some(info) = o.resource(d.view.sub.resource) {
-                u.memory.reads.push(info.span);
-                if !d.read_only {
-                    u.target_written(&info);
-                }
+                u.target(&info, true, !d.read_only);
             }
         }
         let mut inputs: Vec<(u64, u64)> = self
@@ -553,13 +549,26 @@ impl Uses {
         }
     }
 
-    /// A render or depth target written: its pixels at bytes the command names, its
-    /// compression data (if any) at places it does not.
-    fn target_written(&mut self, info: &ResourceInfo) {
-        self.memory.writes.push(info.span);
-        if let Some(m) = info.metadata {
-            self.memory.reads.push(m);
-            self.memory.unnamed.push(m);
+    /// A render or depth target the work uses (`read`: its pixels are read, as a draw
+    /// blends or tests against them; `written`: written). A texture target is drawn in
+    /// the host copy the back end keeps of it, not in title memory on the card: the work
+    /// reads and writes none of its title bytes, so none is named (naming them copied a
+    /// whole target to the card before every submission that drew to it, and copied it
+    /// out before and after, for nothing to land). A buffer target names its pixels at
+    /// the bytes the command names, its compression data (if any) at places it does not.
+    fn target(&mut self, info: &ResourceInfo, read: bool, written: bool) {
+        if info.kind == ResKind::Texture {
+            return;
+        }
+        if read {
+            self.memory.reads.push(info.span);
+        }
+        if written {
+            self.memory.writes.push(info.span);
+            if let Some(m) = info.metadata {
+                self.memory.reads.push(m);
+                self.memory.unnamed.push(m);
+            }
         }
     }
 
