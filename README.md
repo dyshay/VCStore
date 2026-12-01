@@ -18,7 +18,7 @@ their own; they do not run a title together yet. Design:
 | Textures, formats, pipelines | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Taken from VIctory; one translation key for preload and game. |
 | Memory model | `vcs-mem` | **New.** Six classes per address range over time, each checked against an "always copy" oracle on traces. |
 | Work graph and submission | `vcs-graph` | **New.** Segments between memory waits, translated on worker threads; the submit thread only orders. |
-| Direct3D 12 back end | `vcs-gpu-back` | **New**, in review: queues, barriers, pacing, presentation. |
+| Direct3D 12 back end | `vcs-gpu-back` | **New.** Runs the work graph on direct, compute and copy queues with a fence per submission; enhanced barriers (legacy fallback), lifted to the direct queue when a queue cannot make them; `vcs-mem`'s staged uploads before the segments that read them; labels landed as soon as their fence passes; frame pacing and a flip-model swap chain. Tested with fakes on the CPU and on the RTX 4090 and WARP (debug layer); no encoder of real commands yet. |
 | Descriptors | `vcs-desc` | **New.** Console descriptors on the host's capped view heap (NVIDIA: about 1,000,000 views); samplers. |
 | Measurement | `bench` | **New.** Probes on the card; trace replay in progress. |
 
