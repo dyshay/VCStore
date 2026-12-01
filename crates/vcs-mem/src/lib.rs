@@ -29,6 +29,16 @@
 //! 8. **Version sides** ([`versions`]): the fakes keep which write put each range's bytes
 //!    there instead of the bytes, so terabytes of copies replay in megabytes.
 //!
+//! For a run of the title:
+//!
+//! 9. **The shared front** ([`shared`]): many threads at once. Calls that only say what
+//!    happened never wait for the submitting thread (journaled while it holds the core),
+//!    and the fault handler takes no lock it holds.
+//! 10. **Windows** (`win`): [`Guards`] with `VirtualProtect` and write-watch, the one
+//!     fault handler (guards, and the gaps of the HLE's mapping changes), and the title's
+//!     side ([`TitleMemory`] on the process's own pages, copies that fail instead of
+//!     faulting).
+//!
 //! # The interface, from `VIctory`'s HLE
 //!
 //! `VIctory`'s HLE reaches its GPU crate by 105 paths (`docs/import-map.md`). Those that
@@ -74,10 +84,6 @@
 //!   a title value but must still land.
 //! - **The upload heap and labels landed early**: the upload heap only for ranges the
 //!   census proves unaliased and never CPU-read (part 1, R5); label→fence is cut from A.
-//! - **The Windows [`Guards`]**: `VirtualProtect` over each view, a vectored handler
-//!   calling [`ClassMem::fault`], `GetWriteWatch` with reset. Protection is per 4 KiB
-//!   page there, and our own landings must write through an unguarded path (they would
-//!   fault, and write-watch would count them as title writes).
 //! - **Soft and lazy views** (`use_soft_views`, `use_lazy_views`, `SoftViews`,
 //!   `soft_view_guards`) and `titlewrite::import`: they exist to make guarded views
 //!   writable by the kernel; with no guards there is nothing to open. They return with
@@ -91,12 +97,8 @@
 //!   `title_memory_by_range`): host process policy, not the memory model.
 //! - **Several queues**: one in-order fence timeline for now (part 2, 6.2); per-queue
 //!   fences come with the graph.
-//! - **Threads**: [`Mem`] takes `&mut self`; the shared front the HLE's threads and the
-//!   fault handler need (no lock the submitting thread holds) comes with the Windows
-//!   guards.
-//! - **The game's [`TitleMemory`] and [`CardMemory`]**: a copy that fails instead of
-//!   faulting (`VIctory` `safecopy.rs` is a TAKE module) and D3D12 buffers with a readback
-//!   after each submission.
+//! - **The game's [`CardMemory`]**: D3D12 buffers with a readback after each submission
+//!   (the core runs with the CPU-side card of `vcstore` until then).
 
 pub mod card;
 pub mod class;
@@ -107,11 +109,14 @@ pub mod iface;
 pub mod range_map;
 pub mod ranges;
 pub mod replay;
+pub mod shared;
 pub mod side;
 pub mod space;
 pub mod span;
 pub mod trace;
 pub mod versions;
+#[cfg(windows)]
+pub mod win;
 
 pub use card::{
     CardMemory, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
@@ -128,6 +133,7 @@ pub use iface::{
 pub use range_map::{Piece, RangeMap};
 pub use ranges::{Ranges, Seen};
 pub use replay::{Checks, Harness, ReplayReport, replay, replay_against_oracle, replay_with};
+pub use shared::{FaultRing, SharedCounters, SharedHandle, SharedMem, Told, held_here};
 pub use side::{SideReader, SideSummary, WithSide};
 pub use space::AddressSpace;
 pub use span::{Addr, Backing, PAGE_64K, PhysSpan, Span};

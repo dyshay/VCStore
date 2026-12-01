@@ -591,6 +591,10 @@ dependencies = [
 [[package]]
 name = "vcs-mem"
 version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
+]
 
 [[package]]
 name = "vcs-pe"
@@ -639,6 +643,25 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "vcstore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tracing",
+ "vcs-core",
+ "vcs-desc",
+ "vcs-gpu-back",
+ "vcs-graph",
+ "vcs-hle",
+ "vcs-loader",
+ "vcs-mem",
+ "vcs-pe",
+ "vcs-res",
+ "windows",
 ]
 
 [[package]]

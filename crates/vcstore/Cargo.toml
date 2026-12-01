@@ -1,0 +1,42 @@
+[package]
+name = "vcstore"
+description = "The VCStore program: loads a title and runs it on the loader, the HLE, mem, the work graph and the Direct3D 12 back end."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vcstore"
+path = "src/main.rs"
+
+[dependencies]
+vcs-core.workspace = true
+vcs-pe.workspace = true
+vcs-loader.workspace = true
+vcs-hle.workspace = true
+vcs-mem.workspace = true
+vcs-graph.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vcs-gpu-back.workspace = true
+vcs-desc.workspace = true
+vcs-res.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

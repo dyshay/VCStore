@@ -1423,6 +1423,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     fn counters(&self) -> ClassCounters {
         self.ranges.book().counters()
     }
+
+    fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
+        Self::fault(self, at, write)
+    }
 }
 
 impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {

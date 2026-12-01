@@ -419,4 +419,14 @@ pub trait Mem {
 
     /// Per-class counters since the start.
     fn counters(&self) -> ClassCounters;
+
+    // --- Faults -------------------------------------------------------------------------
+
+    /// The title's CPU faulted at `at` (`write`: on a write) on one of `mem`'s guards:
+    /// whether the fault was `mem`'s (then the access is made again). A `mem` that sets
+    /// no guard answers no.
+    fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
+        let _ = (at, write);
+        Ok(false)
+    }
 }

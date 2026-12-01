@@ -1068,6 +1068,12 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn counters(&self) -> ClassCounters {
         self.inner.counters()
     }
+
+    /// Not traced: a fault is the OS telling `mem` of a write the trace already has as a
+    /// CPU access.
+    fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
+        self.inner.fault(at, write)
+    }
 }
 
 #[cfg(test)]

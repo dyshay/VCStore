@@ -7,9 +7,21 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# No dependencies: the crate is the data model and the "always copy" oracle, and is tested
-# on the CPU alone with a fake card.
+# The data model, the "always copy" oracle and the class mechanisms are tested on the CPU
+# alone with a fake card. `tracing` logs what the shared front refuses; on Windows,
+# `windows-sys` gives the guards, write-watch, the fault handler and the title's side
+# (`win`).
 [dependencies]
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

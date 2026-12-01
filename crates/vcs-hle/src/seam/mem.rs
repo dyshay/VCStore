@@ -10,61 +10,75 @@
 //! With no [`Mem`] installed every call does nothing: the HLE runs, and its tests pass,
 //! with no memory model behind it.
 //!
-//! # What `vcs-mem` must still provide
+//! # Many threads at once
 //!
-//! - **A shared front.** [`Mem`] takes `&mut self`; the HLE calls from many threads, so
-//!   this module keeps it behind one mutex for now. `mem` must give a front the title's
-//!   threads can call at once, whose fault handler takes no lock the submitting thread
-//!   holds (design part 1, item 4).
-//! - **Batches.** The title maps thousands of pages in one call; each is said here one
-//!   by one ([`view_mapped`]). A call taking many views at once would let `mem` settle
-//!   and reclassify them in one pass.
+//! The installed `mem` sits behind `vcs-mem`'s shared front ([`SharedMem`]). Calls that
+//! only say what happened (mappings, protections, allocations, kernel writes the HLE made
+//! itself) never wait for the submitting thread: when it holds `mem`, they are journaled
+//! and applied, in order, before anything else `mem` does next. Calls that need `mem`'s
+//! effect before they return (a kernel write beginning, ranges held, a settle) wait for
+//! it. The fault handler is `vcs-mem`'s too (`vcs_mem::win`): it waits out the gaps of
+//! mapping changes (`xmem`) and answers `mem`'s guards without taking its lock.
+//!
+//! Still to come: a call taking many views at once, so `mem` settles and reclassifies
+//! them in one pass (the title maps thousands of pages in one call; each is said here
+//! one by one, [`view_mapped`]).
 //!
 //! A refused call is logged (the first of each kind as a warning) and otherwise ignored:
 //! the host's side is done already and the title must not see a failure it would not see
 //! on the console.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use vcs_mem::{
     Attrs, Backing, CpuCaching, GpuAccess, KernelWrite, LockId, Mem, MemError, PhysSpan,
-    Protection, SectionId, Span, UseHint,
+    Protection, SectionId, SharedMem, Span, Told, UseHint,
 };
 
 type Boxed = Box<dyn Mem + Send>;
 
-static MEM: Mutex<Option<Boxed>> = Mutex::new(None);
+static MEM: RwLock<Option<Arc<SharedMem>>> = RwLock::new(None);
 
-/// Puts `mem` behind the HLE's calls; returns the one there before.
-pub fn install(mem: Boxed) -> Option<Boxed> {
-    MEM.lock().unwrap_or_else(PoisonError::into_inner).replace(mem)
+fn shared() -> Option<Arc<SharedMem>> {
+    MEM.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Takes the installed [`Mem`] away (tests, the end of a run).
-pub fn uninstall() -> Option<Boxed> {
-    MEM.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// Puts `mem` behind the HLE's calls (in a shared front of its own); returns the front
+/// there before.
+pub fn install(mem: Boxed) -> Option<Arc<SharedMem>> {
+    install_shared(SharedMem::new(mem))
 }
 
-/// Runs `f` on the installed [`Mem`], if there is one.
+/// Puts a shared front the core also holds (the back end's bridge, the fault handler)
+/// behind the HLE's calls; returns the one there before.
+pub fn install_shared(mem: Arc<SharedMem>) -> Option<Arc<SharedMem>> {
+    MEM.write().unwrap_or_else(PoisonError::into_inner).replace(mem)
+}
+
+/// Takes the installed front away (tests, the end of a run). Calls already under way
+/// finish on it; `SharedMem::into_inner` gives the `mem` back once they have.
+pub fn uninstall() -> Option<Arc<SharedMem>> {
+    MEM.write().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// Runs `f` on the installed [`Mem`], if there is one (after what was journaled).
 pub fn with<R>(f: impl FnOnce(&mut dyn Mem) -> R) -> Option<R> {
-    let mut held = MEM.lock().unwrap_or_else(PoisonError::into_inner);
-    held.as_deref_mut().map(|mem| f(mem as &mut dyn Mem))
+    shared().map(|m| m.with(f))
 }
 
-/// What kind of call was refused, for the first warning of each.
+/// Says what happened, without waiting for the submitting thread.
+fn tell(told: Told) {
+    if let Some(m) = shared() {
+        m.tell(told);
+    }
+}
+
+/// What kind of call was refused, for the first warning of each (calls that need an
+/// answer; the shared front logs the others).
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Call {
-    Reserve,
-    Release,
-    Section,
-    Map,
-    Unmap,
-    Protect,
-    Allocate,
-    Describe,
-    Free,
     Kernel,
     Lock,
     Settle,
@@ -132,6 +146,11 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
     } else {
         GpuAccess::ReadWrite
     };
+    // Memory the GPU writes coherently past its own caches is how the console makes the
+    // fence memory titles poll: labels, unless the title said otherwise.
+    let coherent = protect & PAGE_GRAPHICS_COHERENT != 0;
+    let gpu_uncached = protect & PAGE_GRAPHICS_NOCACHE != 0;
+    let hint = if hint == UseHint::Unknown && coherent && gpu_uncached { UseHint::Labels } else { hint };
     let cpu = if protect & PAGE_WRITECOMBINE != 0 {
         CpuCaching::WriteCombined
     } else if protect & PAGE_NOCACHE != 0 {
@@ -145,8 +164,8 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
             & (PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ | PAGE_GRAPHICS_EXECUTE_READWRITE)
             != 0,
         cpu,
-        coherent: protect & PAGE_GRAPHICS_COHERENT != 0,
-        gpu_uncached: protect & PAGE_GRAPHICS_NOCACHE != 0,
+        coherent,
+        gpu_uncached,
         hint,
     }
 }
@@ -156,45 +175,48 @@ pub fn attrs(protect: u32, hint: UseHint) -> Attrs {
 /// The title reserved a placeholder at `[at, at + len)`: views may fill it later.
 pub fn reserved(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
-        call(Call::Reserve, "a reservation", |m| m.reserve(s));
+        tell(Told::Reserve(s));
     }
 }
 
 /// The title released the placeholder at `[at, at + len)` and what was mapped there.
 pub fn released(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
-        call(Call::Release, "a release", |m| m.release(s));
+        tell(Told::Release(s));
     }
 }
 
 /// The HLE made a section of `bytes` (physical pages behind it), numbered `section`.
 pub fn section_created(section: SectionId, bytes: u64) {
-    call(Call::Section, "a section", |m| m.section_created(section, bytes));
+    tell(Told::SectionCreated(section, bytes));
 }
 
 /// The section's last owner let it go. Views of it already unmapped.
 pub fn section_gone(section: SectionId) {
-    call(Call::Section, "a section's end", |m| m.section_gone(section));
+    tell(Told::SectionGone(section));
 }
 
 /// The title's `[at, at + len)` shows the section's bytes from `offset`.
 pub fn view_mapped(at: usize, len: usize, section: SectionId, offset: u64, prot: Protection) {
     if let Some(s) = span(at, len) {
-        call(Call::Map, "a view", |m| m.map_view(s, section, offset, prot));
+        tell(Told::MapView(s, section, offset, prot));
     }
 }
 
 /// The title's `[at, at + len)` shows nothing any more (its reservation stays).
 pub fn unmapped(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
-        call(Call::Unmap, "an unmapping", |m| m.unmap(s));
+        tell(Told::Unmap(s));
     }
 }
 
 /// The title changed the CPU protection of `[at, at + len)`.
 pub fn protected(at: usize, len: usize, prot: Protection) {
     if let Some(s) = span(at, len) {
-        call(Call::Protect, "a protection", |m| m.protect(s, prot));
+        tell(Told::Protect(s, prot));
+        // The host's protection replaced any guard of `mem`'s there: it goes back on top.
+        #[cfg(windows)]
+        vcs_mem::win::title_protected(s.start, s.len());
     }
 }
 
@@ -203,7 +225,7 @@ pub fn protected(at: usize, len: usize, prot: Protection) {
 /// The title has private memory at `[at, at + len)` with these attributes.
 pub fn allocated(at: usize, len: usize, attrs: Attrs) {
     if let Some(s) = span(at, len) {
-        call(Call::Allocate, "an allocation", |m| m.allocate(s, attrs));
+        tell(Told::Allocate(s, attrs));
     }
 }
 
@@ -211,14 +233,14 @@ pub fn allocated(at: usize, len: usize, attrs: Attrs) {
 /// has).
 pub fn described(at: usize, len: usize, attrs: Attrs) {
     if let Some(s) = span(at, len) {
-        call(Call::Describe, "a description", |m| m.set_attrs(s, attrs));
+        tell(Told::SetAttrs(s, attrs));
     }
 }
 
 /// The title freed its private memory at `[at, at + len)`.
 pub fn freed(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
-        call(Call::Free, "a free", |m| m.free(s));
+        tell(Told::Free(s));
     }
 }
 
@@ -247,7 +269,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWriting {
 /// [`kernel_writing`] before (they went through a view of our own).
 pub fn kernel_wrote(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
-        call(Call::Kernel, "a kernel write", |m| m.kernel_wrote(s));
+        tell(Told::KernelWrote(s));
     }
 }
 
@@ -258,7 +280,7 @@ pub fn kernel_wrote_section(section: SectionId, offset: u64, len: u64) {
         return;
     }
     let phys = PhysSpan::new(Backing::Section(section), Span::new(offset, offset.saturating_add(len)));
-    call(Call::Kernel, "a kernel write to pages", |m| m.kernel_wrote_phys(phys));
+    tell(Told::KernelWrotePhys(phys));
 }
 
 // --- Ranges the HLE holds ---------------------------------------------------------------
@@ -486,6 +508,8 @@ mod tests {
         assert_eq!(wc.gpu, GpuAccess::Read);
         let labels = attrs(PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_COHERENT | PAGE_GRAPHICS_NOCACHE, UseHint::Unknown);
         assert!(labels.coherent && labels.gpu_uncached);
+        assert_eq!(labels.hint, UseHint::Labels, "fence memory is a label's");
+        assert_eq!(attrs(PAGE_GRAPHICS_COHERENT, UseHint::Unknown).hint, UseHint::Unknown);
         assert_eq!(labels.gpu, GpuAccess::ReadWrite);
         assert_eq!(attrs(PAGE_GRAPHICS_NOACCESS, UseHint::Unknown).gpu, GpuAccess::None);
         assert_eq!(attrs(0x04, UseHint::Unknown).gpu, GpuAccess::ReadWrite);

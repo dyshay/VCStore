@@ -27,7 +27,12 @@ VIctory's mousehook.rs (hooks at fixed places of one title's code), its
 XG oracle bench (an NDA library as oracle), nor what belonged to its GPU
 crate's memory bridge (see docs/import-map.md). vcs-gpu-back takes one
 file of VIctory's victory-gpu: host/pacing.rs (the window of present
-intervals), as crates/vcs-gpu-back/src/pacing/window.rs.
+intervals), as crates/vcs-gpu-back/src/pacing/window.rs. The vcstore
+program (crates/vcstore/src/title.rs) takes from VIctory's
+apps/victory/src/run.rs the finding of the title's executable, the
+choice of the title's own DLLs and the loading of DLLs the title loads
+itself (LateDlls, LoaderLock). vcs-mem's win/gap.rs is the gap handling
+of vcs-hle's xmem.rs, moved.
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):
@@ -88,7 +93,7 @@ VIctory authors, as named in the git history of the taken paths
   Yaekai, yanggx98, yeedgrthfgv, Yorivel, Yoruiopz, Yoshi-233, Yuanzer,
   yujqitm, Yumaste, yumaste, Yve, ZazaJr24, Bruno   Magalhães,
   Bruno Magalhães, Manuel Pérez, Mikael Järvinen, Peter Großmann, 李雨峰,
-  给伊莉雅补魔, 蜃晞芒
+  给伊莉雅补魔, 蜃晞芒, AgneyaK, David Palacios, Nick Bell, popsterrs
 
 Code that VIctory itself credits to other VIctory forks, kept with its
 credit lines in the files: fxceless/victory-fork, Leslie-d-a's
