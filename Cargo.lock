@@ -551,6 +551,7 @@ version = "0.1.0"
 dependencies = [
  "tracing",
  "vcs-desc",
+ "vcs-formats",
  "vcs-graph",
  "vcs-mem",
  "vcs-res",

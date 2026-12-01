@@ -28,6 +28,11 @@ pub struct TitleResourceDesc {
     pub sample_count: u32,
     /// The console's resource flags.
     pub flags: u32,
+    /// The console's texture layout (its tiling mode, as `vcs_formats::texture::
+    /// layout_swizzle` reads it).
+    pub layout: u32,
+    /// The title address of its first byte (0: not known).
+    pub address: u64,
 }
 
 /// The resource flags the host takes from the console's: render target, depth-stencil,
@@ -128,6 +133,8 @@ mod tests {
             format: 28,
             sample_count: 1,
             flags,
+            layout: 0,
+            address: 0,
         }
     }
 
@@ -136,7 +143,7 @@ mod tests {
         assert!(tex(RENDER_TARGET).host_made());
         assert!(tex(DEPTH_STENCIL).host_made());
         assert!(tex(UNORDERED_ACCESS).host_made());
-        assert!(!tex(0).host_made(), "read only: contents come from detiling");
+        assert!(!tex(0).host_made(), "read only: made when a view names it, filled by detiling");
         let buffer = TitleResourceDesc {
             dimension: BUFFER,
             ..tex(UNORDERED_ACCESS)

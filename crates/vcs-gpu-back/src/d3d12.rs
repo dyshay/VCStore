@@ -220,6 +220,8 @@ pub struct D3d12Host {
     /// passed the work executed before the release (work recorded on them may still run).
     released: Mutex<Vec<(ID3D12Resource, Marks)>>,
     timers: timing::Timers,
+    /// The textures the card only reads, and the filling of their copies.
+    read_only: fill::ReadOnly,
 }
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
@@ -271,6 +273,7 @@ impl D3d12Host {
             upload_bytes: UPLOAD_RING,
             released: Mutex::new(Vec::new()),
             timers: timing::Timers::default(),
+            read_only: fill::ReadOnly::default(),
         })
     }
 
@@ -333,6 +336,34 @@ impl D3d12Host {
     #[must_use]
     pub fn output(&self) -> Option<ID3D12Resource> {
         read(&self.output).clone()
+    }
+
+    /// The host copy of title texture `id` for a view: the one made at its creation (a
+    /// texture the card writes), or, for a texture the card only reads, one made now and
+    /// filled from title memory before the next submission ([`fill`]).
+    pub fn read_only_copy(&self, id: ResourceId) -> Option<ID3D12Resource> {
+        if let Some(r) = self.resource(id) {
+            return Some(r);
+        }
+        let desc = self.read_only.to_make(id)?;
+        match title_texture(&self.device, &desc) {
+            Ok(r) => {
+                self.register(id, &r, ResKind::Texture);
+                self.read_only.made(id);
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(%e, id = id.0, "no host copy of a texture the card only reads");
+                self.read_only.forget(id);
+                None
+            }
+        }
+    }
+
+    /// What the fills of the read-only textures' copies did.
+    #[must_use]
+    pub fn fill_counters(&self) -> fill::FillCounters {
+        self.read_only.counters()
     }
 
     /// `mem`'s card side, for uploads.
@@ -885,6 +916,10 @@ impl Host for D3d12Host {
             rec.regions.push(region.id);
         }
         Ok(None)
+    }
+
+    fn before_segment(&self, queue: HostQueueId) {
+        self.read_only.fill(self, queue);
     }
 
     fn card_map(&self, queue: HostQueueId) {
@@ -1514,6 +1549,9 @@ impl crate::resources::TitleResources for D3d12Host {
         desc: &crate::resources::TitleResourceDesc,
     ) -> Result<(), HostError> {
         if !desc.host_made() {
+            if (2..=4).contains(&desc.dimension) {
+                self.read_only.told(id, *desc);
+            }
             return Ok(());
         }
         let r = title_texture(&self.device, desc)?;
@@ -1522,6 +1560,7 @@ impl crate::resources::TitleResources for D3d12Host {
     }
 
     fn released(&self, id: ResourceId) {
+        self.read_only.forget(id);
         let Some((r, _)) = write(&self.resources).remove(&id) else {
             return;
         };
@@ -1788,6 +1827,7 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
     Ok(device)
 }
 
+pub mod fill;
 #[cfg(test)]
 mod tests;
 mod timing;

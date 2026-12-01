@@ -7,8 +7,9 @@
 //!   ([`DescRun::table_offset`], asked by the encoder).
 //! - **Views**: `vcs-desc`'s `ViewMaker` over the card side
 //!   (`vcs_gpu_back::card::CardResolve`): an address in the title's window is a view of
-//!   the window buffer, a texture the host made a copy of is a view of that copy (found
-//!   by address in the device layer's registry, then in the back end's resources).
+//!   the window buffer, a texture is a view of the host's copy of it (found by address in
+//!   the device layer's registry, then in the back end's resources; a texture the card
+//!   only reads gets its copy when a view first names it, filled from title memory).
 //! - **At each submission** (on the submitting thread, before `mem` is told of it): the
 //!   slots the title wrote since the last check are read (write-watch over the heap's
 //!   pages; a heap the system does not watch is read whole), decoded, and the direct ones
@@ -165,6 +166,8 @@ pub struct DescRun {
     direct: RwLock<Option<(u64, u32)>>,
     layout: Layout,
     visible: ID3D12DescriptorHeap,
+    /// The back end's host: its fills of the read-only textures' copies, for the line.
+    host: Arc<D3d12Host>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -186,12 +189,15 @@ impl DescRun {
         host: Arc<D3d12Host>,
         guard_unwatched: bool,
     ) -> Result<Arc<Self>, String> {
+        let kept = Arc::clone(&host);
         let textures: Arc<Textures> = Arc::new(move |address: u64| {
             let (id, info) = vcs_device::layer().registry.resource_at(address)?;
             if info.kind != ResKind::Texture {
                 return None;
             }
-            let r = host.resource(id)?;
+            // A texture the card only reads gets its copy now, filled before the next
+            // submission (`vcs_gpu_back::d3d12::fill`).
+            let r = host.read_only_copy(id)?;
             // SAFETY: a resource of ours.
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((
@@ -227,6 +233,7 @@ impl DescRun {
             direct: RwLock::new(None),
             layout,
             visible,
+            host: kept,
         }))
     }
 
@@ -308,7 +315,7 @@ impl DescRun {
         let inner = lock(&self.inner);
         let c = inner.heap.counters();
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; read-only textures {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -320,7 +327,8 @@ impl DescRun {
             c.no_view,
             c.beyond_direct,
             vcs_desc::d3d12::refusals(),
-            vcs_desc::d3d12::unmade()
+            vcs_desc::d3d12::unmade(),
+            self.host.fill_counters()
         )
     }
 }

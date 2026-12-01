@@ -488,6 +488,8 @@ impl From<&ResourceDesc> for TitleResourceDesc {
             format: d.format,
             sample_count: d.sample_count,
             flags: d.flags,
+            layout: d.layout,
+            address: 0,
         }
     }
 }
@@ -528,7 +530,7 @@ fn make_castable(
         vcs_hle::seam::mem::hinted(at, len, UseHint::IndirectArgs);
     }
     if let Some(h) = host()
-        && let Err(e) = h.created(id, &desc.into())
+        && let Err(e) = h.created(id, &TitleResourceDesc { address, ..desc.into() })
     {
         tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
     }

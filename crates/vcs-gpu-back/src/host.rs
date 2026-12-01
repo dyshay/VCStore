@@ -128,6 +128,10 @@ pub trait Host: Send + Sync + 'static {
     /// unmapped since the last call): those changes are made before `queue` runs
     /// anything further. Called before a submission's uploads. Default: no card side.
     fn card_map(&self, _queue: HostQueueId) {}
+    /// A submission goes on `queue` next: what the host keeps of title memory besides
+    /// `mem`'s card copy (the copies of the textures the card only reads) is brought up
+    /// to date before it, on that queue. Default: nothing kept.
+    fn before_segment(&self, _queue: HostQueueId) {}
     /// Whether the card side copies out what submission `seq` writes, as it was before
     /// the submission ([`card_before`](Self::card_before)) and after it
     /// ([`card_after`](Self::card_after)), so `mem` lands only the bytes it changed.

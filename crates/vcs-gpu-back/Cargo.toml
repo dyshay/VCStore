@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 tracing.workspace = true
 vcs-desc.workspace = true
+vcs-formats.workspace = true
 vcs-graph.workspace = true
 vcs-mem.workspace = true
 vcs-res.workspace = true

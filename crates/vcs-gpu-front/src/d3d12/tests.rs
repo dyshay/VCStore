@@ -529,6 +529,8 @@ fn clears_of_title_targets_are_recorded() {
         format,
         sample_count: 1,
         flags: 0x1,
+        layout: 0,
+        address: 0,
     };
     for (id, format) in [(7, 28u32), (8, 116)] {
         rig.host.created(ResourceId(id), &target(format)).expect("made");
@@ -791,6 +793,8 @@ fn a_draw_with_user_data_fills_a_title_render_target() {
                 format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
                 sample_count: 1,
                 flags: 0x1,
+                layout: 0,
+                address: 0,
             },
         )
         .expect("made");

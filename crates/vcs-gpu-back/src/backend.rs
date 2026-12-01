@@ -589,6 +589,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         let hq = self.state(queue).map(|s| s.host).ok();
         if let Some(hq) = hq {
             self.host.card_map(hq);
+            self.host.before_segment(hq);
         }
         let reads_back = self.host.card_reads_back(seq);
         if !stagings.is_empty() {
