@@ -628,6 +628,79 @@ extern "system" fn flush(this: This, flags: u32, _base: u64, _bytes: usize) {
     put(this, &Call::Flush { flags });
 }
 
+/// The flush word (`FlushPipelineX`'s, which the stream carries) that does what a top- or
+/// bottom-of-pipe sync's flags and control flags ask for. The sync flags name each cache
+/// (instruction, scalar, vector, metadata, GL1, GL2), each block flush or invalidation,
+/// each partial flush, the prefetch parser waiting for the micro engine and an idle; the
+/// flush word has one bit per action at the top of the pipe and one at its bottom, so the
+/// same sync bit becomes the top or the bottom one as the call says. Range and margin
+/// modifiers, the GL2 volatile and unshared modifiers and the CP-DMA sync have no
+/// counterpart: the range is the whole of memory, as the flush word's always is.
+#[must_use]
+pub const fn flush_of_sync(sync: u32, control: u32, bottom: bool) -> u32 {
+    // (sync bits, flush bit at the top, flush bit at the bottom); 0: none there.
+    const MAP: [(u32, u32, u32); 18] = [
+        (0x0000_0003, 0x2000_0000, 0),           // instruction cache
+        (0x0000_0080, 0x0800_0000, 0),           // scalar (constant) cache
+        (0x0000_0320, 0x0040_0000, 0x0000_1000), // vector, metadata, GL1: first-level
+        (0x0000_4400, 0x0080_0000, 0x0000_2000), // GL2 invalidate (shared or not)
+        (0x0000_8010, 0x0004_0000, 0x0000_0800), // GL2 and metadata writeback
+        (0x0100_0000, 0x0000_0001, 0),           // base coherency
+        (0x4000_0000, 0x0000_0040, 0),           // colour block coherency
+        (0x2000_0000, 0x0000_4000, 0),           // depth block coherency
+        (0x0200_0000, 0x0200_0000, 0),           // colour block invalidate
+        (0x0400_0000, 0x0400_0000, 0),           // depth block invalidate
+        (0x0004_0000, 0, 0x0000_0004),           // colour block data
+        (0x0008_0000, 0, 0x0000_0008),           // depth block data
+        (0x0800_0000, 0, 0x0000_0010),           // colour block metadata
+        (0x1000_0000, 0, 0x0000_0020),           // depth block metadata
+        (0x0010_0000, 0, 0x0002_0000),           // compute partial flush
+        (0x0020_0000, 0, 0x0010_0000),           // vertex partial flush
+        (0x0040_0000, 0, 0x0100_0000),           // pixel partial flush
+        (0x0080_0000, 0, 0x0000_0400),           // stream-out
+    ];
+    let mut flush = 0;
+    let mut i = 0;
+    while i < MAP.len() {
+        let (bits, top, bop) = MAP[i];
+        if sync & bits != 0 {
+            // An action the word has at one end only is kept at that end.
+            flush |= match (bottom, top, bop) {
+                (true, _, b) if b != 0 => b,
+                (false, t, _) if t != 0 => t,
+                (_, t, b) => t | b,
+            };
+        }
+        i += 1;
+    }
+    if sync & 0x40 != 0 {
+        flush |= 0x4000_0000; // prefetch parser waits for the micro engine
+    }
+    if sync & 0x8000_0000 != 0 {
+        flush |= 0x0020_0000; // idle
+    }
+    if !bottom && control & 0x8000_0000 != 0 {
+        flush |= 0x8000_0000; // the prefetch parser waits (not only the micro engine)
+    }
+    if !bottom && control & 0x4000_0000 != 0 {
+        flush |= 0x0008_0000; // the constant engine waits
+    }
+    flush
+}
+
+/// `SyncTopOfPipeX(sync flags, control flags, base, bytes)`: cache actions the command
+/// processor performs and waits for before it goes on; a flush for the stream
+/// ([`flush_of_sync`]).
+extern "system" fn sync_top(this: This, sync: u32, control: u32, _base: u64, _bytes: usize) {
+    put(this, &Call::Flush { flags: flush_of_sync(sync, control, false) });
+}
+
+/// `SyncBottomOfPipeX(sync flags, control flags, base, bytes)`: cache actions after the
+/// work before it has finished; a flush for the stream ([`flush_of_sync`]).
+extern "system" fn sync_bottom(this: This, sync: u32, control: u32, _base: u64, _bytes: usize) {
+    put(this, &Call::Flush { flags: flush_of_sync(sync, control, true) });
+}
+
 extern "system" fn write32(this: This, addr: u64, value: u32, flush: u32, flags: u32) {
     put(this, &Call::WriteBottom {
         addr,
@@ -781,6 +854,8 @@ const fn list_table() -> [*const (); 160] {
     f[0x2d8 / 8] = write64_top as *const ();
     f[0x2e0 / 8] = write_end_of_shader as *const ();
     f[0x2f8 / 8] = kickoff as *const ();
+    f[0x418 / 8] = sync_top as *const ();
+    f[0x420 / 8] = sync_bottom as *const ();
     f[0x458 / 8] = reset_x as *const ();
     f[0x490 / 8] = barrier_groups as *const ();
     f[0x4a0 / 8] = allocate_upload as *const ();
@@ -937,6 +1012,36 @@ mod tests {
         let calls = calls_of(l);
         assert_eq!(calls[0], Call::CopyMemory { dst: 0x10, src: 0x20, bytes: 64 });
         assert!(matches!(calls[1], Call::WriteBottom { addr: 0x30, value: 5, wide: true, .. }));
+    }
+
+    /// Top- and bottom-of-pipe syncs reach the stream as flushes whose actions the work
+    /// graph knows: a top sync that invalidates and writes back GL2 and the first-level
+    /// caches is a barrier that invalidates and flushes; a bottom sync of partial flushes
+    /// only orders execution (no cache action).
+    #[test]
+    fn syncs_at_their_places_become_flushes() {
+        use vcs_graph::ConsoleActions;
+        let l = new_list(0);
+        let top = 0x8000 | 0x4000 | 0x200 | 0x100 | 0x80 | 0x40; // GL2 wb+inv, GL1, GL0, K$, PFP sync ME
+        call::<extern "system" fn(This, u32, u32, u64, usize)>(l, 0x420)(l, 0x0070_0000, 0, 0, 0);
+        call::<extern "system" fn(This, u32, u32, u64, usize)>(l, 0x418)(l, top, 0x8002_0000, 0, 0);
+        let calls = calls_of(l);
+        assert_eq!(
+            calls,
+            vec![
+                Call::Flush { flags: 0x0002_0000 | 0x0010_0000 | 0x0100_0000 },
+                Call::Flush { flags: 0x0004_0000 | 0x0080_0000 | 0x0040_0000 | 0x0800_0000 | 0x4000_0000 | 0x8000_0000 },
+            ]
+        );
+        let Call::Flush { flags } = calls[1] else { unreachable!() };
+        let actions = vcs_gpu_front::build::actions_of(flags);
+        assert_eq!(actions, ConsoleActions(ConsoleActions::CACHE_FLUSH.0 | ConsoleActions::CACHE_INVALIDATE.0));
+        let Call::Flush { flags } = calls[0] else { unreachable!() };
+        assert!(vcs_gpu_front::build::actions_of(flags).is_empty());
+        // The same cache bit lands at the end of the pipe the call names.
+        assert_eq!(flush_of_sync(0x8000, 0, true), 0x800);
+        assert_eq!(flush_of_sync(0x0004_0000 | 0x8000_0000, 0, true), 0x4 | 0x0020_0000);
+        assert_eq!(flush_of_sync(0x0200_0000, 0x4000_0000, false), 0x0200_0000 | 0x0008_0000);
     }
 
     /// Upload space comes from the allocator and is reused after its reset.
