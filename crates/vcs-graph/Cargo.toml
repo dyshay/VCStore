@@ -1,0 +1,13 @@
+[package]
+name = "vcs-graph"
+description = "The work graph: console command lists cut into segments at memory waits, ordered across queues, translated on workers, submitted in order."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
