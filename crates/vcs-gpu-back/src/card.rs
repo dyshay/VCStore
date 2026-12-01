@@ -174,7 +174,10 @@ unsafe impl Send for CardShared {}
 unsafe impl Sync for CardShared {}
 
 fn card_error(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("{what}: {e}")
+    move |e| {
+        crate::removed::check(what, e.code().0);
+        format!("{what}: {e}")
+    }
 }
 
 impl CardShared {
@@ -330,6 +333,9 @@ impl CardShared {
                 match (made, heap) {
                     (Ok(()), Some(h)) => st.heaps.push(h),
                     (r, _) => {
+                        if let Err(e) = &r {
+                            crate::removed::check("CreateHeap(card tiles)", e.code().0);
+                        }
                         if !st.said_full {
                             st.said_full = true;
                             tracing::error!(?r, mapped = self.mapped_bytes(), "no card memory for title memory: pages left unmapped");
@@ -570,9 +576,11 @@ impl CardSpace for CardShared {
         // SAFETY: queues and a fence of ours.
         unsafe {
             if let Err(e) = self.queue.Signal(&self.fence, *v) {
+                crate::removed::check("Signal(card mappings)", e.code().0);
                 tracing::error!(%e, "card mapping signal");
             }
             if let Err(e) = queue.Wait(&self.fence, *v) {
+                crate::removed::check("Wait(card mappings)", e.code().0);
                 tracing::error!(%e, "a queue's wait for the card's mappings");
             }
         }

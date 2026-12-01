@@ -50,6 +50,8 @@ pub mod mem_bridge;
 pub mod pacing;
 pub mod present;
 pub mod record;
+#[cfg(windows)]
+pub mod removed;
 pub mod resources;
 pub mod ring;
 pub mod timeline;

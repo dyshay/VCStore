@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -54,7 +54,10 @@ use crate::present::{PresentOutcome, Presenter};
 use crate::ring::{Ring, RingFull};
 
 fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> HostError {
-    move |e| HostError::Failed(what, e.code().0)
+    move |e| {
+        crate::removed::check(what, e.code().0);
+        HostError::Failed(what, e.code().0)
+    }
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -965,6 +968,7 @@ impl Host for D3d12Host {
         for &(f, v) in targets {
             let c = self.completed(f);
             if c == LOST {
+                crate::removed::check("a fence's completed value (wait)", DXGI_ERROR_DEVICE_REMOVED.0);
                 return Err(HostError::Lost);
             }
             if c >= v {
@@ -1034,6 +1038,7 @@ pub(crate) fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> 
     unsafe {
         let c = fence.GetCompletedValue();
         if c == LOST {
+            crate::removed::check("a fence's completed value (wait)", DXGI_ERROR_DEVICE_REMOVED.0);
             return Err(HostError::Lost);
         }
         if c >= value {
@@ -1446,8 +1451,9 @@ fn transition(
     }
 }
 
-const fn lost(hr: i32) -> bool {
-    hr == DXGI_ERROR_DEVICE_REMOVED.0 || hr == DXGI_ERROR_DEVICE_RESET.0
+fn lost(hr: i32) -> bool {
+    crate::removed::check("Present", hr);
+    crate::removed::lost(hr)
 }
 
 impl Presenter<D3d12Host> for SwapChain {
@@ -1603,8 +1609,10 @@ impl vcs_res::seam::Submission for ResSubmission {
 /// A device on the default adapter, or WARP; with the debug layer when `debug` (if the
 /// system has it).
 pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError> {
+    // Before the device: removal data is kept only for devices made after this.
+    crate::removed::enable_dred();
     // SAFETY: plain object creation.
-    unsafe {
+    let device = unsafe {
         if debug {
             let mut d: Option<ID3D12Debug> = None;
             if D3D12GetDebugInterface(&raw mut d).is_ok()
@@ -1625,8 +1633,10 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device)
         }
         .map_err(failed("D3D12CreateDevice"))?;
-        device.ok_or(HostError::Failed("D3D12CreateDevice", 0))
-    }
+        device.ok_or(HostError::Failed("D3D12CreateDevice", 0))?
+    };
+    crate::removed::watch(&device);
+    Ok(device)
 }
 
 #[cfg(test)]
