@@ -337,11 +337,11 @@ pub fn freed(at: usize, len: usize) {
 
 /// A kernel write into title memory under way ([`kernel_writing`]); ended when dropped.
 #[must_use = "the write ends when this is dropped"]
-pub struct KernelWriting(Option<KernelWrite>);
+pub struct KernelWriting(Vec<KernelWrite>);
 
 impl Drop for KernelWriting {
     fn drop(&mut self) {
-        if let Some(write) = self.0.take() {
+        for write in self.0.drain(..) {
             call(Call::Kernel, "a kernel write's end", |m| m.kernel_write_end(write));
         }
     }
@@ -350,8 +350,70 @@ impl Drop for KernelWriting {
 /// The kernel side (a file read, a `DirectStorage` request) is about to write
 /// `[at, at + len)` of title memory: `mem` makes it writable and lands GPU writes in
 /// flight over it first. Keep the result until the bytes are there.
+///
+/// Only the parts `mem` maps are said ([`begin_mapped`]). The title also reads files
+/// into memory it never allocated through us: the data section of its own image (mapped
+/// by the loader), the host's heap, a stack. The card never sees those, so nothing has
+/// to land or be opened there, and they are not a refusal.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWriting {
-    KernelWriting(span(at, len).and_then(|s| call(Call::Kernel, "a kernel write", |m| m.kernel_write_begin(s))))
+    let Some(s) = span(at, len) else {
+        return KernelWriting(Vec::new());
+    };
+    let Some((writes, outside)) = call(Call::Kernel, "a kernel write", |m| begin_mapped(m, s)) else {
+        return KernelWriting(Vec::new());
+    };
+    if outside > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                bytes = outside,
+                "a kernel write into memory the card never sees (the title image's data, the host's heap or a stack): nothing to land there (further ones at debug)"
+            );
+        });
+        tracing::debug!(at = format_args!("{at:#x}"), len, outside, "kernel write partly or wholly outside mem's memory");
+    }
+    KernelWriting(writes)
+}
+
+/// Begins kernel writes over the parts of `s` that `m` maps, skipping the parts it does
+/// not (`m` names the first such gap in its refusal); returns them and the bytes
+/// skipped. Any other refusal ends the writes begun and is returned.
+fn begin_mapped(m: &mut dyn Mem, s: Span) -> Result<(Vec<KernelWrite>, u64), MemError> {
+    let mut writes = Vec::new();
+    let mut outside = 0;
+    let mut at = s.start;
+    let result = loop {
+        if at >= s.end {
+            break Ok(());
+        }
+        match m.kernel_write_begin(Span::new(at, s.end)) {
+            Ok(write) => {
+                writes.push(write);
+                break Ok(());
+            }
+            Err(MemError::Unmapped(gap)) if gap.start >= at && gap.end > at && gap.start < s.end => {
+                if gap.start > at {
+                    match m.kernel_write_begin(Span::new(at, gap.start)) {
+                        Ok(write) => writes.push(write),
+                        Err(e) => break Err(e),
+                    }
+                }
+                let end = gap.end.min(s.end);
+                outside += end - gap.start;
+                at = end;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    match result {
+        Ok(()) => Ok((writes, outside)),
+        Err(e) => {
+            for write in writes {
+                let _ = m.kernel_write_end(write);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Bytes reached `[at, at + len)` of title memory from the kernel side, with no
@@ -561,14 +623,14 @@ mod tests {
         assert!(uninstall().is_none());
         reserved(0x1_0000_0000, 0x10_0000);
         let w = kernel_writing(0x1_0000_0000, 16);
-        assert!(w.0.is_none());
+        assert!(w.0.is_empty());
         drop(w);
 
         assert!(install(Box::new(FakeAlwaysCopy::fake())).is_none());
         let at = 0x2_0000_0000_usize;
         allocated(at, 0x2_0000, attrs(0x04, UseHint::Unknown));
         let w = kernel_writing(at, 0x100);
-        assert!(w.0.is_some(), "a kernel write over allocated memory is begun");
+        assert_eq!(w.0.len(), 1, "a kernel write over allocated memory is begun");
         drop(w);
         kernel_wrote(at + 0x100, 0x100);
         let held = holding(&[(at, 0x1_0000)]);
@@ -577,11 +639,41 @@ mod tests {
         settle(at, 0x2_0000);
         // Refused (nothing mapped there): logged, not fatal.
         kernel_wrote(0x7_0000_0000, 0x100);
+        // Not mem's memory (the title image, the host's heap): nothing begun, no refusal.
         let w = kernel_writing(0x7_0000_0000, 16);
-        assert!(w.0.is_none());
+        assert!(w.0.is_empty());
         freed(at, 0x2_0000);
         assert!(with(|m| m.counters()).is_some(), "installed");
         assert!(uninstall().is_some());
+    }
+
+    /// A kernel write over memory `mem` maps only in part begins over the mapped parts
+    /// and skips the rest; one over memory it does not map at all begins nothing and is
+    /// not refused.
+    #[test]
+    fn kernel_writes_skip_memory_mem_does_not_map() {
+        let mut m = FakeAlwaysCopy::fake();
+        let at = 0x3_0000_0000_u64;
+        m.allocate(Span::new(at, at + 0x2000), attrs(0x04, UseHint::Unknown)).expect("allocated");
+        m.allocate(Span::new(at + 0x4000, at + 0x5000), attrs(0x04, UseHint::Unknown)).expect("allocated");
+
+        let (writes, outside) = begin_mapped(&mut m, Span::new(at - 0x1000, at + 0x6000)).expect("not refused");
+        assert_eq!(writes.len(), 2, "one per mapped part");
+        assert_eq!(outside, 0x1000 + 0x2000 + 0x1000);
+        for w in writes {
+            m.kernel_write_end(w).expect("ended");
+        }
+
+        let (writes, outside) = begin_mapped(&mut m, Span::new(at, at + 0x2000)).expect("not refused");
+        assert_eq!((writes.len(), outside), (1, 0));
+        for w in writes {
+            m.kernel_write_end(w).expect("ended");
+        }
+
+        let host = Span::new(0x7ff0_0000_0000, 0x7ff0_0000_1000);
+        let (writes, outside) = begin_mapped(&mut m, host).expect("not refused");
+        assert!(writes.is_empty());
+        assert_eq!(outside, 0x1000);
     }
 
     #[test]
