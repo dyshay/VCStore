@@ -143,7 +143,9 @@ fn run(id: u32) {
         // SAFETY: a zeroed context with the part asked for; the thread is stopped while
         // it is read and let go at once.
         let (rip, rsp, saved, stack) = unsafe {
-            if SuspendThread(thread) == u32::MAX {
+            // A thread that has ended is not sampled any more.
+            if windows_sys::Win32::System::Threading::WaitForSingleObject(thread, 0) == 0 || SuspendThread(thread) == u32::MAX {
+                windows_sys::Win32::Foundation::CloseHandle(thread);
                 return;
             }
             let mut c: Context = std::mem::zeroed();
@@ -263,6 +265,9 @@ pub fn take() -> Option<(u64, Vec<(String, u64)>, Vec<(String, u64, u64)>, Vec<(
 mod tests {
     use super::*;
 
+    /// The samples are the process's: the tests that sample take turns.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     #[test]
     fn an_address_of_ours_is_in_our_module() {
         let here = an_address_of_ours_is_in_our_module as *const () as u64;
@@ -288,11 +293,15 @@ mod tests {
             }
         });
         let id = rx.recv().unwrap();
-        // Our samples only: the other test's sampler may run too.
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = take();
         std::thread::spawn(move || run(id));
         std::thread::sleep(Duration::from_millis(300));
         let (_, _, _, waits) = take().expect("samples");
+        // The waiting thread ends, and its sampler with it, before the next test samples.
+        // SAFETY: our own event.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(event as _) };
+        std::thread::sleep(Duration::from_millis(20));
         assert!(
             waits.iter().any(|w| w.2 == event as u64 && w.3 == 2000 && w.0.to_ascii_lowercase().ends_with(".exe")),
             "{waits:?} (event {event:#x})"
@@ -328,6 +337,8 @@ mod tests {
             x
         });
         let id = rx.recv().unwrap();
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = take();
         std::thread::spawn(move || run(id));
         std::thread::sleep(Duration::from_millis(200));
         let (samples, modules, _, _) = take().expect("samples");

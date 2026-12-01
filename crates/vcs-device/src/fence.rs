@@ -85,7 +85,6 @@ extern "system" fn release(this: This) -> u32 {
 }
 
 extern "system" fn completed(this: This) -> u64 {
-    let _timed = crate::timing::Timed::new("fence GetCompletedValue");
     value_at(fence(this).value_at)
 }
 

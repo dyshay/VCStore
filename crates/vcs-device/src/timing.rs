@@ -2,7 +2,7 @@
 //! calls, their total and their longest, since the last [`take`] (the run's 5-second
 //! line). Only methods that can take time are timed (submissions, presents, frame events,
 //! fence waits, list closes and resets, resource creation), not the many that only note
-//! a command.
+//! a command or read a value (a fence's completed value, polled in loops).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
