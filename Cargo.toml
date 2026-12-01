@@ -20,6 +20,7 @@ vcs-pe = { path = "crates/vcs-pe" }
 vcs-loader = { path = "crates/vcs-loader" }
 vcs-shader = { path = "crates/vcs-shader" }
 vcs-formats = { path = "crates/vcs-formats" }
+vcs-mem = { path = "crates/vcs-mem" }
 
 # External crates (same versions as VIctory's tree, so the two share a lock)
 anyhow = "1.0.104"
