@@ -14,17 +14,19 @@
 //! **What the encoder reaches** ([`TitleObjects`]): the resource side's host pipelines,
 //! each with its root signature and where it takes the title's root arguments
 //! (`vcs_res::host_binding_of`, never waited for: a pipeline still being made skips its
-//! work, counted). **Not yet:** `mem`'s card side on Direct3D 12 (title memory as card
-//! buffers; the core runs `mem` over a card kept in RAM), so no root view, vertex or
-//! index buffer has a host address; `vcs-desc`'s heaps on the host, so no descriptor
-//! table; host command signatures. Each work that needs one is skipped and counted by
-//! reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second line).
+//! work, counted); where title memory lies on the card (`vcs_gpu_back::card`: one buffer
+//! over the title's window, so root views, vertex, index and constant buffers are bound
+//! at a fixed offset from their title address; an address outside the window skips its
+//! work). **Not yet:** host command signatures. Each work that needs something missing
+//! is skipped and counted by reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second
+//! line).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use vcs_gpu_back::backend::Inbox;
+use vcs_gpu_back::card::CardShared;
 use vcs_gpu_back::d3d12::{D3d12Host, D3d12List, D3d12Rec};
 use vcs_gpu_back::pacing::Pacing;
 use vcs_gpu_back::record::EncodeWork;
@@ -49,6 +51,9 @@ pub struct FrontContext {
     pub inbox: Arc<Inbox<D3d12List>>,
     pub pacing: Arc<Pacing<D3d12Host>>,
     pub mem: Arc<SharedMem>,
+    /// `mem`'s card side, where title memory lies on the card (none: the card could not
+    /// mirror the title's window, and works that read title memory are skipped).
+    pub card: Option<Arc<CardShared>>,
 }
 
 /// The command translator's parts (module documentation).
@@ -75,7 +80,11 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
     }
     let front = Arc::clone(&vcs_device::layer().front);
     let (encoder, encoded): (Box<dyn Encoder<D3d12Host>>, _) = if with_device {
-        let e = FrontEncoder::new(D3d12Commands::new(TitleObjects::default()));
+        let objects = TitleObjects {
+            card: ctx.and_then(|c| c.card.clone()),
+            ..TitleObjects::default()
+        };
+        let e = FrontEncoder::new(D3d12Commands::new(objects));
         let stats = e.stats();
         (Box::new(e), Some(stats))
     } else {
@@ -96,6 +105,8 @@ pub struct TitleObjects {
     /// Bindings made from the resource side's layouts, by serial, with the host pipeline
     /// they were made for (a serial used again names another pipeline).
     bindings: Mutex<HashMap<u32, (usize, Arc<Binding>)>>,
+    /// Where title memory lies on the card.
+    card: Option<Arc<CardShared>>,
 }
 
 /// Where a translated pipeline takes the title's root arguments, from the resource side's
@@ -185,11 +196,11 @@ impl HostObjects for TitleObjects {
     fn command_signature(&self, _: SignatureId) -> Option<ID3D12CommandSignature> {
         None
     }
-    fn locate(&self, _: u64, _: u64) -> Option<(ID3D12Resource, u64)> {
-        None
+    fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.card.as_ref()?.locate_title(addr, len)
     }
-    fn gpu_address(&self, _: u64) -> Option<u64> {
-        None
+    fn gpu_address(&self, addr: u64) -> Option<u64> {
+        self.card.as_ref()?.gpu_address(addr)
     }
     fn table(&self, _: Bind, _: u32, _: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         None

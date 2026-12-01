@@ -6,9 +6,11 @@
 //!    and drives (`G:` the package, `T:` temporary files).
 //! 2. **`mem`** ([`memory`]): "always copy" (the first build is the
 //!    oracle) on the title's own pages, or `ClassMem` with the Windows guards when
-//!    `VCSTORE_MEM_CLASSES=1` (a path being measured: off by default). It sits behind the
-//!    shared front, installed in the HLE's seam and as the fault handler's sink, and
-//!    shared with the back end's bridge.
+//!    `VCSTORE_MEM_CLASSES=1` (a path being measured: off by default). Its card is the
+//!    device's (`vcs_gpu_back::card`: the title's graphics window mirrored in one
+//!    reserved buffer, tiles mapped as submissions reach them), made with the device
+//!    first thing. It sits behind the shared front, installed in the HLE's seam and as the
+//!    fault handler's sink, and shared with the back end's bridge.
 //! 3. **The title**, prepared, mapped and bound ([`crate::title`]).
 //! 4. **The device and the back end** ([`Gpu`]): a Direct3D 12 device, `gpu-back`'s
 //!    host, back end, lander and pacing, the window and its flip-model swap chain.
@@ -30,12 +32,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use vcs_gpu_back::backend::{Backend, BackendConfig};
+use vcs_gpu_back::card::{CardShared, D3d12Card};
 use vcs_gpu_back::d3d12::{D3d12Host, SwapChain};
 use vcs_gpu_back::mem_bridge::Taken;
 use vcs_gpu_back::{FrameClockHandle, HostQueueId, MemOver, PresentOutcome, Presenter, Recorder, Tap};
 use vcs_device::StreamFront;
 use vcs_graph::{Front, Plane, Queue, Runner};
-use vcs_mem::{AlwaysCopy, ClassMem, FakeCard, SharedHandle, SharedMem};
+use vcs_mem::{AlwaysCopy, CardMemory, ClassMem, FakeCard, SharedHandle, SharedMem, Span};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -45,12 +48,14 @@ use crate::runfolder::RunFolder;
 use crate::title;
 use crate::waits::{self, CpuWaits};
 
-/// The card's side of `mem` until the Direct3D 12 one exists: the card's copy kept in RAM.
-/// `mem`'s bookkeeping runs in full (what is copied, landed, guarded), and what it lands
-/// is what it copied, so title memory is never overwritten with bytes the card did not
-/// write; but nothing reaches the device through it. With the stub front no submission
-/// is ever made, so it holds nothing.
+/// The card's side of `mem` with no device (`--no-gpu`, or a card that cannot mirror the
+/// title's window): the card's copy kept in RAM. With no device no submission is made.
 type RamCard = FakeCard;
+
+/// The title addresses mirrored on the card: from the lowest start of the title's 32-bit
+/// graphics window (1 GiB) to the reach of the HLE's by-address directory (256 GiB),
+/// below which it places all title memory. Reserved only: tiles are mapped as used.
+const TITLE_WINDOW: Span = Span::new(1 << 30, 256 << 30);
 
 /// `VCSTORE_MEM_CLASSES=1`: `mem`'s class mechanisms with the Windows guards instead of
 /// "always copy". A path being measured: off by
@@ -59,9 +64,15 @@ fn classes_asked() -> bool {
     std::env::var_os("VCSTORE_MEM_CLASSES").is_some_and(|v| v == "1")
 }
 
-/// `mem` behind its shared front, and the stagings it hands the back end.
-fn memory() -> (Arc<SharedMem>, Taken, &'static str) {
-    let (tap, taken) = Tap::new(RamCard::default(), true);
+/// `mem` behind its shared front, and the stagings it hands the back end. On the device's
+/// card (`card`), the back end's copies are the card's uploads; in RAM, the card takes
+/// them itself.
+fn memory(card: Option<&Arc<CardShared>>) -> (Arc<SharedMem>, Taken, &'static str) {
+    let inner: Box<dyn CardMemory + Send> = match card {
+        Some(c) => Box::new(D3d12Card(Arc::clone(c))),
+        None => Box::new(RamCard::default()),
+    };
+    let (tap, taken) = Tap::new(inner, card.is_none());
     let title = vcs_mem::win::ProcessTitle;
     let (mem, what): (Box<dyn vcs_mem::Mem + Send>, _) = if classes_asked() {
         (
@@ -116,6 +127,7 @@ type Bridge = MemOver<SharedHandle>;
 struct Gpu {
     host: Arc<D3d12Host>,
     device: ID3D12Device,
+    card: Option<Arc<CardShared>>,
     backend: Option<Backend<D3d12Host, Bridge>>,
     queue: HostQueueId,
     chain: Arc<Mutex<Option<SwapChain>>>,
@@ -124,11 +136,20 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn start(run: &Run, mem: &Arc<SharedMem>, taken: Taken, title: &str, folder: &RunFolder) -> Result<Self> {
-        let device = vcs_gpu_back::d3d12::create_device(run.warp, run.debug_layer)
-            .map_err(|e| anyhow::anyhow!("no Direct3D 12 device: {e}"))?;
+    fn start(
+        run: &Run,
+        device: ID3D12Device,
+        card: Option<Arc<CardShared>>,
+        mem: &Arc<SharedMem>,
+        taken: Taken,
+        title: &str,
+        folder: &RunFolder,
+    ) -> Result<Self> {
         let host = Arc::new(D3d12Host::new(&device, false).map_err(|e| anyhow::anyhow!("{e}"))?);
         tracing::info!(model = ?vcs_gpu_back::Host::model(&*host), warp = run.warp, "device");
+        if let Some(c) = &card {
+            host.set_card_space(Box::new(Arc::clone(c)));
+        }
         let bridge = Arc::new(MemOver::new(mem.handle(), taken));
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
         let queue = backend
@@ -156,6 +177,7 @@ impl Gpu {
         Ok(Self {
             host,
             device,
+            card,
             backend: Some(backend),
             queue,
             chain,
@@ -171,6 +193,7 @@ impl Gpu {
             inbox: Arc::clone(backend.inbox()),
             pacing: Arc::clone(backend.pacing()),
             mem: Arc::clone(mem),
+            card: self.card.clone(),
         })
     }
 
@@ -204,6 +227,7 @@ impl FrameThread {
         mem: Arc<SharedMem>,
         waits: Arc<CpuWaits>,
         encoded: Option<Arc<vcs_gpu_front::EncodeStats>>,
+        card: Option<Arc<CardShared>>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -247,6 +271,19 @@ impl FrameThread {
                         // run, by kind and reason.
                         if let Some(e) = &encoded {
                             tracing::info!("encoded: {e}");
+                        }
+                        // Card memory behind title memory (tiles mapped for pages in use).
+                        if let Some(c) = &card {
+                            let n = c.counters();
+                            tracing::info!(
+                                mapped_mib = n.mapped >> 20,
+                                read_back_mib = n.read_back >> 20,
+                                outside = n.outside,
+                                misaligned = n.misaligned,
+                                remapped = n.remapped,
+                                late = n.late,
+                                "card: title memory mapped"
+                            );
                         }
                     }
                 }
@@ -335,7 +372,21 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     // ends with every graphics call left unanswered, with counts.
     vcs_hle::modules::kernel::at_exit(vcs_res::object::log_unanswered);
 
-    let (mem, taken, mem_what) = memory();
+    // The device first: `mem`'s card is on it.
+    let device = if run.gpu {
+        Some(
+            vcs_gpu_back::d3d12::create_device(run.warp, run.debug_layer)
+                .map_err(|e| anyhow::anyhow!("no Direct3D 12 device: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let card = device.as_ref().and_then(|d| {
+        CardShared::new(d, TITLE_WINDOW)
+            .inspect_err(|e| tracing::error!(%e, "title memory cannot be mirrored on the card: works that read it are skipped"))
+            .ok()
+    });
+    let (mem, taken, mem_what) = memory(card.as_ref());
     vcs_mem::win::set_sink(Arc::clone(&mem));
     vcs_hle::seam::mem::install_shared(Arc::clone(&mem));
     tracing::info!("mem: {mem_what}");
@@ -347,8 +398,8 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
 
     // The window is ours: its caption names the program, never the title.
     let name = vcs_hle::modules::lifecycle::WINDOW_TITLE;
-    let mut gpu = if run.gpu {
-        Some(Gpu::start(run, &mem, taken, name, folder)?)
+    let mut gpu = if let Some(device) = device {
+        Some(Gpu::start(run, device, card, &mem, taken, name, folder)?)
     } else {
         tracing::info!("no device (--no-gpu): no window, no back end");
         None
@@ -392,6 +443,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             Arc::clone(&mem),
             Arc::clone(&g.waits),
             plugged.encoded.clone(),
+            g.card.clone(),
         )?);
     }
     log_seams(run.gpu, mem_what);
