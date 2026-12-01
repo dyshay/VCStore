@@ -280,7 +280,7 @@ fn log_seams(gpu: bool, mem: &str) {
     let lines = [
         ("hle mem", mem.to_owned()),
         ("hle gpu", "vcs-device's device layer (plug::gpu_front)".to_owned()),
-        ("hle desc", "none: vcs-desc has no image-descriptor encoder yet (XG's texture view descriptor is refused)".to_owned()),
+        ("hle desc", "vcs-desc's encoder through vcs-device (XG's texture view descriptors)".to_owned()),
         ("hle bench", "none: no timeline or in-run A/B in this build".to_owned()),
         ("hle ui", "none: no F1 menu in this build".to_owned()),
         ("hle title_ui", "none: the title profile carries no screen readers".to_owned()),
@@ -340,6 +340,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     let plugged = plug::gpu_front(ctx.as_ref());
     tracing::info!("gpu-front: {}", plugged.front.name());
     vcs_hle::seam::gpu::install(plugged.gpu_side);
+    vcs_device::heap::install_xg_views();
     vcs_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let mut frames = None;
     if let Some(g) = gpu.as_mut() {
