@@ -173,6 +173,54 @@ extern "system" fn check_feature_support(_: This, feature: u32, data: *mut c_voi
     }
 }
 
+/// `D3D12_HEAP_PROPERTIES`: type, CPU page property, memory pool, creation and visible
+/// node masks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapProperties {
+    kind: u32,
+    cpu_page: u32,
+    pool: u32,
+    creation_nodes: u32,
+    visible_nodes: u32,
+}
+
+/// `GetCustomHeapProperties(nodes, type)`: the custom heap that stands for a standard
+/// one. The console's memory is one pool the CPU and the GPU share coherently (the
+/// architecture query says so), so every standard type is in pool L0: default heaps
+/// with no CPU access, upload and readback heaps written back by the CPU. The answer is
+/// a structure of 20 bytes, so it is returned through the caller's room, whose address
+/// comes first, before the device; the type of the answer is always custom. A custom
+/// or unknown type is answered with zeros (the first of each logged).
+pub extern "system" fn custom_heap_properties(out: *mut HeapProperties, _: This, nodes: u32, kind: u32) -> *mut HeapProperties {
+    const CUSTOM: u32 = 4;
+    const NOT_AVAILABLE: u32 = 1;
+    const WRITE_BACK: u32 = 3;
+    const L0: u32 = 1;
+    let nodes = if nodes == 0 { 1 } else { nodes };
+    let cpu_page = match kind {
+        1 => Some(NOT_AVAILABLE),
+        2 | 3 => Some(WRITE_BACK),
+        _ => None,
+    };
+    let answer = if let Some(cpu_page) = cpu_page {
+        HeapProperties { kind: CUSTOM, cpu_page, pool: L0, creation_nodes: nodes, visible_nodes: nodes }
+    } else {
+        static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if !said.contains(&kind) {
+            said.push(kind);
+            tracing::warn!(kind, "custom heap properties asked for a heap type that has none");
+        }
+        HeapProperties::default()
+    };
+    if !out.is_null() {
+        // SAFETY: the caller's room for the answer.
+        unsafe { out.write(answer) };
+    }
+    out
+}
+
 /// `DeserializeGraphicsPipelineStateX`: the resource side's refusal.
 extern "system" fn deserialize_graphics(_: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
     vcs_res::seam::ConsoleDevice::unknown_pipeline(&ConsoleDevice, 0x1c8, desc, iid, out)
@@ -207,7 +255,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 36] = [
+        let ours: [(usize, *const ()); 37] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -226,6 +274,7 @@ fn table() -> &'static Table<160> {
             (0xb8, heap::copy as *const ()),
             (0xc0, heap::copy_simple as *const ()),
             (0xc8, resource::allocation_info as *const ()),
+            (0xd0, custom_heap_properties as *const ()),
             (0xd8, resource::create_committed as *const ()),
             (0xe0, resource::create_heap as *const ()),
             (0xe8, resource::create_placed as *const ()),
@@ -389,6 +438,7 @@ mod tests {
             (0x78, heap::increment_size as *const (), "GetDescriptorHandleIncrementSize"),
             (0x88, heap::create_cbv as *const (), "CreateConstantBufferView"),
             (0xc0, heap::copy_simple as *const (), "CopyDescriptorsSimple"),
+            (0xd0, custom_heap_properties as *const (), "GetCustomHeapProperties"),
             (0xd8, resource::create_committed as *const (), "CreateCommittedResource"),
             (0xe8, resource::create_placed as *const (), "CreatePlacedResource"),
             (0x120, fence::create as *const (), "CreateFence"),
@@ -420,6 +470,27 @@ mod tests {
         assert_eq!(out, d.cast());
         let other = guid(1, 2, 3, [4; 8]);
         assert_eq!(hand_out_device(&other, &mut out), E_NOINTERFACE);
+    }
+
+    /// Standard heaps as the console's coherent single pool: default with no CPU
+    /// access, upload and readback written back, all in L0, the type custom; the
+    /// answer goes through the caller's room, given before the device.
+    #[test]
+    fn custom_heap_properties_are_those_of_one_coherent_pool() {
+        type Get = extern "system" fn(*mut HeapProperties, This, u32, u32) -> *mut HeapProperties;
+        // SAFETY: the slot's signature, as the title's code calls it.
+        let get: Get = unsafe { std::mem::transmute(at(0xd0)) };
+        let props = |nodes, kind| {
+            let mut room = HeapProperties { kind: 9, cpu_page: 9, pool: 9, creation_nodes: 9, visible_nodes: 9 };
+            assert_eq!(get(&raw mut room, this(), nodes, kind), &raw mut room);
+            room
+        };
+        let p = |cpu_page, nodes| HeapProperties { kind: 4, cpu_page, pool: 1, creation_nodes: nodes, visible_nodes: nodes };
+        assert_eq!(props(1, 1), p(1, 1));
+        assert_eq!(props(0, 2), p(3, 1));
+        assert_eq!(props(1, 3), p(3, 1));
+        assert_eq!(props(1, 4), HeapProperties::default());
+        assert!(get(std::ptr::null_mut(), this(), 1, 1).is_null());
     }
 
     #[test]
