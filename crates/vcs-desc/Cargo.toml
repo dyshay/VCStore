@@ -7,10 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The model (decode, slots, cache, ring, tables, the check at submission) has no
-# dependency and runs on the CPU with fakes. Only the D3D12 heap (`d3d12`) needs
-# `windows`.
+# The model (decode, slots, cache, ring, tables, the check at submission) runs on the
+# CPU with fakes. `vcs-mem` (itself without dependencies) gives the fence type and the
+# Interpreted class `desc` reads. Only the D3D12 heap (`d3d12`) needs `windows`.
 [dependencies]
+vcs-mem.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

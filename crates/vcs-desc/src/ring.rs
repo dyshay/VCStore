@@ -13,10 +13,8 @@
 use std::collections::VecDeque;
 
 /// A point on the card's timeline: submissions carry increasing fences, and a fence
-/// passed means every submission up to it has finished. (`vcs-mem` has the same type;
-/// the two meet in the core.)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub struct Fence(pub u64);
+/// passed means every submission up to it has finished. The same type as `vcs-mem`'s.
+pub use vcs_mem::Fence;
 
 /// A run's number: increasing, never reused.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

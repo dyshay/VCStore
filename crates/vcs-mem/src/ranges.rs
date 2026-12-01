@@ -124,6 +124,10 @@ pub struct Ranges {
     this_epoch: u64,
     /// The most transitions one epoch saw.
     peak: u64,
+    /// A named card write keeps C→G hot ranges the CPU is still writing hot.
+    keep_hot: bool,
+    /// Transitions [`keep_hot`](Self::set_keep_hot) held back.
+    kept_hot: u64,
 }
 
 impl Ranges {
@@ -131,6 +135,21 @@ impl Ranges {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Damps the S ↔ C→G hot flip: a named card write into a hot range while the CPU
+    /// is not quiet keeps it hot instead of making it S, which its next writes made hot
+    /// again ([`next`] is unchanged; this is a policy over it). Both classes copy what
+    /// was written and land what the card wrote; hot is never guarded nor left on the
+    /// card, which is what a range both sides write at every use wants.
+    pub const fn set_keep_hot(&mut self, on: bool) {
+        self.keep_hot = on;
+    }
+
+    /// How many transitions the damping held back.
+    #[must_use]
+    pub const fn kept_hot(&self) -> u64 {
+        self.kept_hot
     }
 
     /// The classes, as data.
@@ -206,7 +225,19 @@ impl Ranges {
                 None,
             ));
         }
+        let damp = self.keep_hot
+            && matches!(
+                seen,
+                Seen::GpuWrote {
+                    named: true,
+                    cpu_quiet: false
+                }
+            );
         for (part, from) in parts {
+            if damp && from == Some(Class::HotCtoG) {
+                self.kept_hot += 1;
+                continue;
+            }
             if let Some((to, cause)) = next(from, seen) {
                 // `next` only proposes what `class::allowed` accepts; a refusal is counted
                 // by the book and changes nothing.
@@ -355,6 +386,44 @@ mod tests {
         r.observe(f, Seen::Allocated(fences));
         assert_eq!(r.observe(f, Seen::CpuWrote { streak: 50 }), 0);
         assert_eq!(r.class_at(f), Some(Class::GtoC));
+    }
+
+    #[test]
+    fn keeping_hot_damps_the_s_hot_flip() {
+        let busy = Seen::GpuWrote {
+            named: true,
+            cpu_quiet: false,
+        };
+        for keep in [false, true] {
+            let mut r = Ranges::new();
+            r.set_keep_hot(keep);
+            let b = page(9);
+            r.observe(b, Seen::Mapped);
+            for _ in 0..10 {
+                r.observe(b, Seen::CpuWrote { streak: HOT_STREAK });
+                r.observe(b, busy);
+                r.advance();
+            }
+            // Undamped: S → hot → S ten times. Damped: hot once, and it stays.
+            let changes = r.transitions().iter().filter(|t| t.from.is_some()).count();
+            if keep {
+                assert_eq!((changes, r.kept_hot()), (1, 10));
+                assert_eq!(r.class_at(b), Some(Class::HotCtoG));
+            } else {
+                assert_eq!((changes, r.kept_hot()), (20, 0));
+                assert_eq!(r.class_at(b), Some(Class::S));
+            }
+            // A card write while the CPU is quiet still makes it card-only, and an
+            // unnamed one still makes it S.
+            r.observe(
+                b,
+                Seen::GpuWrote {
+                    named: false,
+                    cpu_quiet: false,
+                },
+            );
+            assert_eq!(r.class_at(b), Some(Class::S));
+        }
     }
 
     #[test]

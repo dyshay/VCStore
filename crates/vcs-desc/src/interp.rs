@@ -8,10 +8,15 @@
 //!
 //! In `vcs-mem` a range becomes Interpreted when the title describes it as descriptors
 //! (`Mem::allocate` or `Mem::set_attrs` with `UseHint::Descriptors`, which
-//! `Class::initial` maps to `Class::Interpreted`). What `vcs-mem` does not have yet is
-//! the question `desc` asks at submission: which bytes of an Interpreted range were
-//! written since it last asked. [`Interpreted`] is that question; the core implements it
-//! over `vcs-mem` once `mem` watches the class (write-watch or guards, 64 KiB pages).
+//! `Class::initial` maps to `Class::Interpreted`). [`Interpreted`] is the question
+//! `desc` asks at submission: which bytes of an Interpreted range were written since it
+//! last asked. `vcs-mem`'s `ClassMem` answers it (below) from the bookkeeping its copies
+//! to the card use: write-watch by OS page where the OS gives it, else a guard per
+//! 64 KiB block; card writes and changes of mapping count as writes.
+//!
+//! On the console, titles write descriptors with plain CPU stores, straight into the
+//! heaps shaders read, or copy them there from heaps shaders do not read; indirect
+//! arguments may also be written by the card. Both are seen here as writes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -125,6 +130,27 @@ impl Interpreted for FakeTitle {
     }
 }
 
+impl<T, C, O> Interpreted for vcs_mem::ClassMem<T, C, O>
+where
+    T: vcs_mem::TitleMemory,
+    C: vcs_mem::CardMemory,
+    O: vcs_mem::Guards,
+{
+    fn written(&mut self, within: Range<u64>) -> Vec<Range<u64>> {
+        if within.is_empty() {
+            return Vec::new();
+        }
+        self.interpreted_written(vcs_mem::Span::new(within.start, within.end))
+            .into_iter()
+            .map(|s| s.start..s.end)
+            .collect()
+    }
+
+    fn read(&mut self, at: u64, out: &mut [u8]) -> bool {
+        self.read_unfaulting(at, out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +169,35 @@ mod tests {
         assert!(m.read(10, &mut out));
         assert_eq!(out, [1, 2, 3]);
         assert!(!m.read(4 * PAGE - 1, &mut [0u8; 2]));
+    }
+
+    #[test]
+    fn class_mem_answers_what_desc_asks() {
+        use vcs_mem::{Attrs, FakeClassMem, GpuAccess, Harness, Mem, Span, UseHint};
+        let mut m = FakeClassMem::fake(vcs_mem::Config::default());
+        let heap = Span::new(0x100 * PAGE, 0x102 * PAGE);
+        m.allocate(
+            heap,
+            Attrs {
+                gpu: GpuAccess::Read,
+                hint: UseHint::Descriptors,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        let all = heap.start..heap.end;
+        assert_eq!(m.written(all.clone()), vec![all.clone()]);
+        assert!(m.written(all.clone()).is_empty());
+        m.cpu_write(Span::new(heap.start + 0x10, heap.start + 0x20), 7)
+            .unwrap();
+        assert_eq!(
+            m.written(all.clone()),
+            vec![heap.start..heap.start + 0x1000]
+        );
+        let mut words = [0u8; 16];
+        assert!(m.read(heap.start + 0x10, &mut words));
+        assert!(words.iter().any(|&b| b != 0));
+        assert!(!m.read(heap.end - 8, &mut words));
+        assert_eq!(m.stats().faults, 0);
     }
 }

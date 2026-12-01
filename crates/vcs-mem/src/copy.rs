@@ -139,6 +139,11 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
         &self.card
     }
 
+    /// The card's side, to change (tests: how the fake card writes).
+    pub const fn card_mut(&mut self) -> &mut C {
+        &mut self.card
+    }
+
     /// The attributes last given for `at`.
     pub fn attrs_at(&self, at: Addr) -> Option<Attrs> {
         self.attrs.get(at).map(|(_, a)| *a)
@@ -185,6 +190,15 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
             self.card.upload(piece, &buf)?;
             self.book.note_copy_in(piece, t.elapsed().as_nanos() as u64);
             self.stats.bytes_in += part.len();
+        }
+        Ok(())
+    }
+
+    /// Lands the bytes of `phys` submission `fence` changed (the title's stores to the
+    /// others, made while it was in flight, stay), through a view of each part.
+    fn land_changed(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
+        for part in self.card.changed(fence, phys)? {
+            self.land(fence, PhysSpan::new(phys.backing, part))?;
         }
         Ok(())
     }
@@ -236,7 +250,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
                                 .collect()
                         });
                 for span in mine {
-                    self.land(sub.fence, PhysSpan::new(target.backing, span))?;
+                    self.land_changed(sub.fence, PhysSpan::new(target.backing, span))?;
                     if let Some(m) = self.in_flight.get_mut(&target.backing) {
                         m.remove(span);
                     }

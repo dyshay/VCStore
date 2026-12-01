@@ -239,6 +239,19 @@ impl CardMemory for VersionCard {
         Ok(())
     }
 
+    fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        let w = self.world.borrow();
+        if fence > w.passed {
+            return Err(MemError::Card("read back before its fence passed"));
+        }
+        // Every card write puts a version no earlier write put (its fence), over all it
+        // declares: all of `from` changed.
+        if !w.snapshots.contains_key(&fence) {
+            return Err(MemError::Card("no readback for this fence"));
+        }
+        Ok(vec![from.span])
+    }
+
     fn release(&mut self, fence: Fence) {
         self.world.borrow_mut().snapshots.remove(&fence);
     }
