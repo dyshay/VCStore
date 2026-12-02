@@ -41,8 +41,11 @@ never add plans or design notes here. README.md says where each part stands.
    - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 9. **Keep the README current.** A PR that adds a part, changes what a part
    can do, or brings new measurements updates the "Where it stands" table
-   and the "Next" line of `README.md` in the same PR, and the "How it works"
-   diagram when a part changes its role or the data flow.
+   and the "Next" list of `README.md` in the same PR, and the "How it works"
+   diagram when a part changes its role or the data flow. The README stays
+   short: the detail goes in `docs/architecture.md` (each part, the full
+   diagram), `docs/progress.md` (measurements, boots) and
+   `docs/switches.md` (every `VCSTORE_*` switch).
 
 ## Skills
 
