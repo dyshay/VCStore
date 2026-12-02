@@ -47,6 +47,8 @@ struct Pending {
     fence: Fence,
     /// Its writes, then its labels: the order they land in.
     targets: Vec<PhysSpan>,
+    /// How many of `targets` are writes (the rest are labels).
+    writes: usize,
 }
 
 /// What "always copy" did, beyond the per-class counters.
@@ -261,7 +263,24 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
                 break;
             };
             self.passed_alone.remove(&sub.fence);
-            for &target in &sub.targets {
+            for (i, &target) in sub.targets.iter().enumerate() {
+                if i >= sub.writes {
+                    // A label under a later write still in flight: landed now, when its
+                    // own queue passed it; the later write lands what it changed after.
+                    let later: Vec<Span> =
+                        self.in_flight
+                            .get(&target.backing)
+                            .map_or_else(Vec::new, |m| {
+                                m.overlapping(target.span)
+                                    .into_iter()
+                                    .filter(|&(_, f)| f > sub.fence)
+                                    .map(|(s, _)| s)
+                                    .collect()
+                            });
+                    for span in later {
+                        self.land(sub.fence, PhysSpan::new(target.backing, span))?;
+                    }
+                }
                 let mine: Vec<Span> =
                     self.in_flight
                         .get(&target.backing)
@@ -611,6 +630,7 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         }
         self.pending.push_back(Pending {
             fence: sub.fence,
+            writes: card_sub.writes.len(),
             targets,
         });
         self.submitted = sub.fence;

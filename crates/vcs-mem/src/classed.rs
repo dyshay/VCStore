@@ -1010,6 +1010,25 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(())
     }
 
+    /// The bytes of label `target` (submission `fence`) that a later submission, still in
+    /// flight, took over: landed now from the label's value.
+    fn land_label_under_later(&mut self, fence: Fence, target: PhysSpan) -> Result<(), MemError> {
+        let later: Vec<Span> = self
+            .in_flight
+            .get(&target.backing)
+            .map_or_else(Vec::new, |m| {
+                m.overlapping(target.span)
+                    .into_iter()
+                    .filter(|&(_, f)| f > fence)
+                    .map(|(s, _)| s)
+                    .collect()
+            });
+        for span in later {
+            self.land(fence, PhysSpan::new(target.backing, span))?;
+        }
+        Ok(())
+    }
+
     /// Lands passed submissions in fence order, up to the first one a lock holds back.
     /// One not passed yet does not hold back later ones that passed on their own queue
     /// ([`Mem::retire_one`]): bytes both wrote stay with the later one (`in_flight`).
@@ -1040,6 +1059,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                                 .map(|(s, _)| s)
                                 .collect()
                         });
+                if label {
+                    // A later submission still in flight whose writes cover the label
+                    // took its bytes in `in_flight`, but it lands only what its card
+                    // changed: the label, which it may never store over, lands now, when
+                    // its own queue passed it, and the later one's bytes over it after.
+                    self.land_label_under_later(sub.fence, target)?;
+                }
                 for span in mine {
                     let piece = PhysSpan::new(target.backing, span);
                     if let Some(m) = self.in_flight.get_mut(&target.backing) {

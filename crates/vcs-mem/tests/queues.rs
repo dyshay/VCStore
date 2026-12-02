@@ -105,3 +105,80 @@ fn labels_land_when_their_own_queue_passes_them() {
     let b = out_of_order(&mut m);
     assert_eq!(a, b, "the class model lands as the oracle does");
 }
+
+/// What a CPU load of `span` sees after a label of `value` there landed alone.
+fn label_alone(at: u64, value: u64) -> u64 {
+    let mut o = FakeAlwaysCopy::fake();
+    setup(&mut o);
+    o.submit(&label(1, at, value)).unwrap();
+    o.retire(Fence(1)).unwrap();
+    o.cpu_digest(four(at)).unwrap()
+}
+
+/// A label, then (before its queue passes it) a write whose range covers the label's
+/// bytes but whose shader does not store there (a buffer bound whole, written in part):
+/// the label lands when its queue passes it, and the later write, which never touched
+/// those bytes, does not take it back.
+fn label_under_a_later_write<M: Mem + Harness>(mem: &mut M) -> (u64, u64) {
+    setup(mem);
+    // The fake card touches every other 0x100 bytes of a write: 0x180 is not touched.
+    let at = BASE + 0x180;
+    mem.submit(&label(1, at, 0x5a)).unwrap();
+    mem.submit(&Submission {
+        fence: Fence(2),
+        writes: vec![Span::new(BASE, BASE + 0x1000)],
+        ..Submission::default()
+    })
+    .unwrap();
+    mem.retire_one(Fence(1)).unwrap();
+    let after_label = mem.cpu_digest(four(at)).unwrap();
+    mem.retire_one(Fence(2)).unwrap();
+    (after_label, mem.cpu_digest(four(at)).unwrap())
+}
+
+#[test]
+fn a_label_lands_though_a_later_write_covers_its_bytes() {
+    let want = label_alone(BASE + 0x180, 0x5a);
+    let mut m = FakeClassMem::fake(Config::default());
+    m.card_mut().touch_stride = 0x100;
+    let (passed, end) = label_under_a_later_write(&mut m);
+    assert_eq!(passed, want, "seen as soon as its queue passed it");
+    assert_eq!(end, want, "the later write did not store there");
+}
+
+#[test]
+fn the_oracle_lands_a_label_under_a_later_write_too() {
+    let want = label_alone(BASE + 0x180, 0x5a);
+    let mut o = FakeAlwaysCopy::fake();
+    o.card_mut().touch_stride = 0x100;
+    let (passed, end) = label_under_a_later_write(&mut o);
+    assert_eq!(passed, want, "seen as soon as its queue passed it");
+    assert_eq!(end, want, "the later write did not store there");
+}
+
+/// A landed label's value is the title's, not the card's: a card need not hold it (the
+/// device's card keeps a label's value for the landing only), so a later read of those
+/// bytes on the card copies them there first.
+#[test]
+fn a_landed_label_reaches_the_card_before_a_read_of_it() {
+    let at = BASE + 0x180;
+    let phys = vcs_mem::PhysSpan::new(
+        vcs_mem::Backing::Section(1),
+        Span::new(at - BASE, at - BASE + 4),
+    );
+    let mut m = FakeClassMem::fake(Config::default());
+    setup(&mut m);
+    m.submit(&label(1, at, 0x5a)).unwrap();
+    m.retire(Fence(1)).unwrap();
+    // A card that never stored the label's value there.
+    m.card_mut().pages.write(phys, &[0; 4]);
+    m.submit(&Submission {
+        fence: Fence(2),
+        reads: vec![four(at)],
+        ..Submission::default()
+    })
+    .unwrap();
+    let mut on_card = [0u8; 4];
+    m.card().pages.read(phys, &mut on_card);
+    assert_eq!(u32::from_le_bytes(on_card), 0x5a);
+}
