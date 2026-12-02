@@ -241,6 +241,7 @@ fn run<A: Harness, B: Harness>(events: &[Event], test: &mut A, oracle: &mut B) -
         Checks {
             at_retire: true,
             retired_writes: true,
+            merged_spans: false,
         },
     )
     .unwrap()

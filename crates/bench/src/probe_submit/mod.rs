@@ -64,8 +64,6 @@ pub struct Options {
     pub mem: MemKind,
     /// `mem`'s card side: the probe's lean one (default), or the program's in RAM.
     pub lean: bool,
-    /// Spans merged per segment before `mem` (an experiment, bench only).
-    pub coalesce: bool,
     pub frames: u32,
     pub warmup: u32,
     pub workers: usize,
@@ -87,7 +85,6 @@ impl Options {
         let mut out = None;
         let mut all = false;
         let mut lean = true;
-        let mut coalesce = false;
         let mut set: Vec<(String, u32)> = Vec::new();
         let mut overrides = Vec::new();
         let (mut preset_given, mut mem_given) = (false, false);
@@ -113,7 +110,6 @@ impl Options {
                 "--workers" => workers = num(val()?)? as usize,
                 "--out" => out = Some(PathBuf::from(val()?)),
                 "--all" => all = true,
-                "--coalesce" => coalesce = true,
                 "--target" => {
                     let v = val()?;
                     let (w, h) = v.split_once('x').ok_or(format!("--target WxH, not {v}"))?;
@@ -157,7 +153,6 @@ impl Options {
             shape,
             mem,
             lean,
-            coalesce,
             frames: frames.max(1),
             warmup,
             workers: workers.max(1),
@@ -213,41 +208,14 @@ struct TimedBridge<B> {
     passed_ns: AtomicU64,
     lander: AtomicBool,
     threads: Arc<Threads>,
-    /// `--coalesce`: a segment's spans sorted and merged before `mem` sees them (an
-    /// experiment: what one span per range instead of one per work saves).
-    coalesce: bool,
-    /// Spans handed to `mem` (reads, writes, unnamed), summed.
+    /// Spans the encoder found (reads, writes, unnamed), summed: the bridge merges
+    /// them before `mem` sees them.
     spans: AtomicU64,
-}
-
-/// `spans` sorted, overlapping or touching ones merged.
-fn merged(spans: &[vcs_mem::Span]) -> Vec<vcs_mem::Span> {
-    let mut v = spans.to_vec();
-    v.sort_unstable();
-    let mut out: Vec<vcs_mem::Span> = Vec::with_capacity(v.len());
-    for s in v {
-        match out.last_mut() {
-            Some(l) if s.start <= l.end => l.end = l.end.max(s.end),
-            _ => out.push(s),
-        }
-    }
-    out
 }
 
 impl<B: MemBridge> MemBridge for TimedBridge<B> {
     fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<vcs_mem::Staging>> {
         let t = Instant::now();
-        let coalesced;
-        let memory = if self.coalesce {
-            coalesced = MemUse {
-                reads: merged(&memory.reads),
-                writes: merged(&memory.writes),
-                unnamed: merged(&memory.unnamed),
-            };
-            &coalesced
-        } else {
-            memory
-        };
         let n = memory.reads.len() + memory.writes.len() + memory.unnamed.len();
         self.spans.fetch_add(n as u64, Ordering::Relaxed);
         let out = self.inner.submit(seq, memory, labels);
@@ -526,7 +494,6 @@ pub fn run(o: &Options) -> Result<Outcome, String> {
         passed_ns: AtomicU64::new(0),
         lander: AtomicBool::new(false),
         threads: Arc::clone(&threads),
-        coalesce: o.coalesce,
         spans: AtomicU64::new(0),
     });
     let mut backend = Backend::new(Arc::clone(&host), Arc::clone(&bridge), BackendConfig::default());
@@ -893,8 +860,8 @@ fn report(o: &Options, rows: &[FrameRow], back: BackendCounters, mem: Option<&Me
     let mut t = String::new();
     let _ = writeln!(
         t,
-        "probe-submit: card side {}{}, preset {} ({} draws, {} dispatches, {} lists, {} compute queues, {} uploads of 256 KiB, target {}x{}, {} frames in flight), mem {}, {} workers; {} frames after {} warm-up; {:.3} cycles/ns",
-        if o.lean { "lean" } else { "ram" }, if o.coalesce { ", spans merged per segment" } else { "" }, o.preset, s.draws, s.dispatches, s.lists, s.compute_queues, s.uploads, s.width, s.height, s.in_flight,
+        "probe-submit: card side {}, preset {} ({} draws, {} dispatches, {} lists, {} compute queues, {} uploads of 256 KiB, target {}x{}, {} frames in flight), mem {}, {} workers; {} frames after {} warm-up; {:.3} cycles/ns",
+        if o.lean { "lean" } else { "ram" }, o.preset, s.draws, s.dispatches, s.lists, s.compute_queues, s.uploads, s.width, s.height, s.in_flight,
         o.mem.name(), o.workers, rows.len(), o.warmup, cpn
     );
     let _ = writeln!(t, "{:<20} {:>10} {:>10} {:>10}", "per frame", "median", "p90", "p99");
@@ -985,9 +952,6 @@ fn child_args(o: &Options, preset: &str, mem: &str, sub: &Path) -> Vec<OsString>
         if o.lean { "lean" } else { "ram" },
     ] {
         a.push(s.into());
-    }
-    if o.coalesce {
-        a.push("--coalesce".into());
     }
     a.extend(o.overrides.iter().map(OsString::from));
     a.push("--out".into());
@@ -1117,7 +1081,7 @@ mod tests {
     #[test]
     fn children_get_every_explicit_override_on_top_of_their_preset() {
         let o = parse(concat!(
-            "--all --coalesce --draws 100 --lists 5 --compute-queues 2 --uploads 3 ",
+            "--all --draws 100 --lists 5 --compute-queues 2 --uploads 3 ",
             "--in-flight 3 --target 1280x720 --frames 1 --warmup 0 --workers 2 --card ram",
         ))
         .unwrap();
@@ -1125,14 +1089,14 @@ mod tests {
         assert_eq!(
             args.join(" "),
             concat!(
-                "probe-submit --preset town --mem classes --frames 1 --warmup 0 --workers 2 --card ram --coalesce ",
+                "probe-submit --preset town --mem classes --frames 1 --warmup 0 --workers 2 --card ram ",
                 "--draws 100 --lists 5 --compute-queues 2 --uploads 3 --in-flight 3 --target 1280x720 --out sub",
             )
         );
         // What the child makes of them: the overrides, and the preset's own value for the
         // option not given (--dispatches).
         let child = Options::parse(&args[1..]).unwrap();
-        assert!(child.coalesce && !child.lean);
+        assert!(!child.lean);
         assert_eq!((child.preset.as_str(), child.mem.name()), ("town", "classes"));
         let want = Shape {
             draws: 100,
@@ -1155,7 +1119,6 @@ mod tests {
             let args = strings(&child_args(&o, preset, mem, Path::new("sub")));
             let child = Options::parse(&args[1..]).unwrap();
             assert_eq!(child.shape, Shape::preset(preset).unwrap(), "{preset}");
-            assert!(!child.coalesce);
         }
     }
 

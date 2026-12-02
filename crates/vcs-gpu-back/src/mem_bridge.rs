@@ -198,12 +198,32 @@ fn performed_on_pass(labels: &[WriteLabel]) -> bool {
     labels.iter().any(WriteLabel::performed_late)
 }
 
-impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
-    fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
+impl<M: Mem + Send + 'static> MemOver<M> {
+    /// [`MemBridge::submit`], with `memory`'s spans as `mem` takes them: merged (what the
+    /// backend does) or as the encoder found them (tests compare the two).
+    fn submit_spans(
+        &self,
+        seq: u64,
+        memory: &MemUse,
+        labels: &[WriteLabel],
+        merge: bool,
+    ) -> Vec<Arc<Staging>> {
+        // An encoder finds a segment's memory one command at a time: one span per draw's
+        // constants, its target once per draw (77,001 spans a frame in the outdoor probe).
+        // `mem` does the same for the same bytes however they are cut, at a cost per span,
+        // so it is given the fewest: sorted and merged, reads, writes and unnamed apart.
+        let cut = |spans: &[Span]| {
+            if merge {
+                vcs_mem::span::merged(spans)
+            } else {
+                spans.to_vec()
+            }
+        };
+        let unnamed = cut(&memory.unnamed);
         let mut sub = Submission {
             fence: Fence(seq),
-            reads: memory.reads.clone(),
-            writes: memory.writes.clone(),
+            reads: cut(&memory.reads),
+            writes: cut(&memory.writes),
             labels: Vec::new(),
         };
         // Labels that combine with the value there, and timestamps, are performed in title
@@ -218,7 +238,7 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
         }
         // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
         let mut mem = self.mem();
-        if let Err(e) = mem.submit_unnamed_writes(&sub, &memory.unnamed) {
+        if let Err(e) = mem.submit_unnamed_writes(&sub, &unnamed) {
             self.refused("a submission", &e);
             // `mem` still takes the number (a refused submission changes nothing): every
             // number the lander retires is one `mem` was told of.
@@ -232,6 +252,12 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
         }
         drop(mem);
         self.taken.take()
+    }
+}
+
+impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
+    fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
+        self.submit_spans(seq, memory, labels, true)
     }
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
@@ -500,5 +526,236 @@ mod tests {
             ),
             taken,
         );
+    }
+
+    // --- Merged spans: the same stagings and landings as the spans the encoder found ---
+
+    impl<C: vcs_mem::FakeCardSide> vcs_mem::Contents for Tap<C> {
+        fn runs(&self, phys: PhysSpan, out: &mut vcs_mem::Runs) {
+            self.inner.runs(phys, out);
+        }
+    }
+
+    impl<C: vcs_mem::FakeCardSide> vcs_mem::FakeCardSide for Tap<C> {
+        fn digests(&self) -> &[(Fence, u64)] {
+            self.inner.digests()
+        }
+    }
+
+    type World = MemOver<ClassMem<FakeTitle, Tap<FakeCard>, FakeOs>>;
+
+    /// Section 1 (4 pages) at `A` and again at `ALIAS`, section 2 (2 pages) right after
+    /// it at `A + 4 pages`: spans that touch can cross a view, a backing, or name the same
+    /// bytes through two addresses.
+    const A: u64 = 0x100_0000;
+    const ALIAS: u64 = 0x200_0000;
+    const PG: u64 = vcs_mem::PAGE_64K;
+
+    fn world(cfg: vcs_mem::Config, touch_stride: u64) -> World {
+        let mut card = FakeCard::default();
+        card.touch_stride = touch_stride;
+        let (tap, taken) = Tap::new(card, true);
+        let mut mem = ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), cfg);
+        let rw = Attrs {
+            gpu: GpuAccess::ReadWrite,
+            ..Attrs::default()
+        };
+        mem.reserve(Span::new(A, A + 6 * PG)).unwrap();
+        mem.reserve(Span::new(ALIAS, ALIAS + 4 * PG)).unwrap();
+        mem.section_created(1, 4 * PG).unwrap();
+        mem.section_created(2, 2 * PG).unwrap();
+        mem.map_view(Span::new(A, A + 4 * PG), 1, 0, Protection::READ_WRITE)
+            .unwrap();
+        mem.map_view(Span::new(A + 4 * PG, A + 6 * PG), 2, 0, Protection::READ_WRITE)
+            .unwrap();
+        mem.map_view(Span::new(ALIAS, ALIAS + 4 * PG), 1, 0, Protection::READ_WRITE)
+            .unwrap();
+        mem.set_attrs(Span::new(A, A + 6 * PG), rw).unwrap();
+        mem.set_attrs(Span::new(ALIAS, ALIAS + 4 * PG), rw).unwrap();
+        MemOver::new(mem, taken)
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// A span as an encoder finds them: mostly small pieces packed in a few hot
+        /// places, some repeated or following the last, some empty, some through the
+        /// alias, now and then a large one or one that reaches unmapped memory.
+        fn span(&mut self, last: Option<Span>) -> Span {
+            if let Some(l) = last {
+                match self.below(8) {
+                    0 => return l,
+                    1 => return Span::new(l.end, l.end + 0x40 * (1 + self.below(8))),
+                    _ => {}
+                }
+            }
+            let base = match self.below(10) {
+                0..=4 => A,
+                5..=7 => A + 3 * PG + PG / 2,
+                8 => ALIAS,
+                _ => A + 5 * PG + PG / 2,
+            };
+            let start = base + self.below(PG) / 0x40 * 0x40;
+            let len = match self.below(40) {
+                0 => 0,
+                1 => PG + self.below(2 * PG),
+                2 => 0x30_0000,
+                _ => 0x40 * (1 + self.below(16)),
+            };
+            Span::new(start, start + len)
+        }
+
+        fn spans(&mut self, max: u64) -> Vec<Span> {
+            let mut v: Vec<Span> = Vec::new();
+            for _ in 0..self.below(max + 1) {
+                let s = self.span(v.last().copied());
+                v.push(s);
+            }
+            v
+        }
+    }
+
+    /// What the stagings put where: their slices in order, with a slice that continues
+    /// the one before it (same fence and backing, next byte) joined to it. Where a range
+    /// is read through two views, `mem` may cut its copy where the view changes, which
+    /// depends on which view a span named first; the bytes and their places do not.
+    fn slices(st: &[Arc<Staging>]) -> Vec<(Fence, PhysSpan, Vec<u8>)> {
+        let mut out: Vec<(Fence, PhysSpan, Vec<u8>)> = Vec::new();
+        for (f, p, b) in st.iter().flat_map(|s| s.slices().map(|(p, b)| (s.fence, p, b))) {
+            match out.last_mut() {
+                Some((lf, lp, lb)) if *lf == f && lp.backing == p.backing && lp.span.end == p.span.start => {
+                    lp.span.end = p.span.end;
+                    lb.extend_from_slice(b);
+                }
+                _ => out.push((f, p, b.to_vec())),
+            }
+        }
+        out
+    }
+
+    fn classes(w: &World) -> Vec<(PhysSpan, vcs_mem::Class)> {
+        let mem = w.mem();
+        let mut out: Vec<(PhysSpan, vcs_mem::Class)> = Vec::new();
+        for b in [vcs_mem::Backing::Section(1), vcs_mem::Backing::Section(2)] {
+            let all = PhysSpan::new(b, Span::new(0, 4 * PG));
+            for (p, r) in mem.ranges().book().records(all) {
+                match out.last_mut() {
+                    Some((l, c))
+                        if l.backing == p.backing && l.span.end == p.span.start && *c == r.class =>
+                    {
+                        l.span.end = p.span.end;
+                    }
+                    _ => out.push((p, r.class)),
+                }
+            }
+        }
+        out
+    }
+
+    fn card_bytes(w: &World) -> Vec<u8> {
+        let mem = w.mem();
+        let mut out = Vec::new();
+        for (b, pages) in [(1, 4), (2, 2)] {
+            let mut buf = vec![0u8; (pages * PG) as usize];
+            let all = PhysSpan::new(vcs_mem::Backing::Section(b), Span::new(0, pages * PG));
+            mem.card().inner.pages.read(all, &mut buf);
+            out.extend(buf);
+        }
+        out
+    }
+
+    /// The same random frames into two `mem`s, one given the spans as the encoder found
+    /// them, one given them merged: every submission stages the same bytes to the same
+    /// places, and after every pass the title reads the same everywhere and the card
+    /// holds the same bytes; in the end `mem` copied, landed and classed the same.
+    fn merged_matches_found(seed: u64, cfg: vcs_mem::Config, touch_stride: u64) {
+        use vcs_mem::Harness;
+        let (found, merged) = (world(cfg, touch_stride), world(cfg, touch_stride));
+        let mut rng = Rng(seed);
+        let mut in_flight: Vec<(u64, Vec<WriteLabel>)> = Vec::new();
+        let mut spans_found = 0;
+        let mut spans_merged = 0;
+        for seq in 1..=120u64 {
+            for _ in 0..rng.below(3) {
+                let s = rng.span(None);
+                let s = Span::new(s.start, s.start + s.len().min(0x400));
+                let r1 = found.mem().cpu_write(s, seq);
+                let r2 = merged.mem().cpu_write(s, seq);
+                assert_eq!(r1.is_ok(), r2.is_ok(), "cpu write {s:?}");
+            }
+            let use_ = MemUse {
+                reads: rng.spans(24),
+                writes: rng.spans(6),
+                unnamed: if rng.below(4) == 0 {
+                    rng.spans(3)
+                } else {
+                    Vec::new()
+                },
+            };
+            let labels: Vec<WriteLabel> = if rng.below(3) == 0 {
+                vec![WriteLabel::set(A + 5 * PG + 8 * rng.below(16), Width::W64, seq)]
+            } else {
+                Vec::new()
+            };
+            spans_found += use_.reads.len() + use_.writes.len() + use_.unnamed.len();
+            spans_merged += vcs_mem::span::merged(&use_.reads).len()
+                + vcs_mem::span::merged(&use_.writes).len()
+                + vcs_mem::span::merged(&use_.unnamed).len();
+            let a = found.submit_spans(seq, &use_, &labels, false);
+            let b = merged.submit(seq, &use_, &labels);
+            let places = |v: &[(Fence, PhysSpan, Vec<u8>)]| -> Vec<(Fence, PhysSpan)> {
+                v.iter().map(|x| (x.0, x.1)).collect()
+            };
+            let (sa, sb) = (slices(&a), slices(&b));
+            assert_eq!(places(&sa), places(&sb), "submission {seq} staged other places");
+            assert!(sa == sb, "submission {seq} staged other bytes");
+            assert_eq!(found.errors(), merged.errors(), "submission {seq}");
+            in_flight.push((seq, labels));
+            while !in_flight.is_empty() && rng.below(3) != 0 {
+                let i = rng.below(in_flight.len() as u64) as usize;
+                let (seq, labels) = in_flight.remove(i);
+                found.passed(seq, &labels, &|_| 0);
+                merged.passed(seq, &labels, &|_| 0);
+                assert_eq!(found.errors(), merged.errors(), "pass of {seq}");
+                assert_eq!(
+                    found.mem().peek_all(),
+                    merged.mem().peek_all(),
+                    "title after {seq}"
+                );
+                assert!(card_bytes(&found) == card_bytes(&merged), "card after {seq}");
+            }
+        }
+        for (seq, labels) in in_flight {
+            found.passed(seq, &labels, &|_| 0);
+            merged.passed(seq, &labels, &|_| 0);
+        }
+        assert_eq!(found.mem().peek_all(), merged.mem().peek_all());
+        assert!(card_bytes(&found) == card_bytes(&merged), "card at the end");
+        assert_eq!(classes(&found), classes(&merged));
+        let (a, b) = (found.mem().stats(), merged.mem().stats());
+        assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out));
+        assert!(a.bytes_in > 0 && a.bytes_out > 0, "the frames copied and landed");
+        assert!(found.errors() > 0, "some submissions were refused (unmapped)");
+        assert!(spans_merged * 5 < spans_found * 4, "{spans_merged} of {spans_found}");
+    }
+
+    #[test]
+    fn merged_spans_stage_and_land_what_the_found_spans_do() {
+        for seed in [0x9e37_79b9_7f4a_7c15, 0x2545_f491_4f6c_dd1d, 1234] {
+            merged_matches_found(seed, vcs_mem::Config::default(), 0);
+            merged_matches_found(seed, vcs_mem::Config::quiet(2), 0);
+            merged_matches_found(seed, vcs_mem::Config::quiet(1), 0x180);
+        }
     }
 }

@@ -80,6 +80,26 @@ impl fmt::Debug for Span {
     }
 }
 
+/// `spans` as the fewest disjoint spans holding the same bytes: sorted, with overlapping
+/// and touching spans merged and empty ones dropped.
+///
+/// What a submission reads or writes is a set of bytes; an encoder finds it one command
+/// at a time (one span per draw's constants, the same target once per draw). `mem` does
+/// the same for a set however it is cut, and its cost grows with the number of spans.
+#[must_use]
+pub fn merged(spans: &[Span]) -> Vec<Span> {
+    let mut v: Vec<Span> = spans.iter().copied().filter(|s| !s.is_empty()).collect();
+    v.sort_unstable();
+    let mut out: Vec<Span> = Vec::with_capacity(v.len());
+    for s in v {
+        match out.last_mut() {
+            Some(l) if s.start <= l.end => l.end = l.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
 /// The console's physical page: titles allocate and map memory by 64 KiB pages.
 pub const PAGE_64K: u64 = 0x1_0000;
 
@@ -137,5 +157,41 @@ mod tests {
         assert!(a.contains(Span::new(0x1000, 0x1001)));
         assert_eq!(Span::at(u64::MAX, 1), None);
         assert!(Span::new(5, 5).is_empty());
+    }
+
+    #[test]
+    fn merged_spans_hold_the_same_bytes_disjoint_and_sorted() {
+        let s = Span::new;
+        assert_eq!(
+            merged(&[s(0x30, 0x40), s(0x10, 0x20), s(0x20, 0x28), s(0x18, 0x1c), s(0x50, 0x50)]),
+            vec![s(0x10, 0x28), s(0x30, 0x40)]
+        );
+        assert_eq!(merged(&[s(8, 16), s(8, 16), s(0, 4)]), vec![s(0, 4), s(8, 16)]);
+        assert!(merged(&[s(3, 3)]).is_empty());
+        // Every byte of the input, and only those, once.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let spans: Vec<Span> = (0..next() % 40)
+                .map(|_| {
+                    let a = next() % 512;
+                    s(a, a + next() % 24)
+                })
+                .collect();
+            let m = merged(&spans);
+            assert!(m.windows(2).all(|w| w[0].end < w[1].start));
+            for b in 0..540 {
+                let one = Span::new(b, b + 1);
+                assert_eq!(
+                    spans.iter().any(|x| x.contains(one)),
+                    m.iter().any(|x| x.contains(one))
+                );
+            }
+        }
     }
 }

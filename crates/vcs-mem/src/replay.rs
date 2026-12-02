@@ -225,6 +225,10 @@ pub struct Checks {
     /// After each retire, what each retired submission wrote (its writes, unnamed writes
     /// and labels), as the title would read it there ([`Harness::peek`]).
     pub retired_writes: bool,
+    /// Each submission's reads, writes and unnamed writes merged
+    /// ([`crate::span::merged`]) before both sides take them, as the backend hands them
+    /// to `mem`.
+    pub merged_spans: bool,
 }
 
 /// One place the two runs differ.
@@ -477,6 +481,15 @@ where
                 for l in &mut sub.labels {
                     l.value = sub.fence.0;
                 }
+                let merged_unnamed;
+                let unnamed = if checks.merged_spans {
+                    sub.reads = crate::span::merged(&sub.reads);
+                    sub.writes = crate::span::merged(&sub.writes);
+                    merged_unnamed = crate::span::merged(unnamed);
+                    &merged_unnamed[..]
+                } else {
+                    unnamed
+                };
                 let r = if unnamed.is_empty() {
                     (test.submit(&sub), oracle.submit(&sub))
                 } else {
