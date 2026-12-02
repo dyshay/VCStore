@@ -806,7 +806,9 @@ fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Resu
     let (mip, slice) = mip_slice(view.sub.index, u32::from(d.MipLevels));
     // The console's own formats name the host format its resource was made with.
     let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(host_format(view.format) as i32) };
-    vcs_gpu_back::d3d12::target_view_ok(&res, format, mip, slice).map_err(Skip::Unsupported)?;
+    // A texture made typeless is drawn to in its family's typed member.
+    let format = vcs_gpu_back::d3d12::target_format(format, false);
+    vcs_gpu_back::d3d12::target_view_ok(&res, format, mip, slice, false).map_err(Skip::Unsupported)?;
     let desc = if d.SampleDesc.Count > 1 {
         D3D12_RENDER_TARGET_VIEW_DESC {
             Format: format,
@@ -856,7 +858,8 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
     } else {
         DXGI_FORMAT(host_format(view.view.format) as i32)
     };
-    vcs_gpu_back::d3d12::target_view_ok(&res, format, mip, slice).map_err(Skip::Unsupported)?;
+    let format = vcs_gpu_back::d3d12::target_format(format, true);
+    vcs_gpu_back::d3d12::target_view_ok(&res, format, mip, slice, true).map_err(Skip::Unsupported)?;
     let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -1015,12 +1018,18 @@ impl<O: HostObjects> D3d12Commands<O> {
             } => {
                 let d = host.resource(dst).ok_or(Skip::Missing("copy destination"))?;
                 let s = host.resource(src).ok_or(Skip::Missing("copy source"))?;
+                // SAFETY: queries of resources the host keeps.
+                let (dd, sd) = unsafe { (d.GetDesc(), s.GetDesc()) };
+                vcs_gpu_back::d3d12::buffer_copy_ok(&dd, dst_offset, &sd, src_offset, bytes).map_err(Skip::Unsupported)?;
                 // SAFETY: an open list; resources the host keeps.
                 unsafe { list.CopyBufferRegion(&d, dst_offset, &s, src_offset, bytes) };
             }
             Call::CopyResource { dst, src } => {
                 let d = host.resource(dst).ok_or(Skip::Missing("copy destination"))?;
                 let s = host.resource(src).ok_or(Skip::Missing("copy source"))?;
+                // SAFETY: queries of resources the host keeps.
+                let (dd, sd) = unsafe { (d.GetDesc(), s.GetDesc()) };
+                vcs_gpu_back::d3d12::copy_ok(&dd, &sd).map_err(Skip::Unsupported)?;
                 // SAFETY: as above.
                 unsafe { list.CopyResource(&d, &s) };
             }

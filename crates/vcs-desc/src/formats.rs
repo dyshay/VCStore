@@ -390,6 +390,20 @@ pub const fn typed(format: u32) -> u32 {
     }
 }
 
+/// The typed format a depth view of a typeless format is made in: the family's depth
+/// member (a depth-stencil view of a typeless format is refused by D3D12); the format
+/// itself if it has none.
+#[must_use]
+pub const fn depth_typed(format: u32) -> u32 {
+    match format {
+        19 => 20,
+        39 => 40,
+        44 => 45,
+        53 => 55,
+        _ => format,
+    }
+}
+
 /// A host format that reads what a GPU format stores, and which host channel holds each
 /// of the GPU's X..W (`channel[k]` for the GPU's channel k; 4 and 5: the constant zero
 /// and one, for channels the host format lacks).
@@ -629,6 +643,21 @@ mod tests {
             gpu_format(dxgi::X24_TYPELESS_G8_UINT)
         );
         assert_eq!(gpu_format(dxgi::X16_TYPELESS_G8_UINT).map(|g| g.plane), Some(1));
+    }
+
+    /// A target view of a typeless format is made in a typed member of its family: the
+    /// colour member for a render target, the depth member for a depth view.
+    #[test]
+    fn target_views_of_typeless_formats_are_typed() {
+        for f in [27u32, 39, 44, 19, 53, 9, 23] {
+            assert!(typeless(f));
+            assert!(!typeless(typed(f)) && family(typed(f)) == family(f), "{f}");
+        }
+        for (f, d) in [(39u32, dxgi::D32_FLOAT), (44, dxgi::D24_UNORM_S8_UINT), (19, 20), (53, 55)] {
+            assert_eq!(depth_typed(f), d);
+            assert_eq!(family(d), family(f));
+        }
+        assert_eq!(depth_typed(dxgi::D32_FLOAT), dxgi::D32_FLOAT);
     }
 
     /// An unordered-access view of an sRGB colour format is made in its linear twin, of

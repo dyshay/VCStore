@@ -874,6 +874,8 @@ fn the_checked_format_support_bits_are_d3d12s() {
     use crate::check::support;
     assert_eq!(support::BUFFER, D3D12_FORMAT_SUPPORT1_BUFFER.0 as u32);
     assert_eq!(support::SHADER_LOAD, D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 as u32);
+    assert_eq!(support::RENDER_TARGET, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 as u32);
+    assert_eq!(support::DEPTH_STENCIL, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0 as u32);
     assert_eq!(support::TYPED_UNORDERED_ACCESS_VIEW, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 as u32);
 }
 

@@ -1529,14 +1529,113 @@ impl Drop for SwapChain {
 ///
 /// # Errors
 /// The reason it does not.
-pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, slice: u32) -> Result<(), &'static str> {
+/// `depth`: a depth-stencil view (else a render-target view). The format must be typed
+/// (callers type a typeless one: [`vcs_desc::formats::typed`], [`vcs_desc::formats::depth_typed`])
+/// and one the card draws to for that use.
+pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, slice: u32, depth: bool) -> Result<(), &'static str> {
     let r = vcs_desc::d3d12::facts(resource);
-    vcs_desc::check::format(&r, format.0 as u32).map_err(|e| e.0)?;
+    let f = format.0 as u32;
+    if vcs_desc::formats::typeless(f) {
+        return Err("a target view in a typeless format");
+    }
+    vcs_desc::check::format(&r, f).map_err(|e| e.0)?;
     if mip >= r.mips.max(1) {
         return Err("a target view's mip past its texture's");
     }
     if slice >= r.depth_or_array.max(1) {
         return Err("a target view's layer past its texture's");
+    }
+    let device = device_of(resource).ok_or("a target view of a resource with no device")?;
+    let need = if depth { vcs_desc::check::support::DEPTH_STENCIL } else { vcs_desc::check::support::RENDER_TARGET };
+    if vcs_desc::d3d12::format_support(&device, f) & need == 0 {
+        return Err(if depth { "a depth view in a format the card takes no depth in" } else { "a render target in a format the card does not draw to" });
+    }
+    Ok(())
+}
+
+/// The device `resource` was made on.
+fn device_of(resource: &ID3D12Resource) -> Option<ID3D12Device> {
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a query of a live resource of ours into a local.
+    unsafe { resource.GetDevice(&raw mut device) }.ok()?;
+    device
+}
+
+/// The format a target view in `format` is made in: a typeless format's typed member
+/// (the colour one for a render target, the depth one for a depth view, `depth`).
+#[must_use]
+pub fn target_format(format: DXGI_FORMAT, depth: bool) -> DXGI_FORMAT {
+    let f = format.0 as u32;
+    DXGI_FORMAT((if depth { vcs_desc::formats::depth_typed(f) } else { vcs_desc::formats::typed(f) }) as i32)
+}
+
+/// The format a shader-resource view of mip `mip`, layer `slice` of `resource` reads in,
+/// if D3D12 takes such a view (the composition samples title planes this way): the
+/// resource's own format, typed when it is typeless, one the card reads, the mip and
+/// layer within the resource's, and a resource that allows reads.
+///
+/// # Errors
+/// The reason it does not.
+pub fn plane_view_format(resource: &ID3D12Resource, mip: u32, slice: u32) -> Result<DXGI_FORMAT, &'static str> {
+    let r = vcs_desc::d3d12::facts(resource);
+    let f = vcs_desc::formats::typed(r.format);
+    if vcs_desc::formats::typeless(f) {
+        return Err("a plane in a typeless format with no typed member to read");
+    }
+    if r.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32 != 0 {
+        return Err("a plane whose host copy denies reads");
+    }
+    if mip >= r.mips.max(1) || slice >= r.depth_or_array.max(1) {
+        return Err("a plane's mip or layer past its texture's");
+    }
+    let device = device_of(resource).ok_or("a plane with no device")?;
+    if vcs_desc::d3d12::format_support(&device, f) & vcs_desc::check::support::SHADER_LOAD == 0 {
+        return Err("a plane in a format the card does not read");
+    }
+    Ok(DXGI_FORMAT(f as i32))
+}
+
+/// Whether `CopyResource(dst, src)` is one D3D12 takes (it returns nothing; a copy it
+/// refuses can remove the device): both buffers of the same size, or textures of the same
+/// dimension, size, layers, mips and samples in formats of one family (or of one size,
+/// both castable colour formats).
+///
+/// # Errors
+/// The reason it is not.
+pub fn copy_ok(dst: &D3D12_RESOURCE_DESC, src: &D3D12_RESOURCE_DESC) -> Result<(), &'static str> {
+    use vcs_desc::formats::{castable_bits, family};
+    if dst.Dimension != src.Dimension {
+        return Err("a whole-resource copy between resources of different kinds");
+    }
+    if dst.Width != src.Width || dst.Height != src.Height || dst.DepthOrArraySize != src.DepthOrArraySize {
+        return Err("a whole-resource copy between resources of different sizes");
+    }
+    if dst.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Ok(());
+    }
+    if dst.MipLevels != src.MipLevels || dst.SampleDesc.Count != src.SampleDesc.Count {
+        return Err("a whole-resource copy between textures of different mips or samples");
+    }
+    let (d, s) = (dst.Format.0 as u32, src.Format.0 as u32);
+    if family(d) == family(s) || castable_bits(d) != 0 && castable_bits(d) == castable_bits(s) {
+        Ok(())
+    } else {
+        Err("a whole-resource copy between texture formats D3D12 does not copy between")
+    }
+}
+
+/// Whether `CopyBufferRegion(dst, dst_offset, src, src_offset, bytes)` is one D3D12
+/// takes: two buffers, both ranges inside them.
+///
+/// # Errors
+/// The reason it is not.
+pub fn buffer_copy_ok(dst: &D3D12_RESOURCE_DESC, dst_offset: u64, src: &D3D12_RESOURCE_DESC, src_offset: u64, bytes: u64) -> Result<(), &'static str> {
+    if dst.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || src.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Err("a buffer copy of a texture");
+    }
+    let inside = |off: u64, d: &D3D12_RESOURCE_DESC| off.checked_add(bytes).is_some_and(|end| end <= d.Width);
+    if !inside(dst_offset, dst) || !inside(src_offset, src) {
+        return Err("a buffer copy past its buffer");
     }
     Ok(())
 }

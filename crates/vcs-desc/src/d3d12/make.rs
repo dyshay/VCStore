@@ -347,7 +347,13 @@ pub fn facts(resource: &ID3D12Resource) -> ResourceFacts {
     }
 }
 
-/// The card's `D3D12_FORMAT_SUPPORT1` bits for `format`, asked once per format.
+/// The card's `D3D12_FORMAT_SUPPORT1` bits for `format`, asked once per format (0 for a
+/// format the card does not know). Shared by every check made before a void D3D12 call.
+#[must_use]
+pub fn format_support(device: &ID3D12Device, format: u32) -> u32 {
+    supports(device, format)
+}
+
 fn supports(device: &ID3D12Device, format: u32) -> u32 {
     static KNOWN: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
     let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);

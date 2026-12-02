@@ -185,9 +185,16 @@ impl Composer {
             let mips = u32::from(d.MipLevels.max(1));
             let (mip, slice) = (p.sub.index % mips, p.sub.index / mips);
             let (w, h) = ((d.Width >> mip).max(1) as f32, (d.Height >> mip).max(1) as f32);
+            let format = match vcs_gpu_back::d3d12::plane_view_format(&res, mip, slice) {
+                Ok(f) => f,
+                Err(why) => {
+                    missing = Some(why);
+                    continue;
+                }
+            };
             let part = uv_part(p.source, w, h);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: d.Format,
+                Format: format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {

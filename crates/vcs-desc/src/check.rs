@@ -53,6 +53,8 @@ const TYPED_ELEMENTS: u64 = 1 << 27;
 pub mod support {
     pub const BUFFER: u32 = 0x1;
     pub const SHADER_LOAD: u32 = 0x100;
+    pub const RENDER_TARGET: u32 = 0x4000;
+    pub const DEPTH_STENCIL: u32 = 0x1_0000;
     /// Not `0x40_0000`, which is multisample load: with that value an sRGB unordered-
     /// access view passed the check (sRGB formats are multisample-loadable) and removed
     /// the device.
