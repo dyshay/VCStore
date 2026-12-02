@@ -312,7 +312,7 @@ fn image(i: &ImageView, usage: Usage, r: &HostResource) -> Result<HostView, Make
     Ok(v)
 }
 
-/// A host sampler, in the terms of `D3D12_SAMPLER_DESC`.
+/// A host sampler, in the terms of `D3D12_SAMPLER_DESC2`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct HostSampler {
     /// `D3D12_FILTER`.
@@ -331,26 +331,107 @@ pub struct HostSampler {
     pub min_lod: f32,
     /// LOD range.
     pub max_lod: f32,
+    /// `D3D12_SAMPLER_FLAGS` ([`NON_NORMALIZED`]); 0 for a plain `D3D12_SAMPLER_DESC`.
+    pub flags: u32,
+    /// What the host could only approximate ([`APPROXIMATIONS`]), as bits.
+    pub approx: u16,
 }
 
-/// The host's address mode for the card's: the host has no half-border modes and only
-/// one mirror-once, so those take the nearest.
-const fn host_address(mode: u8) -> u32 {
+/// `D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES`.
+pub const NON_NORMALIZED: u32 = 2;
+
+/// What the host's samplers can do beyond `D3D12_SAMPLER_DESC` (`D3D12_OPTIONS19`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SamplerCaps {
+    /// Anisotropic filtering with point mips (`D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT`).
+    pub aniso_point_mip: bool,
+    /// Samplers with texel coordinates (`D3D12_SAMPLER_DESC2`, `CreateSampler2`).
+    pub non_normalized: bool,
+}
+
+/// A half-border address mode (clamp or mirror once): the border or mirror-once one.
+pub const APPROX_HALF_BORDER: u16 = 1 << 0;
+/// Mirror once to the border: the host's mirror once, which clamps to the last texel.
+pub const APPROX_MIRROR_ONCE_BORDER: u16 = 1 << 1;
+/// Anisotropic filtering with point (or no) mips on a host without it: linear mips.
+pub const APPROX_ANISO_POINT_MIP: u16 = 1 << 2;
+/// Anisotropy in one direction only, or anisotropic point filtering: the host filters
+/// anisotropically (bilinear) in both.
+pub const APPROX_ANISO_MIXED: u16 = 1 << 3;
+/// A depth filter other than the minification filter's: the host filters depth as it
+/// minifies.
+pub const APPROX_Z_FILTER: u16 = 1 << 4;
+/// Texel coordinates on a host without them: normalised.
+pub const APPROX_UNNORMALIZED: u16 = 1 << 5;
+/// Texel coordinates with a filter, address mode or LOD the host refuses for them: the
+/// nearest it takes (point mips at level 0, clamped, no anisotropy or comparison).
+pub const APPROX_UNNORMALIZED_STATE: u16 = 1 << 6;
+/// A border colour from the table that the table does not hold: transparent black.
+pub const APPROX_BORDER_TABLE: u16 = 1 << 7;
+/// An LOD bias past the host's range: clamped to it.
+pub const APPROX_LOD_BIAS: u16 = 1 << 8;
+/// Fields the host has no equivalent for (anisotropy threshold and bias, coordinate
+/// truncation, degamma, cube wrap, secondary bias, performance fields): ignored.
+pub const APPROX_OTHER_FIELDS: u16 = 1 << 9;
+
+/// Each approximation bit and what it means, for the run's log.
+pub const APPROXIMATIONS: [(u16, &str); 10] = [
+    (APPROX_HALF_BORDER, "a half-border address mode made as border or mirror once"),
+    (APPROX_MIRROR_ONCE_BORDER, "mirror once to the border made as mirror once to the last texel"),
+    (APPROX_ANISO_POINT_MIP, "anisotropic filtering with point mips made with linear mips (the host lacks it)"),
+    (APPROX_ANISO_MIXED, "anisotropy in one direction, or anisotropic point, made as anisotropic bilinear"),
+    (APPROX_Z_FILTER, "a depth filter unlike the minification filter made as the minification filter"),
+    (APPROX_UNNORMALIZED, "texel coordinates made normalised (the host lacks them)"),
+    (APPROX_UNNORMALIZED_STATE, "texel coordinates with state the host refuses for them made point-mip, clamped, plain"),
+    (APPROX_BORDER_TABLE, "a border colour table entry the table does not hold made transparent black"),
+    (APPROX_LOD_BIAS, "an LOD bias past the host's range clamped"),
+    (
+        APPROX_OTHER_FIELDS,
+        "fields with no host equivalent (anisotropy threshold or bias, truncation, degamma, cube wrap, secondary bias, performance) ignored",
+    ),
+];
+
+/// The approximations in `bits`, by what they mean.
+pub fn approximations(bits: u16) -> impl Iterator<Item = &'static str> {
+    APPROXIMATIONS.iter().filter(move |(b, _)| bits & b != 0).map(|(_, what)| *what)
+}
+
+/// The host's address mode for the card's (wrap 0, mirror 1, clamp to the last texel 2,
+/// mirror once to it 3, clamp to half the border 4, mirror once to it 5, clamp to the
+/// border 6, mirror once to it 7), and the approximation made if any. The host has no
+/// half-border modes, and its mirror once clamps to the last texel.
+const fn host_address(mode: u8) -> (u32, u16) {
     match mode {
-        1 => 2,         // mirror
-        2 => 3,         // clamp
-        3 | 5 | 7 => 5, // mirror once
-        4 | 6 => 4,     // border
-        _ => 1,         // wrap
+        1 => (2, 0),                         // mirror
+        2 => (3, 0),                         // clamp
+        3 => (5, 0),                         // mirror once
+        4 => (4, APPROX_HALF_BORDER),        // border
+        5 => (5, APPROX_HALF_BORDER),        // mirror once
+        6 => (4, 0),                         // border
+        7 => (5, APPROX_MIRROR_ONCE_BORDER), // mirror once
+        _ => (1, 0),                         // wrap
     }
 }
 
-/// The host sampler for the card's words.
+/// The LOD bias range the host takes.
+const LOD_BIAS_RANGE: (f32, f32) = (-16.0, 15.99);
+
+const fn is_aniso(f: Filter) -> bool {
+    matches!(f, Filter::AnisoPoint | Filter::AnisoLinear)
+}
+
+const fn linear(f: Filter) -> u32 {
+    matches!(f, Filter::Linear | Filter::AnisoLinear) as u32
+}
+
+/// The host sampler for the card's words, on a host that can do what `caps` says.
 #[must_use]
-pub fn host_sampler(s: &Sampler) -> HostSampler {
-    let linear = |f: Filter| u32::from(matches!(f, Filter::Linear | Filter::AnisoLinear));
-    let aniso = matches!(s.mag, Filter::AnisoPoint | Filter::AnisoLinear)
-        || matches!(s.min, Filter::AnisoPoint | Filter::AnisoLinear);
+pub fn host_sampler(s: &Sampler, caps: SamplerCaps) -> HostSampler {
+    let mut approx = 0;
+    let aniso = is_aniso(s.mag) || is_aniso(s.min);
+    if aniso && (is_aniso(s.mag) != is_aniso(s.min) || s.mag == Filter::AnisoPoint || s.min == Filter::AnisoPoint) {
+        approx |= APPROX_ANISO_MIXED;
+    }
     // The card compares when the instruction says so; the host needs a comparison
     // sampler for that. A real test (less to greater-or-equal) makes one.
     let compares = (1..=6).contains(&s.compare);
@@ -359,12 +440,22 @@ pub fn host_sampler(s: &Sampler) -> HostSampler {
         2 => 3,
         _ => u32::from(compares),
     };
-    let filter = if aniso {
+    let mip_linear = s.mip == MipFilter::Linear;
+    let filter = if !aniso {
+        linear(s.min) << 4 | linear(s.mag) << 2 | u32::from(mip_linear)
+    } else if mip_linear {
         0x55
+    } else if caps.aniso_point_mip {
+        0x54
     } else {
-        linear(s.min) << 4 | linear(s.mag) << 2 | u32::from(s.mip == MipFilter::Linear)
+        approx |= APPROX_ANISO_POINT_MIP;
+        0x55
     };
+    if s.z != MipFilter::None && (s.z == MipFilter::Linear) != (linear(s.min) == 1) {
+        approx |= APPROX_Z_FILTER;
+    }
     let min_lod = f32::from(s.lod[0]) / 256.0;
+    // Without a mip filter the card samples the level the LOD clamps to its least.
     let max_lod = if s.mip == MipFilter::None {
         min_lod
     } else {
@@ -374,25 +465,71 @@ pub fn host_sampler(s: &Sampler) -> HostSampler {
         0 => [0.0; 4],
         1 => [0.0, 0.0, 0.0, 1.0],
         2 => [1.0; 4],
-        _ => border_color(s.border_index).unwrap_or([0.0; 4]),
+        _ => border_color(s.border_index).unwrap_or_else(|| {
+            approx |= APPROX_BORDER_TABLE;
+            [0.0; 4]
+        }),
     };
-    HostSampler {
+    let bias = s.lod_bias_levels();
+    if !(LOD_BIAS_RANGE.0..=LOD_BIAS_RANGE.1).contains(&bias) {
+        approx |= APPROX_LOD_BIAS;
+    }
+    let mip_lod_bias = bias.clamp(LOD_BIAS_RANGE.0, LOD_BIAS_RANGE.1);
+    if s.rest != [0; 4] {
+        approx |= APPROX_OTHER_FIELDS;
+    }
+    let mut address = [0; 3];
+    for (a, &m) in address.iter_mut().zip(&s.address) {
+        let (mode, why) = host_address(m);
+        *a = mode;
+        approx |= why;
+    }
+    let mut h = HostSampler {
         filter: reduction << 7 | filter,
-        address: s.address.map(host_address),
-        mip_lod_bias: s.lod_bias_levels().clamp(-16.0, 15.99),
-        max_anisotropy: if aniso {
-            1 << s.max_aniso_log2.min(4)
-        } else {
-            1
-        },
-        comparison: if reduction == 1 {
-            u32::from(s.compare) + 1
-        } else {
-            1
-        },
+        address,
+        mip_lod_bias,
+        max_anisotropy: if aniso { 1 << s.max_aniso_log2.min(4) } else { 1 },
+        comparison: if reduction == 1 { u32::from(s.compare) + 1 } else { 1 },
         border,
         min_lod,
         max_lod,
+        flags: 0,
+        approx,
+    };
+    if s.unnormalized {
+        if caps.non_normalized {
+            unnormalized(&mut h, s);
+        } else {
+            h.approx |= APPROX_UNNORMALIZED;
+        }
+    }
+    h
+}
+
+/// `h` with texel coordinates: the host takes them with the minification filter in both
+/// directions, point mips at level 0, no anisotropy, comparison or bias, and clamp or
+/// border addressing (the card's hardware has much the same rules, so a title's such
+/// sampler mostly follows them already).
+fn unnormalized(h: &mut HostSampler, s: &Sampler) {
+    h.flags |= NON_NORMALIZED;
+    let lin = linear(s.min);
+    let filter = lin << 4 | lin << 2;
+    let reduction = h.filter >> 7;
+    if h.filter & 0x7F != filter || reduction == 1 || h.min_lod != 0.0 || h.max_lod != 0.0 || h.mip_lod_bias != 0.0 {
+        h.approx |= APPROX_UNNORMALIZED_STATE;
+    }
+    // A comparison becomes plain filtering; minimum and maximum stay.
+    h.filter = if reduction == 1 { 0 } else { reduction } << 7 | filter;
+    h.comparison = 1;
+    h.max_anisotropy = 1;
+    h.min_lod = 0.0;
+    h.max_lod = 0.0;
+    h.mip_lod_bias = 0.0;
+    for a in &mut h.address {
+        if !matches!(*a, 3 | 4) {
+            h.approx |= APPROX_UNNORMALIZED_STATE;
+            *a = 3;
+        }
     }
 }
 
@@ -674,11 +811,12 @@ mod tests {
             max_lod: 8.0,
         };
         let words = encode::sampler(&d).encode();
-        let h = host_sampler(&Sampler::decode(words).unwrap());
+        let h = host_sampler(&Sampler::decode(words).unwrap(), SamplerCaps::default());
         assert_eq!(h.filter, d.filter);
         assert_eq!(h.address, d.address);
         assert_eq!((h.comparison, h.border, h.max_lod), (4, d.border, 8.0));
         assert!((h.mip_lod_bias - 0.5).abs() < f32::EPSILON);
+        assert_eq!((h.flags, h.approx), (0, 0));
 
         let aniso = SamplerDesc {
             filter: 0x55,
@@ -687,7 +825,200 @@ mod tests {
             border: [0.5; 4],
             ..d
         };
-        let h = host_sampler(&Sampler::decode(encode::sampler(&aniso).encode()).unwrap());
+        let h = host_sampler(&Sampler::decode(encode::sampler(&aniso).encode()).unwrap(), SamplerCaps::default());
         assert_eq!((h.filter, h.max_anisotropy, h.border), (0x55, 16, [0.5; 4]));
+        assert_eq!(h.approx, 0);
+    }
+
+    /// Every D3D12 filter a title can ask for (plain, comparison, minimum, maximum; point
+    /// and linear in each direction; anisotropic) comes back as itself through the card's
+    /// words.
+    #[test]
+    fn every_d3d12_filter_round_trips_through_the_words() {
+        for reduction in 0..4u32 {
+            let plain = (0..8u32).map(|k| (k & 4) << 2 | (k & 2) << 1 | (k & 1));
+            for f in plain.chain([0x55]) {
+                let filter = reduction << 7 | f;
+                let d = SamplerDesc {
+                    filter,
+                    address: [1; 3],
+                    mip_lod_bias: 0.0,
+                    max_anisotropy: 8,
+                    comparison: 3,
+                    border: [0.0; 4],
+                    min_lod: 0.0,
+                    max_lod: 16.0,
+                };
+                let h = host_sampler(&Sampler::decode(encode::sampler(&d).encode()).unwrap(), SamplerCaps::default());
+                assert_eq!(h.filter, filter, "{filter:#x}");
+                assert_eq!(h.max_anisotropy, if f == 0x55 { 8 } else { 1 }, "{filter:#x}");
+                assert_eq!(h.comparison, if reduction == 1 { 3 } else { 1 }, "{filter:#x}");
+            }
+        }
+    }
+
+    fn words(f: impl FnOnce(&mut Sampler)) -> Sampler {
+        let mut s = crate::samplers::DEFAULT_SAMPLER;
+        s.mip = MipFilter::Linear;
+        s.lod = [0, 0xFFF];
+        f(&mut s);
+        // Through the words, as the title's heap holds it.
+        Sampler::decode(s.encode()).unwrap()
+    }
+
+    fn host(f: impl FnOnce(&mut Sampler)) -> HostSampler {
+        host_sampler(&words(f), SamplerCaps::default())
+    }
+
+    #[test]
+    fn filters_map_per_direction() {
+        let cases = [
+            (Filter::Point, Filter::Point, MipFilter::Point, 0x00),
+            (Filter::Point, Filter::Point, MipFilter::Linear, 0x01),
+            (Filter::Linear, Filter::Point, MipFilter::Point, 0x04),
+            (Filter::Point, Filter::Linear, MipFilter::Point, 0x10),
+            (Filter::Linear, Filter::Linear, MipFilter::Linear, 0x15),
+            (Filter::Linear, Filter::Linear, MipFilter::None, 0x14),
+        ];
+        for (mag, min, mip, want) in cases {
+            let h = host(|s| (s.mag, s.min, s.mip) = (mag, min, mip));
+            assert_eq!(h.filter, want, "{mag:?} {min:?} {mip:?}");
+            assert_eq!(h.approx, 0);
+        }
+    }
+
+    #[test]
+    fn anisotropy_maps_its_ratio_and_its_mips() {
+        for log2 in 0..=4u8 {
+            let h = host(|s| (s.mag, s.min, s.max_aniso_log2) = (Filter::AnisoLinear, Filter::AnisoLinear, log2));
+            assert_eq!((h.filter, h.max_anisotropy, h.approx), (0x55, 1 << log2, 0));
+        }
+        // Point mips: the host's own filter where it has one, else linear mips, noted.
+        let point = |s: &mut Sampler| (s.mag, s.min, s.mip, s.max_aniso_log2) = (Filter::AnisoLinear, Filter::AnisoLinear, MipFilter::Point, 2);
+        let caps = SamplerCaps { aniso_point_mip: true, ..SamplerCaps::default() };
+        let h = host_sampler(&words(point), caps);
+        assert_eq!((h.filter, h.max_anisotropy, h.approx), (0x54, 4, 0));
+        let h = host(point);
+        assert_eq!((h.filter, h.approx), (0x55, APPROX_ANISO_POINT_MIP));
+        // Anisotropic in one direction only, or anisotropic point: both bilinear, noted.
+        let h = host(|s| (s.mag, s.min) = (Filter::Linear, Filter::AnisoLinear));
+        assert_eq!((h.filter, h.approx), (0x55, APPROX_ANISO_MIXED));
+        let h = host(|s| (s.mag, s.min) = (Filter::AnisoPoint, Filter::AnisoPoint));
+        assert_eq!((h.filter, h.approx), (0x55, APPROX_ANISO_MIXED));
+        // With a reduction: the reduction's anisotropic filter.
+        let h = host(|s| (s.mag, s.min, s.reduction) = (Filter::AnisoLinear, Filter::AnisoLinear, 2));
+        assert_eq!(h.filter, 0x1D5);
+    }
+
+    #[test]
+    fn address_modes_map_per_axis() {
+        // The card's mode, the host's, the approximation.
+        let cases = [
+            (0, 1, 0),
+            (1, 2, 0),
+            (2, 3, 0),
+            (3, 5, 0),
+            (4, 4, APPROX_HALF_BORDER),
+            (5, 5, APPROX_HALF_BORDER),
+            (6, 4, 0),
+            (7, 5, APPROX_MIRROR_ONCE_BORDER),
+        ];
+        for (card, want, approx) in cases {
+            for axis in 0..3 {
+                let h = host(|s| s.address[axis] = card);
+                let mut all = [3; 3];
+                all[axis] = want;
+                assert_eq!((h.address, h.approx), (all, approx), "mode {card} on axis {axis}");
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_functions_map_and_only_real_tests_compare() {
+        for func in 0..8u8 {
+            let h = host(|s| s.compare = func);
+            if (1..=6).contains(&func) {
+                assert_eq!((h.filter >> 7, h.comparison), (1, u32::from(func) + 1), "func {func}");
+            } else {
+                assert_eq!((h.filter >> 7, h.comparison), (0, 1), "func {func}");
+            }
+        }
+        // A minimum or maximum reduction wins over the function.
+        let h = host(|s| (s.compare, s.reduction) = (3, 1));
+        assert_eq!((h.filter >> 7, h.comparison), (2, 1));
+    }
+
+    #[test]
+    fn lod_range_and_bias_map() {
+        let h = host(|s| (s.lod, s.lod_bias) = ([0x180, 0x500], -0x80));
+        assert_eq!((h.min_lod, h.max_lod, h.mip_lod_bias, h.approx), (1.5, 5.0, -0.5, 0));
+        // No mip filter: the least LOD's level only.
+        let h = host(|s| (s.lod, s.mip) = ([0x200, 0x500], MipFilter::None));
+        assert_eq!((h.min_lod, h.max_lod), (2.0, 2.0));
+        // A maximum below the minimum is the minimum.
+        let h = host(|s| s.lod = [0x300, 0x100]);
+        assert_eq!((h.min_lod, h.max_lod), (3.0, 3.0));
+        // The bias field reaches past the host's range: clamped, noted.
+        let h = host(|s| s.lod_bias = 0x1FFF);
+        assert_eq!((h.mip_lod_bias, h.approx), (15.99, APPROX_LOD_BIAS));
+        let h = host(|s| s.lod_bias = -0x2000);
+        assert_eq!((h.mip_lod_bias, h.approx), (-16.0, APPROX_LOD_BIAS));
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn border_colours_map() {
+        assert_eq!(host(|s| s.border = 0).border, [0.0; 4]);
+        assert_eq!(host(|s| s.border = 1).border, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(host(|s| s.border = 2).border, [1.0; 4]);
+        // From the table: the colour the encoder put there.
+        let colour = [0.25, 0.5, 0.75, 0.125];
+        let index = encode::border_index(colour).unwrap();
+        let h = host(|s| (s.border, s.border_index) = (3, index));
+        assert_eq!((h.border, h.approx), (colour, 0));
+        // An entry the table does not hold (the title's own table): transparent black.
+        let h = host(|s| (s.border, s.border_index) = (3, 4095));
+        if encode::border_color(4095).is_none() {
+            assert_eq!((h.border, h.approx), ([0.0; 4], APPROX_BORDER_TABLE));
+        }
+    }
+
+    #[test]
+    fn depth_filter_and_other_fields_are_noted() {
+        assert_eq!(host(|s| (s.min, s.z) = (Filter::Linear, MipFilter::Linear)).approx, 0);
+        assert_eq!(host(|s| (s.min, s.z) = (Filter::Point, MipFilter::Point)).approx, 0);
+        assert_eq!(host(|s| (s.min, s.z) = (Filter::Point, MipFilter::Linear)).approx, APPROX_Z_FILTER);
+        assert_eq!(host(|s| (s.min, s.z) = (Filter::Linear, MipFilter::Point)).approx, APPROX_Z_FILTER);
+        // Anisotropy threshold (dword 0 bits 16-18): no host field.
+        let h = host(|s| s.rest[0] = 3 << 16);
+        assert_eq!((h.filter, h.approx), (0x01, APPROX_OTHER_FIELDS));
+        assert_eq!(approximations(APPROX_OTHER_FIELDS | APPROX_LOD_BIAS).count(), 2);
+    }
+
+    #[test]
+    fn texel_coordinates_take_the_flag_where_the_host_has_it() {
+        let texels = |s: &mut Sampler| {
+            (s.unnormalized, s.mag, s.min, s.mip, s.lod) = (true, Filter::Linear, Filter::Linear, MipFilter::None, [0, 0]);
+            s.address = [2, 6, 2];
+        };
+        let caps = SamplerCaps { non_normalized: true, ..SamplerCaps::default() };
+        let h = host_sampler(&words(texels), caps);
+        assert_eq!((h.flags, h.filter, h.address, h.approx), (NON_NORMALIZED, 0x14, [3, 4, 3], 0));
+        // State the host refuses with texel coordinates: the nearest it takes, noted.
+        let h = host_sampler(&words(|s| {
+            texels(s);
+            (s.address[0], s.mip, s.lod) = (0, MipFilter::Linear, [0, 0x400]);
+        }), caps);
+        assert_eq!((h.flags, h.filter, h.address, h.max_lod), (NON_NORMALIZED, 0x14, [3, 4, 3], 0.0));
+        assert_eq!(h.approx, APPROX_UNNORMALIZED_STATE);
+        // No host support: normalised, noted.
+        let h = host(texels);
+        assert_eq!((h.flags, h.approx), (0, APPROX_UNNORMALIZED));
+    }
+
+    #[test]
+    fn the_default_sampler_is_point_clamped_exactly() {
+        let h = host_sampler(&crate::samplers::DEFAULT_SAMPLER, SamplerCaps::default());
+        assert_eq!((h.filter, h.address, h.min_lod, h.max_lod, h.approx), (0, [3; 3], 0.0, 0.0, 0));
     }
 }

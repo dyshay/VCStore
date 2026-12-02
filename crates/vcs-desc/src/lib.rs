@@ -78,7 +78,7 @@ pub use host::{FakeHost, Host, HostSlot, MakeError, Staged, Usage};
 pub use interp::{FakeTitle, Interpreted};
 pub use ring::{Fence, Ring, RingError, RunId};
 pub use samplers::{
-    HOST_SAMPLERS, SamplerCounters, SamplerError, SamplerHeap, SamplerLayout, TitleSamplerHeap,
+    HOST_SAMPLERS, HeldTable, SamplerCounters, SamplerError, SamplerHeap, SamplerLayout, TitleSamplerHeap,
 };
 
 /// The host's heaps as translations depend on them: the view heap's layout (its size,

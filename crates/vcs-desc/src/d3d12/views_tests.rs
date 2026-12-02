@@ -1007,3 +1007,116 @@ fn an_srgb_unordered_access_view_is_made_linear() {
     let srv = crate::views::HostView { usage: crate::Usage::Srv, ..h };
     assert_eq!(as_made(&srv).format, dxgi::R8G8B8A8_UNORM_SRGB, "reads keep sRGB");
 }
+
+const SAMPLE_FOUR: &str = r#"
+Texture2D<float4> t : register(t0);
+SamplerState s[4] : register(s0);
+RWByteAddressBuffer o : register(u0);
+[RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(Sampler(s0, numDescriptors = 4)), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() {
+    // Texel x = 1.25 (between texels 0 and 1) and x = 4.25 (past the right edge), row 0.
+    [unroll] for (uint k = 0; k < 4; k++) {
+        o.Store4(32 * k, asuint(t.SampleLevel(s[k], float2(0.3125, 0.125), 0)));
+        o.Store4(32 * k + 16, asuint(t.SampleLevel(s[k], float2(1.0625, 0.125), 0)));
+    }
+}
+"#;
+
+/// Samplers the title's path encodes from the console's description (point and linear,
+/// clamped and wrapped) sample a 4x4 texture as the console would, both from slots of the
+/// title's sampler heap in place and from a table past the direct region (held in the
+/// cache): a point sampler picks one texel where a linear one blends two, and past the
+/// edge a clamped sampler reads the last texel where a wrapped one reads the first.
+#[test]
+fn title_samplers_filter_and_address_as_their_words_say() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let rig = Rig::new(&device);
+    let (tex, texels) = texture(&rig);
+    let out = buffer(&device, 128, D3D12_HEAP_TYPE_DEFAULT);
+    let resources = Resources(vec![(
+        tex.clone(),
+        HostResource { address: TEXTURE_AT, bytes: 0, texture: Some(dxgi::R8G8B8A8_UNORM) },
+        1 << 16,
+    )]);
+    let mut host = D3d12Host::new(&device, PORTABLE_VIEWS, 64, ViewMaker { resolve: resources }).expect("heaps");
+    let layout = Layout::new(PORTABLE_VIEWS, Layout::DIRECT_DEFAULT).expect("layout");
+    let mut heap = DescHeap::new(layout, &mut host);
+    let mut samplers = SamplerHeap::new(SamplerLayout::default(), &mut host);
+    let mut title = FakeTitle::new();
+    title.map(VIEW_HEAP_AT..VIEW_HEAP_AT + 64 * 32);
+    title.map(SAMPLER_HEAP_AT..SAMPLER_HEAP_AT + 2048 * 16);
+    let r = texture_resource();
+    title.write_words(VIEW_HEAP_AT, &encode::view_words(&r, &ViewDesc::whole(&r)).expect("words"));
+    // Point clamp, linear clamp, point wrap, linear wrap (D3D12's address modes: 3 clamp,
+    // 1 wrap), as the console's description gives them.
+    let made = |linear: bool, address: u32| {
+        encode::sampler_x(&encode::SamplerDescX {
+            flags: 0,
+            mag: u32::from(linear),
+            min: u32::from(linear),
+            mip: 1 + u32::from(linear),
+            z: 0,
+            mode: 0,
+            address: [address; 3],
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison: 1,
+            border: [0.0; 4],
+        })
+        .encode()
+    };
+    let four = [made(false, 3), made(true, 3), made(false, 1), made(true, 1)];
+    for (k, w) in four.iter().enumerate() {
+        title.write_words(SAMPLER_HEAP_AT + 16 * k as u64, w);
+        title.write_words(SAMPLER_HEAP_AT + 16 * (1500 + k as u64), w);
+    }
+    let id = heap.register(TitleHeap { base: VIEW_HEAP_AT, slots: 64 });
+    let sid = samplers.register(TitleSamplerHeap { base: SAMPLER_HEAP_AT, slots: 2048 });
+    samplers.set_direct(Some(sid));
+    heap.check_at_submission(&mut title, &mut host);
+    samplers.check_at_submission(&mut title, &mut host);
+    let views = heap.table(id, VIEW_HEAP_AT, &[Usage::Srv], Fence(1), &mut host).expect("table");
+    let in_place = samplers.table(sid, SAMPLER_HEAP_AT, 4, Fence(1), &mut host).expect("in place");
+    assert_eq!(in_place, crate::heap::Bound::Direct(0));
+    let (_, cached) = samplers.table_held(&four, &mut host).expect("held");
+    assert!(cached > SamplerLayout::DIRECT_DEFAULT);
+    let (root, pipeline) = rig.pipeline(SAMPLE_FOUR);
+    let texel = |i: usize| texels[i].map(|c| f32::from(c) / 255.0);
+    let blend = |a: usize, b: usize, wb: f32| -> [f32; 4] {
+        std::array::from_fn(|c| texel(a)[c] * (1.0 - wb) + texel(b)[c] * wb)
+    };
+    // (inside, past the right edge) for each sampler.
+    let want = [
+        (texel(1), texel(3)),
+        (blend(0, 1, 0.75), texel(3)),
+        (texel(1), texel(0)),
+        (blend(0, 1, 0.75), blend(3, 0, 0.75)),
+    ];
+    for first in [in_place.first(), cached] {
+        rig.run(|l| {
+            // SAFETY: an open list; live objects.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(host.heap().clone()), Some(host.sampler_heap().clone())]);
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pipeline);
+                l.SetComputeRootDescriptorTable(0, host.gpu(views.first()));
+                l.SetComputeRootDescriptorTable(1, host.sampler_gpu(first));
+                l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+            }
+        });
+        let got = floats(&rig.read(&out, 128));
+        for (k, (inside, edge)) in want.iter().enumerate() {
+            let (gi, ge) = (&got[8 * k..8 * k + 4], &got[8 * k + 4..8 * k + 8]);
+            // Within a step of 8-bit precision (the card's filter weights are fixed point).
+            let near = |g: &[f32], w: &[f32; 4]| g.iter().zip(w).all(|(g, w)| (g - w).abs() <= 1.5 / 255.0);
+            assert!(near(gi, inside), "sampler {k} from slot {first}, inside: {gi:?} vs {inside:?}");
+            assert!(near(ge, edge), "sampler {k} from slot {first}, past the edge: {ge:?} vs {edge:?}");
+        }
+    }
+}

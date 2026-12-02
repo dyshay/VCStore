@@ -23,8 +23,15 @@
 //! ([`SamplerError::RanOut`], with the fence to wait for) and counts it; it never gives
 //! a slot a live table holds. [`SamplerHeap::table_or_wait`] waits and retries.
 //!
-//! Words that are no sampler, or entries past the title heap's end, take the default
-//! sampler and are counted; so does a sampler the host refused to make.
+//! **Held tables.** A list recorded before its submission is known takes its tables with
+//! [`SamplerHeap::table_held`] (entries as read from title memory at recording): each is
+//! held, never taken back, until [`SamplerHeap::submitted`] gives it its submission's
+//! fence; from then on it is taken back as any other once that fence has passed.
+//!
+//! Every slot holds the default sampler from the start, so an index a shader computes
+//! never reads a slot no sampler was made in. Words that are no sampler, or entries past
+//! the title heap's end, take the default sampler and are counted; so does a sampler the
+//! host refused to make.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -136,7 +143,8 @@ pub enum SamplerError {
     /// The table's address is not at a slot's start.
     Misaligned(u64),
     /// Every run long enough is held by tables in flight: once `wait_for` has passed
-    /// (and [`SamplerHeap::retire`] was told), one is free.
+    /// (and [`SamplerHeap::retire`] was told), one is free; unless only tables held by
+    /// lists not yet submitted stand in the way (`wait_for` has passed already).
     RanOut {
         /// The fence to wait for.
         wait_for: Fence,
@@ -186,7 +194,13 @@ struct Entry {
     at: u32,
     len: u32,
     last_use: Fence,
+    /// Holds of lists not submitted yet ([`SamplerHeap::table_held`]).
+    held: u32,
 }
+
+/// A table held by a list not submitted yet ([`SamplerHeap::table_held`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HeldTable(pub u32);
 
 type TableKey = Vec<[u32; 4]>;
 
@@ -235,12 +249,9 @@ impl SamplerHeap {
             host.samplers()
         );
         let mut counters = SamplerCounters::default();
-        make(
-            host,
-            layout.guard(),
-            DEFAULT_SAMPLER.encode(),
-            &mut counters,
-        );
+        for slot in 0..HOST_SAMPLERS {
+            make(host, slot, DEFAULT_SAMPLER.encode(), &mut counters);
+        }
         Self {
             layout,
             heaps: Vec::new(),
@@ -478,16 +489,63 @@ impl SamplerHeap {
             };
             key.push(words);
         }
+        let (_, slot) = self.cached(key, Some(fence), host)?;
+        Ok(Bound::Ring(slot))
+    }
+
+    /// The host slot of the first of a table of `words` (its entries' words, as read from
+    /// title memory) in the cache, for a list whose submission is not known yet: the table
+    /// is held until [`submitted`](Self::submitted) is told of it.
+    ///
+    /// # Errors
+    /// [`SamplerError::RanOut`] when every run long enough is held or in flight
+    /// ([`SamplerError::TableTooLarge`] for none or more than the cache).
+    pub fn table_held(
+        &mut self,
+        words: &[[u32; 4]],
+        host: &mut dyn Host,
+    ) -> Result<(HeldTable, HostSlot), SamplerError> {
+        if words.is_empty() {
+            return Err(SamplerError::TableTooLarge(0));
+        }
+        let key: TableKey = words.iter().map(|w| canonical(*w)).collect();
+        self.cached(key, None, host)
+    }
+
+    /// The submission of `fence` carries the held tables `held` ([`table_held`](
+    /// Self::table_held)): each is taken back once `fence` has passed (and no other hold
+    /// remains).
+    pub fn submitted(&mut self, held: &[HeldTable], fence: Fence) {
+        for h in held {
+            if let Some((_, e)) = self.entries.get_mut(&h.0) {
+                e.held = e.held.saturating_sub(1);
+                e.last_use = e.last_use.max(fence);
+            }
+        }
+    }
+
+    /// The table of `key` in the cache, found or made: used by the submission of `fence`,
+    /// or held (`None`). Its number and its first host slot.
+    fn cached(
+        &mut self,
+        key: TableKey,
+        fence: Option<Fence>,
+        host: &mut dyn Host,
+    ) -> Result<(HeldTable, HostSlot), SamplerError> {
+        let base = self.layout.cache().start;
         if let Some(&id) = self.tables.get(&key) {
             let (_, entry) = self.entries.get_mut(&id).expect("a table's entry");
-            entry.last_use = entry.last_use.max(fence);
+            match fence {
+                Some(f) => entry.last_use = entry.last_use.max(f),
+                None => entry.held += 1,
+            }
             self.counters.tables_found += 1;
-            return Ok(Bound::Ring(self.layout.cache().start + entry.at));
+            return Ok((HeldTable(id), base + entry.at));
         }
+        let n = key.len() as u32;
         let at = self.room(n)?;
         let id = self.next_table;
         self.next_table = self.next_table.wrapping_add(1);
-        let base = self.layout.cache().start;
         for (k, words) in key.iter().enumerate() {
             self.owner[at as usize + k] = id;
             make(host, base + at + k as u32, *words, &mut self.counters);
@@ -500,12 +558,13 @@ impl SamplerHeap {
                 Entry {
                     at,
                     len: n,
-                    last_use: fence,
+                    last_use: fence.unwrap_or(Fence(0)),
+                    held: u32::from(fence.is_none()),
                 },
             ),
         );
         self.counters.tables_made += 1;
-        Ok(Bound::Ring(base + at))
+        Ok((HeldTable(id), base + at))
     }
 
     /// A run of `n` cache slots (offsets in the cache): free slots first, else slots of
@@ -520,13 +579,18 @@ impl SamplerHeap {
         }
         let done = self.done;
         let entries = &self.entries;
-        let takeable =
-            |o: u32| o == FREE || entries.get(&o).is_some_and(|(_, e)| e.last_use <= done);
+        let takeable = |o: u32| {
+            o == FREE
+                || entries
+                    .get(&o)
+                    .is_some_and(|(_, e)| e.held == 0 && e.last_use <= done)
+        };
         let Some(at) = self.first_fit(n, takeable) else {
             self.counters.ran_out += 1;
             let wait_for = self
                 .entries
                 .values()
+                .filter(|(_, e)| e.held == 0)
                 .map(|(_, e)| e.last_use)
                 .filter(|f| *f > done)
                 .min()
@@ -578,6 +642,10 @@ impl SamplerHeap {
     ) -> Result<Bound, SamplerError> {
         loop {
             match self.table(heap, at, n, fence, host) {
+                // Only held tables stand in the way: no fence frees them.
+                Err(SamplerError::RanOut { wait_for }) if wait_for <= self.done => {
+                    return Err(SamplerError::RanOut { wait_for });
+                }
                 Err(SamplerError::RanOut { wait_for }) => {
                     let done = wait(wait_for);
                     if done < wait_for {

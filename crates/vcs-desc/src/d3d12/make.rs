@@ -18,6 +18,12 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device, ID3D12Resource,
 };
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_D3D12_OPTIONS17, D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS17,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19, D3D12_SAMPLER_DESC2,
+    D3D12_SAMPLER_DESC2_0, D3D12_SAMPLER_FLAGS, ID3D12Device11,
+};
+use windows::core::Interface;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -30,7 +36,7 @@ use super::D3d12Maker;
 use crate::decode::{Sampler, View};
 use crate::formats::{dxgi, uav_format};
 use crate::host::{MakeError, Usage};
-use crate::views::{HostDim, HostResource, HostSampler, HostView, host_sampler, host_view};
+use crate::views::{HostDim, HostResource, HostSampler, HostView, SamplerCaps, approximations, host_sampler, host_view};
 
 /// What the resource side answers for a view's address: the host resource that holds
 /// it. The address may lie inside the resource (buffers, stencil planes).
@@ -109,14 +115,88 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
         sampler: &Sampler,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Result<(), MakeError> {
-        let desc = sampler_desc(&host_sampler(sampler));
-        // SAFETY: a sampler into a slot of the caller's sampler heap.
-        unsafe { device.CreateSampler(&raw const desc, at) };
+        create_sampler(device, sampler, at);
         Ok(())
     }
 }
 
-/// `D3D12_SAMPLER_DESC` of a host sampler.
+/// Makes the host sampler of the card's words `sampler` at `at`, a slot of a sampler
+/// heap: with `CreateSampler2` when it needs texel coordinates and the device has them,
+/// else `CreateSampler`. What the host could only approximate is noted
+/// ([`new_sampler_approximations`]).
+pub fn create_sampler(device: &ID3D12Device, sampler: &Sampler, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let h = host_sampler(sampler, sampler_caps(device));
+    note_approx(h.approx);
+    if h.flags != 0
+        && let Ok(device11) = device.cast::<ID3D12Device11>()
+    {
+        let desc = sampler_desc2(&h);
+        // SAFETY: a sampler into a slot of the caller's sampler heap.
+        unsafe { device11.CreateSampler2(&raw const desc, at) };
+        return;
+    }
+    let desc = sampler_desc(&h);
+    // SAFETY: a sampler into a slot of the caller's sampler heap.
+    unsafe { device.CreateSampler(&raw const desc, at) };
+}
+
+/// What `device`'s samplers can do (`D3D12_OPTIONS17` and `D3D12_OPTIONS19`; a runtime
+/// that does not know a query has neither), asked once per device.
+#[must_use]
+pub fn sampler_caps(device: &ID3D12Device) -> SamplerCaps {
+    /// Devices asked, by their pointer, each held so its pointer is not reused.
+    static ASKED: Mutex<Vec<(usize, HeldDevice, SamplerCaps)>> = Mutex::new(Vec::new());
+    let raw = device.as_raw() as usize;
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(e) = asked.iter().find(|e| e.0 == raw) {
+        return e.2;
+    }
+    let mut o17 = D3D12_FEATURE_DATA_D3D12_OPTIONS17::default();
+    let mut o19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: each writes its structure, of the size given; an older runtime returns an
+    // error.
+    let (has17, has19) = unsafe {
+        (
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS17, (&raw mut o17).cast(), size_of_val(&o17) as u32)
+                .is_ok(),
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut o19).cast(), size_of_val(&o19) as u32)
+                .is_ok(),
+        )
+    };
+    let caps = SamplerCaps {
+        aniso_point_mip: has19 && o19.AnisoFilterWithPointMipSupported.as_bool(),
+        non_normalized: has17 && o17.NonNormalizedCoordinateSamplersSupported.as_bool(),
+    };
+    asked.push((raw, HeldDevice(device.clone()), caps));
+    caps
+}
+
+struct HeldDevice(#[allow(dead_code)] ID3D12Device);
+
+// SAFETY: D3D12 devices are free-threaded; held only to keep the pointer in use.
+unsafe impl Send for HeldDevice {}
+
+/// The approximations noted so far, and those already told.
+static APPROX: Mutex<(u16, u16)> = Mutex::new((0, 0));
+
+fn note_approx(bits: u16) {
+    if bits != 0 {
+        APPROX.lock().unwrap_or_else(PoisonError::into_inner).0 |= bits;
+    }
+}
+
+/// The approximations samplers were first made with since the last call, once each (for
+/// the run's log; this crate logs nothing itself).
+pub fn new_sampler_approximations() -> Vec<&'static str> {
+    let mut a = APPROX.lock().unwrap_or_else(PoisonError::into_inner);
+    let new = a.0 & !a.1;
+    a.1 |= new;
+    approximations(new).collect()
+}
+
+/// `D3D12_SAMPLER_DESC` of a host sampler (its flags left out).
 #[must_use]
 pub fn sampler_desc(h: &HostSampler) -> D3D12_SAMPLER_DESC {
     let mode = |m: u32| D3D12_TEXTURE_ADDRESS_MODE(m as i32);
@@ -131,6 +211,25 @@ pub fn sampler_desc(h: &HostSampler) -> D3D12_SAMPLER_DESC {
         BorderColor: h.border,
         MinLOD: h.min_lod,
         MaxLOD: h.max_lod,
+    }
+}
+
+/// `D3D12_SAMPLER_DESC2` of a host sampler, with its flags.
+#[must_use]
+pub fn sampler_desc2(h: &HostSampler) -> D3D12_SAMPLER_DESC2 {
+    let d = sampler_desc(h);
+    D3D12_SAMPLER_DESC2 {
+        Filter: d.Filter,
+        AddressU: d.AddressU,
+        AddressV: d.AddressV,
+        AddressW: d.AddressW,
+        MipLODBias: d.MipLODBias,
+        MaxAnisotropy: d.MaxAnisotropy,
+        ComparisonFunc: d.ComparisonFunc,
+        Anonymous: D3D12_SAMPLER_DESC2_0 { FloatBorderColor: d.BorderColor },
+        MinLOD: d.MinLOD,
+        MaxLOD: d.MaxLOD,
+        Flags: D3D12_SAMPLER_FLAGS(h.flags as i32),
     }
 }
 

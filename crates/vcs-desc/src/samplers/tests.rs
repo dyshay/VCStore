@@ -275,3 +275,56 @@ fn random_load_never_shows_a_wrong_sampler() {
         "{c:?}"
     );
 }
+
+#[test]
+fn every_slot_holds_the_default_sampler_from_the_start() {
+    let w = world(8);
+    assert!((0..HOST_SAMPLERS).all(|s| w.at(s) == Some(DEFAULT_SAMPLER)));
+}
+
+/// Tables of lists recorded before their submission is known: held (never taken back)
+/// until their submission is told, then taken back once its fence has passed; found by
+/// content, held once per list.
+#[test]
+fn held_tables_wait_for_their_submission() {
+    let mut w = world(8);
+    let words = |first: i16| -> Vec<[u32; 4]> { (0..20).map(|k| sampler(first + k).encode()).collect() };
+    let (first, at) = w.heap.table_held(&words(100), &mut w.host).unwrap();
+    assert_eq!(at, w.heap.layout().cache().start);
+    assert_eq!(w.at(at + 5), Some(sampler(105)));
+    let (second, _) = w.heap.table_held(&words(200), &mut w.host).unwrap();
+    // The same samplers: the same table, held twice.
+    assert_eq!(w.heap.table_held(&words(100), &mut w.host).unwrap(), (first, at));
+    assert_eq!(w.heap.counters().tables_found, 1);
+    // The cache (47 slots) is full of held tables: nothing frees them yet.
+    w.heap.retire(Fence(100));
+    assert_eq!(
+        w.heap.table_held(&words(300), &mut w.host),
+        Err(SamplerError::RanOut { wait_for: Fence(100) })
+    );
+    let waits = std::cell::Cell::new(0);
+    let refused = w.heap.table_or_wait(w.id, BASE, 30, Fence(101), &mut w.host, &mut |f| {
+        waits.set(waits.get() + 1);
+        f
+    });
+    // Waiting would free nothing: refused at once, never waited for (nor looped on).
+    assert_eq!(refused, Err(SamplerError::RanOut { wait_for: Fence(100) }));
+    // `second` goes with submission 101, `first`'s two lists with 102 and 103.
+    w.heap.submitted(&[second], Fence(101));
+    w.heap.submitted(&[first], Fence(102));
+    assert!(w.heap.table_held(&words(300), &mut w.host).is_err(), "101 has not passed");
+    w.heap.retire(Fence(101));
+    let (third, at_c) = w.heap.table_held(&words(300), &mut w.host).unwrap();
+    assert_ne!(third, second);
+    assert_eq!(w.at(at_c), Some(sampler(300)));
+    assert_eq!(w.heap.counters().tables_evicted, 1);
+    // `first` keeps one hold (its second list): not taken back even past its fence.
+    w.heap.retire(Fence(200));
+    assert!(w.heap.table_held(&words(400), &mut w.host).is_err());
+    w.heap.submitted(&[first], Fence(103));
+    w.heap.submitted(&[third], Fence(104));
+    let (_, at_d) = w.heap.table_held(&words(400), &mut w.host).unwrap();
+    assert_eq!(w.at(at_d + 19), Some(sampler(419)));
+    assert_eq!(waits.get(), 0);
+    assert_eq!(w.heap.table_held(&[], &mut w.host), Err(SamplerError::TableTooLarge(0)));
+}
