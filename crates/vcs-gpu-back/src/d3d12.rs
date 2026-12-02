@@ -515,10 +515,17 @@ impl D3d12Host {
         }
     }
 
+    /// The card's local memory budget and use: the view copies' cap
+    /// (`VCSTORE_VIEW_LRU`, [`views`]).
+    pub fn card_budget(&self, budget: u64, usage: u64) {
+        lock(&self.views).set_budget(budget, usage);
+    }
+
     /// The view copies' turn, on the submitting thread between two submissions
     /// ([`views`]): copies under textures the title made over `moved` (`texture_at`: a
     /// title texture holds the address now), unmapped (`unmapped`, asked of a few copies
-    /// at a time) and idle (no direct slot names them: `referenced`). The released ones' addresses get another generation, their copies stop
+    /// at a time), idle (no direct slot names them: `referenced`) and, with the LRU, over
+    /// the cap. The released ones' addresses get another generation, their copies stop
     /// being filled, and their host textures wait for the open lists and the queues.
     /// Returns the released copies' addresses: the caller makes the direct slots naming
     /// them null (`vcs_desc::DescHeap::views_gone`) before the next submission.
@@ -538,7 +545,9 @@ impl D3d12Host {
                 v.title_textures(moved, texture_at);
             }
             let (slept, woke) = if v.sweep_due(now) {
-                v.sweep(now, referenced, unmapped)
+                let turned = v.sweep(now, referenced, unmapped);
+                v.over_cap(referenced);
+                turned
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -576,10 +585,11 @@ impl D3d12Host {
         let (lists, fences) = lock(&self.view_releases).held();
         let f = self.read_only.counters();
         format!(
-            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture] {:?}, revived {}, idle {}, woken {}, released waiting for lists {} for fences {}; idle-skipped hashes {} ({} MiB), checks {}",
+            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture, LRU] {:?} (cap {} MiB), revived {}, idle {}, woken {}, released waiting for lists {} for fences {}; idle-skipped hashes {} ({} MiB), checks {}",
             c.live,
             c.live_bytes >> 20,
             c.released,
+            c.cap >> 20,
             c.revived,
             c.idle,
             c.woken,

@@ -288,7 +288,8 @@ struct MachineLine {
 }
 
 impl MachineLine {
-    fn line(&mut self, adapter: Option<&IDXGIAdapter3>) {
+    /// Says the line; the card's local budget and use, in bytes, when known.
+    fn line(&mut self, adapter: Option<&IDXGIAdapter3>) -> Option<(u64, u64)> {
         let mib = |b: u64| b >> 20;
         let query = |group| {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -311,6 +312,7 @@ impl MachineLine {
             working_set_mib = mib(counters.WorkingSetSize as u64),
             "memory: the card's (local, and system memory it uses) and the process's page faults in the last 5 s"
         );
+        local.map(|i| (i.Budget, i.CurrentUsage))
     }
 }
 
@@ -376,7 +378,10 @@ impl FrameThread {
                         }
                         // The card's memory (local and system, budget and use) and the
                         // process's page faults: what memory pressure the run is under.
-                        machine.line(adapter.as_ref());
+                        let local = machine.line(adapter.as_ref());
+                        if let (Some(d), Some((budget, usage))) = (&desc, local) {
+                            d.card_budget(budget, usage);
+                        }
                         // What guards cost the OS: calls, pages, questions about a page's
                         // protection (each a page-table walk of its region) and pages noted
                         // from an answer.

@@ -630,6 +630,12 @@ impl DescRun {
         }
     }
 
+    /// The card's local memory budget and use, in bytes (the 5-second line): the cap on
+    /// the host's view copies (`VCSTORE_VIEW_LRU`).
+    pub fn card_budget(&self, budget: u64, usage: u64) {
+        self.host.card_budget(budget, usage);
+    }
+
     /// The debug layer's new kinds of error since the last call (with their text) and the
     /// count of each kind ([`D3d12Host::debug_report`]).
     pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {

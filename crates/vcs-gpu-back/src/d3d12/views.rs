@@ -15,6 +15,7 @@
 //!   few copies at a time, [`ViewCopies::sweep`]).
 //! - **A title texture over it** ([`Why::TitleResource`]): the title created a texture
 //!   over its bytes; its views name that texture's copy from then on.
+//! - **Idle and over the cap** ([`Why::Lru`], `VCSTORE_VIEW_LRU`): see below.
 //!
 //! A copy released for another texture and asked for again soon after (within
 //! [`TOMBSTONE_FOR`]) is not a dead texture but two the title uses together: both are kept
@@ -33,7 +34,10 @@
 //! **Idle** (`VCSTORE_VIEW_IDLE`): a copy no direct slot names and no table made for a
 //! draw named in [`IDLE_AFTER`] is idle: its title bytes are no longer read and hashed for
 //! changes, nor filled again; once a slot or a table names it again, it is checked at the
-//! next submission.
+//! next submission. **LRU** (`VCSTORE_VIEW_LRU`, which needs the idle state): while the
+//! live copies take more bytes than the cap (the card's local budget, less what the rest
+//! of the process uses there and [`HEADROOM`]), idle copies are released, the longest idle
+//! first. A copy released wrongly is made and filled again when a view names it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -62,6 +66,8 @@ pub const IDLE_AFTER: Duration = Duration::from_secs(2);
 /// submission): 36,000 copies are gone round in about a second.
 pub const SWEEP: usize = 2048;
 pub const SWEEP_EVERY: Duration = Duration::from_millis(50);
+/// Card memory left free below the budget by the LRU cap.
+pub const HEADROOM: u64 = 1 << 30;
 
 /// `VCSTORE_VIEW_IDLE=1` (off by default; a performance path being measured): copies of
 /// image views no slot or table named lately are not checked for changes nor filled again
@@ -72,12 +78,22 @@ pub fn idle_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VCSTORE_VIEW_IDLE").is_some_and(|v| v == "1"))
 }
 
+/// `VCSTORE_VIEW_LRU=1` (off by default; a performance path being measured; needs
+/// `VCSTORE_VIEW_IDLE=1`): idle copies are released, the longest idle first, while the
+/// copies take more than the card's budget allows (module documentation).
+#[must_use]
+pub fn lru_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_VIEW_LRU").is_some_and(|v| v == "1"))
+}
+
 /// Why a copy was released.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
     Overlap = 0,
     Unmapped = 1,
     TitleResource = 2,
+    Lru = 3,
 }
 
 /// What happened to the copies.
@@ -86,13 +102,16 @@ pub struct ViewCounters {
     /// Live copies and their title bytes.
     pub live: u64,
     pub live_bytes: u64,
-    /// Released, by [`Why`]: another texture over it, unmapped, a title texture over it.
-    pub released: [u64; 3],
+    /// Released, by [`Why`]: another texture over it, unmapped, a title texture over it,
+    /// idle over the cap.
+    pub released: [u64; 4],
     /// Copies released for another texture and asked for again soon: kept together since.
     pub revived: u64,
     /// Idle now, and copies woken (named again while idle).
     pub idle: u64,
     pub woken: u64,
+    /// The cap on the copies' bytes (`VCSTORE_VIEW_LRU`; 0: none known).
+    pub cap: u64,
 }
 
 struct Copy {
@@ -128,13 +147,14 @@ pub struct ViewCopies {
     cursor: u64,
     swept: Option<Instant>,
     counters: ViewCounters,
-    /// Whether copies go idle, and after how long.
+    /// Whether copies go idle, and whether idle ones go over the cap.
     pub idle_after: Option<Duration>,
+    pub lru: bool,
 }
 
 impl Default for ViewCopies {
     fn default() -> Self {
-        Self::new(idle_on().then_some(IDLE_AFTER))
+        Self::new(idle_on().then_some(IDLE_AFTER), lru_on())
     }
 }
 
@@ -168,7 +188,7 @@ const fn same_texture(a: &Key, b: &Key) -> bool {
 
 impl ViewCopies {
     #[must_use]
-    pub fn new(idle_after: Option<Duration>) -> Self {
+    pub fn new(idle_after: Option<Duration>, lru: bool) -> Self {
         Self {
             by_key: HashMap::new(),
             copies: HashMap::new(),
@@ -184,6 +204,7 @@ impl ViewCopies {
             swept: None,
             counters: ViewCounters::default(),
             idle_after,
+            lru,
         }
     }
 
@@ -343,6 +364,40 @@ impl ViewCopies {
         }
         self.swept = Some(now);
         true
+    }
+
+    /// Sets the cap from the card's local budget and use (bytes): the budget less the
+    /// rest of the card's use and [`HEADROOM`].
+    pub fn set_budget(&mut self, budget: u64, usage: u64) {
+        let others = usage.saturating_sub(self.counters.live_bytes);
+        self.counters.cap = budget.saturating_sub(others.saturating_add(HEADROOM));
+    }
+
+    /// With the LRU on and a cap known, releases idle copies, the longest idle first,
+    /// until the live ones fit under the cap; never one a direct slot names now
+    /// (`referenced`: it may have been named since it went idle).
+    pub fn over_cap(&mut self, referenced: &dyn Fn(u64) -> bool) {
+        if !self.lru || self.idle_after.is_none() || self.counters.cap == 0 {
+            return;
+        }
+        let doomed: u64 = self.doomed.iter().filter_map(|id| self.copies.get(id)).map(|c| c.bytes).sum();
+        let mut live = self.counters.live_bytes.saturating_sub(doomed);
+        if live <= self.counters.cap {
+            return;
+        }
+        let mut idle: Vec<(Instant, ResourceId, u64)> =
+            self.copies.iter().filter(|(_, c)| c.idle && c.doomed.is_none()).map(|(id, c)| (c.named, *id, c.bytes)).collect();
+        idle.sort_unstable_by_key(|e| (e.0, e.1.0));
+        for (_, id, bytes) in idle {
+            if live <= self.counters.cap {
+                break;
+            }
+            if self.copies.get(&id).is_some_and(|c| referenced(c.key.0)) {
+                continue;
+            }
+            self.doom(id, Why::Lru);
+            live = live.saturating_sub(bytes);
+        }
     }
 
     /// The copies marked for release, taken out: each address gets another generation; a

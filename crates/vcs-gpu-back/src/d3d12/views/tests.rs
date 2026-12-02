@@ -20,7 +20,7 @@ fn mapped(spans: &[(u64, u64)]) -> Vec<bool> {
 #[test]
 fn an_overlapping_description_retires_the_old_copy() {
     let now = Instant::now();
-    let mut v = ViewCopies::new(None);
+    let mut v = ViewCopies::new(None, false);
     let a = v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now).id();
     let fewer = v.ask(key(0x10_0000, 256, 1, 28), 0x4_0000, now);
     let other_format = v.ask(key(0x10_0000, 256, 9, 29), 0x5_0000, now);
@@ -39,7 +39,7 @@ fn an_overlapping_description_retires_the_old_copy() {
     assert!(!v.live(&key(0x10_0000, 256, 9, 28)));
     assert!(v.live(&key(0x12_0000, 128, 1, 28)));
     let c = v.counters();
-    assert_eq!((c.live, c.live_bytes, c.released), (1, 0x1_0000, [3, 0, 0]));
+    assert_eq!((c.live, c.live_bytes, c.released), (1, 0x1_0000, [3, 0, 0, 0]));
     // Bytes that do not overlap: nothing released.
     v.ask(key(0x13_0000, 128, 1, 28), 0x1_0000, now);
     assert!(v.take_doomed(now).is_empty());
@@ -51,7 +51,7 @@ fn an_overlapping_description_retires_the_old_copy() {
 #[test]
 fn two_textures_used_together_are_kept_together() {
     let now = Instant::now();
-    let mut v = ViewCopies::new(None);
+    let mut v = ViewCopies::new(None, false);
     let (large, small) = (key(0x20_0000, 256, 1, 28), key(0x20_0000, 64, 1, 28));
     v.ask(large, 0x4_0000, now);
     v.ask(small, 0x4000, now);
@@ -80,7 +80,7 @@ fn two_textures_used_together_are_kept_together() {
 #[test]
 fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
     let now = Instant::now();
-    let mut v = ViewCopies::new(None);
+    let mut v = ViewCopies::new(None, false);
     let n = SWEEP as u64 * 2 + 7;
     for k in 0..n {
         v.ask(key(0x100_0000 + k * 0x1_0000, 64, 1, 28), 0x4000, now);
@@ -100,7 +100,7 @@ fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
     v.title_textures(&[(0x100_0000 + 10 * 0x1_0000, 0x100_0000 + 11 * 0x1_0000)], &never);
     let gone = v.take_doomed(now);
     assert_eq!(gone.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>(), vec![(Why::Unmapped, 0x100_0000 + 5 * 0x1_0000), (Why::TitleResource, 0x100_0000 + 9 * 0x1_0000)]);
-    assert_eq!(v.counters().released, [0, 1, 1]);
+    assert_eq!(v.counters().released, [0, 1, 1, 0]);
 }
 
 /// With idle copies on: a copy no direct slot names and no table named lately goes idle;
@@ -108,7 +108,7 @@ fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
 #[test]
 fn copies_named_by_nothing_go_idle_and_wake_when_named() {
     let now = Instant::now();
-    let mut v = ViewCopies::new(Some(IDLE_AFTER));
+    let mut v = ViewCopies::new(Some(IDLE_AFTER), false);
     let a = v.ask(key(0x40_0000, 64, 1, 28), 0x4000, now).id();
     let b = v.ask(key(0x50_0000, 64, 1, 28), 0x4000, now).id();
     let referenced = |addr: u64| addr == 0x50_0000;
@@ -125,10 +125,57 @@ fn copies_named_by_nothing_go_idle_and_wake_when_named() {
     assert_eq!(v.ask(key(0x40_0000, 64, 1, 28), 0x4000, later), Asked::Made { id: a, woke: true });
     assert_eq!(v.counters().woken, 2);
     // Off: nothing goes idle.
-    let mut off = ViewCopies::new(None);
+    let mut off = ViewCopies::new(None, false);
     off.ask(key(0x40_0000, 64, 1, 28), 0x4000, now);
     assert_eq!(off.sweep(later + IDLE_AFTER * 9, &never, &mut mapped), (vec![], vec![]));
     let _ = b;
+}
+
+/// Over the cap, idle copies are released, the longest idle first, until the rest fit;
+/// copies in use never are.
+#[test]
+fn over_the_cap_the_longest_idle_go_first() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new(Some(IDLE_AFTER), true);
+    let mut ids = Vec::new();
+    for k in 0..4u64 {
+        ids.push(v.ask(key(0x60_0000 + k * 0x10_0000, 64, 1, 28), 1 << 20, now + Duration::from_millis(k)).id());
+    }
+    let late = now + IDLE_AFTER * 4;
+    // The last one is in use.
+    v.named(&[0x60_0000 + 3 * 0x10_0000], late);
+    v.sweep(late, &never, &mut mapped);
+    assert_eq!(v.counters().idle, 3);
+    // 4 MiB live, all the card uses: a cap of 2 MiB.
+    v.set_budget(HEADROOM + (2 << 20), 4 << 20);
+    assert_eq!(v.counters().cap, 2 << 20);
+    // The oldest is named by a direct slot since it went idle: never released.
+    let oldest = 0x60_0000;
+    v.over_cap(&|a| a == oldest);
+    let gone = v.take_doomed(late);
+    assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![ids[1], ids[2]]);
+    // Without that slot (a fresh set of copies, same story): the longest idle first.
+    let mut v = ViewCopies::new(Some(IDLE_AFTER), true);
+    let mut ids = Vec::new();
+    for k in 0..4u64 {
+        ids.push(v.ask(key(0x60_0000 + k * 0x10_0000, 64, 1, 28), 1 << 20, now + Duration::from_millis(k)).id());
+    }
+    v.named(&[0x60_0000 + 3 * 0x10_0000], late);
+    v.sweep(late, &never, &mut mapped);
+    v.set_budget(HEADROOM + (2 << 20), 4 << 20);
+    v.over_cap(&never);
+    let gone = v.take_doomed(late);
+    assert_eq!(gone.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(), vec![(ids[0], Why::Lru), (ids[1], Why::Lru)]);
+    assert_eq!(v.counters().live_bytes, 2 << 20);
+    v.over_cap(&never);
+    assert!(v.take_doomed(late).is_empty(), "under the cap");
+    // Without the LRU, nothing.
+    let mut off = ViewCopies::new(Some(IDLE_AFTER), false);
+    off.ask(key(0x60_0000, 64, 1, 28), 1 << 30, now);
+    off.sweep(late, &never, &mut mapped);
+    off.set_budget(HEADROOM + 1, 1 << 30);
+    off.over_cap(&never);
+    assert!(off.take_doomed(late).is_empty());
 }
 
 /// A released host texture is kept while a list opened before the release is not
