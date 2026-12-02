@@ -398,6 +398,8 @@ impl FrameThread {
                             let [slow_writes, slow_pages, slow_queries] = vcs_mem::win::take_write_counts();
                             // Ranges cut out of submissions where mem maps nothing.
                             let (cut_ranges, cut_bytes, cut_after_refusal) = vcs_gpu_back::mem_bridge::take_cuts();
+                            // Staging and landing buffers taken from those kept, and new.
+                            let (buffers_reused, buffers_fresh) = vcs_mem::card::buffer_counts();
                             tracing::info!(
                                 mapped_mib = n.mapped >> 20,
                                 read_back_mib = n.read_back >> 20,
@@ -412,6 +414,8 @@ impl FrameThread {
                                 cut_ranges,
                                 cut_bytes,
                                 cut_after_refusal,
+                                buffers_reused,
+                                buffers_fresh,
                                 "card: title memory mapped"
                             );
                         }

@@ -56,6 +56,45 @@ impl Staging {
         }
     }
 
+    /// An empty staging for submission `fence` whose bytes go into `bytes` (a buffer kept
+    /// from an earlier staging, [`Buffers`]: its pages stay resident, so filling it takes
+    /// no page fault and no growth while it is large enough).
+    #[must_use]
+    pub fn reusing(fence: Fence, mut bytes: Vec<u8>) -> Self {
+        bytes.clear();
+        Self {
+            fence,
+            slices: Vec::new(),
+            bytes,
+        }
+    }
+
+    /// Adds `len` bytes to go to `to`, written in place by `fill` (no buffer between);
+    /// nothing is added if `fill` fails.
+    ///
+    /// # Errors
+    /// What `fill` returns.
+    pub fn push_with<E>(&mut self, to: PhysSpan, len: usize, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<(), E> {
+        let at = self.bytes.len();
+        self.bytes.resize(at + len, 0);
+        match fill(&mut self.bytes[at..]) {
+            Ok(()) => {
+                self.slices.push((to, at, len));
+                Ok(())
+            }
+            Err(e) => {
+                self.bytes.truncate(at);
+                Err(e)
+            }
+        }
+    }
+
+    /// Its byte buffer, to be kept for a later staging.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// Adds `bytes`, to go to `to` on the card.
     pub fn push(&mut self, to: PhysSpan, bytes: &[u8]) {
         self.slices.push((to, self.bytes.len(), bytes.len()));
@@ -79,6 +118,89 @@ impl Staging {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.slices.is_empty()
+    }
+}
+
+/// Byte buffers kept between stagings and landings, so their pages stay resident: a
+/// buffer allocated for each staging and each landing, and freed after, was a fresh
+/// allocation of the system's every time (a page fault for each 4 KiB written, about a
+/// million and a half every 5 s while a world loaded, and a reallocation for each growth).
+/// At most [`Buffers::KEPT_BYTES`] in all and [`Buffers::KEPT`] buffers are kept; a buffer
+/// given back past that is freed.
+#[derive(Default, Debug)]
+pub struct Buffers {
+    spare: Vec<Vec<u8>>,
+    kept: u64,
+    /// Buffers taken from those kept, and those allocated anew.
+    pub reused: u64,
+    pub fresh: u64,
+}
+
+/// Buffers taken from those kept and allocated anew, by every [`Buffers`] of the process
+/// (for the run's line).
+static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Buffers taken from those kept and allocated anew since the start, process-wide.
+#[must_use]
+pub fn buffer_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (REUSED.load(Relaxed), FRESH.load(Relaxed))
+}
+
+impl Buffers {
+    /// Bytes kept at most.
+    pub const KEPT_BYTES: u64 = 1 << 30;
+    /// Buffers kept at most.
+    pub const KEPT: usize = 16;
+
+    /// A buffer of `len` zero bytes: the smallest kept one that holds them, else the
+    /// largest kept one (grown), else a new one.
+    pub fn take(&mut self, len: usize) -> Vec<u8> {
+        let pick = self
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= len)
+            .min_by_key(|(_, b)| b.capacity())
+            .or_else(|| self.spare.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+            .map(|(i, _)| i);
+        let mut b = if let Some(i) = pick {
+            let b = self.spare.swap_remove(i);
+            self.kept -= b.capacity() as u64;
+            self.reused += 1;
+            REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            b
+        } else {
+            self.fresh += 1;
+            FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        };
+        b.clear();
+        b.resize(len, 0);
+        b
+    }
+
+    /// `b` is no longer used: kept if there is room, else freed.
+    pub fn give(&mut self, b: Vec<u8>) {
+        let cap = b.capacity() as u64;
+        if cap == 0 || self.spare.len() >= Self::KEPT || self.kept + cap > Self::KEPT_BYTES {
+            return;
+        }
+        self.kept += cap;
+        self.spare.push(b);
+    }
+
+    /// Frees every buffer kept (memory is short).
+    pub fn trim(&mut self) {
+        self.spare.clear();
+        self.kept = 0;
+    }
+
+    /// Bytes kept now.
+    #[must_use]
+    pub const fn kept(&self) -> u64 {
+        self.kept
     }
 }
 
@@ -697,5 +819,57 @@ mod tests {
             card.wait(Fence(2)),
             Err(MemError::FenceNotSubmitted(Fence(2)))
         );
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    /// A buffer given back is taken again (zeroed, at the length asked), the smallest that
+    /// holds the bytes first; past the bound, buffers are freed.
+    #[test]
+    fn buffers_are_kept_and_taken_again() {
+        let mut b = Buffers::default();
+        let mut x = b.take(1 << 20);
+        x[5] = 9;
+        let y = b.take(4 << 20);
+        assert_eq!(b.fresh, 2);
+        let (xp, yp) = (x.as_ptr(), y.as_ptr());
+        b.give(x);
+        b.give(y);
+        let again = b.take(1000);
+        assert_eq!(again.as_ptr(), xp, "the smallest that holds it");
+        assert_eq!(again.len(), 1000);
+        assert!(again.iter().all(|&v| v == 0), "zeroed");
+        let big = b.take(8 << 20);
+        assert!(big.as_ptr() == yp || big.capacity() >= 8 << 20);
+        assert_eq!(b.reused, 2);
+        assert_eq!(b.kept(), 0);
+        b.give(vec![0u8; (Buffers::KEPT_BYTES + 1) as usize]);
+        assert_eq!(b.kept(), 0, "larger than the bound: freed");
+        b.give(again);
+        b.trim();
+        assert_eq!(b.kept(), 0);
+    }
+
+    /// A staging filled in place from a kept buffer holds what was pushed; a failed fill
+    /// adds nothing; its buffer comes back.
+    #[test]
+    fn a_staging_reuses_a_buffer_and_fills_in_place() {
+        use crate::span::{Backing, Span};
+        let to = |a: u64, n: u64| PhysSpan::new(Backing::Pages, Span::new(a, a + n));
+        let mut st = Staging::reusing(Fence(3), vec![7u8; 64]);
+        assert!(st.is_empty());
+        st.push_with(to(0, 4), 4, |out: &mut [u8]| -> Result<(), ()> {
+            out.copy_from_slice(&[1, 2, 3, 4]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(st.push_with(to(8, 4), 4, |_: &mut [u8]| Err(())).is_err());
+        st.push(to(16, 2), &[5, 6]);
+        let got: Vec<(PhysSpan, Vec<u8>)> = st.slices().map(|(p, b)| (p, b.to_vec())).collect();
+        assert_eq!(got, vec![(to(0, 4), vec![1, 2, 3, 4]), (to(16, 2), vec![5, 6])]);
+        assert!(st.into_bytes().capacity() >= 64);
     }
 }
