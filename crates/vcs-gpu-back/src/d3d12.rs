@@ -479,9 +479,6 @@ impl D3d12Host {
             asked
         };
         let id = asked.id();
-        if let views::Asked::Made { woke: true, .. } = asked {
-            self.read_only.set_idle(id, false);
-        }
         let mut census = lock(&self.view_census);
         if matches!(asked, views::Asked::New(_)) {
             census.made(id, key, at, bytes);
@@ -512,13 +509,11 @@ impl D3d12Host {
         if addresses.is_empty() {
             return;
         }
-        let (woke, named) = {
+        let named = {
             let mut v = lock(&self.views);
-            (v.named(addresses, Instant::now()), v.ids_at(addresses))
+            v.named(addresses, Instant::now());
+            v.ids_at(addresses)
         };
-        for id in woke {
-            self.read_only.set_idle(id, false);
-        }
         self.read_only.named(&named);
     }
 
@@ -553,27 +548,20 @@ impl D3d12Host {
         let now = Instant::now();
         // Lists opened from here on make their tables with the new generations.
         let opened = self.lists.now();
-        let (slept, woke, gone) = {
+        let gone = {
             let mut v = lock(&self.views);
             if !moved.is_empty() {
                 v.title_textures(moved, texture_at);
             }
-            let (slept, woke) = if v.sweep_due(now) {
+            if v.sweep_due(now) {
                 v.settle(referenced);
-                let turned = v.sweep(now, unmapped);
+                // Idle copies only feed the LRU: they are still checked and filled again
+                // (a copy a shader reads by indexing the heap is never named by a table).
+                v.sweep(now, unmapped);
                 v.over_cap(referenced);
-                turned
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            (slept, woke, v.take_doomed(now))
+            }
+            v.take_doomed(now)
         };
-        for id in slept {
-            self.read_only.set_idle(id, true);
-        }
-        for id in woke {
-            self.read_only.set_idle(id, false);
-        }
         let mut starts = Vec::with_capacity(gone.len());
         if !gone.is_empty() {
             let mut census = lock(&self.view_census);
@@ -598,9 +586,8 @@ impl D3d12Host {
     pub fn views_line(&self) -> String {
         let c = lock(&self.views).counters();
         let (lists, fences) = lock(&self.view_releases).held();
-        let f = self.read_only.counters();
         format!(
-            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture, LRU] {:?} (cap {} MiB), revived {}, superseded kept (a direct slot names them) {}, idle {}, woken {}, released waiting for lists {} for fences {}; idle-skipped hashes {} ({} MiB), checks {}",
+            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture, LRU] {:?} (cap {} MiB), revived {}, superseded kept (a direct slot names them) {}, idle {}, woken {}, released waiting for lists {} for fences {}",
             c.live,
             c.live_bytes >> 20,
             c.released,
@@ -610,10 +597,7 @@ impl D3d12Host {
             c.idle,
             c.woken,
             lists,
-            fences,
-            f.idle_skipped,
-            f.idle_skipped_bytes >> 20,
-            f.idle_skipped_checks
+            fences
         )
     }
 

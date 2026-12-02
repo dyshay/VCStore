@@ -187,13 +187,6 @@ pub struct FillCounters {
     pub view_refill_bytes: u64,
     /// Copies of image views not made: `mem` maps nothing at their address.
     pub unmapped_views: u64,
-    /// Idle copies (`super::views`, `VCSTORE_VIEW_IDLE`): those the worker's passes left
-    /// out and their bytes, the checks the submitting thread left out (changed lately, or
-    /// found changed by the worker: not filled again while idle), and copies woken.
-    pub idle_skipped: u64,
-    pub idle_skipped_bytes: u64,
-    pub idle_skipped_checks: u64,
-    pub woken: u64,
     /// View copies released (`super::views`).
     pub retired: u64,
     /// Fills detiled into the upload ring, and those that took a buffer of their own (the
@@ -223,8 +216,6 @@ fn lock_for_title(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     st
 }
 
-// Each flag is a state of its own (made, never filled, written on the card, idle).
-#[allow(clippy::struct_excessive_bools)]
 struct Entry {
     desc: TitleResourceDesc,
     made: bool,
@@ -242,9 +233,6 @@ struct Entry {
     filled: Option<(std::time::Instant, HostQueueId)>,
     /// Its console layout, worked out once.
     layout: Option<Texture>,
-    /// Idle (a view copy nothing named lately, `super::views`): not checked for changes
-    /// nor filled again until woken.
-    idle: bool,
     /// When a draw's table last named it (view copies).
     named: Option<Instant>,
 }
@@ -535,7 +523,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, idle: false, named: None });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None });
     }
 
     /// The title released `id`.
@@ -548,29 +536,6 @@ impl ReadOnly {
         let mut st = lock(&self.0);
         st.remove(id);
         st.counters.retired += 1;
-    }
-
-    /// View copy `id` is idle (or no longer): while it is, it is not checked for changes
-    /// nor filled again; woken, it is checked (or tried, if never filled) before the next
-    /// submission.
-    pub fn set_idle(&self, id: ResourceId, idle: bool) {
-        let mut st = lock(&self.0);
-        let Some(e) = st.entries.get_mut(&id) else { return };
-        if std::mem::replace(&mut e.idle, idle) == idle {
-            return;
-        }
-        let (filled, skip, on_card, made) = (e.digest.is_some(), e.skip, e.on_card, e.made);
-        if idle {
-            st.hot.remove(&id);
-            return;
-        }
-        st.counters.woken += 1;
-        if filled && !on_card {
-            st.hot.insert(id, HOT);
-        } else if !filled && !skip && made && !st.fresh.contains(&id) {
-            st.retries.forget(id);
-            st.fresh.push(id);
-        }
     }
 
     /// `mem`'s record of the spans written ([`Written`]), for the worker
@@ -699,11 +664,6 @@ impl ReadOnly {
             if !st.entries.get(&id).is_some_and(|e| !e.skip && e.digest.is_none()) {
                 continue;
             }
-            // Idle: tried again later (woken, at once).
-            if st.entries.get(&id).is_some_and(|e| e.idle) {
-                st.retries.failed(id, now, last);
-                continue;
-            }
             match read(&mut st, id) {
                 Some((t, bytes, d)) => {
                     budget = budget.saturating_sub(bytes.len() as u64);
@@ -730,11 +690,6 @@ impl ReadOnly {
         // The hot ones, every time.
         let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
         for id in hot {
-            if st.entries.get(&id).is_some_and(|e| e.idle) {
-                st.hot.remove(&id);
-                st.counters.idle_skipped_checks += 1;
-                continue;
-            }
             let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else {
                 st.hot.remove(&id);
                 continue;
@@ -765,10 +720,6 @@ impl ReadOnly {
         // (dropped if a fill since made its comparison stale).
         let found = std::mem::take(&mut st.found);
         for (id, fill_no) in found {
-            if st.entries.get(&id).is_some_and(|e| e.idle) {
-                st.counters.idle_skipped_checks += 1;
-                continue;
-            }
             let Some(old) = st.entries.get(&id).filter(|e| !e.on_card && e.fill_no == fill_no).and_then(|e| e.digest) else {
                 st.counters.worker_stale += 1;
                 continue;
@@ -888,11 +839,11 @@ fn check_loop(state: &Weak<Mutex<State>>) {
     loop {
         let start = Instant::now();
         let Some(st) = state.upgrade() else { return };
-        let (all, idle, idle_bytes, written, named, cursor) = {
+        let (all, written, named, cursor) = {
             let g = lock(&st);
-            let (all, idle, idle_bytes) = jobs(&g);
+            let all = jobs(&g);
             let named: Vec<bool> = all.iter().map(|j| g.entries.get(&j.id).and_then(|e| e.named).is_some_and(|t| t.elapsed() < NAMED_LATELY)).collect();
-            (all, idle, idle_bytes, g.written.clone(), named, g.cursor)
+            (all, g.written.clone(), named, g.cursor)
         };
         // Asked of `mem` outside the state's lock, a few hundred at a time (each answer
         // holds `mem`'s lock).
@@ -918,8 +869,6 @@ fn check_loop(state: &Weak<Mutex<State>>) {
             g.counters.capped += pick.capped.0;
             g.counters.capped_bytes += pick.capped.1;
             g.cursor = pick.cursor;
-            g.counters.idle_skipped += idle;
-            g.counters.idle_skipped_bytes += idle_bytes;
             g.counters.worker_checked += checked;
             g.counters.worker_bytes += bytes;
             g.counters.worker_view_bytes += view_bytes;
@@ -989,26 +938,17 @@ fn pick(all: &[Job], maybe: &[bool], named: &[bool], budget: Option<u64>, cursor
 }
 
 /// The filled copies for the worker to hash (not changing lately, not written on the
-/// card), and the idle ones left out and their bytes.
-fn jobs(g: &State) -> (Vec<Job>, u64, u64) {
-    let (mut idle, mut idle_bytes) = (0u64, 0u64);
-    let jobs: Vec<Job> = g
-        .order
+/// card).
+fn jobs(g: &State) -> Vec<Job> {
+    g.order
         .iter()
         .filter(|id| !g.hot.contains_key(id))
         .filter_map(|id| {
             let e = g.entries.get(id)?;
             let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
-            // Idle: left out (`super::views`).
-            if e.idle {
-                idle += 1;
-                idle_bytes += e.bytes;
-                return None;
-            }
             Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
         })
-        .collect();
-    (jobs, idle, idle_bytes)
+        .collect()
 }
 
 /// One pass of the worker over `jobs`, reading with `read` into `buf`: the copies whose
@@ -1346,11 +1286,9 @@ mod tests {
         assert_eq!((c.made, c.view_made), (3, 2));
     }
 
-    /// An idle view copy is not hashed by the worker nor checked by the submitting thread;
-    /// woken, it is checked at the next submission (in the hot set); released, it is gone
-    /// from every list.
+    /// A released view copy is gone from every list: not hashed, not checked, not filled.
     #[test]
-    fn idle_copies_are_not_hashed_and_woken_ones_are_checked_at_once() {
+    fn a_retired_view_copy_is_gone_from_every_list() {
         let ro = ReadOnly::default();
         let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
         let (a, b) = (ResourceId(super::super::VIEW_TEXTURES + 1), ResourceId(super::super::VIEW_TEXTURES + 2));
@@ -1362,17 +1300,9 @@ mod tests {
             e.digest = Some(7);
             e.bytes = 64;
         }
-        ro.set_idle(b, true);
-        let (jobs_now, idle, bytes) = jobs(&lock(&ro.0));
-        assert_eq!(jobs_now.iter().map(|j| j.id).collect::<Vec<_>>(), vec![a]);
-        assert_eq!((idle, bytes), (1, 64));
-        ro.set_idle(b, false);
-        assert_eq!(lock(&ro.0).hot.get(&b), Some(&HOT), "woken: checked before the next submission");
-        assert_eq!(ro.counters().woken, 1);
-        // Idle again: out of the hot set, not checked.
-        ro.set_idle(b, true);
-        assert!(!lock(&ro.0).hot.contains_key(&b));
+        lock(&ro.0).hot.insert(b, HOT);
         ro.retire(b);
+        assert_eq!(jobs(&lock(&ro.0)).iter().map(|j| j.id).collect::<Vec<_>>(), vec![a]);
         let st = lock(&ro.0);
         assert!(!st.entries.contains_key(&b) && !st.order.contains(&b) && !st.hot.contains_key(&b));
         assert_eq!(st.counters.retired, 1);

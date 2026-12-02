@@ -36,13 +36,10 @@
 //! passed what it had executed then ([`Releases`]).
 //!
 //! **Idle** (`VCSTORE_VIEW_IDLE`): a copy no table made for a draw named (nor a view made
-//! of it) in [`IDLE_AFTER`] is idle: its title bytes are no longer read and hashed for
-//! changes, nor filled again; once a table names it again, it is checked at the next
-//! submission. Direct slots naming it do not keep it busy: the title keeps views of its
-//! whole streaming pool in its heap, so with them nearly no copy went idle (16 % in a
-//! boot). A copy a shader reads only by an index into the direct region is so taken for
-//! idle: it is not filled again while idle (its bytes may go stale), and the LRU still
-//! never releases a copy a direct slot names. **LRU** (`VCSTORE_VIEW_LRU`, which needs the idle state): while the
+//! of it) in [`IDLE_AFTER`] is idle. Idle copies only feed the LRU: they are still checked
+//! for changes and filled again (a copy a shader reads by indexing the heap is never named
+//! by a table, so nearly every copy was idle, and was left stale). The LRU never releases
+//! a copy a direct slot names. **LRU** (`VCSTORE_VIEW_LRU`, which needs the idle state): while the
 //! live copies take more bytes than the cap (the card's local budget, less what the rest
 //! of the process uses there and [`HEADROOM`]), idle copies are released, the longest idle
 //! first. A copy released wrongly is made and filled again when a view names it.
