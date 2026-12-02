@@ -263,8 +263,10 @@ impl Gpu {
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
         if let Some(d) = &desc {
-            let d = Arc::clone(d);
-            backend.lander().on_landed(move |upto| d.retire(upto));
+            let landed = Arc::clone(d);
+            backend.lander().on_landed(move |upto| landed.retire(upto));
+            let epochs = Arc::clone(d);
+            backend.on_epoch(move || epochs.epoch());
         }
         let queue = backend
             .host_queue(Queue::GRAPHICS)

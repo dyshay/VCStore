@@ -164,6 +164,49 @@ fn a_push_returns_with_a_wait_held_so_the_cpu_can_wait_mid_frame() {
     check_card(&r);
 }
 
+#[test]
+fn an_epoch_begins_at_each_push_and_at_each_cpu_wait_met() {
+    let (mut r, memory) = runner_cpu(5, 2, 2_000);
+    let mut f = Frame::new();
+    f.execute(
+        Queue::GRAPHICS,
+        &[list(vec![
+            work(&[]),
+            wait(WaitMemory::new(A, Width::W32, Compare::Equal, 5)),
+            work(&[]),
+        ])],
+    );
+    r.push(&f).unwrap();
+    // The push began one epoch, before anything of it was submitted; the work behind
+    // the wait is held.
+    assert_eq!(r.queues().epochs, [0]);
+    assert_eq!(segments_on(&r, Queue::GRAPHICS).len(), 1);
+    // The title writes the value: a new epoch before the work behind the wait.
+    memory.cpu_write(A, 5);
+    assert!(r.pump(Duration::from_secs(5)));
+    let q = r.queues();
+    assert_eq!(q.epochs.len(), 2);
+    let second = q.epochs[1];
+    let behind = q
+        .calls
+        .iter()
+        .rposition(|(_, op)| matches!(op, Op::Execute { .. }))
+        .unwrap();
+    assert!(second <= behind, "the epoch began before the work behind the wait");
+    assert!(
+        q.calls[..second]
+            .iter()
+            .filter(|(_, op)| matches!(op, Op::Execute { .. }))
+            .count()
+            == 1,
+        "and after the work before it"
+    );
+    // No push and no wait met: no epoch.
+    assert!(r.pump(Duration::from_millis(10)));
+    assert_eq!(r.queues().epochs.len(), 2);
+    assert_eq!(r.take_counters().epochs, 2);
+}
+
 fn plane(token: u64) -> Plane {
     Plane {
         sub: Subresource::new(1, 0),

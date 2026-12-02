@@ -62,6 +62,16 @@ pub trait Queues {
 
     /// Shows what the last composition wrote.
     fn present(&mut self, queue: Queue, planes: &[Plane]);
+
+    /// A new epoch begins: the title may have written memory the work submitted from
+    /// now on reads (its descriptors, say) since the last epoch began. Called when the
+    /// title's calls are pushed (they were made after its earlier writes) and when a
+    /// memory wait the CPU path follows is met (the title may have written before the
+    /// value the wait saw). Every work submitted in an epoch was submitted by the title
+    /// before the epoch began, and is behind no CPU wait met since, so what the title
+    /// wrote for it (written before its submission) was written when the epoch began.
+    /// Default: nothing.
+    fn epoch(&mut self) {}
 }
 
 /// Called once, from any thread, when a watched value is there.

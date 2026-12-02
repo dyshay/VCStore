@@ -218,6 +218,8 @@ pub struct Backend<H: Host, B: MemBridge> {
     inbox: Arc<Inbox<H::List>>,
     counters: BackendCounters,
     last_error: Option<String>,
+    /// Told when an epoch begins ([`Queues::epoch`]).
+    on_epoch: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<H: Host, B: MemBridge> Backend<H, B> {
@@ -240,6 +242,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             inbox: Arc::new(Inbox::new()),
             counters: BackendCounters::default(),
             last_error: None,
+            on_epoch: None,
         }
     }
 
@@ -295,6 +298,12 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
     #[must_use]
     pub fn inbox(&self) -> &Arc<Inbox<H::List>> {
         &self.inbox
+    }
+
+    /// `f` is called when an epoch begins ([`Queues::epoch`]): the title may have
+    /// written what the submissions from then on read.
+    pub fn on_epoch(&mut self, f: impl Fn() + Send + Sync + 'static) {
+        self.on_epoch = Some(Box::new(f));
     }
 
     pub fn set_presenter(&mut self, presenter: Box<dyn Presenter<H>>) {
@@ -775,6 +784,12 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         let start = Instant::now();
         self.submit_label(queue, label);
         self.busy(start);
+    }
+
+    fn epoch(&mut self) {
+        if let Some(f) = &self.on_epoch {
+            f();
+        }
     }
 
     fn present(&mut self, queue: Queue, planes: &[Plane]) {

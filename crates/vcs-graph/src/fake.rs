@@ -192,6 +192,8 @@ pub struct FakeQueues {
     pub errors: Vec<String>,
     /// Compositions in the order run: planes, back to front.
     pub composed: Vec<Vec<Subresource>>,
+    /// Where each epoch began ([`Queues::epoch`]): the number of calls made before it.
+    pub epochs: Vec<usize>,
     pending: BTreeMap<Queue, VecDeque<(Op, Clock)>>,
     progress: BTreeMap<Queue, Vec<(u64, Clock)>>,
     fences: BTreeMap<FenceId, (u64, Clock)>,
@@ -213,6 +215,7 @@ impl FakeQueues {
             ran: Vec::new(),
             errors: Vec::new(),
             composed: Vec::new(),
+            epochs: Vec::new(),
             pending: BTreeMap::new(),
             progress: BTreeMap::new(),
             fences: BTreeMap::new(),
@@ -480,5 +483,9 @@ impl Queues for FakeQueues {
 
     fn present(&mut self, queue: Queue, planes: &[Plane]) {
         self.push(queue, Op::Present(planes.iter().map(|p| p.sub).collect()));
+    }
+
+    fn epoch(&mut self) {
+        self.epochs.push(self.calls.len());
     }
 }

@@ -110,6 +110,8 @@ pub struct Counters {
     pub host_waits: u32,
     pub host_signals: u32,
     pub executes: u32,
+    /// Epochs begun ([`Queues::epoch`]): pushes, and CPU-path waits met.
+    pub epochs: u32,
     /// Building the graph, on the calling thread.
     pub build_ns: u64,
     /// The submitting thread: working, and asleep waiting for a worker or
@@ -357,6 +359,9 @@ impl<T: Translator, Q: Queues<Buffer = T::Buffer>, M: MemoryWaits> Runner<T, Q, 
         };
         self.submissions = self.submissions.wrapping_add(frame_submissions(frame));
         self.counters.build_ns += started.elapsed().as_nanos() as u64;
+        // The calls were made after the title's earlier writes: a new epoch.
+        self.queues.epoch();
+        self.counters.epochs += 1;
         let id = self.next_batch;
         self.next_batch += 1;
         self.place(id, &graph);
@@ -784,6 +789,10 @@ impl<T: Translator, Q: Queues<Buffer = T::Buffer>, M: MemoryWaits> Runner<T, Q, 
         } = kind
         {
             if s.met[i] {
+                // The title may have written what the work behind reads before the
+                // value the wait saw: a new epoch.
+                self.queues.epoch();
+                self.counters.epochs += 1;
                 s.marks[i] = Some(self.mark(queue));
                 return true;
             }

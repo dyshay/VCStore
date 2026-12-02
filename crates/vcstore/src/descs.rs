@@ -11,7 +11,8 @@
 //!   the device layer's registry, then in the back end's resources; a texture the card
 //!   only reads gets its copy when a view first names it, filled from title memory).
 //! - **At each submission with work** (on the submitting thread, before `mem` is told of
-//!   it; a label alone is not checked, `crate::desc_gate`): the slots the title wrote
+//!   it; a label alone is not checked, and with `VCSTORE_DESC_EPOCH=1` only the first of
+//!   each epoch is, `crate::desc_gate`): the slots the title wrote
 //!   since the last check are read (write-watch over the heap's pages; a heap the system
 //!   does not watch, below), decoded, and the direct ones placed ([`DescBridge`]).
 //! - **A heap the system does not watch** (one placed in memory of physical pages, as
@@ -754,6 +755,12 @@ impl DescRun {
         }
     }
 
+    /// An epoch begins (`vcs_graph::Queues::epoch`): the next submission with work checks
+    /// ([`crate::desc_gate`]).
+    pub fn epoch(&self) {
+        self.gate.epoch();
+    }
+
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables
     /// they used are free.
     pub fn retire(&self, seq: u64) {
@@ -776,6 +783,9 @@ impl DescRun {
         if !inner.heap.writable(i as u32) {
             return;
         }
+        // Made read-write at the next check: the work being recorded may be submitted
+        // after its epoch's check ([`crate::desc_gate`]).
+        self.gate.again();
         let words = inner.direct.and_then(|b| inner.heaps.get(&b)).and_then(|&(id, _)| inner.heap.slot_words(id, i as u32));
         drop(inner);
         match words.map(vcs_desc::decode_view) {
@@ -888,9 +898,11 @@ impl DescRun {
 impl vcs_device::heap::ViewHeaps for DescRun {
     fn made(&self, base: u64, slots: u32) {
         lock(&self.told).push(Told::Made(base, slots));
+        self.gate.again();
     }
     fn gone(&self, base: u64) {
         lock(&self.told).push(Told::Gone(base));
+        self.gate.again();
     }
     fn samplers_made(&self, base: u64, slots: u32) {
         lock(&self.told).push(Told::SamplersMade(base, slots));
