@@ -158,7 +158,7 @@ enum Back {
 struct Diffed {
     base: Baseline,
     records: Shared,
-    pieces: Vec<diff::Piece>,
+    layout: diff::Layout,
     /// The changed chunks of each target, read once the copies out ran.
     chunks: Option<Vec<Vec<diff::Chunk>>>,
 }
@@ -709,9 +709,9 @@ impl CardShared {
             runs.extend(t.pieces.iter().map(|&(w, n, off)| (i, w, n, off)));
         }
         self.unlanded.fetch_add(lost, Ordering::Relaxed);
-        let (pieces, base_bytes, room) = diff::layout(runs);
-        let bufs = if compute && !pieces.is_empty() {
-            match (self.baseline(&mut st, base_bytes), self.records_buffer(&mut st, room)) {
+        let layout = diff::layout(runs);
+        let bufs = if compute && !layout.pieces.is_empty() {
+            match (self.baseline(&mut st, layout.base), self.records_buffer(&mut st, layout.room())) {
                 (Some(b), Some(r)) => Some((b, r)),
                 (b, r) => {
                     st.bases.extend(b);
@@ -726,16 +726,16 @@ impl CardShared {
             // SAFETY: the records are mapped and at least `HEADER` long; the card writes
             // them only once this list's call has run.
             unsafe { std::ptr::write_bytes(records.mapped, 0, diff::HEADER as usize) };
-            for p in &pieces {
+            for p in &layout.pieces {
                 if let Some((from, at)) = self.target(&st, p.first()) {
                     // SAFETY: an open list; the piece's aligned range lies in the buffer
                     // `target` gives (cut at 16-byte multiples) and in its baseline slot.
                     unsafe { list.CopyBufferRegion(&base.buffer, p.slot, &from, at, p.copied()) };
                 }
             }
-            plan.back = Some(Back::Diff(Diffed { base, records, pieces, chunks: None }));
+            plan.back = Some(Back::Diff(Diffed { base, records, layout, chunks: None }));
             true
-        } else if pieces.is_empty() {
+        } else if layout.pieces.is_empty() {
             false
         } else {
             plan.back = self.readback(&mut st, plan.half * 2).map(Back::Copy);
@@ -764,15 +764,16 @@ impl CardShared {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
             list.SetComputeRootUnorderedAccessView(3, d.records.buffer.GetGPUVirtualAddress());
-            for (i, p) in d.pieces.iter().enumerate() {
+            let rec0 = d.layout.records_at() as u32;
+            for (i, p) in d.layout.pieces.iter().enumerate() {
                 list.SetComputeRootShaderResourceView(1, self.gpu_base + p.first());
                 list.SetComputeRootShaderResourceView(2, base + p.slot);
                 let groups = p.chunks().div_ceil(diff::GROUP);
                 let mut g = 0;
                 while g < groups {
                     let n = (groups - g).min(diff::MAX_GROUPS);
-                    let k = [p.lead() as u32, p.total() as u32, i as u32, (g * diff::GROUP) as u32];
-                    list.SetComputeRoot32BitConstants(0, 4, k.as_ptr().cast(), 0);
+                    let k = [p.lead() as u32, p.total() as u32, i as u32, (g * diff::GROUP) as u32, p.hslot as u32, rec0];
+                    list.SetComputeRoot32BitConstants(0, 6, k.as_ptr().cast(), 0);
                     list.Dispatch(n as u32, 1, 1);
                     g += n;
                 }
@@ -1322,8 +1323,10 @@ fn decoded(d: &mut Diffed, targets: usize, read_back: &AtomicU64) -> Result<(), 
     // SAFETY: the records are mapped for their life, `size` bytes long, and the card
     // finished writing them (the caller waited for the copies out).
     let records = unsafe { std::slice::from_raw_parts(d.records.mapped.cast_const(), d.records.size as usize) };
-    read_back.fetch_add(diff::HEADER + diff::count(records) * diff::RECORD, Ordering::Relaxed);
-    let chunks = diff::decode(records, &d.pieces, targets).map_err(|e| {
+    // The header, a hash for each chunk the card did not change, a record for each other.
+    let n = diff::count(records).min(d.layout.chunks);
+    read_back.fetch_add(diff::HEADER + (d.layout.chunks - n) * diff::HASH + n * diff::RECORD, Ordering::Relaxed);
+    let chunks = diff::decode(records, &d.layout, targets).map_err(|e| {
         tracing::error!(?e, "the card compare's records cannot be read");
         MemError::Card("the card compare's records cannot be read")
     })?;
@@ -1550,6 +1553,23 @@ impl CardMemory for D3d12Card {
     fn read_back_is_whole(&self) -> bool {
         // Compared on the card, only the changed bytes are brought back.
         self.0.pass.is_none()
+    }
+
+    fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
+        let card = &*self.0;
+        let mut st = lock(&card.state);
+        let plan = st.plans.get_mut(&fence.0)?;
+        let ti = plan.targets.iter().position(|t| t.phys.backing == from.backing && t.phys.span.contains(from.span))?;
+        let ntargets = plan.targets.len();
+        let base = plan.targets[ti].phys.span.start;
+        let Some(Back::Diff(d)) = &mut plan.back else { return None };
+        decoded(d, ntargets, &card.read_back).ok()?;
+        let chunks = d.chunks.as_ref().map_or(&[][..], |c| &c[ti][..]);
+        // SAFETY: as in `decoded`: mapped, `size` bytes, written by the card.
+        let records = unsafe { std::slice::from_raw_parts(d.records.mapped.cast_const(), d.records.size as usize) };
+        let rel = Span::new(from.span.start - base, from.span.end - base);
+        let same = diff::same(&d.layout, ti, chunks, records, rel, title);
+        Some(same.into_iter().map(|s| Span::new(base + s.start, base + s.end)).collect())
     }
 
     fn release(&mut self, fence: Fence) {

@@ -263,6 +263,15 @@ pub trait CardMemory {
     fn read_back_is_whole(&self) -> bool {
         true
     }
+    /// For a card whose read-back is not whole: the parts of `from` (within one of
+    /// submission `fence`'s writes, the fence passed) where its bytes as the submission
+    /// left them are known to equal `title` (the title's bytes of `from` now), sorted. A
+    /// part left out may or may not differ. `None`: the card cannot tell (`mem` then
+    /// compares with what [`read_back`](Self::read_back) gives, if it is whole).
+    fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
+        let _ = (fence, from, title);
+        None
+    }
     /// `mem` has landed what submission `fence` wrote; its readback space may be reused.
     fn release(&mut self, fence: Fence);
     /// The card's current bytes at `from`; every submission that wrote them has passed.
@@ -299,6 +308,9 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     }
     fn read_back_is_whole(&self) -> bool {
         (**self).read_back_is_whole()
+    }
+    fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
+        (**self).same_as(fence, from, title)
     }
     fn release(&mut self, fence: Fence) {
         (**self).release(fence);
@@ -752,6 +764,29 @@ impl CardMemory for FakeCard {
 
     fn read_back_is_whole(&self) -> bool {
         !self.changed_only
+    }
+
+    fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
+        if !self.changed_only || fence > self.passed {
+            return None;
+        }
+        let (target, _, bytes) = self
+            .snapshots
+            .get(&fence)?
+            .iter()
+            .rev()
+            .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))?;
+        let at = (from.span.start - target.span.start) as usize;
+        let card = &bytes[at..at + title.len()];
+        let mut out: Vec<Span> = Vec::new();
+        for (i, _) in card.iter().zip(title).enumerate().filter(|(_, (c, t))| c == t) {
+            let x = from.span.start + i as u64;
+            match out.last_mut() {
+                Some(s) if s.end == x => s.end = x + 1,
+                _ => out.push(Span::new(x, x + 1)),
+            }
+        }
+        Some(out)
     }
 
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {

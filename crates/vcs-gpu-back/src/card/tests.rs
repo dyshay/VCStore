@@ -312,6 +312,7 @@ fn device_landing_compared_on_the_card_brings_back_only_what_changed() {
     landing_brings_back_only_what_the_card_changed(&rig);
     let n = rig.card.counters();
     assert_eq!(n.compared, 1024);
+    // Every chunk changed: 16 records, no hash.
     assert_eq!(n.read_back, diff::HEADER + 16 * diff::RECORD);
 }
 
@@ -428,7 +429,8 @@ fn device_landing_compared_on_the_card_matches_the_copies_out() {
     assert!(diffed == want, "compared on the card: the bytes that landed");
     let declared = 0x1_8001 - 0xfff3;
     assert_eq!(n.compared, declared);
-    assert!(n.read_back < declared / 8, "brought back {} of {declared}", n.read_back);
+    // A hash for each 64 bytes (an eighth), and the few changed chunks.
+    assert!(n.read_back < declared / 4, "brought back {} of {declared}", n.read_back);
 }
 
 /// A submission whose copies out are recorded on a copy queue (no compute there) is
@@ -575,6 +577,12 @@ fn device_outlives_the_probe_and_a_view_heap_past_the_limit() {
     let made = unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const desc) };
     eprintln!("reported limit {max:?}, probed {limit:?}, a heap of {PAST_THE_LIMIT}: {:?}", made.as_ref().map(|_| ()));
     assert_alive(&device, "a view heap past the limit");
+    // The debug layer refuses that heap with an error on purpose. A process has one device
+    // per adapter, so its messages would reach the next test's check: cleared here.
+    if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+        // SAFETY: the message queue of our device.
+        unsafe { q.ClearStoredMessages() };
+    }
 }
 
 /// Title memory anywhere in the run's 255 GiB window reaches the card and comes back:
