@@ -82,8 +82,8 @@ impl HostObjects for Objects {
     fn root_signature(&self, _: RootSigId) -> Option<ID3D12RootSignature> {
         self.root.clone()
     }
-    fn command_signature(&self, _: SignatureId) -> Option<ID3D12CommandSignature> {
-        None
+    fn command_signature(&self, _: SignatureId) -> Result<(ID3D12CommandSignature, crate::indirect::Signature), Skip> {
+        Err(crate::indirect::NEVER_MADE)
     }
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         (addr >= BASE && addr + len <= BASE + LEN).then(|| (self.memory.clone(), addr - BASE))
@@ -305,6 +305,102 @@ fn a_dispatch_writes_title_memory_through_its_root_view() {
     for i in 0..128u32 {
         let v = u32::from_le_bytes(bytes[4 * i as usize..4 * i as usize + 4].try_into().unwrap());
         assert_eq!(v, i * 3 + 7, "word {i}");
+    }
+}
+
+/// [`Objects`] with the title's command signatures, made on the host through
+/// [`crate::indirect::HostSignatures`] as a run makes them.
+struct WithSignatures {
+    objects: Objects,
+    device: ID3D12Device,
+    console: std::collections::HashMap<SignatureId, crate::indirect::Signature>,
+    host: crate::indirect::HostSignatures<ID3D12CommandSignature>,
+}
+
+impl HostObjects for WithSignatures {
+    fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
+        self.objects.pipeline(id)
+    }
+    fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature> {
+        self.objects.root_signature(id)
+    }
+    fn command_signature(&self, id: SignatureId) -> Result<(ID3D12CommandSignature, crate::indirect::Signature), Skip> {
+        self.host.get(id, || self.console.get(&id).cloned(), |args, stride| make_command_signature(&self.device, args, stride))
+    }
+    fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.objects.locate(addr, len)
+    }
+    fn gpu_address(&self, addr: u64) -> Option<u64> {
+        self.objects.gpu_address(addr)
+    }
+    fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.objects.table(bind, slot, handle)
+    }
+}
+
+/// An indirect dispatch of the console's `DispatchX` record (three counts and a flags
+/// word, 16 bytes) read from title memory on the card: the title's signature is made on
+/// the host and the dispatch runs as many groups as the record says. Before host command
+/// signatures were made, every indirect execution was skipped.
+#[test]
+fn an_indirect_dispatch_runs_the_groups_its_record_names() {
+    use crate::indirect::{Argument, Signature};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let code = compile(CS, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        let p: ID3D12PipelineState = device.CreateComputePipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    // The record: two groups, then a flags word the host does not read.
+    let record: Vec<u8> = [2u32, 1, 1, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let upload = buffer(&device, 16, D3D12_HEAP_TYPE_UPLOAD).expect("upload");
+    // SAFETY: an upload buffer of 16 bytes, mapped for the write only.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        upload.Map(0, None, Some(&raw mut p)).expect("map");
+        std::ptr::copy_nonoverlapping(record.as_ptr(), p.cast::<u8>(), 16);
+        upload.Unmap(0, None);
+    }
+    // SAFETY: an open list of ours.
+    rig.run(|r| unsafe { r.list.CopyBufferRegion(&memory, 0x100, &upload, 0, 16) });
+    let id = SignatureId(17);
+    let commands = D3d12Commands::new(WithSignatures {
+        objects: Objects {
+            memory: memory.clone(),
+            root: Some(root),
+            pipeline: Some(pipeline),
+            binding: None,
+        },
+        device: device.clone(),
+        console: [(id, Signature { stride: 16, args: vec![Argument::DispatchX] })].into(),
+        host: crate::indirect::HostSignatures::default(),
+    });
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Compute, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot { bind: Bind::Compute, slot: 0, value: RootValue::Constants { offset: 0, values: vec![7] } },
+        Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Uav(BASE + 0x200) },
+    ] {
+        state.apply(&c);
+    }
+    let op = Call::ExecuteIndirect { signature: id, max: 1, args: BASE + 0x100, count: None };
+    let w = work(Some(Bind::Compute), state, op);
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    let bytes = rig.read_buffer(&memory, 0x200, 192 * 4);
+    for i in 0..192u32 {
+        let v = u32::from_le_bytes(bytes[4 * i as usize..4 * i as usize + 4].try_into().unwrap());
+        let want = if i < 128 { i * 3 + 7 } else { 0 };
+        assert_eq!(v, want, "word {i}: two groups of 64, no more");
     }
 }
 

@@ -218,8 +218,8 @@ impl HostObjects for Objects {
             _ => None,
         }
     }
-    fn command_signature(&self, _: SignatureId) -> Option<ID3D12CommandSignature> {
-        None
+    fn command_signature(&self, _: SignatureId) -> Result<(ID3D12CommandSignature, vcs_gpu_front::Signature), Skip> {
+        Err(vcs_gpu_front::indirect::NEVER_MADE)
     }
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         let c = &self.card;

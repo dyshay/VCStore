@@ -65,7 +65,9 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The host root signature of the title's root signature `id` (pipelines with no
     /// [`Binding`]).
     fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature>;
-    fn command_signature(&self, id: SignatureId) -> Option<ID3D12CommandSignature>;
+    /// The host command signature of the title's signature `id`, with the console
+    /// signature it was made from, or why there is none ([`crate::indirect::HostSignatures`]).
+    fn command_signature(&self, id: SignatureId) -> Result<(ID3D12CommandSignature, crate::indirect::Signature), Skip>;
     /// The card's copy of title bytes `[addr, addr + len)`: a buffer and the offset of
     /// `addr` in it. One range lies within one buffer.
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)>;
@@ -104,6 +106,64 @@ pub trait HostObjects: Send + Sync + 'static {
     /// none.
     fn table_spans(&self, _args: &[(u32, RootValue)]) -> Vec<vcs_mem::Span> {
         Vec::new()
+    }
+}
+
+/// The host's description of one indirect argument.
+#[must_use]
+pub fn host_argument(a: crate::indirect::HostArgument) -> D3D12_INDIRECT_ARGUMENT_DESC {
+    use crate::indirect::HostArgument as H;
+    let mut d = D3D12_INDIRECT_ARGUMENT_DESC::default();
+    d.Type = match a {
+        H::Draw => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        H::DrawIndexed => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+        H::Dispatch => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        H::VertexBuffer { slot } => {
+            d.Anonymous.VertexBuffer.Slot = slot;
+            D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW
+        }
+        H::IndexBuffer => D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+        H::Constant { root, offset, count } => {
+            d.Anonymous.Constant.RootParameterIndex = root;
+            d.Anonymous.Constant.DestOffsetIn32BitValues = offset;
+            d.Anonymous.Constant.Num32BitValuesToSet = count;
+            D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT
+        }
+        H::Cbv { root } => {
+            d.Anonymous.ConstantBufferView.RootParameterIndex = root;
+            D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW
+        }
+        H::Srv { root } => {
+            d.Anonymous.ShaderResourceView.RootParameterIndex = root;
+            D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW
+        }
+        H::Uav { root } => {
+            d.Anonymous.UnorderedAccessView.RootParameterIndex = root;
+            D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW
+        }
+    };
+    d
+}
+
+/// A host command signature of `args` with records `stride` bytes apart, with no root
+/// arguments (so no root signature); `None` if the host refuses it.
+#[must_use]
+pub fn make_command_signature(device: &ID3D12Device, args: &[crate::indirect::HostArgument], stride: u32) -> Option<ID3D12CommandSignature> {
+    let descs: Vec<_> = args.iter().map(|&a| host_argument(a)).collect();
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: u32::try_from(descs.len()).ok()?,
+        pArgumentDescs: descs.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut out: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description whose arguments outlive the call; no root arguments.
+    match unsafe { device.CreateCommandSignature(&raw const desc, None::<&ID3D12RootSignature>, &raw mut out) } {
+        Ok(()) => out,
+        Err(e) => {
+            tracing::warn!(%e, stride, ?args, "CreateCommandSignature failed");
+            None
+        }
     }
 }
 
@@ -977,10 +1037,11 @@ impl<O: HostObjects> D3d12Commands<O> {
                 args,
                 count,
             } => {
-                let sig = o
-                    .command_signature(signature)
-                    .ok_or(Skip::Missing("command signature"))?;
-                let (a, a_off) = o.locate(args, 4).ok_or(Skip::Missing("indirect arguments on the card"))?;
+                let (sig, console) = o.command_signature(signature)?;
+                // Every record the execution may read lies in the one buffer it is given.
+                let n = crate::indirect::command_count(max, None).max(1);
+                let span = u64::from(n - 1) * u64::from(console.stride) + u64::from(console.record_bytes().unwrap_or(console.stride));
+                let (a, a_off) = o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?;
                 let c = match count {
                     Some(c) => Some(o.locate(c, 4).ok_or(Skip::Missing("indirect count on the card"))?),
                     None => None,

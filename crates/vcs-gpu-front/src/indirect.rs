@@ -28,6 +28,8 @@ pub enum Argument {
     Srv { root: u32 },
     Uav { root: u32 },
     DispatchRays,
+    /// A mesh dispatch (three group counts).
+    DispatchMesh,
     /// Console kinds.
     Padding { bytes: u32 },
     Topology,
@@ -40,6 +42,9 @@ pub enum Argument {
     DispatchMeshX,
     FlushPipeline,
     LaunchParameters,
+    /// A type code no console signature has: kept so the signature is refused by
+    /// reason rather than read with an argument missing.
+    Unknown { kind: u32 },
 }
 
 /// Bytes the console's padding argument may skip at most.
@@ -65,6 +70,7 @@ impl Argument {
             7 => Self::Srv { root: f[0] },
             8 => Self::Uav { root: f[0] },
             9 => Self::DispatchRays,
+            10 => Self::DispatchMesh,
             100 => Self::Padding { bytes: f[0] },
             101 => Self::Topology,
             102 => Self::DescriptorTable { root: f[0] },
@@ -79,25 +85,34 @@ impl Argument {
         })
     }
 
+    /// [`Argument::from_desc`], with a code no console signature has kept as
+    /// [`Argument::Unknown`].
+    #[must_use]
+    pub const fn of_desc(kind: u32, f: [u32; 3]) -> Self {
+        match Self::from_desc(kind, f) {
+            Some(a) => a,
+            None => Self::Unknown { kind },
+        }
+    }
+
     /// Bytes it takes in a record; `None` where the size is not one we know.
     #[must_use]
     pub const fn bytes(self) -> Option<u32> {
         Some(match self {
-            Self::Draw | Self::VertexBuffer { .. } | Self::IndexBuffer | Self::DispatchX => 16,
+            Self::Draw | Self::VertexBuffer { .. } | Self::IndexBuffer | Self::DispatchX | Self::DispatchMeshX => 16,
             Self::DrawIndexed => 20,
-            Self::Dispatch | Self::DispatchFlagged { .. } => 12,
+            Self::Dispatch | Self::DispatchFlagged { .. } | Self::DispatchMesh => 12,
             Self::Constant { count, .. } => match count.checked_mul(4) {
                 Some(b) => b,
                 None => return None,
             },
-            Self::Cbv { .. } | Self::Srv { .. } | Self::Uav { .. } | Self::DescriptorTable { .. } => 8,
+            // Two dwords of launch bitfields for the last.
+            Self::Cbv { .. } | Self::Srv { .. } | Self::Uav { .. } | Self::DescriptorTable { .. } | Self::LaunchParameters => 8,
             Self::Padding { bytes } => bytes,
-            Self::Topology => 4,
+            // One dword each: the break flag, the flush flags.
+            Self::Topology | Self::BreakBatch | Self::FlushPipeline => 4,
             Self::PipelineState => 24,
-            Self::BreakBatch => 0,
-            Self::DispatchRays | Self::DispatchMeshX | Self::FlushPipeline | Self::LaunchParameters => {
-                return None;
-            }
+            Self::DispatchRays | Self::Unknown { .. } => return None,
         })
     }
 
@@ -112,6 +127,7 @@ impl Argument {
                 | Self::DispatchX
                 | Self::DispatchFlagged { .. }
                 | Self::DispatchRays
+                | Self::DispatchMesh
                 | Self::DispatchMeshX
         )
     }
@@ -160,7 +176,43 @@ pub enum Refused {
     Work,
     /// An argument of unknown size.
     Size,
+    /// Root constants or root views: the host's root parameters are the translated
+    /// shaders' own, not the title's, so a record cannot write them where the title
+    /// meant.
+    RootArguments,
+    /// A dispatch whose flags (given in the signature) make its counts threads, not
+    /// groups: the host would run the counts as groups.
+    ThreadDimensions,
 }
+
+impl Refused {
+    /// The reason, as counters and skipped works name it.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Kind(a) => match a {
+                Argument::PipelineState => "an indirect signature that sets the pipeline",
+                Argument::DescriptorTable { .. } => "an indirect signature that sets a descriptor table",
+                Argument::Topology => "an indirect signature that sets the topology",
+                Argument::DispatchRays => "an indirect signature of ray dispatches",
+                Argument::DispatchMesh | Argument::DispatchMeshX => "an indirect signature of mesh dispatches",
+                Argument::FlushPipeline => "an indirect signature that flushes the pipeline",
+                Argument::LaunchParameters => "an indirect signature that sets compute launch parameters",
+                Argument::Unknown { .. } => "an indirect signature with an unknown argument type",
+                _ => "an indirect signature with an argument the host has not",
+            },
+            Self::Gap => "an indirect signature with bytes skipped before its work",
+            Self::Stride => "an indirect signature whose arguments pass its stride",
+            Self::Work => "an indirect signature with no single draw or dispatch last",
+            Self::Size => "an indirect signature with an argument of unknown size",
+            Self::RootArguments => "an indirect signature that sets root arguments (translated root signatures)",
+            Self::ThreadDimensions => "an indirect signature of dispatches counted in threads",
+        }
+    }
+}
+
+/// The dispatch flag that makes a dispatch's counts threads rather than groups.
+pub const DISPATCH_THREAD_DIMENSIONS: u32 = 0x20;
 
 impl Signature {
     /// Bytes one record's arguments take.
@@ -184,8 +236,9 @@ impl Signature {
 
     /// The host's layout of the record: its arguments, packed from offset 0, and the
     /// stride. Padding is accepted only at the record's end (then it is stride), the
-    /// dispatch's trailing flags word likewise; a break-batch marker takes no bytes and
-    /// is dropped (the host has no batch binning to steer).
+    /// dispatch's trailing flags word likewise, and a break-batch dword too (the host has
+    /// no batch binning to steer). A dispatch whose signature flags count threads is
+    /// refused.
     pub fn host(&self) -> Result<(Vec<HostArgument>, u32), Refused> {
         let need = self.record_bytes().ok_or(Refused::Size)?;
         if need > self.stride {
@@ -210,6 +263,9 @@ impl Signature {
                 Argument::DrawIndexed => HostArgument::DrawIndexed,
                 // The flags of both console forms have no host meaning: the dispatch's
                 // three counts come first in either.
+                Argument::DispatchFlagged { flags } if flags & DISPATCH_THREAD_DIMENSIONS != 0 => {
+                    return Err(Refused::ThreadDimensions);
+                }
                 Argument::Dispatch | Argument::DispatchFlagged { .. } | Argument::DispatchX => {
                     HostArgument::Dispatch
                 }
@@ -227,7 +283,14 @@ impl Signature {
                 Argument::Cbv { root } => HostArgument::Cbv { root },
                 Argument::Srv { root } => HostArgument::Srv { root },
                 Argument::Uav { root } => HostArgument::Uav { root },
-                Argument::BreakBatch => continue,
+                // A break-batch dword steers the console's batch binning, which the host
+                // has not: skipped like padding, so only after the work.
+                Argument::BreakBatch => {
+                    if !done {
+                        return Err(Refused::Gap);
+                    }
+                    continue;
+                }
                 Argument::Padding { bytes } => {
                     if !done || bytes > PADDING_MAX || !bytes.is_multiple_of(4) {
                         return Err(Refused::Gap);
@@ -242,6 +305,162 @@ impl Signature {
             out.push(host);
         }
         Ok((out, self.stride))
+    }
+
+    /// [`Signature::host`] for pipelines whose root signature is the translated
+    /// shaders' own (every pipeline the encoder runs): no root arguments.
+    pub fn host_without_roots(&self) -> Result<(Vec<HostArgument>, u32), Refused> {
+        let (args, stride) = self.host()?;
+        if args.iter().any(|a| {
+            matches!(
+                a,
+                HostArgument::Constant { .. } | HostArgument::Cbv { .. } | HostArgument::Srv { .. } | HostArgument::Uav { .. }
+            )
+        }) {
+            return Err(Refused::RootArguments);
+        }
+        Ok((args, stride))
+    }
+}
+
+/// What became of the title's command signatures (whole run): made by the title (seen by
+/// the device layer), made on the host, refused by reason, and named by an indirect
+/// execution without the title having made them through the device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureCounts {
+    pub registered: u64,
+    pub made: u64,
+    /// The host's own refusal of a description it was given.
+    pub host_failed: u64,
+    pub never_made: u64,
+    pub refused: Vec<(&'static str, u64)>,
+}
+
+impl SignatureCounts {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl std::fmt::Display for SignatureCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "command signatures: made by the title {}, made on the host {}, host failed {}, named but never made {}",
+            self.registered, self.made, self.host_failed, self.never_made
+        )?;
+        for (why, n) in &self.refused {
+            write!(f, "; refused: {why}: {n}")?;
+        }
+        Ok(())
+    }
+}
+
+mod counts {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    pub static REGISTERED: AtomicU64 = AtomicU64::new(0);
+    pub static MADE: AtomicU64 = AtomicU64::new(0);
+    pub static HOST_FAILED: AtomicU64 = AtomicU64::new(0);
+    pub static NEVER_MADE: AtomicU64 = AtomicU64::new(0);
+    pub static REFUSED: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+}
+
+/// The device layer registered a signature the title made.
+pub fn note_registered() {
+    counts::REGISTERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The run's [`SignatureCounts`] so far.
+#[must_use]
+pub fn signature_counts() -> SignatureCounts {
+    use std::sync::atomic::Ordering::Relaxed;
+    SignatureCounts {
+        registered: counts::REGISTERED.load(Relaxed),
+        made: counts::MADE.load(Relaxed),
+        host_failed: counts::HOST_FAILED.load(Relaxed),
+        never_made: counts::NEVER_MADE.load(Relaxed),
+        refused: counts::REFUSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect(),
+    }
+}
+
+/// The reason a work is skipped when its signature was never made through the device.
+pub const NEVER_MADE: crate::Skip = crate::Skip::Missing("command signature (never made by the title through the device)");
+/// The reason a work is skipped when the host would not make its signature.
+pub const HOST_FAILED: crate::Skip = crate::Skip::Unsupported("an indirect signature the host would not make");
+
+/// A host signature with the console one it was made from, or why there is none.
+type Judged<T> = Result<(T, Signature), crate::Skip>;
+
+/// The host's signatures for the title's, made once each on first use (`T`: the host's
+/// object), with the console signature they were made from. A refusal is kept too: a
+/// signature is judged once, and counted once in [`signature_counts`].
+pub struct HostSignatures<T> {
+    made: std::sync::Mutex<std::collections::HashMap<crate::stream::SignatureId, Judged<T>>>,
+}
+
+impl<T> Default for HostSignatures<T> {
+    fn default() -> Self {
+        Self {
+            made: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl<T: Clone> HostSignatures<T> {
+    /// The host signature of `id`: the console signature from `console` (`None`: the
+    /// title never made it through the device), translated ([`Signature::host_without_roots`])
+    /// and made by `make` from the host's arguments and stride (`None`: the host refused).
+    pub fn get(
+        &self,
+        id: crate::stream::SignatureId,
+        console: impl FnOnce() -> Option<Signature>,
+        make: impl FnOnce(&[HostArgument], u32) -> Option<T>,
+    ) -> Result<(T, Signature), crate::Skip> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(r) = made.get(&id) {
+            return r.clone();
+        }
+        let r = match console() {
+            None => {
+                counts::NEVER_MADE.fetch_add(1, Relaxed);
+                tracing::warn!(id = id.0, "an indirect execution names a command signature the device never made");
+                Err(NEVER_MADE)
+            }
+            Some(sig) => match sig.host_without_roots() {
+                Err(why) => {
+                    *counts::REFUSED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(why.reason())
+                        .or_default() += 1;
+                    tracing::warn!(id = id.0, stride = sig.stride, args = ?sig.args, ?why, "command signature refused");
+                    Err(crate::Skip::Unsupported(why.reason()))
+                }
+                Ok((args, stride)) => {
+                    if let Some(t) = make(&args, stride) {
+                        counts::MADE.fetch_add(1, Relaxed);
+                        tracing::info!(id = id.0, stride, ?args, "command signature made on the host");
+                        Ok((t, sig))
+                    } else {
+                        counts::HOST_FAILED.fetch_add(1, Relaxed);
+                        tracing::warn!(id = id.0, stride, ?args, "the host would not make a command signature");
+                        Err(HOST_FAILED)
+                    }
+                }
+            },
+        };
+        made.insert(id, r.clone());
+        r
     }
 }
 
@@ -402,6 +621,67 @@ mod tests {
         assert_eq!(two.host(), Err(Refused::Work));
         let none = sig(8, vec![Argument::Cbv { root: 0 }]);
         assert_eq!(none.host(), Err(Refused::Work));
+    }
+
+    #[test]
+    fn console_kinds_take_their_documented_bytes() {
+        assert_eq!(Argument::of_desc(10, [0; 3]), Argument::DispatchMesh);
+        assert_eq!(Argument::DispatchMesh.bytes(), Some(12));
+        assert_eq!(Argument::BreakBatch.bytes(), Some(4), "one dword: whether to break the batch");
+        assert_eq!(Argument::FlushPipeline.bytes(), Some(4));
+        assert_eq!(Argument::LaunchParameters.bytes(), Some(8));
+        assert_eq!(Argument::DispatchMeshX.bytes(), Some(16));
+        assert_eq!(Argument::of_desc(50, [0; 3]), Argument::Unknown { kind: 50 });
+        assert_eq!(Argument::Unknown { kind: 50 }.bytes(), None);
+    }
+
+    #[test]
+    fn what_the_host_cannot_run_as_the_title_meant_is_refused() {
+        // A break-batch dword after the work is the record's tail; before it, the host
+        // would read it as the work's first count.
+        let tail = sig(20, vec![Argument::Draw, Argument::BreakBatch]);
+        assert_eq!(tail.host(), Ok((vec![HostArgument::Draw], 20)));
+        let first = sig(20, vec![Argument::BreakBatch, Argument::Draw]);
+        assert_eq!(first.host(), Err(Refused::Gap));
+        let threads = sig(12, vec![Argument::DispatchFlagged { flags: DISPATCH_THREAD_DIMENSIONS }]);
+        assert_eq!(threads.host(), Err(Refused::ThreadDimensions));
+        let groups = sig(12, vec![Argument::DispatchFlagged { flags: 0x8 }]);
+        assert_eq!(groups.host_without_roots(), Ok((vec![HostArgument::Dispatch], 12)));
+        let rooted = sig(24, vec![Argument::Cbv { root: 1 }, Argument::DispatchX]);
+        assert_eq!(rooted.host_without_roots(), Err(Refused::RootArguments));
+        let mesh = sig(12, vec![Argument::DispatchMesh]);
+        assert_eq!(mesh.host(), Err(Refused::Kind(Argument::DispatchMesh)));
+        let unknown = sig(32, vec![Argument::Unknown { kind: 50 }, Argument::Draw]);
+        assert_eq!(unknown.host(), Err(Refused::Size));
+        let vb = sig(52, vec![Argument::VertexBuffer { slot: 1 }, Argument::IndexBuffer, Argument::DrawIndexed]);
+        assert_eq!(
+            vb.host_without_roots(),
+            Ok((vec![HostArgument::VertexBuffer { slot: 1 }, HostArgument::IndexBuffer, HostArgument::DrawIndexed], 52)),
+            "vertex and index buffers are not root arguments"
+        );
+    }
+
+    #[test]
+    fn host_signatures_are_judged_once_each() {
+        use crate::stream::SignatureId;
+        let table = HostSignatures::<u32>::default();
+        let made = std::cell::Cell::new(0);
+        let make = |_: &[HostArgument], stride: u32| {
+            made.set(made.get() + 1);
+            (stride != 4).then_some(stride)
+        };
+        let draw = || Some(sig(16, vec![Argument::Draw]));
+        assert_eq!(table.get(SignatureId(1), draw, make).map(|r| r.0), Ok(16));
+        assert_eq!(table.get(SignatureId(1), || unreachable!(), make).map(|r| r.0), Ok(16));
+        let pso = || Some(sig(48, vec![Argument::PipelineState, Argument::Draw]));
+        let refused = Err(crate::Skip::Unsupported(Refused::Kind(Argument::PipelineState).reason()));
+        assert_eq!(table.get(SignatureId(2), pso, make).map(|r| r.0), refused);
+        assert_eq!(table.get(SignatureId(2), pso, make).map(|r| r.0), refused);
+        assert_eq!(table.get(SignatureId(3), || None, make).map(|r| r.0), Err(NEVER_MADE));
+        assert_eq!(made.get(), 1, "made once; refusals never reach the host");
+        let before = signature_counts();
+        assert!(before.made >= 1 && before.never_made >= 1);
+        assert!(before.refused.iter().any(|(why, n)| *why == Refused::Kind(Argument::PipelineState).reason() && *n >= 1));
     }
 
     #[test]
