@@ -4319,6 +4319,7 @@ mod tests {
     #[test]
     fn physical_page_destinations() {
         use crate::modules::xmem;
+        let _space = xmem::address_space();
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(
@@ -4361,6 +4362,7 @@ mod tests {
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
         use crate::modules::xmem;
+        let _space = xmem::address_space();
         let allocate = |n: usize| {
             let (mut pages, mut given) = (vec![0usize; n], n);
             assert_eq!(

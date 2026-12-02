@@ -3689,6 +3689,16 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// For tests: taken by every test that reserves, maps or releases title
+/// address space. The title's window is searched first fit, so a range one
+/// test gives back is the next one another is handed: side by side, one
+/// test's release or check lands on another's memory (issue #83).
+#[cfg(test)]
+pub(crate) fn address_space() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3737,6 +3747,7 @@ mod tests {
     /// (the system's search is asked then).
     #[test]
     fn our_own_search_places_reservations_in_the_window() {
+        let _space = address_space();
         const M2: usize = 2 << 20;
         let (lowest, highest) = address_range(0);
         let release = |p: *mut c_void| {
@@ -3846,6 +3857,7 @@ mod tests {
     /// configuration, a device's) it is refused and reports what is in force.
     #[test]
     fn configuring_virtual_memory_is_refused_once_fixed() {
+        let _space = address_space();
         let mut vm = VirtualMemory::DEFAULT;
         let asked = VirtualMemory { configured: true, legacy_low: true, page_tables: 2 };
         assert_eq!(configure_in(&mut vm, false, asked), Ok((1 << 30, 63 * GIB + (384 << 20))));
@@ -3876,6 +3888,7 @@ mod tests {
         use crate::seam::mem::testing::{Recorder, Told, serial};
         use vcs_mem::{Class, CpuCaching, GpuAccess};
         let _serial = serial();
+        let _space = address_space();
         let recorder = Recorder::default();
         crate::seam::mem::install(Box::new(recorder.clone()));
         let cases = [
@@ -3926,6 +3939,7 @@ mod tests {
         use crate::seam::mem::testing::{Recorder, Told, serial};
         use vcs_mem::{CpuCaching, GpuAccess, UseHint};
         let _serial = serial();
+        let _space = address_space();
         let recorder = Recorder::default();
         crate::seam::mem::install(Box::new(recorder.clone()));
         // Write-combined, GPU read-only, reserved only.
@@ -3958,6 +3972,7 @@ mod tests {
 
     #[test]
     fn alloc_honours_alignment_and_frees() {
+        let _space = address_space();
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type
             let p = XMemAlloc(100, attributes);
@@ -3978,6 +3993,7 @@ mod tests {
     /// `XALLOC_MEMTYPE_HEAP_CACHEABLE` still comes from the heap.
     #[test]
     fn graphics_memory_types_are_title_graphics_memory() {
+        let _space = address_space();
         let reserved = |p: *mut c_void| virtual_blocks().contains(&(p as usize));
         let watched = |p: *mut c_void, size: usize| {
             let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
@@ -4030,6 +4046,7 @@ mod tests {
     #[test]
     fn large_default_allocations_honour_write_watch_switch() {
         use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_FREE};
+        let _space = address_space();
 
         let size = MIB + 17;
         let watched = std::env::var_os("VCSTORE_WATCH_LARGE_XMEM").is_none_or(|v| v != "0");
@@ -4089,6 +4106,7 @@ mod tests {
 
     #[test]
     fn virtual_alloc_meets_console_constraints() {
+        let _space = address_space();
         const GPU_READ_WRITE: u32 = 0x2000;
         let p = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -4153,6 +4171,7 @@ mod tests {
     #[test]
     fn explicit_placeholder_reserves_splits_and_replaces() {
         use windows_sys::Win32::System::Memory::MEM_FREE;
+        let _space = address_space();
 
         let asked = PAGE_READWRITE | PAGE_GRAPHICS_READWRITE;
         let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS, asked);
@@ -4189,6 +4208,7 @@ mod tests {
     fn placeholders_without_pages_take_no_protection() {
         use crate::seam::mem::testing::{Recorder, Told, serial};
         let _serial = serial();
+        let _space = address_space();
         let recorder = Recorder::default();
         crate::seam::mem::install(Box::new(recorder.clone()));
         let asked = PAGE_READWRITE | 0x400 | PAGE_GRAPHICS_READWRITE;
@@ -4438,6 +4458,7 @@ mod tests {
     fn mappings_and_page_writes_are_said_to_mem() {
         use crate::seam::mem::testing::{Recorder, Told, serial};
         let _serial = serial();
+        let _space = address_space();
         let recorder = Recorder::default();
         crate::seam::mem::install(Box::new(recorder.clone()));
         let mut pages = [0usize; 2];
@@ -4472,6 +4493,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_alias_and_unmap() {
+        let _space = address_space();
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4554,6 +4576,7 @@ mod tests {
     /// and one whose source overlaps its destination keeps the source's pages.
     #[test]
     fn a_remap_that_cannot_be_served_changes_nothing() {
+        let _space = address_space();
         let mut pages = [0usize; 3];
         let mut n = 3;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4609,6 +4632,7 @@ mod tests {
     /// source an earlier range of the same call maps is served.
     #[test]
     fn batched_copies_that_cannot_be_served_change_nothing() {
+        let _space = address_space();
         if side_by_side() <= 1 {
             return;
         }
@@ -4645,6 +4669,7 @@ mod tests {
     /// page, and a single page of it unmapped later leaves the others.
     #[test]
     fn a_copy_of_consecutive_pages_shows_them_through_one_view() {
+        let _space = address_space();
         let mut pages = [0usize; 4];
         let mut n = 4;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4717,6 +4742,7 @@ mod tests {
     /// remap that failed.
     #[test]
     fn a_remap_with_an_unknown_page_leaves_the_pages_it_showed() {
+        let _space = address_space();
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4756,6 +4782,7 @@ mod tests {
     /// the title keeps its pool page and reads it after the failure.
     #[test]
     fn a_failed_alias_leaves_the_destination_it_showed() {
+        let _space = address_space();
         let mut pages = [0usize; 1];
         let mut n = 1;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4804,6 +4831,7 @@ mod tests {
     /// it showed, where the unmap used to take it away first.
     #[test]
     fn an_alias_of_a_page_over_itself_keeps_it() {
+        let _space = address_space();
         let mut pages = [0usize; 1];
         let mut n = 1;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4831,6 +4859,7 @@ mod tests {
     /// views away.
     #[test]
     fn an_alias_that_shifts_over_its_source_keeps_both_pages() {
+        let _space = address_space();
         let mut pages = [0usize; 2];
         let mut n = 2;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -4870,6 +4899,7 @@ mod tests {
     #[test]
     fn a_title_thread_goes_on_using_the_rest_of_a_view() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _space = address_space();
         let pages = allocate(4);
         for _ in 0..200 {
             // A new reservation each time: the pieces of a view cut up stay
@@ -4919,6 +4949,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _space = address_space();
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
@@ -4984,6 +5015,7 @@ mod tests {
     /// (`a_failed_alias_leaves_the_destination_it_showed`).
     #[test]
     fn a_batched_copy_with_an_unknown_source_leaves_every_destination_it_showed() {
+        let _space = address_space();
         let physical_pages = allocate(4);
         let reserve = |n: usize| {
             XMemVirtualAlloc(
@@ -5035,6 +5067,7 @@ mod tests {
     /// unmapped without a commit or a split of their own.
     #[test]
     fn pages_mapped_again_hold_what_they_held() {
+        let _space = address_space();
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -5072,6 +5105,7 @@ mod tests {
 
     #[test]
     fn mapping_no_pages_changes_nothing() {
+        let _space = address_space();
         let pages = allocate(2);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -5120,6 +5154,7 @@ mod tests {
     fn map_bench() {
         use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
+        let _space = address_space();
         let pages = allocate(1024);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
         for mapping in [false, true] {
@@ -5204,6 +5239,7 @@ mod tests {
     #[test]
     fn a_mapping_of_the_same_pages_is_left_alone() {
         use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let _space = address_space();
         let pages = allocate(3);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!a.is_null());
@@ -5296,6 +5332,7 @@ mod tests {
     /// fork PR #571's test; its runs are whole pages).
     #[test]
     fn pages_say_where_they_are_mapped() {
+        let _space = address_space();
         let pages = allocate(3);
         let reserve = |n: usize| {
             let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
