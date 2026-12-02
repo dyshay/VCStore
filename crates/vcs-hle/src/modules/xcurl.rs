@@ -162,7 +162,12 @@ pub extern "C" fn curl_easy_perform(h: *mut Easy) -> Code {
 }
 
 fn fail(e: &Easy) -> Code {
-    tracing::debug!(url = ?e.url, "XCurl: transfer refused (offline)");
+    // The server only: a URL's path and query may carry the title's data.
+    let url = e.url.as_deref().map(|u| u.to_string_lossy()).unwrap_or_default();
+    let rest = url.split_once("://").map_or(&*url, |(_, rest)| rest);
+    let server = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let server = server.rsplit_once('@').map_or(server, |(_, host)| host);
+    super::network_blocked("XCurl transfer", server);
     if e.error_buffer != 0 {
         let message = OFFLINE.to_bytes_with_nul();
         // SAFETY: the title's buffer of `CURL_ERROR_SIZE` bytes.

@@ -1,21 +1,36 @@
 // Taken from VIctory (GPL-3.0), crates/victory-hle/src/modules/net.rs at 3126bff1, adapted for VCStore.
-//! A console without a network cable: the title reaches loopback only.
+//! A console without a network cable: the title runs offline. Its sockets
+//! reach loopback only (an unplugged machine still has it); its HTTP
+//! reaches nothing.
 //!
 //! Every way out of Winsock and WinHTTP a title can import or look up by
-//! name is vetted here; the rest of both DLLs is the host's own.
+//! name is vetted here; the rest of both DLLs is the host's own. There is
+//! no switch that turns the network on: nothing in this project needs it.
+//! Each entry point logs `network blocked: <api>` the first time it refuses.
 //!
 //! * Connects (also by name, by list, `ConnectEx` from `WSAIoctl`) and
 //!   datagram sends to anything but 127.0.0.0/8 and ::1 fail with
 //!   `WSAENETUNREACH`.
 //! * Forward lookups other than `localhost` and IP literals fail with
 //!   `WSAHOST_NOT_FOUND`; reverse lookups of other addresses come back
-//!   numeric, or fail if a name is required, as with no network.
-//! * `WinHttpConnect` to a host that is not loopback fails with
+//!   numeric, or fail if a name is required, as with no network. Name-space
+//!   queries and registrations (`WSALookupServiceBegin`, `WSASetService`,
+//!   `SetAddrInfoEx`) fail with `WSASERVICE_NOT_FOUND`.
+//! * `WinHttpConnect` fails for every server, loopback included, with
 //!   `ERROR_WINHTTP_CANNOT_CONNECT`, so no request (or WebSocket) handle can
-//!   exist for one. Proxies are off and proxy auto-detection (WPAD, PAC
-//!   downloads) fails with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
+//!   exist; `WinHttpSendRequest` and `WinHttpWebSocketCompleteUpgrade` fail
+//!   the same way whatever handle they get. A session (`WinHttpOpen`) opens,
+//!   as on a machine with no network, never with a proxy; proxy
+//!   auto-detection (WPAD, PAC downloads) fails with
+//!   `ERROR_WINHTTP_AUTODETECTION_FAILED`.
 //! * A bind to all interfaces is narrowed to loopback, so nothing on the
 //!   network can connect in.
+//!
+//! The rest of the host DLLs a title can reach the network through
+//! (`iphlpapi`, `crypt32`, `dbghelp`, COM, remote registry) are in
+//! `modules::offline`; file paths to network shares are refused in
+//! `modules::files`; XCurl (`modules::xcurl`) and XNetworking
+//! (`modules::xnetworking`) answer as an offline console.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -27,6 +42,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::SetLastError;
 
 use crate::modules::files::host;
+use crate::modules::network_blocked;
 use crate::{HleExport, HleModule, hle_export};
 
 const SOCKET_ERROR: i32 = -1;
@@ -67,20 +83,13 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever). The
-/// title looks up its own machine name, which is the PC's, so that one
-/// prints as `<pc>`.
-fn once(what: &'static str, destination: String) {
-    let own = ["COMPUTERNAME", "USERDOMAIN"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .any(|name| name.eq_ignore_ascii_case(&destination));
-    let destination = if own { "<pc>".to_owned() } else { destination };
-    static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
+/// A bind to all interfaces narrowed to loopback: logged once per address.
+fn narrowed(address: String) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::info!(%destination, "{what}");
-        seen.push((what, destination));
+    if !seen.contains(&address) {
+        tracing::info!(%address, "network bind narrowed to loopback");
+        seen.push(address);
     }
 }
 
@@ -152,11 +161,11 @@ fn shown(addr: Option<impl ToString>) -> String {
 
 /// True for a loopback `sockaddr`; otherwise logs it and sets
 /// `WSAENETUNREACH`. Other address families count as off the machine.
-fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
+fn reachable(api: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
         Some(a) if loopback(a.ip()) => true,
         a => {
-            once(what, shown(a));
+            network_blocked(api, &shown(a));
             wsa_error(WSAENETUNREACH);
             false
         }
@@ -165,11 +174,11 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
 
 /// Connecting by name: only to loopback. A name would need a lookup
 /// (`WSAHOST_NOT_FOUND`), an address a route (`WSAENETUNREACH`).
-fn reachable_name(name: Option<String>) -> bool {
+fn reachable_name(api: &'static str, name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
             let literal = name.parse::<IpAddr>().is_ok();
-            once("network connect blocked", name);
+            network_blocked(api, &name);
             wsa_error(if literal {
                 WSAENETUNREACH
             } else {
@@ -184,14 +193,14 @@ fn reachable_name(name: Option<String>) -> bool {
 
 /// Names answered without asking the network: none, `localhost`, IP
 /// literals (connecting to one is vetted separately).
-fn resolvable(name: Option<String>) -> bool {
+fn resolvable(api: &'static str, name: Option<String>) -> bool {
     match name {
         Some(name)
             if !(name.is_empty()
                 || name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
-            once("network name lookup blocked", name);
+            network_blocked(api, &name);
             wsa_error(WSAHOST_NOT_FOUND);
             false
         }
@@ -200,11 +209,11 @@ fn resolvable(name: Option<String>) -> bool {
 }
 
 /// Reverse lookups ask DNS unless the address is loopback.
-fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
+fn reverse_resolvable(api: &'static str, ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
         ip => {
-            once("network reverse lookup blocked", shown(ip));
+            network_blocked(api, &shown(ip));
             false
         }
     }
@@ -212,10 +221,16 @@ fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
 
 /// `getnameinfo` flags that keep a host name lookup on the machine: the
 /// numeric form, as without a network, or `None` if a name is required.
-fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Option<i32> {
+fn name_info_flags(
+    api: &'static str,
+    sa: *const u8,
+    len: i32,
+    host_wanted: bool,
+    flags: i32,
+) -> Option<i32> {
     if !host_wanted
         || flags & NI_NUMERICHOST != 0
-        || reverse_resolvable(socket_addr(sa, len).map(|a| a.ip()))
+        || reverse_resolvable(api, socket_addr(sa, len).map(|a| a.ip()))
     {
         Some(flags)
     } else if flags & NI_NAMEREQD != 0 {
@@ -229,7 +244,7 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 // Connects.
 
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("connect", name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32)(s, name, len)
@@ -244,7 +259,7 @@ pub extern "system" fn WSAConnect(
     sqos: *const c_void,
     gqos: *const c_void,
 ) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("WSAConnect", name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32)(
@@ -269,7 +284,7 @@ pub extern "system" fn WSAConnectByNameA(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    if !reachable_name(narrow(node)) {
+    if !reachable_name("WSAConnectByNameA", narrow(node)) {
         return 0;
     }
     host!("ws2_32.dll", "WSAConnectByNameA": extern "system" fn(Socket, *const c_char, *const c_char, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
@@ -288,7 +303,7 @@ pub extern "system" fn WSAConnectByNameW(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    if !reachable_name(wide(node)) {
+    if !reachable_name("WSAConnectByNameW", wide(node)) {
         return 0;
     }
     host!("ws2_32.dll", "WSAConnectByNameW": extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
@@ -323,7 +338,7 @@ pub extern "system" fn WSAConnectByList(
         };
         if !entries
             .iter()
-            .all(|e| reachable("network connect blocked", e.addr, e.len))
+            .all(|e| reachable("WSAConnectByList", e.addr, e.len))
         {
             return 0;
         }
@@ -343,7 +358,7 @@ pub extern "system" fn WSAJoinLeaf(
     gqos: *const c_void,
     flags: u32,
 ) -> Socket {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("WSAJoinLeaf", name, len) {
         return INVALID_SOCKET;
     }
     host!("ws2_32.dll", "WSAJoinLeaf": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void, u32) -> Socket)(
@@ -368,7 +383,7 @@ extern "system" fn connect_ex(
     sent: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    if !reachable("network connect blocked", name, len) {
+    if !reachable("ConnectEx", name, len) {
         return 0;
     }
     let (mut real, mut size) = (0usize, 0u32);
@@ -460,7 +475,7 @@ pub extern "system" fn sendto(
     to: *const u8,
     to_len: i32,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable("sendto", to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
@@ -479,7 +494,7 @@ pub extern "system" fn WSASendTo(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
+    if !to.is_null() && !stream(s) && !reachable("WSASendTo", to, to_len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSASendTo": extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32)(
@@ -515,7 +530,7 @@ pub extern "system" fn WSASendMsg(
     // SAFETY: the title passes a `WSAMSG` or null.
     if let Some(m) = unsafe { message.cast::<MessageName>().as_ref() }
         && !m.name.is_null()
-        && !reachable("network datagram blocked", m.name, m.len)
+        && !reachable("WSASendMsg", m.name, m.len)
     {
         return SOCKET_ERROR;
     }
@@ -546,7 +561,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
-            once("network bind narrowed to loopback", a.to_string());
+            narrowed(a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
             match a {
@@ -560,7 +575,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
             host_bind(s, local.as_ptr(), len)
         }
         a => {
-            once("network bind blocked", shown(a));
+            network_blocked("bind", &shown(a));
             wsa_error(WSAEADDRNOTAVAIL);
             SOCKET_ERROR
         }
@@ -583,7 +598,7 @@ pub extern "system" fn getaddrinfo(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
-    if !resolvable(narrow(node)) {
+    if !resolvable("getaddrinfo", narrow(node)) {
         return blocked_lookup(result);
     }
     host!("ws2_32.dll", "getaddrinfo": extern "system" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32)(
@@ -597,7 +612,7 @@ pub extern "system" fn GetAddrInfoW(
     hints: *const c_void,
     result: *mut *mut c_void,
 ) -> i32 {
-    if !resolvable(wide(node)) {
+    if !resolvable("GetAddrInfoW", wide(node)) {
         return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoW": extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32)(
@@ -617,7 +632,7 @@ pub extern "system" fn GetAddrInfoExA(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
-    if !resolvable(narrow(name)) {
+    if !resolvable("GetAddrInfoExA", narrow(name)) {
         return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
@@ -637,7 +652,7 @@ pub extern "system" fn GetAddrInfoExW(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
-    if !resolvable(wide(name)) {
+    if !resolvable("GetAddrInfoExW", wide(name)) {
         return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExW": extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
@@ -646,7 +661,7 @@ pub extern "system" fn GetAddrInfoExW(
 }
 
 pub extern "system" fn gethostbyname(name: *const c_char) -> *mut c_void {
-    if !resolvable(narrow(name)) {
+    if !resolvable("gethostbyname", narrow(name)) {
         return std::ptr::null_mut();
     }
     host!("ws2_32.dll", "gethostbyname": extern "system" fn(*const c_char) -> *mut c_void)(name)
@@ -659,7 +674,7 @@ pub extern "system" fn WSAAsyncGetHostByName(
     buf: *mut c_char,
     buf_len: i32,
 ) -> Handle {
-    if !resolvable(narrow(name)) {
+    if !resolvable("WSAAsyncGetHostByName", narrow(name)) {
         return std::ptr::null_mut();
     }
     host!("ws2_32.dll", "WSAAsyncGetHostByName": extern "system" fn(Handle, u32, *const c_char, *mut c_char, i32) -> Handle)(
@@ -676,7 +691,7 @@ pub extern "system" fn WSALookupServiceBeginA(
     _flags: u32,
     _lookup: *mut Handle,
 ) -> i32 {
-    once("network name-space query blocked", "any".into());
+    network_blocked("WSALookupServiceBegin", "any name space");
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
 }
@@ -690,10 +705,79 @@ pub extern "system" fn WSALookupServiceBeginW(
     WSALookupServiceBeginA(restrictions, flags, lookup)
 }
 
+/// Registering a service in a name space (DNS updates, multicast DNS,
+/// peer names) would announce it on the network: refused like a query.
+pub extern "system" fn WSASetServiceA(_info: *const c_void, _op: i32, _flags: u32) -> i32 {
+    network_blocked("WSASetService", "any name space");
+    wsa_error(WSASERVICE_NOT_FOUND);
+    SOCKET_ERROR
+}
+
+/// See [`WSASetServiceA`].
+pub extern "system" fn WSASetServiceW(info: *const c_void, op: i32, flags: u32) -> i32 {
+    WSASetServiceA(info, op, flags)
+}
+
+/// Registering a name with its addresses: refused as [`WSASetServiceA`]
+/// (the error is the result, as `GetAddrInfoEx` reports it).
+pub extern "system" fn SetAddrInfoExA(
+    _name: *const c_char,
+    _service: *const c_char,
+    _addresses: *const c_void,
+    _count: u32,
+    _blob: *const c_void,
+    _flags: u32,
+    _namespace: u32,
+    _provider: *const c_void,
+    _timeout: *const c_void,
+    _overlapped: *mut c_void,
+    _completion: *const c_void,
+    handle: *mut Handle,
+) -> i32 {
+    network_blocked("SetAddrInfoEx", "any name space");
+    if !handle.is_null() {
+        // SAFETY: a non-null handle points to the caller's output slot.
+        unsafe { handle.write(std::ptr::null_mut()) };
+    }
+    wsa_error(WSASERVICE_NOT_FOUND);
+    WSASERVICE_NOT_FOUND
+}
+
+/// See [`SetAddrInfoExA`].
+pub extern "system" fn SetAddrInfoExW(
+    name: *const u16,
+    service: *const u16,
+    addresses: *const c_void,
+    count: u32,
+    blob: *const c_void,
+    flags: u32,
+    namespace: u32,
+    provider: *const c_void,
+    timeout: *const c_void,
+    overlapped: *mut c_void,
+    completion: *const c_void,
+    handle: *mut Handle,
+) -> i32 {
+    SetAddrInfoExA(
+        name.cast(),
+        service.cast(),
+        addresses,
+        count,
+        blob,
+        flags,
+        namespace,
+        provider,
+        timeout,
+        overlapped,
+        completion,
+        handle,
+    )
+}
+
 // Reverse lookups.
 
 pub extern "system" fn gethostbyaddr(addr: *const c_char, len: i32, kind: i32) -> *mut c_void {
-    if !reverse_resolvable(raw_ip(addr, len, kind)) {
+    if !reverse_resolvable("gethostbyaddr", raw_ip(addr, len, kind)) {
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
     }
@@ -711,7 +795,7 @@ pub extern "system" fn WSAAsyncGetHostByAddr(
     buf: *mut c_char,
     buf_len: i32,
 ) -> Handle {
-    if !reverse_resolvable(raw_ip(addr, len, kind)) {
+    if !reverse_resolvable("WSAAsyncGetHostByAddr", raw_ip(addr, len, kind)) {
         wsa_error(WSAHOST_NOT_FOUND);
         return std::ptr::null_mut();
     }
@@ -729,7 +813,7 @@ pub extern "system" fn getnameinfo(
     serv_len: u32,
     flags: i32,
 ) -> i32 {
-    let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
+    let Some(flags) = name_info_flags("getnameinfo", sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
     host!("ws2_32.dll", "getnameinfo": extern "system" fn(*const u8, i32, *mut c_char, u32, *mut c_char, u32, i32) -> i32)(
@@ -746,7 +830,7 @@ pub extern "system" fn GetNameInfoW(
     serv_len: u32,
     flags: i32,
 ) -> i32 {
-    let Some(flags) = name_info_flags(sa, sa_len, !host.is_null(), flags) else {
+    let Some(flags) = name_info_flags("GetNameInfoW", sa, sa_len, !host.is_null(), flags) else {
         return WSAHOST_NOT_FOUND;
     };
     host!("ws2_32.dll", "GetNameInfoW": extern "system" fn(*const u8, i32, *mut u16, u32, *mut u16, u32, i32) -> i32)(
@@ -756,29 +840,51 @@ pub extern "system" fn GetNameInfoW(
 
 // WinHTTP.
 
-/// The one door to a server: requests, uploads and WebSockets all hang off
-/// the handle this returns.
-pub extern "system" fn WinHttpConnect(
-    session: Handle,
-    server: *const u16,
-    port: u16,
-    reserved: u32,
-) -> Handle {
-    if let Some(name) = wide(server)
-        && !loopback_name(&name)
-    {
-        once("HTTP connection blocked", format!("{name}:{port}"));
-        // SAFETY: no pointers.
-        unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
-        return std::ptr::null_mut();
-    }
-    host!("winhttp.dll", "WinHttpConnect": extern "system" fn(Handle, *const u16, u16, u32) -> Handle)(
-        session, server, port, reserved,
-    )
+/// What a WinHTTP call that would reach a server fails with.
+fn http_refused(api: &'static str, destination: &str) {
+    network_blocked(api, destination);
+    // SAFETY: no pointers.
+    unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
 }
 
-/// Sessions never use a proxy: only loopback is reachable, and a proxy
-/// (named, or found by auto-detection) would carry it off the machine.
+/// The one door to a server: requests, uploads and WebSockets all hang off
+/// the handle this returns, so none is ever given, loopback included (no
+/// title talks HTTP to its own machine). The host is not called.
+pub extern "system" fn WinHttpConnect(
+    _session: Handle,
+    server: *const u16,
+    port: u16,
+    _reserved: u32,
+) -> Handle {
+    let name = wide(server).unwrap_or_default();
+    http_refused("WinHttpConnect", &format!("{name}:{port}"));
+    std::ptr::null_mut()
+}
+
+/// No request handle can exist ([`WinHttpConnect`]); whatever it is given,
+/// a send fails before the host sees it.
+pub extern "system" fn WinHttpSendRequest(
+    _request: Handle,
+    _headers: *const u16,
+    _headers_len: u32,
+    _optional: *const c_void,
+    _optional_len: u32,
+    _total_len: u32,
+    _context: usize,
+) -> i32 {
+    http_refused("WinHttpSendRequest", "no connection");
+    0
+}
+
+/// See [`WinHttpSendRequest`]: no WebSocket either.
+pub extern "system" fn WinHttpWebSocketCompleteUpgrade(_request: Handle, _context: usize) -> Handle {
+    http_refused("WinHttpWebSocketCompleteUpgrade", "no connection");
+    std::ptr::null_mut()
+}
+
+/// Sessions open (a session alone reaches nothing) and never use a proxy,
+/// which (named, or found by auto-detection) would carry traffic off the
+/// machine.
 pub extern "system" fn WinHttpOpen(
     agent: *const u16,
     access: u32,
@@ -787,7 +893,7 @@ pub extern "system" fn WinHttpOpen(
     flags: u32,
 ) -> Handle {
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
-        once("HTTP proxy ignored", format!("access type {access}"));
+        network_blocked("WinHttpOpen proxy", &format!("access type {access}"));
     }
     host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
@@ -806,7 +912,7 @@ pub extern "system" fn WinHttpSetOption(
     len: u32,
 ) -> i32 {
     if option == WINHTTP_OPTION_PROXY {
-        once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
+        network_blocked("WinHttpSetOption proxy", "WINHTTP_OPTION_PROXY");
         return 1;
     }
     host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
@@ -816,7 +922,7 @@ pub extern "system" fn WinHttpSetOption(
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
 fn no_auto_proxy() -> u32 {
-    once("HTTP proxy auto-detection blocked", "WPAD/PAC".into());
+    network_blocked("WinHTTP proxy auto-detection", "WPAD/PAC");
     ERROR_WINHTTP_AUTODETECTION_FAILED
 }
 
@@ -895,11 +1001,17 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WSAAsyncGetHostByName),
             hle_export!(WSALookupServiceBeginA),
             hle_export!(WSALookupServiceBeginW),
+            hle_export!(WSASetServiceA),
+            hle_export!(WSASetServiceW),
+            hle_export!(SetAddrInfoExA),
+            hle_export!(SetAddrInfoExW),
             hle_export!(gethostbyaddr),
             hle_export!(WSAAsyncGetHostByAddr),
             hle_export!(getnameinfo),
             hle_export!(GetNameInfoW),
             hle_export!(WinHttpConnect),
+            hle_export!(WinHttpSendRequest),
+            hle_export!(WinHttpWebSocketCompleteUpgrade),
             hle_export!(WinHttpOpen),
             hle_export!(WinHttpSetOption),
             hle_export!(WinHttpDetectAutoProxyConfigUrl),
@@ -1110,9 +1222,9 @@ mod tests {
             "::1",
             "[::1]",
         ] {
-            assert!(reachable_name(Some(name.into())), "{name}");
+            assert!(reachable_name("test", Some(name.into())), "{name}");
         }
-        assert!(reachable_name(None), "the host rejects a null name");
+        assert!(reachable_name("test", None), "the host rejects a null name");
         for (name, error) in [
             ("example.com", WSAHOST_NOT_FOUND),
             ("localhost.example.com", WSAHOST_NOT_FOUND),
@@ -1187,11 +1299,10 @@ mod tests {
         }
         let close_handle =
             host!("winhttp.dll", "WinHttpCloseHandle": extern "system" fn(Handle) -> i32);
-        // A connection handle sends nothing until a request does.
+        // Nor for loopback: the title's HTTP reaches nothing at all.
         for server in ["localhost", "127.0.0.1", "[::1]"] {
             let connection = WinHttpConnect(session, w(server).as_ptr(), port, 0);
-            assert!(!connection.is_null(), "{server}");
-            close_handle(connection);
+            assert!(connection.is_null(), "{server}");
         }
         close_handle(session);
     }
@@ -1366,5 +1477,83 @@ mod tests {
             }
             assert!(present, "{dll} lacks {}", e.name);
         }
+    }
+
+    /// A title's crash uploader as it calls WinHTTP through its import
+    /// table (session, connection, request, send of a body), aimed at a
+    /// listener on this machine: every step past the session fails with
+    /// the offline error, and nothing ever connects to the listener, so
+    /// nothing could reach a server either.
+    #[test]
+    fn a_title_s_http_upload_never_opens_a_socket() {
+        use std::mem::transmute;
+        use vcs_loader::{ImportResolver, Resolution};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolver = crate::HleResolver::default();
+        let import = |name: &str| {
+            let symbol = ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            };
+            match resolver.resolve("WINHTTP.dll", &symbol) {
+                Resolution::Found { address, .. } => address,
+                Resolution::Missing => panic!("{name} is missing"),
+            }
+        };
+        type Open = extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle;
+        type Connect = extern "system" fn(Handle, *const u16, u16, u32) -> Handle;
+        type OpenRequest = extern "system" fn(
+            Handle,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const *const u16,
+            u32,
+        ) -> Handle;
+        type Send = extern "system" fn(Handle, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
+        type Close = extern "system" fn(Handle) -> i32;
+        // SAFETY: WinHTTP's signatures, ours or the host's.
+        let (open, connect, open_request, send, close) = unsafe {
+            (
+                transmute::<usize, Open>(import("WinHttpOpen")),
+                transmute::<usize, Connect>(import("WinHttpConnect")),
+                transmute::<usize, OpenRequest>(import("WinHttpOpenRequest")),
+                transmute::<usize, Send>(import("WinHttpSendRequest")),
+                transmute::<usize, Close>(import("WinHttpCloseHandle")),
+            )
+        };
+        let last_error = || {
+            // SAFETY: no arguments.
+            unsafe { windows_sys::Win32::Foundation::GetLastError() }
+        };
+        let null = std::ptr::null();
+        // The default proxy access, as titles ask for it.
+        let session = open(w("uploader").as_ptr(), 0, null, null, 0);
+        assert!(!session.is_null());
+        let body = vec![0u8; 64 * 1024];
+        for server in ["127.0.0.1", "localhost", "[::1]", "upload.invalid"] {
+            let connection = connect(session, w(server).as_ptr(), port, 0);
+            assert!(connection.is_null(), "{server}");
+            assert_eq!(last_error(), ERROR_WINHTTP_CANNOT_CONNECT, "{server}");
+            // A title that does not check goes on: no request, no send.
+            let (verb, object) = (w("POST"), w("/minidump"));
+            let request = open_request(connection, verb.as_ptr(), object.as_ptr(), null, null, null.cast(), 0);
+            assert!(request.is_null());
+            let length = body.len() as u32;
+            assert_eq!(send(request, null, 0, body.as_ptr().cast(), length, length, 0), 0);
+            assert_eq!(last_error(), ERROR_WINHTTP_CANNOT_CONNECT);
+        }
+        // Even a send on a handle we never gave fails before the host's.
+        assert_eq!(send(session, null, 0, null.cast(), 0, 0, 0), 0);
+        assert_eq!(last_error(), ERROR_WINHTTP_CANNOT_CONNECT);
+        assert!(WinHttpWebSocketCompleteUpgrade(session, 0).is_null());
+        close(session);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let nothing = listener.accept().unwrap_err();
+        assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
     }
 }
