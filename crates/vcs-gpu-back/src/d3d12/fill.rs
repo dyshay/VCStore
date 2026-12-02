@@ -77,8 +77,10 @@ pub struct FillCounters {
     /// Copies not filled: a format the host stands in for, depth or stencil, multisampled,
     /// a layout the detiling does not address.
     pub unsupported: u64,
-    /// Fills put off: the title's bytes could not be read.
+    /// Reads put off: the title's bytes could not be read (each try: a copy never read
+    /// is tried again at every submission), and how many copies that happened to.
     pub unread: u64,
+    pub unread_copies: u64,
     /// Filled copies checked for changes (hashed) on the submitting thread, their bytes,
     /// and those found changed.
     pub checked: u64,
@@ -124,6 +126,8 @@ struct State {
     /// until [`HOT`] checks find them unchanged (a texture the title writes every frame,
     /// as a video's).
     hot: HashMap<ResourceId, u8>,
+    /// Copies whose bytes could not be read once (each said once).
+    unread: std::collections::HashSet<ResourceId>,
     /// What the worker found changed: copy, the fill it compared with.
     found: Vec<(ResourceId, u64)>,
     /// The worker is running.
@@ -282,6 +286,7 @@ impl ReadOnly {
         if st.entries.remove(&id).is_some_and(|e| e.made) {
             st.order.retain(|r| *r != id);
         }
+        st.unread.remove(&id);
     }
 
     /// Texture `id` is written on the card: not filled again once filled.
@@ -533,7 +538,17 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     let mut bytes = vec![0u8; usize::try_from(t.size).ok()?];
     let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
     if vcs_mem::win::ProcessTitle.read(e.desc.address, none, &mut bytes).is_err() {
+        let (address, filled) = (e.desc.address, e.digest.is_some());
         st.counters.unread += 1;
+        if st.unread.insert(id) {
+            st.counters.unread_copies += 1;
+            // Said for the first 32, with `mem`'s guard over its first page (a no-access
+            // guard: bytes left on the card; none: not mapped, or mapped elsewhere).
+            if st.counters.unread_copies <= 32 {
+                let guard = vcs_mem::win::table::get(address);
+                tracing::info!(id = id.0, address = format_args!("{address:#x}"), bytes = bytes.len(), filled, ?guard, "a read-only texture's title bytes could not be read (tried again at every submission)");
+            }
+        }
         return None;
     }
     let d = digest(&bytes);
