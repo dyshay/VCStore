@@ -28,6 +28,9 @@
 //!    process). When the title ends by itself, the frame thread stops and the swap chain
 //!    is closed once its queue is idle (`SwapChain::close`).
 
+use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -277,7 +280,42 @@ struct FrameThread {
     thread: Option<JoinHandle<()>>,
 }
 
+/// The card's memory and the process's page faults, for the 5-second line.
+#[derive(Default)]
+struct MachineLine {
+    /// The process's page faults at the last line.
+    faults: Option<u32>,
+}
+
+impl MachineLine {
+    fn line(&mut self, adapter: Option<&IDXGIAdapter3>) {
+        let mib = |b: u64| b >> 20;
+        let query = |group| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query into a structure of ours.
+            adapter.and_then(|a| unsafe { a.QueryVideoMemoryInfo(0, group, &raw mut info) }.ok()).map(|()| info)
+        };
+        let local = query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        let system = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: a plain query of our own process into a structure of its size.
+        let faults = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) }.ok().map(|()| counters.PageFaultCount);
+        let new_faults = faults.zip(self.faults).map(|(now, then)| now.wrapping_sub(then));
+        self.faults = faults;
+        tracing::info!(
+            card_budget_mib = local.map(|i| mib(i.Budget)),
+            card_used_mib = local.map(|i| mib(i.CurrentUsage)),
+            system_budget_mib = system.map(|i| mib(i.Budget)),
+            system_used_mib = system.map(|i| mib(i.CurrentUsage)),
+            page_faults = new_faults,
+            working_set_mib = mib(counters.WorkingSetSize as u64),
+            "memory: the card's (local, and system memory it uses) and the process's page faults in the last 5 s"
+        );
+    }
+}
+
 impl FrameThread {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         front: Arc<StreamFront>,
         mut runner: Runner<Recorder<D3d12Host, plug::AnyEncoder>, Backend<D3d12Host, Bridge>, CpuWaits>,
@@ -286,6 +324,7 @@ impl FrameThread {
         encoded: Option<Arc<vcs_gpu_front::EncodeStats>>,
         card: Option<Arc<CardShared>>,
         desc: Option<Arc<DescRun>>,
+        adapter: Option<IDXGIAdapter3>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -294,6 +333,7 @@ impl FrameThread {
             .spawn(move || {
                 let mut said = Instant::now();
                 let mut pushes = 0u64;
+                let mut machine = MachineLine::default();
                 while !s.load(Ordering::Acquire) {
                     if let Some(frame) = front.next_frame(Duration::from_millis(2)) {
                         for q in front.take_queues() {
@@ -334,6 +374,9 @@ impl FrameThread {
                         if null_root_views > 0 {
                             tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");
                         }
+                        // The card's memory (local and system, budget and use) and the
+                        // process's page faults: what memory pressure the run is under.
+                        machine.line(adapter.as_ref());
                         // Card memory behind title memory (tiles mapped for pages in use).
                         if let Some(c) = &card {
                             let n = c.counters();
@@ -633,6 +676,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             plugged.encoded.clone(),
             g.card.clone(),
             g.desc.clone(),
+            vcs_res::host::adapter_of(&g.device),
         )?);
     }
     log_seams(run.gpu, mem_what);

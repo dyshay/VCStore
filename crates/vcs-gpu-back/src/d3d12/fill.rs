@@ -106,6 +106,11 @@ pub struct FillCounters {
     pub title_wait_longest_ns: u64,
     /// Copies whose bytes could not be read, waiting to be tried again.
     pub retry_waiting: u64,
+    /// Of the copies made, those of image views made from memory with no resource
+    /// (`D3d12Host::view_texture`), and the bytes first filled into each kind (title
+    /// textures: `made - view_made`, `bytes - view_bytes`).
+    pub view_made: u64,
+    pub view_bytes: u64,
     /// Copies of image views not made: `mem` maps nothing at their address.
     pub unmapped_views: u64,
 }
@@ -359,6 +364,11 @@ pub fn desc_of_view(i: &vcs_desc::ImageView) -> Option<TitleResourceDesc> {
     })
 }
 
+/// Whether copy `id` is of an image view made from memory with no resource.
+const fn is_view(id: ResourceId) -> bool {
+    id.0 >= super::VIEW_TEXTURES
+}
+
 /// The title bytes the texture `d` describes takes, if its copy can be filled from them.
 #[must_use]
 pub fn title_bytes(d: &TitleResourceDesc) -> Option<u64> {
@@ -485,6 +495,7 @@ impl ReadOnly {
             st.order.push(id);
             st.fresh.push(id);
             st.counters.made += 1;
+            st.counters.view_made += u64::from(is_view(id));
         }
         if !st.worker {
             st.worker = true;
@@ -641,6 +652,9 @@ impl ReadOnly {
                     }
                     st.counters.fills += 1;
                     st.counters.bytes += len;
+                    if is_view(id) {
+                        st.counters.view_bytes += len;
+                    }
                     st.counters.refills += u64::from(again);
                     // The first fill of a large copy (a frame, a screen) is said, to follow
                     // what a run shows.
@@ -999,6 +1013,18 @@ mod tests {
         assert!(tries.get() <= 2 * 12, "{} one-byte reads", tries.get());
         assert_eq!(len, N);
         assert_eq!(retries.len(), 0);
+    }
+
+    #[test]
+    fn copies_of_image_views_are_counted_apart_from_the_title_textures() {
+        let ro = ReadOnly::default();
+        let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
+        for id in [ResourceId(5), ResourceId(super::super::VIEW_TEXTURES + 1), ResourceId(super::super::VIEW_TEXTURES + 2)] {
+            ro.told(id, desc);
+            ro.made(id);
+        }
+        let c = ro.counters();
+        assert_eq!((c.made, c.view_made), (3, 2));
     }
 
     #[test]
