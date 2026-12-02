@@ -228,7 +228,9 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             && (vcs_mem::traced::hits_any(&w.memory.writes)
                 || vcs_mem::traced::hits_any(&w.memory.unnamed));
         let mut held = Vec::new();
+        crate::marker::start(work.segment, work.index);
         let recorded = self.commands.record(host, rec, &w, work.accesses, &mut held);
+        crate::marker::drop_note();
         // The host tables made for it are given their fence with the segment's.
         memory.tables.extend(held);
         match recorded {

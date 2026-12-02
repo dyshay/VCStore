@@ -185,6 +185,8 @@ pub struct Binding {
     pub rects: bool,
     /// A mesh pipeline (its draws are mesh dispatches).
     pub mesh: bool,
+    /// Its shaders, for reports (`crate::marker`).
+    pub name: String,
 }
 
 /// What the user data needs that only the host knows.

@@ -675,6 +675,7 @@ fn test_host_binding(stages: &[&vcs_shader::emit::HostShader]) -> crate::binding
             .collect(),
         rects: false,
         mesh: false,
+        name: String::new(),
     }
 }
 
@@ -862,6 +863,7 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
         }],
         rects: false,
         mesh: false,
+        name: String::new(),
     };
     let some = D3d12Commands::new(Objects {
         memory,

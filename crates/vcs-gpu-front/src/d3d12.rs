@@ -115,7 +115,23 @@ struct ValuesOf<'a, O>(&'a O, std::cell::RefCell<&'a mut Vec<u64>>);
 
 impl<O: HostObjects> binding::Values for ValuesOf<'_, O> {
     fn table_offset(&self, handle: u64, ask: &TableAsk) -> Result<u32, Skip> {
-        self.0.table_offset(handle, ask, &mut self.1.borrow_mut())
+        let mut held = self.1.borrow_mut();
+        let before = held.len();
+        let r = self.0.table_offset(handle, ask, &mut held);
+        // Where the table went (`crate::marker`): a hold pushed means a run of the ring.
+        let ring = held.len() > before;
+        crate::marker::add(|t| {
+            use std::fmt::Write as _;
+            let at = match &r {
+                Ok(o) => format!("{} {}", if ring { "ring" } else { "direct" }, o / 32),
+                Err(e) => format!("not bound ({e})"),
+            };
+            let _ = write!(t, " table {handle:#x}: {at}, {}{}", ask.entries, if ask.exact { "" } else { "+" });
+            if !ask.written.is_empty() {
+                let _ = write!(t, " written {:?}", ask.written);
+            }
+        });
+        r
     }
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
         self.0.gpu_address(addr).ok_or(NO_CARD_COPY)
@@ -439,8 +455,13 @@ impl<O: HostObjects> D3d12Commands<O> {
     /// holds of the host tables made for it go to `held`.
     fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, held: &mut Vec<u64>) -> Result<Option<Arc<Binding>>, Skip> {
         let o = &self.objects;
-        let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
-        let pipeline = o.pipeline(pipeline)?;
+        let id = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
+        let pipeline = o.pipeline(id)?;
+        crate::marker::add(|t| {
+            use std::fmt::Write as _;
+            let shaders = pipeline.root.as_ref().map_or("", |(_, b)| b.name.as_str());
+            let _ = write!(t, " pipeline {} [{shaders}]", id.0);
+        });
         let compute = bind == Bind::Compute;
         let (root, binding) = if let Some((root, binding)) = pipeline.root {
             (root, Some(binding))
@@ -581,7 +602,13 @@ impl<O: HostObjects> D3d12Commands<O> {
         if v.table {
             // A one-view table: a slot in the shader-visible heap the lists are opened
             // with, which `desc` fills.
-            return self.objects.root_table(v.kind, address, v.biased, held).map(RootAt::Table);
+            let r = self.objects.root_table(v.kind, address, v.biased, held);
+            crate::marker::add(|t| {
+                use std::fmt::Write as _;
+                let at = r.as_ref().map_or_else(|e| format!("not bound ({e})"), |h| format!("gpu {:#x}", h.ptr));
+                let _ = write!(t, " one-view {:?} param {} {address:#x}: {at}", v.kind, v.param);
+            });
+            return r.map(RootAt::Table);
         }
         let gpu = self.objects.gpu_address(address).ok_or(NO_CARD_COPY)?;
         // Raw read-write views, and biased ones, from the 16 bytes below; the shader adds
@@ -622,6 +649,12 @@ impl<O: HostObjects> D3d12Commands<O> {
                 Format: DXGI_FORMAT(ib.format as i32),
             }),
         };
+        if let Some(ib) = &ib {
+            crate::marker::add(|t| {
+                use std::fmt::Write as _;
+                let _ = write!(t, " indices {} bytes format {}", ib.SizeInBytes, ib.Format.0);
+            });
+        }
         let mut vbs = Vec::new();
         for (slot, v) in &state.vertex {
             vbs.push((
@@ -694,6 +727,23 @@ impl<O: HostObjects> D3d12Commands<O> {
         drop(guard);
         Ok(())
     }
+}
+
+/// The note of the work being recorded (`crate::marker`, when on), with `op`: the list is
+/// named after its segment, the note goes to it as a marker just before the call (a
+/// breadcrumb context string in device-removed reports), and to the report's notes.
+fn mark(list: &ID3D12GraphicsCommandList, op: &Call) {
+    let Some((name, text)) = crate::marker::take(op) else {
+        return;
+    };
+    // A string of UTF-16 units with its terminator: the marker form with metadata 0.
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: an open list of ours; the string outlives the calls, which copy it.
+    unsafe {
+        let _ = list.SetName(&windows::core::HSTRING::from(name.as_str()));
+        list.SetMarker(0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+    }
+    vcs_gpu_back::removed::note(&name, &text);
 }
 
 /// Sets root view `param` of `kind` at host address `gpu`.
@@ -870,6 +920,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                     return Err(Skip::Unsupported("more groups in one dimension than the host runs"));
                 }
                 self.roots(list, state, Bind::Compute, held)?;
+                mark(list, &work.op);
                 // SAFETY: an open list with its compute state set just now.
                 unsafe { list.Dispatch(x, y, z) };
             }
@@ -881,6 +932,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             } => {
                 // SAFETY: as above, with the graphics state set by `graphics`.
                 self.graphics(host, list, state, false, held, || unsafe {
+                    mark(list, &work.op);
                     list.DrawInstanced(vertices, instances, first_vertex, first_instance);
                 })?;
             }
@@ -893,6 +945,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             } => {
                 // SAFETY: as above.
                 self.graphics(host, list, state, true, held, || unsafe {
+                    mark(list, &work.op);
                     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
                 })?;
             }
@@ -912,6 +965,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 };
                 // SAFETY: an open list; objects alive until it has run.
                 let run = || unsafe {
+                    mark(list, &work.op);
                     list.ExecuteIndirect(
                         &sig,
                         crate::indirect::command_count(max, None),

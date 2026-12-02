@@ -187,6 +187,7 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
             .collect(),
         rects: l.rects,
         mesh: l.mesh,
+        name: l.name.clone(),
     }
 }
 

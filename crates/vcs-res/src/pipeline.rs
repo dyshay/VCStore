@@ -717,6 +717,8 @@ pub struct HostLayout {
     pub mesh: bool,
     pub rects: bool,
     pub stages: Vec<LayoutStage>,
+    /// Its shaders, for reports.
+    pub name: String,
 }
 
 /// The host pipeline of the title pipeline whose packet carries `serial`, with the
@@ -766,6 +768,7 @@ pub fn host_binding_of(serial: u32) -> HostAsk {
                     compute: h.compute,
                     mesh: h.mesh,
                     rects: h.rects,
+                    name: h.name.clone(),
                     stages: h
                         .stages
                         .iter()

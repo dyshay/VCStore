@@ -11,9 +11,15 @@
 //!   the page fault's address with the allocations that held or last held it, and the
 //!   last errors of the debug layer when it runs. Later failures say nothing more: every
 //!   host call fails from then on, and the first is the one that tells.
+//! - **Notes of recorded works** ([`note`], given by `vcs-gpu-front`'s draw markers,
+//!   `VCSTORE_DRAW_MARKERS`): the last lines recorded, by list name. Under each unfinished
+//!   list the report prints the notes kept for its name, in the order they were
+//!   recorded, so the operation a list stopped at can be matched to its work even when
+//!   the runtime keeps no breadcrumb context strings.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // The D3D12 namespace is used by many names here.
@@ -24,8 +30,9 @@ use windows::core::Interface;
 
 /// Lists reported, at most (unfinished first).
 const MAX_LISTS: usize = 12;
-/// Operations shown before the one a list stopped at.
-const BEFORE: u32 = 4;
+/// Operations shown before the one a list stopped at (with draw markers on, every other
+/// one is a marker).
+const BEFORE: u32 = 8;
 /// And after it.
 const AFTER: u32 = 4;
 /// Allocations shown per kind (held, freed).
@@ -38,6 +45,14 @@ struct Watched(ID3D12Device);
 unsafe impl Send for Watched {}
 // SAFETY: as above.
 unsafe impl Sync for Watched {}
+
+/// Notes kept, at most (the oldest go first).
+const MAX_NOTES: usize = 4096;
+/// Notes printed under one list, at most (its last ones).
+const NOTES_PER_LIST: usize = 64;
+
+/// [`note`]'s lines: the list's name, the text.
+static NOTES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 
 static DEVICE: OnceLock<Watched> = OnceLock::new();
 static TOLD: AtomicBool = AtomicBool::new(false);
@@ -66,6 +81,24 @@ pub fn enable_dred() -> bool {
     };
     DRED.store(on, Ordering::Relaxed);
     on
+}
+
+/// Keeps `text`, a recorded work's note, for the report of an unfinished list named
+/// `list` (module documentation).
+pub fn note(list: &str, text: &str) {
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    if notes.len() >= MAX_NOTES {
+        notes.pop_front();
+    }
+    notes.push_back((list.to_owned(), text.to_owned()));
+}
+
+/// The last notes kept for list `list`, oldest first.
+fn notes_of(list: &str) -> Vec<String> {
+    let notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mine: Vec<&String> = notes.iter().filter(|(l, _)| l == list).map(|(_, t)| t).collect();
+    let skip = mine.len().saturating_sub(NOTES_PER_LIST);
+    mine[skip..].iter().map(|t| (*t).clone()).collect()
 }
 
 /// The device [`check`] reports on (the first one given is kept).
@@ -152,6 +185,13 @@ unsafe fn breadcrumbs(dred: &ID3D12DeviceRemovedExtendedData1, out: &mut String)
             // SAFETY: the node's contexts, `BreadcrumbContextsCount` of them.
             let ctx = unsafe { context(n, i) };
             let _ = writeln!(out, "  [{i}] {}{ctx}{mark}", op_name(op));
+        }
+        let notes = notes_of(&list);
+        if !notes.is_empty() {
+            let _ = writeln!(out, "  works recorded in {list} (draw markers), in order:");
+            for n in notes {
+                let _ = writeln!(out, "    {n}");
+            }
         }
     }
     let _ = writeln!(out, "breadcrumbs: {lists} lists, {finished} finished, {shown} shown");
@@ -337,6 +377,23 @@ mod tests {
         assert!(lost(DXGI_ERROR_DEVICE_RESET.0));
         assert!(!lost(windows::Win32::Foundation::E_OUTOFMEMORY.0));
         assert!(!lost(0));
+    }
+
+    #[test]
+    fn notes_are_kept_by_list_in_order_and_bounded() {
+        note("s1.0.0", "first");
+        note("s2.0.0", "other");
+        note("s1.0.0", "second");
+        assert_eq!(notes_of("s1.0.0"), ["first", "second"]);
+        assert!(notes_of("s9.0.0").is_empty());
+        for k in 0..MAX_NOTES {
+            note("s3.0.0", &k.to_string());
+        }
+        // The oldest went first; a list prints its last ones.
+        assert!(notes_of("s1.0.0").is_empty());
+        let last = notes_of("s3.0.0");
+        assert_eq!(last.len(), NOTES_PER_LIST);
+        assert_eq!(last.last().map(String::as_str), Some(&*(MAX_NOTES - 1).to_string()));
     }
 
     #[test]
