@@ -194,6 +194,9 @@ fn guard_fault(at: u64, access: Access) -> bool {
     }
 }
 
+/// Passed-on access violations said so far (the first few are).
+static PASSED_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Access violations the handler saw, by what came of them: a gap waited out, a
 /// read-only guard opened for a write, a no-access guard answered, an access made again
 /// (the page there again), passed on (not ours).
@@ -234,6 +237,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         CONTINUE_EXECUTION
     } else {
         counted(4);
+        // What the table and the OS said of the page (the first few): a write the page's
+        // own protection allows, refused here, is a guard of ours out of step with the OS.
+        if PASSED_SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            let page = at as u64 & !(OS_PAGE - 1);
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                ?access,
+                entry = ?table::get(page),
+                now = ?protection_now(at as u64).map(|p| format!("{p:#x}")),
+                "an access violation passed on (not a guard of ours, as the table says)"
+            );
+        }
         CONTINUE_SEARCH
     }
 }
