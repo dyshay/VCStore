@@ -10,6 +10,8 @@
 //!   pages, with copies that fail instead of faulting.
 //! - [`table`]: the guard of each page, and its own protection while it is open, read by
 //!   the handler with no lock.
+//! - [`window`]: the sections' own writable views, registered by the HLE, through which
+//!   landings into section bytes go with plain copies.
 //! - [`ring`]: the last protection and table changes of ours, dumped for a page when the
 //!   handler passes a fault there on.
 
@@ -19,6 +21,7 @@ pub mod handler;
 pub mod ring;
 pub mod table;
 pub mod title;
+pub mod window;
 
 pub use gap::Gap;
 pub use guards::{WinGuards, own_protection, stats as guard_stats, title_protected};

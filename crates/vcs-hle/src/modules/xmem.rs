@@ -1131,10 +1131,66 @@ struct Section {
     /// committed. File sections and Wine's `SEC_COMMIT` sections do not.
     reserved: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
-    /// host gave none.
-    window: OnceLock<usize>,
+    /// host gave none. Shared with `mem`'s landings ([`Lander`]).
+    window: Arc<OnceLock<usize>>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
-    committed: Box<[std::sync::atomic::AtomicU64]>,
+    committed: Arc<[std::sync::atomic::AtomicU64]>,
+}
+
+/// Whether the section's own view is used ([`Section::window`]).
+/// `VCSTORE_SECTION_WINDOW=0`: a view for each write, as before, and
+/// landings through the title's views.
+fn window_on() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VCSTORE_SECTION_WINDOW").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Maps a view of the whole of `handle`'s `pages` pages, writable; 0 if the
+/// host refuses.
+fn map_window(handle: usize, pages: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+    // SAFETY: the whole of a section we own.
+    unsafe { MapViewOfFile(handle as HANDLE, FILE_MAP_WRITE, 0, 0, pages * PAGE) }.Value as usize
+}
+
+/// A section's window as `mem`'s landings see it
+/// (`vcs_mem::win::window`): card bytes landed into the section are copied
+/// there, not through the title's views. Registered while the section
+/// lives; forgotten before its window is unmapped.
+struct Lander {
+    handle: usize,
+    pages: usize,
+    reserved: bool,
+    window: Arc<OnceLock<usize>>,
+    committed: Arc<[std::sync::atomic::AtomicU64]>,
+}
+
+impl vcs_mem::win::window::SectionWindow for Lander {
+    /// The window is mapped here if no one has yet (once per section); a
+    /// page not known committed is never committed here: `None`, and the
+    /// landing goes through the title's view.
+    fn at(&self, offset: u64, len: u64) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        if !window_on() || len == 0 {
+            return None;
+        }
+        let offset = usize::try_from(offset).ok()?;
+        let end = offset.checked_add(usize::try_from(len).ok()?)?;
+        if end > self.pages * PAGE {
+            return None;
+        }
+        let base = *self.window.get_or_init(|| map_window(self.handle, self.pages));
+        if base == 0 {
+            return None;
+        }
+        let committed =
+            |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 != 0;
+        if self.reserved && !(offset / PAGE..end.div_ceil(PAGE)).all(committed) {
+            return None;
+        }
+        Some(base + offset)
+    }
 }
 
 impl Section {
@@ -1190,16 +1246,27 @@ impl Section {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
+        let section = Self {
             handle,
             pages,
             backing,
             reserved: flags == SEC_RESERVE,
-            window: OnceLock::new(),
+            window: Arc::new(OnceLock::new()),
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-        })
+        };
+        vcs_mem::win::window::register(
+            handle as u64,
+            Arc::new(Lander {
+                handle: handle as usize,
+                pages,
+                reserved: section.reserved,
+                window: section.window.clone(),
+                committed: section.committed.clone(),
+            }),
+        );
+        Ok(section)
     }
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
@@ -1215,19 +1282,14 @@ impl Section {
     /// title's own mapping calls (about 100,000 views of one page) and our
     /// guards asking for the same lock. One view of the section, kept,
     /// costs that once per page.
-    /// `VCSTORE_SECTION_WINDOW=0`: a view for each write, as before.
+    /// `VCSTORE_SECTION_WINDOW=0`: a view for each write, as before
+    /// ([`window_on`]).
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("VCSTORE_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if !window_on() || index + n > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
+        let base = *self.window.get_or_init(|| map_window(self.handle as usize, self.pages));
         if base == 0 {
             return None;
         }
@@ -1287,6 +1349,9 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // First: a landing writing through the window now ends its copies
+        // before this returns, and none starts after.
+        vcs_mem::win::window::forget(self.handle as u64);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -4408,6 +4473,35 @@ mod tests {
         assert_eq!(files_in(dir.path()), 1, "the retained DirectStorage window owns the section");
         drop(retained);
         assert_eq!(files_in(dir.path()), 0);
+    }
+
+    /// `mem`'s landings see a section's window while the section lives, and
+    /// only over pages known committed: a pagefile section's pages are
+    /// reserved until a view commits them, and a landing never commits. Once
+    /// the section is gone, landings no longer find it.
+    #[test]
+    fn landings_see_a_section_s_window_over_committed_pages_while_it_lives() {
+        let section = Section::new(2 * PAGE, 2, None).unwrap();
+        let id = section.handle as u64;
+        let at = |offset: u64, len: u64| vcs_mem::win::window::hold().at(id, offset, len);
+        if !on_wine() {
+            assert_eq!(at(16, 4), None, "reserved: not committed yet");
+        }
+        // A DirectStorage write commits the first page through the window.
+        let base = section.window(0, 1).expect("the section's window");
+        assert_eq!(at(16, 4), Some(base + 16));
+        if !on_wine() {
+            assert_eq!(at(PAGE as u64 - 2, 4), None, "a run into the second page, not committed");
+        }
+        assert_eq!(at(2 * PAGE as u64 - 2, 4), None, "past the end");
+        // SAFETY: committed bytes of the window, which the registry keeps mapped.
+        unsafe { std::ptr::write_bytes((base + 16) as *mut u8, 0x3c, 4) };
+        let mut back = [0u8; 4];
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping((base + 16) as *const u8, back.as_mut_ptr(), 4) };
+        assert_eq!(back, [0x3c; 4]);
+        drop(section);
+        assert_eq!(at(16, 4), None, "forgotten with the section");
     }
 
     #[test]

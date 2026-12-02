@@ -14,6 +14,9 @@
 //! lock is held. `NtWriteVirtualMemory` is the copy alone: it changes no protection, and
 //! fails where a page is not writable, which then goes page by page ([`writable`]).
 //!
+//! A landing's runs into a section the HLE keeps a window on ([`super::window`]) skip all
+//! of that: they are plain copies into the window, which shows the same physical bytes.
+//!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
 //! more copy to the card, never a missed one).
@@ -30,7 +33,7 @@ use super::table::{self, Entry};
 use crate::card::TitleMemory;
 use crate::guard::OS_PAGE;
 use crate::iface::MemError;
-use crate::span::{Addr, PhysSpan, Span};
+use crate::span::{Addr, Backing, PhysSpan, Span};
 
 /// The title's side in a run (module documentation).
 #[derive(Debug, Default, Clone, Copy)]
@@ -56,6 +59,9 @@ unsafe extern "system" {
 /// Writes through the OS's copy; whether all of it was written. A page that is not
 /// writable fails it (a part may be written: writing it again writes the same bytes).
 fn os_write(at: Addr, bytes: &[u8]) -> bool {
+    OS_WRITES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    OS_WRITES_HERE.set(OS_WRITES_HERE.get() + 1);
     let mut done = 0usize;
     // SAFETY: our own process; the OS checks the range and fails instead of faulting.
     let status = unsafe {
@@ -78,6 +84,17 @@ static SLOW_PAGES: AtomicU64 = AtomicU64::new(0);
 static SLOW_QUERIES: AtomicU64 = AtomicU64::new(0);
 static OPENING_WAITS: AtomicU64 = AtomicU64::new(0);
 static OPENING_NS: AtomicU64 = AtomicU64::new(0);
+/// Copies by the OS into title memory (`NtWriteVirtualMemory`), and runs and bytes landed
+/// through a section's own window instead ([`super::window`]): totals since the start.
+static OS_WRITES: AtomicU64 = AtomicU64::new(0);
+static WINDOW_RUNS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The OS's copies made on this thread (tests count their own).
+    static OS_WRITES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// The first three as [`take_write_counts`] last took them.
 static TAKEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -90,10 +107,41 @@ pub fn take_write_counts() -> [u64; 3] {
 }
 
 /// The totals since the start: page-by-page writes, their pages, questions to the OS,
-/// waits for a fault handler opening the page, and their nanoseconds (`crate::landing`).
+/// waits for a fault handler opening the page, and their nanoseconds; the OS's copies;
+/// runs and bytes landed through a section's window (`crate::landing`).
 #[must_use]
-pub fn write_totals() -> [u64; 5] {
-    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES, &OPENING_WAITS, &OPENING_NS].map(|c| c.load(Ordering::Relaxed))
+pub fn write_totals() -> [u64; 8] {
+    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES, &OPENING_WAITS, &OPENING_NS, &OS_WRITES, &WINDOW_RUNS, &WINDOW_BYTES]
+        .map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Lands the runs whose bytes live in a section with a window registered
+/// ([`super::window`]) through it, with plain copies; the others, returned, go through the
+/// title's view. A run is landed through the window only whole (all its pages committed).
+fn write_through_windows<'a>(runs: &[(Addr, PhysSpan, &'a [u8])]) -> Vec<(Addr, PhysSpan, &'a [u8])> {
+    let windows = super::window::hold();
+    let mut rest = Vec::new();
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for &(at, phys, b) in runs {
+        let window = match phys.backing {
+            Backing::Section(id) if !b.is_empty() => windows.at(id, phys.span.start, b.len() as u64),
+            _ => None,
+        };
+        let Some(to) = window else {
+            rest.push((at, phys, b));
+            continue;
+        };
+        // SAFETY: committed bytes of the section's own writable view, which stays mapped
+        // while `windows` is held ([`super::window::SectionWindow::at`]); ours to write
+        // as the card's write (the title's views alias them, as on the console).
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), to as *mut u8, b.len()) };
+        n += 1;
+        bytes += b.len() as u64;
+    }
+    drop(windows);
+    WINDOW_RUNS.fetch_add(n, Ordering::Relaxed);
+    WINDOW_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    rest
 }
 
 /// The protection a page whose own is `own` is opened with for a write: read-write, with
@@ -253,8 +301,14 @@ impl TitleMemory for ProcessTitle {
     /// the OS (the title may have changed or freed it meanwhile: the claim does not pin a
     /// page in the OS) and is tried once more; then it is reported (the first error), and
     /// the other pages are written. The guard and the table entry are put back on every
-    /// path. Each run is written with the OS's copy, never a plain store.
+    /// path. Each run is written with the OS's copy, never a plain store into the title's
+    /// view.
+    ///
+    /// Runs into a section with a window ([`super::window`]) go through it first, with plain
+    /// copies: no system call, no protection changed, no page of the title opened.
     fn write_runs(&mut self, runs: &[(Addr, PhysSpan, &[u8])]) -> Result<(), MemError> {
+        let runs = write_through_windows(runs);
+        let runs = runs.as_slice();
         let mut first = Ok(());
         let mut page_runs: Vec<(Addr, &[u8])> = Vec::new();
         let mut page = None;
@@ -339,7 +393,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::span::Backing;
     use crate::win::guards::protection_now;
 
     /// A landing into a page under a read-only guard of ours while a title write opens
@@ -693,5 +746,234 @@ mod tests {
         assert!(protect(base + 0x1000, 0x1000, PAGE_READWRITE));
         // SAFETY: ours, from above.
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// A section of our own and views of it: one for the window, the others the title's.
+    struct TestSection {
+        handle: *mut c_void,
+        views: Vec<u64>,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(file: *mut c_void, attributes: *const c_void, protect: u32, high: u32, low: u32, name: *const u16) -> *mut c_void;
+        fn MapViewOfFile(section: *mut c_void, access: u32, high: u32, low: u32, len: usize) -> *mut c_void;
+        fn UnmapViewOfFile(at: *const c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    impl TestSection {
+        /// `n` pages, `views` views of the whole.
+        fn new(n: u64, views: usize) -> Self {
+            const SEC_COMMIT: u32 = 0x800_0000;
+            const FILE_MAP_ALL_ACCESS: u32 = 0xf_001f;
+            let len = n * OS_PAGE;
+            // SAFETY: an anonymous pagefile-backed section, committed whole.
+            let handle = unsafe {
+                CreateFileMappingW(-1isize as *mut c_void, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, 0, len as u32, std::ptr::null())
+            };
+            assert!(!handle.is_null());
+            // SAFETY: views of the whole section.
+            let views: Vec<u64> =
+                (0..views).map(|_| unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len as usize) } as u64).collect();
+            assert!(views.iter().all(|&v| v != 0));
+            Self { handle, views }
+        }
+
+        fn unmap(at: u64) {
+            // SAFETY: a view of ours.
+            assert_ne!(unsafe { UnmapViewOfFile(at as *const c_void) }, 0);
+        }
+    }
+
+    impl Drop for TestSection {
+        fn drop(&mut self) {
+            for &v in &self.views {
+                // SAFETY: views of ours (one already gone is refused).
+                unsafe { UnmapViewOfFile(v as *const c_void) };
+            }
+            // SAFETY: ours.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// A window as the HLE keeps one: the first `committed` bytes can be written; the
+    /// calls are counted.
+    struct TestWindow {
+        base: u64,
+        committed: u64,
+        calls: AtomicU64,
+        /// Told on the given call (the section going away meanwhile).
+        on_call: Option<(u64, std::sync::Mutex<std::sync::mpsc::Sender<()>>)>,
+    }
+
+    impl super::super::window::SectionWindow for TestWindow {
+        fn at(&self, offset: u64, len: u64) -> Option<usize> {
+            let k = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some((when, tx)) = &self.on_call
+                && *when == k
+            {
+                let _ = tx.lock().unwrap().send(());
+                // Long enough for the other thread to be waiting in `forget`.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            (offset + len <= self.committed).then_some((self.base + offset) as usize)
+        }
+    }
+
+    fn test_window(base: u64, committed: u64) -> std::sync::Arc<TestWindow> {
+        std::sync::Arc::new(TestWindow { base, committed, calls: AtomicU64::new(0), on_call: None })
+    }
+
+    fn os_writes_here() -> u64 {
+        OS_WRITES_HERE.get()
+    }
+
+    /// `n` offsets spread over `len` bytes, and a byte none of them is.
+    fn scattered(n: u64, len: u64) -> (Vec<u64>, u64) {
+        let offsets: Vec<u64> = (0..n).map(|i| i * len / n).collect();
+        let free = (0..len).find(|o| !offsets.contains(o)).expect("a byte no run covers");
+        (offsets, free)
+    }
+
+    /// One-byte runs of `value` at `offsets` of section `id`, seen at `view`.
+    fn runs_at<'a>(id: u64, view: u64, offsets: &[u64], value: &'a [u8; 1]) -> Vec<(Addr, PhysSpan, &'a [u8])> {
+        offsets
+            .iter()
+            .map(|&o| (view + o, PhysSpan::new(Backing::Section(id), Span::new(o, o + 1)), &value[..]))
+            .collect()
+    }
+
+    /// Ten thousand changed runs into a section with a window land through it: no copy
+    /// by the OS, no protection changed, no claim of a guarded page, the title's view
+    /// still guarded; the bytes are there through the title's view, and a store the
+    /// title made to a byte no run covers stays.
+    #[test]
+    fn runs_into_a_section_land_through_its_window() {
+        use super::super::ring::Kind;
+        const ID: u64 = 0x7a_0001;
+        let s = TestSection::new(4, 2);
+        let (window, title) = (s.views[0], s.views[1]);
+        let (offsets, free_byte) = scattered(10_000, 4 * OS_PAGE);
+        // SAFETY: the title's view, writable before the guard goes on.
+        unsafe { std::ptr::write_volatile((title + free_byte) as *mut u8, 0xEE) };
+        guard(title, 4);
+        super::super::window::register(ID, test_window(window, 4 * OS_PAGE));
+        let value = [0xABu8];
+        let runs = runs_at(ID, title, &offsets, &value);
+        let pages_of: Vec<u64> = (0..4).map(|k| title + k * OS_PAGE).collect();
+        let after = last_seq(&pages_of);
+        let os_before = os_writes_here();
+        ProcessTitle.write_runs(&runs).unwrap();
+        assert_eq!(os_writes_here() - os_before, 0, "no copy by the OS");
+        for &p in &pages_of {
+            assert_eq!(since(p, after, Kind::Protect), 0, "no protection changed: {p:#x}");
+            assert_eq!(since(p, after, Kind::Replaced), 0, "no claim: {p:#x}");
+            assert_eq!(protection_now(p), Some(without_write(PAGE_READWRITE)), "still guarded");
+            assert_eq!(table::get(p), Entry::ReadOnly { own: PAGE_READWRITE, head: p == title });
+        }
+        let all = read_back(title, (4 * OS_PAGE) as usize);
+        for &o in &offsets {
+            assert_eq!(all[o as usize], 0xAB, "run at {o}");
+        }
+        assert_eq!(all[free_byte as usize], 0xEE, "the title's store to an unchanged byte stays");
+        super::super::window::forget(ID);
+        unguard(title, 4);
+    }
+
+    /// With no window registered, or past the part the window says is committed, the
+    /// runs go through the title's view as before (the OS's copy), and land.
+    #[test]
+    fn runs_with_no_window_go_through_the_title_s_view() {
+        const ID: u64 = 0x7a_0002;
+        let s = TestSection::new(2, 2);
+        let (window, title) = (s.views[0], s.views[1]);
+        guard(title, 2);
+        let value = [0x5Au8; 2];
+        let run = |o: u64| (title + o, PhysSpan::new(Backing::Section(ID), Span::new(o, o + 2)), &value[..]);
+        // No window.
+        let before = os_writes_here();
+        ProcessTitle.write_runs(&[run(0x10), run(OS_PAGE + 0x10)]).unwrap();
+        assert_eq!(os_writes_here() - before, 2, "both by the OS's copy");
+        // A window over the first page only: the second page's run goes the old way.
+        super::super::window::register(ID, test_window(window, OS_PAGE));
+        let before = os_writes_here();
+        ProcessTitle.write_runs(&[run(0x20), run(OS_PAGE + 0x20)]).unwrap();
+        assert_eq!(os_writes_here() - before, 1, "only the uncommitted part by the OS's copy");
+        super::super::window::forget(ID);
+        for o in [0x10, OS_PAGE + 0x10, 0x20, OS_PAGE + 0x20] {
+            assert_eq!(read_back(title + o, 2), value, "run at {o:#x}");
+        }
+        assert_eq!(protection_now(title + OS_PAGE), Some(without_write(PAGE_READWRITE)), "the guard is back");
+        unguard(title, 2);
+    }
+
+    /// The section goes away while a landing writes through its window (the HLE frees it
+    /// on another thread): the HLE's `forget` waits for the landing's copies, then the
+    /// window is unmapped; no fault. A landing after it goes through the title's view.
+    #[test]
+    fn a_section_freed_mid_landing_waits_for_its_copies() {
+        const ID: u64 = 0x7a_0003;
+        const RUNS: u64 = 4_000;
+        let s = TestSection::new(4, 2);
+        let (window, title) = (s.views[0], s.views[1]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = std::sync::Arc::new(TestWindow {
+            base: window,
+            committed: 4 * OS_PAGE,
+            calls: AtomicU64::new(0),
+            on_call: Some((RUNS / 2, std::sync::Mutex::new(tx))),
+        });
+        super::super::window::register(ID, w.clone());
+        // The HLE's side: forget, then unmap the window.
+        let freer = {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                rx.recv().unwrap();
+                super::super::window::forget(ID);
+                // Every copy was asked for before the registry was let go.
+                let calls = w.calls.load(Ordering::Relaxed);
+                TestSection::unmap(window);
+                calls
+            })
+        };
+        let (offsets, _) = scattered(RUNS, 4 * OS_PAGE);
+        let value = [0x77u8];
+        ProcessTitle.write_runs(&runs_at(ID, title, &offsets, &value)).unwrap();
+        assert_eq!(freer.join().unwrap(), RUNS, "the window went only after the landing's copies");
+        let all = read_back(title, (4 * OS_PAGE) as usize);
+        assert!(offsets.iter().all(|&o| all[o as usize] == 0x77));
+        // The window is gone: the next landing takes the title's view.
+        let before = os_writes_here();
+        let again = [0x78u8];
+        ProcessTitle.write_runs(&runs_at(ID, title, &[8], &again)).unwrap();
+        assert_eq!(os_writes_here() - before, 1);
+        assert_eq!(read_back(title + 8, 1), again);
+    }
+
+    /// Two title views of one section (aliases): a run landed once, through the window,
+    /// is seen through both, and neither view's guard is touched.
+    #[test]
+    fn aliased_views_see_a_run_landed_once_through_the_window() {
+        const ID: u64 = 0x7a_0004;
+        let s = TestSection::new(1, 3);
+        let (window, a, b) = (s.views[0], s.views[1], s.views[2]);
+        guard(a, 1);
+        guard(b, 1);
+        super::super::window::register(ID, test_window(window, OS_PAGE));
+        let bytes: Vec<u8> = (1..=32).collect();
+        let before = os_writes_here();
+        ProcessTitle
+            .write_runs(&[(a + 0x100, PhysSpan::new(Backing::Section(ID), Span::new(0x100, 0x120)), &bytes)])
+            .unwrap();
+        assert_eq!(os_writes_here() - before, 0);
+        assert_eq!(read_back(a + 0x100, 32), bytes);
+        assert_eq!(read_back(b + 0x100, 32), bytes, "the alias shows the same physical bytes");
+        for v in [a, b] {
+            assert_eq!(protection_now(v), Some(without_write(PAGE_READWRITE)));
+        }
+        super::super::window::forget(ID);
+        unguard(a, 1);
+        unguard(b, 1);
     }
 }

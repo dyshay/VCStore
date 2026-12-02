@@ -38,6 +38,11 @@ pub struct Totals {
     pub slow_queries: u64,
     pub opening_waits: u64,
     pub opening_ns: u64,
+    /// The OS's copies into title memory, and runs and bytes landed through a section's
+    /// own window instead (Windows only; zeros elsewhere).
+    pub os_writes: u64,
+    pub window_runs: u64,
+    pub window_bytes: u64,
 }
 
 impl Totals {
@@ -53,6 +58,9 @@ impl Totals {
             slow_queries: self.slow_queries.saturating_sub(earlier.slow_queries),
             opening_waits: self.opening_waits.saturating_sub(earlier.opening_waits),
             opening_ns: self.opening_ns.saturating_sub(earlier.opening_ns),
+            os_writes: self.os_writes.saturating_sub(earlier.os_writes),
+            window_runs: self.window_runs.saturating_sub(earlier.window_runs),
+            window_bytes: self.window_bytes.saturating_sub(earlier.window_bytes),
         }
     }
 }
@@ -61,9 +69,10 @@ impl Totals {
 #[must_use]
 pub fn totals() -> Totals {
     #[cfg(windows)]
-    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns] = crate::win::title::write_totals();
+    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns, os_writes, window_runs, window_bytes] =
+        crate::win::title::write_totals();
     #[cfg(not(windows))]
-    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns] = [0u64; 5];
+    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns, os_writes, window_runs, window_bytes] = [0u64; 8];
     Totals {
         lands: LANDS.load(Ordering::Relaxed),
         bytes: BYTES.load(Ordering::Relaxed),
@@ -73,6 +82,9 @@ pub fn totals() -> Totals {
         slow_queries,
         opening_waits,
         opening_ns,
+        os_writes,
+        window_runs,
+        window_bytes,
     }
 }
 
@@ -95,6 +107,8 @@ pub fn landed(fence: Fence, phys: PhysSpan, bytes: u64, before: &Totals, took: D
             os_questions = d.slow_queries,
             opening_waits = d.opening_waits,
             opening_ms = d.opening_ns / 1_000_000,
+            os_writes = d.os_writes,
+            window_runs = d.window_runs,
             ms = took.as_millis(),
             "a slow landing (mem's lock held throughout)"
         );

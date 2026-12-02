@@ -77,7 +77,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_XMEM_OWN_SEARCH` — on. `0`: let the system search for free address space (slow with large placeholders).
 - `VCSTORE_WATCH_LARGE_XMEM` — on. `0`: keep large blocks on the host heap.
 - `VCSTORE_XMEM_SECTIONS` — off. Trace backing-section lifetimes.
-- `VCSTORE_SECTION_WINDOW` — on. `0`: a view for each write, as before.
+- `VCSTORE_SECTION_WINDOW` — on. The HLE keeps one writable view of each section, for streamed writes and for card writes landed into section bytes (plain copies, no system call). `0`: a view for each streamed write and landings through the title's views, as before.
 - `VCSTORE_MAP_LEAN` — on. `0`: map and commit every time, as before.
 - `VCSTORE_MAP_ONCE` — off. Map a whole range at once.
 - `VCSTORE_MAP_RUNS` — off. One view per run of pages instead of one per page.
