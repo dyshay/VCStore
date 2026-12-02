@@ -221,14 +221,40 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         // name, and the buffers its descriptor tables hold views of.
         memory.reads.extend_from_slice(&w.memory.reads);
         memory.reads.extend(self.commands.table_reads(&w));
+        let traced = vcs_mem::traced::on()
+            && (vcs_mem::traced::hits_any(&w.memory.writes)
+                || vcs_mem::traced::hits_any(&w.memory.unnamed));
         match self.commands.record(host, rec, &w, work.accesses) {
             Ok(()) => {
                 self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
                 memory.unnamed.extend_from_slice(&w.memory.unnamed);
                 let written = self.commands.table_writes(&w);
+                if traced || vcs_mem::traced::hits_any(&written) {
+                    tracing::info!(
+                        segment = ?work.segment,
+                        index = work.index,
+                        op = ?w.op,
+                        named = vcs_mem::traced::hits_any(&w.memory.writes),
+                        "trace-addr encoded: a recorded work writes it"
+                    );
+                }
                 memory.reads.extend_from_slice(&written);
                 memory.unnamed.extend(written);
+            }
+            Err(skip)
+                if traced
+                    || vcs_mem::traced::on()
+                        && vcs_mem::traced::hits_any(&self.commands.table_writes(&w)) =>
+            {
+                self.stats.skipped(&w.op, skip);
+                tracing::warn!(
+                    segment = ?work.segment,
+                    index = work.index,
+                    op = ?w.op,
+                    ?skip,
+                    "trace-addr encoded: a work that writes it was skipped: its write never happens"
+                );
             }
             Err(skip) => {
                 // A work not recorded writes nothing: declaring its writes would land the

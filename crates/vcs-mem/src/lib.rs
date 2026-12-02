@@ -113,6 +113,7 @@ pub mod side;
 pub mod space;
 pub mod span;
 pub mod trace;
+pub mod traced;
 pub mod versions;
 #[cfg(windows)]
 pub mod win;

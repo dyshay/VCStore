@@ -130,6 +130,9 @@ impl Drop for Lander {
 fn run<H: Host, B: MemBridge>(s: &Shared, host: &H, bridge: &B) {
     let mut announced = 0;
     loop {
+        // `VCSTORE_TRACE_ADDR`: a change seen here, with no traced submission passed, is
+        // not one of the card's writes that we landed.
+        vcs_mem::traced::look("the lander, between passes");
         let mut timeline = lock(&s.timeline);
         let passed = timeline.take_passed(|f| host.completed(f));
         let upto = timeline.landed();
@@ -138,7 +141,15 @@ fn run<H: Host, B: MemBridge>(s: &Shared, host: &H, bridge: &B) {
             let clock = |source| host.clock(source);
             for (seq, labels) in &passed {
                 bridge.passed(*seq, labels, &clock);
+                if vcs_mem::traced::passed(*seq) {
+                    tracing::info!(
+                        seq,
+                        "trace-addr passed: its queue passed it and mem landed it"
+                    );
+                    vcs_mem::traced::landed(*seq);
+                }
             }
+            vcs_mem::traced::look("the lander, after landing");
             if upto > announced {
                 announced = upto;
                 for hook in lock(&s.hooks).iter() {

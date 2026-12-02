@@ -537,6 +537,21 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             tracing::warn!("mem staged bytes for a label; they are not copied");
         }
         let at = self.after(queue);
+        if vcs_mem::traced::hits(label.addr, label.width.bytes()) {
+            vcs_mem::traced::submitted(seq);
+            tracing::info!(
+                seq,
+                ?queue,
+                addr = format_args!("{:#x}", label.addr),
+                bytes = label.width.bytes(),
+                op = ?label.op,
+                value = format_args!("{:#x}", label.value),
+                timing = ?label.timing,
+                behind = ?at,
+                done = ?at.map(|(f, _)| self.host.completed(f)),
+                "trace-addr submitted: a label (lands when its queue's fence reaches `behind`)"
+            );
+        }
         self.lander.place(seq, at);
         self.counters.labels += 1;
     }
@@ -584,6 +599,20 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
 
         // `mem` first: the segment goes to the card now.
         let seq = self.lander.push(Vec::new());
+        if vcs_mem::traced::on()
+            && (vcs_mem::traced::hits_any(&buffer.memory.writes)
+                || vcs_mem::traced::hits_any(&buffer.memory.unnamed))
+        {
+            vcs_mem::traced::submitted(seq);
+            tracing::info!(
+                seq,
+                ?queue,
+                segment = ?buffer.segment,
+                named = vcs_mem::traced::hits_any(&buffer.memory.writes),
+                recorded = buffer.list.is_some(),
+                "trace-addr submitted: a segment that writes it"
+            );
+        }
         let stagings = self.bridge.submit(seq, &buffer.memory, &[]);
         // Title memory the submission reaches is mapped on the card before its uploads.
         let hq = self.state(queue).map(|s| s.host).ok();

@@ -129,6 +129,113 @@ pub const fn sync_of(flush: u32) -> SyncFlags {
     SyncFlags(s)
 }
 
+/// The value writes, memory waits, copies and fills that name bytes `VCSTORE_TRACE_ADDR`
+/// traces ([`vcs_mem::traced`]), logged as they are decoded.
+fn trace_call(call: &Call) {
+    use vcs_mem::traced::hits;
+    let bytes_of = |wide: bool| if wide { 8 } else { 4 };
+    match *call {
+        Call::WriteBottom {
+            addr,
+            value,
+            wide,
+            flush,
+            flags,
+        } if hits(addr, bytes_of(wide)) => {
+            let clock = clock_of(
+                wide,
+                flags,
+                stream::WRITE_GPU_TIMESTAMP,
+                stream::WRITE_SYSTEM_TIMESTAMP,
+            );
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                bytes = bytes_of(wide),
+                value = format_args!("{value:#x}"),
+                ?clock,
+                flush = format_args!("{flush:#x}"),
+                flags = format_args!("{flags:#x}"),
+                "trace-addr decoded: a bottom-of-pipe value write"
+            );
+        }
+        Call::WriteTop {
+            addr,
+            value,
+            wide,
+            flags,
+        } if hits(addr, bytes_of(wide)) => {
+            let clock = clock_of(
+                wide,
+                flags,
+                stream::TOP_GPU_TIMESTAMP,
+                stream::TOP_SYSTEM_TIMESTAMP,
+            );
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                bytes = bytes_of(wide),
+                value = format_args!("{value:#x}"),
+                ?clock,
+                flags = format_args!("{flags:#x}"),
+                "trace-addr decoded: a top-of-pipe value write"
+            );
+        }
+        Call::WriteEndOfStage { addr, value, stage } if hits(addr, 4) => {
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                value = format_args!("{value:#x}"),
+                stage,
+                "trace-addr decoded: an end-of-stage value write"
+            );
+        }
+        Call::Wait32 {
+            addr,
+            compare,
+            reference,
+            mask,
+            ..
+        } if hits(addr, 4) => {
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                compare,
+                reference = format_args!("{reference:#x}"),
+                mask = format_args!("{mask:#x}"),
+                "trace-addr decoded: a 32-bit memory wait on it"
+            );
+        }
+        Call::Wait64 {
+            addr,
+            compare,
+            reference,
+            ..
+        } if hits(addr, 8) => {
+            tracing::info!(
+                addr = format_args!("{addr:#x}"),
+                compare,
+                reference = format_args!("{reference:#x}"),
+                "trace-addr decoded: a 64-bit memory wait on it"
+            );
+        }
+        Call::CopyMemory { dst, src, bytes } if hits(dst, bytes) || hits(src, bytes) => {
+            tracing::info!(
+                dst = format_args!("{dst:#x}"),
+                src = format_args!("{src:#x}"),
+                bytes,
+                writes = hits(dst, bytes),
+                "trace-addr decoded: a memory copy"
+            );
+        }
+        Call::FillMemory { dst, bytes, value } if hits(dst, bytes) => {
+            tracing::info!(
+                dst = format_args!("{dst:#x}"),
+                bytes,
+                value = format_args!("{value:#x}"),
+                "trace-addr decoded: a memory fill"
+            );
+        }
+        _ => {}
+    }
+}
+
 struct Builder<'a> {
     objects: &'a dyn Objects,
     /// A wait the console cannot run stopped the list.
@@ -159,11 +266,15 @@ pub fn build(stream: &[u32], objects: &dyn Objects) -> Built {
             ..Counters::default()
         },
     };
+    let traced = vcs_mem::traced::on();
     for (_, call) in &decoded.calls {
         if b.stopped {
             break;
         }
         b.counters.calls += 1;
+        if traced {
+            trace_call(call);
+        }
         b.call(call);
     }
     Built {

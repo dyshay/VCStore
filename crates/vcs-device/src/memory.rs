@@ -90,6 +90,9 @@ pub fn alloc_as(object: ObjectType, size: u64, kind: MemType, align_log2: u32, l
     let size = usize::try_from(size).ok()?;
     if let Some(h) = hooks() {
         let at = (h.alloc)(size, attrs);
+        if !at.is_null() && vcs_mem::traced::hits(at as u64, size as u64) {
+            tracing::info!(at = format_args!("{:#x}", at as u64), size, ?kind, ?object, attrs = format_args!("{attrs:#x}"), "trace-addr device: a block the device layer took holds it");
+        }
         return (!at.is_null()).then_some(at as u64);
     }
     let layout = std::alloc::Layout::from_size_align(size, 1 << align_log2.min(16)).ok()?;

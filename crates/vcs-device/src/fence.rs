@@ -67,6 +67,9 @@ pub extern "system" fn create(_: This, initial: u64, flags: u32, iid: *const Iid
     };
     set_value(value_at, initial);
     let id = FenceId(crate::layer().registry.object_number(value_at as usize));
+    if vcs_mem::traced::hits(value_at, 8) {
+        tracing::info!(value_at = format_args!("{value_at:#x}"), ?id, initial, flags, "trace-addr device: a fence's value lives there");
+    }
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value_at,
@@ -183,6 +186,9 @@ fn block_until(at: u64, value: u64) -> HRESULT {
 
 /// The CPU's signal.
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    if vcs_mem::traced::hits(fence(this).value_at, 8) {
+        tracing::info!(value = format_args!("{value:#x}"), "trace-addr device: the CPU signals the traced fence");
+    }
     set_value(fence(this).value_at, value);
     look();
     S_OK
