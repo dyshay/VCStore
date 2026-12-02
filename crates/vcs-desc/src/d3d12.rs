@@ -11,8 +11,8 @@ mod make;
 mod views_tests;
 
 pub use make::{
-    CASTABLE, Resolve, ViewMaker, checked_view, create_view, facts, new_refusals, refusals, unmade,
-    sampler_desc, srv_desc, uav_desc,
+    CASTABLE, Resolve, ViewMaker, as_made, checked_view, create_view, facts, new_linearised,
+    new_refusals, refusals, sampler_desc, srv_desc, uav_desc, unmade,
 };
 
 use windows::Win32::Graphics::Direct3D12::{

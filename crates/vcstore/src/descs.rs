@@ -501,6 +501,9 @@ impl DescRun {
         for r in vcs_desc::d3d12::new_refusals() {
             tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
         }
+        for f in vcs_desc::d3d12::new_linearised() {
+            tracing::warn!("desc: an unordered-access view in an sRGB format, which D3D12 refuses, is made in its linear twin (stores write unencoded values; the first of its format): {f}");
+        }
     }
 
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables

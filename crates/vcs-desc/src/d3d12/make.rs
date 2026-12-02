@@ -28,7 +28,7 @@ use crate::check::{ResourceFacts, check};
 
 use super::D3d12Maker;
 use crate::decode::{Sampler, View};
-use crate::formats::dxgi;
+use crate::formats::{dxgi, uav_format};
 use crate::host::{MakeError, Usage};
 use crate::views::{HostDim, HostResource, HostSampler, HostView, host_sampler, host_view};
 
@@ -312,7 +312,8 @@ pub fn uav_desc(h: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
         ),
     };
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT(h.format as i32),
+        // No sRGB format takes unordered access: its linear twin ([`uav_format`]).
+        Format: DXGI_FORMAT(uav_format(h.format) as i32),
         ViewDimension: dimension,
         Anonymous: anonymous,
     }
@@ -377,35 +378,83 @@ pub fn unmade() -> Vec<(&'static str, u64, String)> {
     UNMADE.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1, format!("{:#x}", e.2))).collect()
 }
 
-/// The views refused, by reason: how many, and the first, as asked; whether it was told
-/// ([`new_refusals`]).
-static REFUSED: Mutex<Vec<(&'static str, u64, String, bool)>> = Mutex::new(Vec::new());
+/// The views refused, by reason and view format: how many, and the first, as asked;
+/// whether it was told ([`new_refusals`]).
+static REFUSED: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
+
+/// Reason, view format, how many, the first, whether it was told.
+type Refused = (&'static str, u32, u64, String, bool);
 
 fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
     let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-    match refused.iter_mut().find(|e| e.0 == why) {
-        Some(e) => e.1 += 1,
-        None => refused.push((why, 1, format!("resource {r:?}, view {h:?}"), false)),
+    match refused.iter_mut().find(|e| e.0 == why && e.1 == h.format) {
+        Some(e) => e.2 += 1,
+        None => refused.push((why, h.format, 1, format!("resource {r:?}, view {h:?}"), false)),
     }
 }
 
-/// The reasons views were first refused for since the last call, each with the first
-/// view refused for it (for the run's log; this crate logs nothing itself).
+/// The reasons views were first refused for since the last call, once per view format,
+/// each with the first view refused for it (for the run's log; this crate logs nothing
+/// itself).
 pub fn new_refusals() -> Vec<String> {
     let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
     refused
         .iter_mut()
-        .filter(|e| !e.3)
+        .filter(|e| !e.4)
         .map(|e| {
-            e.3 = true;
-            format!("{}: {}", e.0, e.2)
+            e.4 = true;
+            format!("{} (format {}): {}", e.0, e.1, e.3)
         })
         .collect()
 }
 
 /// Views refused so far, by reason.
 pub fn refusals() -> Vec<(&'static str, u64)> {
-    REFUSED.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1)).collect()
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut out: Vec<(&'static str, u64)> = Vec::new();
+    for e in refused.iter() {
+        match out.iter_mut().find(|o| o.0 == e.0) {
+            Some(o) => o.1 += e.2,
+            None => out.push((e.0, e.2)),
+        }
+    }
+    out
+}
+
+/// Unordered-access views made in the linear twin of the sRGB format they name, by that
+/// format: how many; whether it was told ([`new_linearised`]).
+static LINEARISED: Mutex<Vec<(u32, u64, bool)>> = Mutex::new(Vec::new());
+
+fn note_linearised(format: u32) {
+    let mut seen = LINEARISED.lock().unwrap_or_else(PoisonError::into_inner);
+    match seen.iter_mut().find(|e| e.0 == format) {
+        Some(e) => e.1 += 1,
+        None => seen.push((format, 1, false)),
+    }
+}
+
+/// The sRGB formats unordered-access views were first made linear for since the last
+/// call (for the run's log): a shader storing through such a view writes its values
+/// unconverted, with no sRGB encoding.
+pub fn new_linearised() -> Vec<String> {
+    let mut seen = LINEARISED.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.iter_mut()
+        .filter(|e| !e.2)
+        .map(|e| {
+            e.2 = true;
+            format!("format {} made as {}", e.0, uav_format(e.0))
+        })
+        .collect()
+}
+
+/// `h` as it is made: an unordered-access view in the linear twin of an sRGB format
+/// ([`uav_format`]), which D3D12 takes; any other view as it is.
+#[must_use]
+pub fn as_made(h: &HostView) -> HostView {
+    match h.usage {
+        Usage::Uav | Usage::UavRaw => HostView { format: uav_format(h.format), ..*h },
+        _ => *h,
+    }
 }
 
 /// [`create_view`] once [`crate::check`] says D3D12 takes the view.
@@ -419,11 +468,15 @@ pub fn checked_view(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Result<(), MakeError> {
     let r = facts(resource);
-    if let Err(e) = check(&r, h, |f| supports(device, f)) {
-        note_refused(e.0, &r, h);
+    let made = as_made(h);
+    if let Err(e) = check(&r, &made, |f| supports(device, f)) {
+        note_refused(e.0, &r, &made);
         return Err(e);
     }
-    create_view(device, resource, h, at);
+    if made.format != h.format {
+        note_linearised(h.format);
+    }
+    create_view(device, resource, &made, at);
     Ok(())
 }
 

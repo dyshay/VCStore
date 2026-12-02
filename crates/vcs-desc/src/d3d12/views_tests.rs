@@ -867,3 +867,36 @@ fn a_one_view_table_bounds_what_a_shader_writes() {
         assert_eq!(word(k), k as u32 * 7, "word {k} outside the view is untouched");
     }
 }
+
+/// The format-support bits [`crate::check`] asks for are D3D12's (no device needed).
+#[test]
+fn the_checked_format_support_bits_are_d3d12s() {
+    use crate::check::support;
+    assert_eq!(support::BUFFER, D3D12_FORMAT_SUPPORT1_BUFFER.0 as u32);
+    assert_eq!(support::SHADER_LOAD, D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 as u32);
+    assert_eq!(support::TYPED_UNORDERED_ACCESS_VIEW, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 as u32);
+}
+
+/// An unordered-access view made in an sRGB format is made in its linear twin.
+#[test]
+fn an_srgb_unordered_access_view_is_made_linear() {
+    let h = crate::views::HostView {
+        usage: crate::Usage::Uav,
+        format: dxgi::R8G8B8A8_UNORM_SRGB,
+        dim: crate::views::HostDim::Tex2d,
+        mapping: 0x1688,
+        first_mip: 0,
+        mips: 1,
+        first_layer: 0,
+        layers: 1,
+        plane: 0,
+        min_lod: 0.0,
+        first_element: 0,
+        elements: 0,
+        stride: 0,
+    };
+    assert_eq!(as_made(&h).format, dxgi::R8G8B8A8_UNORM);
+    assert_eq!(uav_desc(&h).Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    let srv = crate::views::HostView { usage: crate::Usage::Srv, ..h };
+    assert_eq!(as_made(&srv).format, dxgi::R8G8B8A8_UNORM_SRGB, "reads keep sRGB");
+}

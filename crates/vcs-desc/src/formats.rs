@@ -357,6 +357,22 @@ pub fn castable_formats(format: u32) -> Vec<u32> {
     (1..=115).filter(|&f| f != format && castable_bits(f) == bits).collect()
 }
 
+/// The format a typed unordered-access view of DXGI format `format` is made in: the
+/// linear twin of an 8-bit sRGB colour format, the format itself otherwise. D3D12 takes no
+/// sRGB format for unordered access; the twin is in the same family (and so in the
+/// resource's castable formats), and stores the shader's values unconverted.
+/// Block-compressed sRGB formats are left as they are: no block format takes unordered
+/// access, and the check refuses them by name.
+#[must_use]
+pub const fn uav_format(format: u32) -> u32 {
+    match format {
+        dxgi::R8G8B8A8_UNORM_SRGB => dxgi::R8G8B8A8_UNORM,
+        dxgi::B8G8R8A8_UNORM_SRGB => dxgi::B8G8R8A8_UNORM,
+        dxgi::B8G8R8X8_UNORM_SRGB => dxgi::B8G8R8X8_UNORM,
+        f => f,
+    }
+}
+
 /// The typed format a view of a typeless format reads with when it names none (the
 /// texture layout library describes textures by their resource format, often typeless):
 /// the family's float or unsigned-normalised member; the format itself if typed.
@@ -613,5 +629,23 @@ mod tests {
             gpu_format(dxgi::X24_TYPELESS_G8_UINT)
         );
         assert_eq!(gpu_format(dxgi::X16_TYPELESS_G8_UINT).map(|g| g.plane), Some(1));
+    }
+
+    /// An unordered-access view of an sRGB colour format is made in its linear twin, of
+    /// the same family and castable set; every other format is kept.
+    #[test]
+    fn unordered_access_takes_the_linear_twin_of_srgb() {
+        for (srgb, linear) in [
+            (dxgi::R8G8B8A8_UNORM_SRGB, dxgi::R8G8B8A8_UNORM),
+            (dxgi::B8G8R8A8_UNORM_SRGB, dxgi::B8G8R8A8_UNORM),
+            (dxgi::B8G8R8X8_UNORM_SRGB, dxgi::B8G8R8X8_UNORM),
+        ] {
+            assert_eq!(uav_format(srgb), linear);
+            assert_eq!(family(srgb), family(linear));
+            assert_eq!(castable_bits(srgb), castable_bits(linear));
+        }
+        for f in [dxgi::R8G8B8A8_UNORM, dxgi::BC1_UNORM_SRGB, dxgi::BC7_UNORM_SRGB, dxgi::R32_TYPELESS, 0] {
+            assert_eq!(uav_format(f), f);
+        }
     }
 }

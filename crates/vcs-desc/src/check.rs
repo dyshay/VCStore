@@ -53,7 +53,10 @@ const TYPED_ELEMENTS: u64 = 1 << 27;
 pub mod support {
     pub const BUFFER: u32 = 0x1;
     pub const SHADER_LOAD: u32 = 0x100;
-    pub const TYPED_UNORDERED_ACCESS_VIEW: u32 = 0x40_0000;
+    /// Not `0x40_0000`, which is multisample load: with that value an sRGB unordered-
+    /// access view passed the check (sRGB formats are multisample-loadable) and removed
+    /// the device.
+    pub const TYPED_UNORDERED_ACCESS_VIEW: u32 = 0x200_0000;
 }
 
 /// Whether `h` is a view D3D12 makes of a resource like `r`. `supports(format)` gives the
@@ -266,6 +269,20 @@ mod tests {
         assert!(check(&u, &HostView { usage: Usage::Uav, ..view(28) }, ALL).is_ok());
         assert!(check(&u, &HostView { usage: Usage::Uav, ..view(28) }, |_| support::SHADER_LOAD).is_err(), "format unsupported for it");
         assert!(check(&t, &HostView { plane: 1, ..view(28) }, ALL).is_err());
+    }
+
+    /// The card's answer for an sRGB colour format: read, multisample-loaded, never
+    /// unordered access. With the multisample-load bit taken for unordered access, such a
+    /// view passed and removed the device.
+    #[test]
+    fn unordered_access_needs_the_typed_unordered_access_bit() {
+        const MULTISAMPLE_LOAD: u32 = 0x40_0000;
+        let card = |f: u32| if f == 29 { support::SHADER_LOAD | MULTISAMPLE_LOAD } else { u32::MAX };
+        let u = ResourceFacts { flags: ALLOW_UNORDERED_ACCESS, ..tex(29) };
+        let uav = HostView { usage: Usage::Uav, ..view(29) };
+        assert!(check(&u, &uav, card).is_err());
+        assert!(check(&u, &HostView { format: 28, ..uav }, card).is_ok(), "its linear twin");
+        assert!(check(&u, &view(29), card).is_ok(), "read");
     }
 
     #[test]
