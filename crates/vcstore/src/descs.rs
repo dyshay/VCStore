@@ -17,7 +17,8 @@
 //! - **A heap the system does not watch** (one placed in memory of physical pages, as
 //!   the title's 32-bit window is: such views cannot be write-watched) is read whole at
 //!   every check. `VCSTORE_DESC_GUARDS=1` (a path being measured: off by default, and
-//!   only with `mem` in "always copy", whose guards it shares the fault handler with)
+//!   only with `mem` in "always copy", `--mem-oracle`, whose guards it shares the fault
+//!   handler with)
 //!   guards its pages read-only instead: a write opens its page (`vcs-mem`'s fault
 //!   handler), and a check reads only the pages opened since the last one, guarding them
 //!   again first (a write after that faults again and is seen at the next check). Pages

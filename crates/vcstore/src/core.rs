@@ -4,9 +4,8 @@
 //!
 //! 1. **The run's frame**: crash log, the console model, the title's manifest, storage
 //!    and drives (`G:` the package, `T:` temporary files).
-//! 2. **`mem`** ([`memory`]): "always copy" (the first build is the
-//!    oracle) on the title's own pages, or `ClassMem` with the Windows guards when
-//!    `VCSTORE_MEM_CLASSES=1` (a path being measured: off by default). Its card is the
+//! 2. **`mem`** ([`memory`]): `ClassMem` with the Windows guards on the title's own
+//!    pages, or "always copy" (the oracle, `--mem-oracle`, a diagnostic). Its card is the
 //!    device's (`vcs_gpu_back::card`: the title's graphics window mirrored in one
 //!    reserved buffer, tiles mapped as submissions reach them), made with the device
 //!    first thing. It sits behind the shared front, installed in the HLE's seam and as the
@@ -65,13 +64,6 @@ type RamCard = FakeCard;
 /// below which it places all title memory. Reserved only: tiles are mapped as used.
 const TITLE_WINDOW: Span = Span::new(1 << 30, 256 << 30);
 
-/// `VCSTORE_MEM_CLASSES=1`: `mem`'s class mechanisms with the Windows guards instead of
-/// "always copy". A path being measured: off by
-/// default.
-fn classes_asked() -> bool {
-    std::env::var_os("VCSTORE_MEM_CLASSES").is_some_and(|v| v == "1")
-}
-
 /// `VCSTORE_MEM_CHECK_EVERY=N` (a diagnostic, off by default): every N submissions the
 /// classes compare the bytes a submission reads and they did not stage (held fresh on the
 /// card) with the card's copy, read back, and log the first that differ with their class
@@ -87,20 +79,20 @@ fn mem_config() -> vcs_mem::Config {
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
 /// card (`card`), the back end's copies are the card's uploads; in RAM, the card takes
 /// them itself.
-fn memory(card: Option<&Arc<CardShared>>) -> (Arc<SharedMem>, Taken, &'static str) {
+fn memory(card: Option<&Arc<CardShared>>, oracle: bool) -> (Arc<SharedMem>, Taken, &'static str) {
     let inner: Box<dyn CardMemory + Send> = match card {
         Some(c) => Box::new(D3d12Card(Arc::clone(c))),
         None => Box::new(RamCard::default()),
     };
     let (tap, taken) = Tap::new(inner, card.is_none());
     let title = vcs_mem::win::ProcessTitle;
-    let (mem, what): (Box<dyn vcs_mem::Mem + Send>, _) = if classes_asked() {
+    let (mem, what): (Box<dyn vcs_mem::Mem + Send>, _) = if oracle {
+        (Box::new(AlwaysCopy::new(title, tap)), "always copy (the oracle, --mem-oracle)")
+    } else {
         (
             Box::new(ClassMem::new(title, tap, vcs_mem::win::WinGuards::new(), mem_config())),
-            "classes (VCSTORE_MEM_CLASSES=1), Windows guards and write-watch",
+            "classes, Windows guards and write-watch",
         )
-    } else {
-        (Box::new(AlwaysCopy::new(title, tap)), "always copy (the oracle)")
     };
     (SharedMem::new(mem), taken, what)
 }
@@ -200,7 +192,7 @@ impl Gpu {
         }
         // The title's view heaps on the host's (they need the card side for buffer views).
         let desc = card.as_ref().zip(host_heaps(&device)).and_then(|(c, heaps)| {
-            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host), crate::descs::guards_asked() && !classes_asked())
+            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host), crate::descs::guards_asked() && run.mem_oracle)
                 .inspect_err(|e| tracing::error!(%e, "no host view heap: descriptor tables are skipped"))
                 .ok()
         });
@@ -499,7 +491,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             .inspect_err(|e| tracing::error!(%e, "title memory cannot be mirrored on the card: works that read it are skipped"))
             .ok()
     });
-    let (mem, taken, mem_what) = memory(card.as_ref());
+    let (mem, taken, mem_what) = memory(card.as_ref(), run.mem_oracle);
     vcs_mem::win::set_sink(Arc::clone(&mem));
     vcs_hle::seam::mem::install_shared(Arc::clone(&mem));
     tracing::info!("mem: {mem_what}");

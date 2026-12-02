@@ -35,9 +35,9 @@ use crate::rng::Rng;
 /// Which `mem` runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemKind {
-    /// "Always copy", the oracle and what `vcstore run` uses by default.
+    /// "Always copy", the oracle (`vcstore run --mem-oracle`).
     Copy,
-    /// `ClassMem` with the Windows guards (`VCSTORE_MEM_CLASSES=1` in a run).
+    /// `ClassMem` with the Windows guards, what `vcstore run` uses.
     Classes,
 }
 

@@ -53,5 +53,5 @@ fn a_run_of_no_executable_ends_cleanly_with_its_run_folder() {
     let result = std::fs::read_to_string(folder.join("result.txt")).unwrap();
     assert!(result.starts_with("stopped: preparing"), "{result}");
     let log = std::fs::read_to_string(folder.join("vcstore.log")).unwrap();
-    assert!(log.contains("run folder") && log.contains("mem: always copy"), "{log}");
+    assert!(log.contains("run folder") && log.contains("mem: classes"), "{log}");
 }

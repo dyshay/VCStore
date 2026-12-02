@@ -16,6 +16,8 @@ options of run:
   --warp            the WARP software device instead of the card
   --debug-layer     the Direct3D 12 debug layer
   --size <W>x<H>    the window's size (default 1920x1080)
+  --mem-oracle      mem copies every range a submission reads, every time (always
+                    copy, the reference the classes are checked against): a diagnostic
 
 Each run logs to %LOCALAPPDATA%\\vcstore\\runs\\<date-time> (VCSTORE_HOME\\runs if set).
 ";
@@ -41,6 +43,8 @@ pub struct Run {
     pub warp: bool,
     pub debug_layer: bool,
     pub size: (u32, u32),
+    /// `mem` is "always copy" instead of the classes.
+    pub mem_oracle: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +84,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         warp: false,
         debug_layer: false,
         size: (1920, 1080),
+        mem_oracle: false,
     };
     let mut exe = None;
     let mut it = rest.iter();
@@ -93,6 +98,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--no-gpu" => run.gpu = false,
             "--warp" => run.warp = true,
             "--debug-layer" => run.debug_layer = true,
+            "--mem-oracle" => run.mem_oracle = true,
             "--unimplemented" => {
                 run.unimplemented = match it.next().map(String::as_str) {
                     Some("zero") => Unimplemented::Zero,
@@ -131,10 +137,14 @@ mod tests {
             panic!("a run");
         };
         assert_eq!(r.exe, PathBuf::from(r"D:\t\Game.exe"));
-        assert!(r.series_s && !r.gpu && !r.strict && !r.warp);
+        assert!(r.series_s && !r.gpu && !r.strict && !r.warp && !r.mem_oracle);
         assert_eq!(r.unimplemented, Unimplemented::Trap);
         assert_eq!(r.size, (1280, 720));
         assert_eq!(r.title_args, ["-a", "--b"]);
+        let Ok(Command::Run(r)) = parse(&args(&["run", "--mem-oracle", "a"])) else {
+            panic!("a run");
+        };
+        assert!(r.mem_oracle);
         assert!(parse(&args(&["run"])).is_err());
         assert!(parse(&args(&["run", "a", "b"])).is_err());
         assert!(parse(&args(&["run", "--size", "10x10", "a"])).is_err());
