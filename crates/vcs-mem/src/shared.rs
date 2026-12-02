@@ -477,6 +477,9 @@ impl Mem for SharedHandle {
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         self.0.with(|m| m.interpreted_written(within))
     }
+    fn maps(&self, span: Span) -> Option<bool> {
+        self.0.with(|m| m.maps(span))
+    }
 }
 
 #[cfg(test)]

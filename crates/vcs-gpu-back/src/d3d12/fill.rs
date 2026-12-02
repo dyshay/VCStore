@@ -104,6 +104,10 @@ pub struct FillCounters {
     /// made): their time and the longest wait.
     pub title_wait_ns: u64,
     pub title_wait_longest_ns: u64,
+    /// Copies whose bytes could not be read, waiting to be tried again.
+    pub retry_waiting: u64,
+    /// Copies of image views not made: `mem` maps nothing at their address.
+    pub unmapped_views: u64,
 }
 
 fn ns_of(d: Duration) -> u64 {
@@ -135,6 +139,8 @@ struct Entry {
     on_card: bool,
     /// When it was last filled, and on which queue (for draw markers).
     filled: Option<(std::time::Instant, HostQueueId)>,
+    /// Its console layout, worked out once.
+    layout: Option<Texture>,
 }
 
 #[derive(Default)]
@@ -158,6 +164,11 @@ struct State {
     found: Vec<(ResourceId, u64)>,
     /// The worker is running.
     worker: bool,
+    /// Copies made and not tried yet: their first fill is tried before the next
+    /// submission.
+    fresh: Vec<ResourceId>,
+    /// Copies whose bytes could not be read: tried again later ([`Retries`]).
+    retries: Retries,
     /// Byte buffers of reads done with, used again (a video's planes are read at every
     /// submission: a fresh zeroed allocation each time faults its pages in again).
     pool: Vec<Vec<u8>>,
@@ -180,6 +191,72 @@ fn give_buffer(pool: &mut Vec<Vec<u8>>, b: Vec<u8>) {
     if pool.len() < POOL && b.capacity() > 0 {
         pool.push(b);
     }
+}
+
+/// The first wait before a copy whose bytes could not be read is tried again, and the
+/// longest: each failure doubles it.
+pub const RETRY_FIRST: Duration = Duration::from_millis(50);
+pub const RETRY_MOST: Duration = Duration::from_millis(1600);
+
+/// Copies whose title bytes could not be read, each tried again once its wait is over,
+/// the wait doubling with each failure from [`RETRY_FIRST`] to [`RETRY_MOST`]. Before,
+/// every such copy was read again before every submission, each try a fresh buffer of
+/// its full size: thousands of copies the title never maps took the submitting thread's
+/// whole time.
+#[derive(Default)]
+struct Retries(HashMap<ResourceId, (Instant, Duration)>);
+
+impl Retries {
+    /// The copies due at `now`, taken out (each goes back with [`failed`](Self::failed)
+    /// if it fails again).
+    fn due(&mut self, now: Instant) -> Vec<(ResourceId, Duration)> {
+        let due: Vec<(ResourceId, Duration)> =
+            self.0.iter().filter(|(_, (at, _))| *at <= now).map(|(id, (_, wait))| (*id, *wait)).collect();
+        for (id, _) in &due {
+            self.0.remove(id);
+        }
+        due
+    }
+
+    /// `id` could not be read at `now`, its last wait `last` (`None`: its first try).
+    fn failed(&mut self, id: ResourceId, now: Instant, last: Option<Duration>) {
+        let wait = last.map_or(RETRY_FIRST, |w| (w * 2).min(RETRY_MOST));
+        self.0.insert(id, (now + wait, wait));
+    }
+
+    fn forget(&mut self, id: ResourceId) {
+        self.0.remove(&id);
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Reads `n` title bytes at `address` with `read`, into a buffer from `pool`: the first
+/// and the last byte first, so a copy whose bytes are not there costs two small reads, not
+/// a buffer of its size. The bytes, if all were read (a failed read's buffer goes back).
+fn read_title(read: &dyn Fn(u64, &mut [u8]) -> bool, address: u64, n: usize, pool: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let last = n.checked_sub(1).and_then(|l| address.checked_add(l as u64))?;
+    let mut one = [0u8; 1];
+    if !read(address, &mut one) || !read(last, &mut one) {
+        return None;
+    }
+    let mut buf = take_buffer(pool, n);
+    if read(address, &mut buf) {
+        Some(buf)
+    } else {
+        give_buffer(pool, buf);
+        None
+    }
+}
+
+/// Title memory as the fills read it: the process's own pages, read with the OS's copy.
+/// This path goes around `mem`: a page `mem` left no-access (bytes left on the card) fails
+/// the read too, and the copy is tried again later.
+fn title_read(at: u64, out: &mut [u8]) -> bool {
+    let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+    vcs_mem::win::ProcessTitle.read(at, none, out).is_ok()
 }
 
 /// A copy for the worker to hash: its address and bytes, the hash of its last fill and
@@ -282,6 +359,12 @@ pub fn desc_of_view(i: &vcs_desc::ImageView) -> Option<TitleResourceDesc> {
     })
 }
 
+/// The title bytes the texture `d` describes takes, if its copy can be filled from them.
+#[must_use]
+pub fn title_bytes(d: &TitleResourceDesc) -> Option<u64> {
+    layout(d).ok().map(|t| t.size)
+}
+
 /// The console layout of `d`, if the host copy can be filled from it: one data plane of a
 /// format the host keeps as it is, single-sampled, addressable; else why not.
 fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
@@ -325,7 +408,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None });
     }
 
     /// The title released `id`.
@@ -333,8 +416,10 @@ impl ReadOnly {
         let mut st = lock_for_title(&self.0);
         if st.entries.remove(&id).is_some_and(|e| e.made) {
             st.order.retain(|r| *r != id);
+            st.fresh.retain(|r| *r != id);
         }
         st.unread.remove(&id);
+        st.retries.forget(id);
     }
 
     /// Texture `id` is written on the card: not filled again once filled.
@@ -367,6 +452,11 @@ impl ReadOnly {
         ))
     }
 
+    /// A copy of an image view was not made: `mem` maps nothing at its address.
+    pub fn view_unmapped(&self) {
+        lock(&self.0).counters.unmapped_views += 1;
+    }
+
     /// What the fills did.
     #[must_use]
     pub fn counters(&self) -> FillCounters {
@@ -393,6 +483,7 @@ impl ReadOnly {
         {
             e.made = true;
             st.order.push(id);
+            st.fresh.push(id);
             st.counters.made += 1;
         }
         if !st.worker {
@@ -426,17 +517,38 @@ impl ReadOnly {
         // First fills, then a turn of the change check.
         let mut todo: Vec<(ResourceId, Texture, Vec<u8>, u64, bool)> = Vec::new();
         let mut budget = FILL_BYTES;
-        let first: Vec<ResourceId> =
-            st.order.iter().copied().filter(|id| st.entries.get(id).is_some_and(|e| !e.skip && e.digest.is_none())).collect();
-        for id in first {
+        // Copies never tried, then those whose wait is over; one that fails waits longer.
+        let now = Instant::now();
+        let mut first: Vec<(ResourceId, Option<Duration>)> = std::mem::take(&mut st.fresh).into_iter().map(|id| (id, None)).collect();
+        first.extend(st.retries.due(now).into_iter().map(|(id, w)| (id, Some(w))));
+        let mut left = first.into_iter();
+        for (id, last) in left.by_ref() {
+            if !st.entries.get(&id).is_some_and(|e| !e.skip && e.digest.is_none()) {
+                continue;
+            }
+            match read(&mut st, id) {
+                Some((t, bytes, d)) => {
+                    budget = budget.saturating_sub(bytes.len() as u64);
+                    todo.push((id, t, bytes, d, false));
+                }
+                None if st.entries.get(&id).is_some_and(|e| !e.skip) => st.retries.failed(id, now, last),
+                None => {}
+            }
             if budget == 0 {
                 break;
             }
-            if let Some((t, bytes, d)) = read(&mut st, id) {
-                budget = budget.saturating_sub(bytes.len() as u64);
-                todo.push((id, t, bytes, d, false));
+        }
+        // Past the budget: the next submission's.
+        let rest: Vec<(ResourceId, Option<Duration>)> = left.collect();
+        for (id, last) in rest {
+            match last {
+                None => st.fresh.push(id),
+                Some(w) => {
+                    st.retries.0.insert(id, (now, w));
+                }
             }
         }
+        st.counters.retry_waiting = st.retries.len() as u64;
         // The hot ones, every time.
         let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
         for id in hot {
@@ -494,15 +606,24 @@ impl ReadOnly {
         }
         // A copy queue takes no texture barrier of these: its segments wait for the next
         // fill on another queue.
+        // First fills not recorded now are tried at the next submission (copies changed
+        // since are found again by the worker).
         let kind = host.queue_kind(queue);
-        if kind == HostKind::Copy {
+        let rec = if kind == HostKind::Copy { None } else { host.open(kind).ok() };
+        let Some(mut rec) = rec else {
+            st.fresh.extend(todo.iter().filter(|t| !t.4).map(|t| t.0));
+            for (_, _, bytes, _, _) in todo {
+                give_buffer(&mut st.pool, bytes);
+            }
             return;
-        }
-        let Ok(mut rec) = host.open(kind) else { return };
+        };
         let mut any = false;
         for (id, t, bytes, d, again) in todo {
             let Some(res) = host.resource(id) else {
                 give_buffer(&mut st.pool, bytes);
+                if !again {
+                    st.retries.failed(id, now, None);
+                }
                 continue;
             };
             let recorded = record(host, &mut rec, id, &res, &t, &bytes);
@@ -570,10 +691,7 @@ fn check_loop(state: &Weak<Mutex<State>>) {
                 })
                 .collect()
         };
-        let (found, checked, bytes) = check(&jobs, &mut buf, &|at, out| {
-            let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
-            vcs_mem::win::ProcessTitle.read(at, none, out).is_ok()
-        });
+        let (found, checked, bytes) = check(&jobs, &mut buf, &title_read);
         {
             let mut g = lock(&st);
             g.counters.passes += 1;
@@ -612,24 +730,25 @@ fn check(jobs: &[Job], buf: &mut Vec<u8>, read: &dyn Fn(u64, &mut [u8]) -> bool)
 }
 
 /// Texture `id`'s layout, its title bytes and their hash; `None` (counted) if it cannot
-/// be filled or its bytes cannot be read now.
+/// be filled or its bytes cannot be read now. The bytes are read into a buffer from the
+/// state's pool, handed over with them (a caller done with them gives the buffer back).
 fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     let e = st.entries.get_mut(&id)?;
-    let t = match layout(&e.desc) {
-        Ok(t) => t,
-        Err(why) => {
-            e.skip = true;
-            let desc = e.desc;
-            st.unsupported(why, &desc);
-            return None;
+    if e.layout.is_none() {
+        match layout(&e.desc) {
+            Ok(t) => e.layout = Some(t),
+            Err(why) => {
+                e.skip = true;
+                let desc = e.desc;
+                st.unsupported(why, &desc);
+                return None;
+            }
         }
-    };
-    let size = usize::try_from(t.size).ok()?;
+    }
+    let t = e.layout.clone()?;
+    let n = usize::try_from(t.size).ok()?;
     let (address, filled) = (e.desc.address, e.digest.is_some());
-    let mut bytes = take_buffer(&mut st.pool, size);
-    let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
-    if vcs_mem::win::ProcessTitle.read(address, none, &mut bytes).is_err() {
-        give_buffer(&mut st.pool, bytes);
+    let Some(bytes) = read_title(&title_read, address, n, &mut st.pool) else {
         st.counters.unread += 1;
         if st.unread.insert(id) {
             st.counters.unread_copies += 1;
@@ -637,11 +756,11 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
             // guard: bytes left on the card; none: not mapped, or mapped elsewhere).
             if st.counters.unread_copies <= 32 {
                 let guard = vcs_mem::win::table::get(address);
-                tracing::info!(id = id.0, address = format_args!("{address:#x}"), bytes = size, filled, ?guard, "a read-only texture's title bytes could not be read (tried again at every submission)");
+                tracing::info!(id = id.0, address = format_args!("{address:#x}"), bytes = n, filled, ?guard, "a read-only texture's title bytes could not be read (tried again later, waiting longer each time)");
             }
         }
         return None;
-    }
+    };
     let d = digest(&bytes);
     Some((t, bytes, d))
 }
@@ -833,6 +952,53 @@ mod tests {
         assert_eq!(found, vec![(ResourceId(2), 9), (ResourceId(4), 11)]);
         assert_eq!(checked, 5);
         assert_eq!(n, mem[..5].iter().map(|m| m.len() as u64).sum::<u64>());
+    }
+
+    /// A copy whose bytes are not there is tried again less and less often, two one-byte
+    /// reads a try (no buffer of its size), and is read whole within the longest wait once
+    /// they are. Before, it was read whole before every submission.
+    #[test]
+    fn a_copy_that_cannot_be_read_waits_longer_each_time_and_is_read_once_it_can_be() {
+        use std::cell::Cell;
+        const N: usize = 4 << 20;
+        let id = ResourceId(1);
+        let (tries, largest, readable) = (Cell::new(0u32), Cell::new(0usize), Cell::new(false));
+        let read = |_: u64, out: &mut [u8]| {
+            largest.set(largest.get().max(out.len()));
+            if out.len() == 1 {
+                tries.set(tries.get() + 1);
+            }
+            readable.get()
+        };
+        let start = Instant::now();
+        let mut retries = Retries::default();
+        let mut pool = Vec::new();
+        let mut len = 0;
+        let mut fresh = Some(id);
+        let mut read_at = None;
+        // A submission every 10 ms for 12 s; the bytes appear at 8 s.
+        for step in 0..1200u32 {
+            let now = start + Duration::from_millis(u64::from(step) * 10);
+            readable.set(now >= start + Duration::from_secs(8));
+            let mut due: Vec<(ResourceId, Option<Duration>)> = fresh.take().map(|i| (i, None)).into_iter().collect();
+            due.extend(retries.due(now).into_iter().map(|(i, w)| (i, Some(w))));
+            for (i, last) in due {
+                if let Some(b) = read_title(&read, 0x1000, N, &mut pool) {
+                    len = b.len();
+                    give_buffer(&mut pool, b);
+                    read_at.get_or_insert(now);
+                } else {
+                    assert!(largest.get() <= 1, "no read of its size while its bytes are not there");
+                    retries.failed(i, now, last);
+                }
+            }
+        }
+        let read_at = read_at.expect("read once its bytes are there");
+        assert!(read_at <= start + Duration::from_secs(8) + RETRY_MOST + Duration::from_millis(10), "{:?}", read_at - start);
+        // 50 ms doubling to 1.6 s: six tries in the first 3.15 s, then one each 1.6 s.
+        assert!(tries.get() <= 2 * 12, "{} one-byte reads", tries.get());
+        assert_eq!(len, N);
+        assert_eq!(retries.len(), 0);
     }
 
     #[test]

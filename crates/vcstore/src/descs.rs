@@ -271,8 +271,19 @@ impl DescRun {
         // An image view the title made from memory, with no texture resource: a host
         // texture of the view's own description, filled as the read-only ones are.
         let made = Arc::clone(&kept);
+        let maps = Arc::clone(&mem);
         let images: Arc<Images> = Arc::new(move |view: &vcs_desc::ImageView| {
             let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
+            // A view of bytes `mem` does not map (a stale or unused slot's words) gets no
+            // copy, counted: its slot reads null. Its bytes could never be read, and each
+            // such copy was tried again and again.
+            let bytes = vcs_gpu_back::d3d12::fill::title_bytes(&desc).unwrap_or(1).max(1);
+            if let Some(span) = Span::at(desc.address, bytes)
+                && maps.with(|m| m.maps(span)) == Some(false)
+            {
+                made.view_unmapped();
+                return None;
+            }
             let (_, r) = made.view_texture(desc)?;
             // SAFETY: a resource of ours.
             let format = unsafe { r.GetDesc() }.Format.0 as u32;

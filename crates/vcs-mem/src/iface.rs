@@ -482,4 +482,11 @@ pub trait Mem {
         let _ = within;
         None
     }
+
+    /// Whether every byte of `span` is mapped (an address a view names, before a copy is
+    /// made of its bytes); `None` when this `mem` keeps no address space.
+    fn maps(&self, span: Span) -> Option<bool> {
+        let _ = span;
+        None
+    }
 }

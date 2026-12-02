@@ -399,6 +399,12 @@ impl D3d12Host {
         Some((id, self.read_only_copy(id)?))
     }
 
+    /// A copy of an image view was not made: `mem` maps nothing at its address (counted
+    /// with the fills).
+    pub fn view_unmapped(&self) {
+        self.read_only.view_unmapped();
+    }
+
     /// Title texture `id` is written on the card through a view (a shader writes it): its
     /// copy, if it is one the host fills from title memory, is not filled again (title
     /// memory does not see the card's writes).

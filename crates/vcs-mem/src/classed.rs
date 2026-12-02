@@ -1511,6 +1511,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Self::fault(self, at, write)
     }
 
+    fn maps(&self, span: Span) -> Option<bool> {
+        Some(self.space.resolve(span).is_ok())
+    }
+
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         // A part `mem` does not map: it cannot learn writes there.
         self.space.resolve(within).ok()?;

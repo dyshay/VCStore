@@ -1093,6 +1093,10 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         self.inner.interpreted_written(within)
     }
+    /// Not traced either: a question that changes nothing.
+    fn maps(&self, span: Span) -> Option<bool> {
+        self.inner.maps(span)
+    }
 }
 
 #[cfg(test)]

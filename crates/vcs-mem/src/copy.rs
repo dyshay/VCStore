@@ -354,6 +354,10 @@ fn merged(spans: impl Iterator<Item = PhysSpan>) -> Vec<PhysSpan> {
 }
 
 impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
+    fn maps(&self, span: Span) -> Option<bool> {
+        Some(self.space.resolve(span).is_ok())
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
     }
