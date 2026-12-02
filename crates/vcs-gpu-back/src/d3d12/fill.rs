@@ -209,6 +209,8 @@ fn ns_of(d: Duration) -> u64 {
 /// The state's lock for a title thread, its wait counted.
 fn lock_for_title(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     let start = Instant::now();
+    #[cfg(test)]
+    tests::waiting_from(start);
     let mut st = lock(m);
     let ns = ns_of(start.elapsed());
     st.counters.title_wait_ns = st.counters.title_wait_ns.saturating_add(ns);
@@ -1342,23 +1344,48 @@ mod tests {
         assert_eq!(pick(&big, &[true], &[false], Some(300), 0).jobs, vec![0]);
     }
 
+    thread_local! {
+        /// Told when this thread starts timing a wait for the state's lock.
+        static WAITING: std::cell::RefCell<Option<std::sync::mpsc::Sender<Instant>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// [`lock_for_title`] started timing its wait at `start` (tests that hold the lock
+    /// meanwhile learn it here, instead of guessing how long a thread takes to get there).
+    pub(super) fn waiting_from(start: Instant) {
+        WAITING.with(|w| {
+            if let Some(tx) = w.borrow().as_ref() {
+                let _ = tx.send(start);
+            }
+        });
+    }
+
+    /// The lock is held as a fill holds it while a title thread asks for it: the wait
+    /// counted covers at least the time from when the title thread began waiting to when
+    /// the lock was let go. Synchronised on the title thread's own start, not on a sleep
+    /// long enough for it to get there (under a loaded suite it did not).
     #[test]
     fn a_title_thread_waiting_for_a_fill_is_counted() {
         let ro = ReadOnly::default();
         let held = lock(&ro.0);
         let other = Arc::clone(&ro.0);
+        let (tx, rx) = std::sync::mpsc::channel();
         let title = std::thread::spawn(move || {
+            WAITING.with(|w| *w.borrow_mut() = Some(tx));
             let ro = ReadOnly(other);
             let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
             ro.told(ResourceId(1), desc);
             ro.forget(ResourceId(1));
         });
-        // The lock is held as a fill holds it, while the title thread asks for it.
-        std::thread::sleep(Duration::from_millis(60));
+        // `told` has started timing (its `forget` comes only after the lock is let go).
+        let began = rx.recv().expect("the title thread waits");
+        std::thread::sleep(Duration::from_millis(5));
+        let released = Instant::now();
         drop(held);
         title.join().expect("the title thread");
+        let held_while_waiting = ns_of(released - began);
         let c = ro.counters();
-        assert!(c.title_wait_longest_ns >= 50_000_000, "{c:?}");
+        assert!(held_while_waiting > 0);
+        assert!(c.title_wait_longest_ns >= held_while_waiting, "{c:?}, held {held_while_waiting} ns");
         assert!(c.title_wait_ns >= c.title_wait_longest_ns);
         assert_eq!(c.fill_calls, 0);
     }
