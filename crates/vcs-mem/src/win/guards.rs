@@ -178,9 +178,12 @@ impl Asked {
 }
 
 /// The protection of the page at `at` now: from the table where it says, else from the
-/// OS. `None` if it is not committed.
-pub(super) fn protection_of(at: u64) -> Option<u32> {
-    on_page(settled(at & !(OS_PAGE - 1))).or_else(|| protection_now(at))
+/// OS (`None` if it is not committed); and whether the OS was asked.
+pub(super) fn protection_of_asked(at: u64) -> (Option<u32>, bool) {
+    match on_page(settled(at & !(OS_PAGE - 1))) {
+        Some(p) => (Some(p), false),
+        None => (protection_now(at), true),
+    }
 }
 
 /// The page's own protection at `at` if a guard of ours is over it: the old protection the

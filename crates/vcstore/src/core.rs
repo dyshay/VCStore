@@ -333,6 +333,9 @@ impl FrameThread {
                         // Card memory behind title memory (tiles mapped for pages in use).
                         if let Some(c) = &card {
                             let n = c.counters();
+                            // Writes into title memory (landings) that went page by page,
+                            // their pages and their questions to the OS: each is slow.
+                            let [slow_writes, slow_pages, slow_queries] = vcs_mem::win::take_write_counts();
                             tracing::info!(
                                 mapped_mib = n.mapped >> 20,
                                 read_back_mib = n.read_back >> 20,
@@ -341,6 +344,9 @@ impl FrameThread {
                                 remapped = n.remapped,
                                 late = n.late,
                                 unlanded_mib = n.unlanded >> 20,
+                                slow_writes,
+                                slow_pages,
+                                slow_queries,
                                 "card: title memory mapped"
                             );
                         }

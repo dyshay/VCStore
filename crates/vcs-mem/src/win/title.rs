@@ -2,10 +2,17 @@
 //!
 //! The title runs in our process, so its memory is ours to read and write, but a guard of
 //! `mem`'s may be over it. Reads and writes go through the OS's copy into the process
-//! (`ReadProcessMemory`/`WriteProcessMemory`), which fails instead of faulting (`VIctory`'s
-//! `safecopy.rs` is the behavioural reference: a copy that fails, never a fault on our
-//! threads). A landing into a page `mem` left no-access (bytes left on the card) opens
-//! the page for the copy and puts the guard back.
+//! (`ReadProcessMemory`, and `NtWriteVirtualMemory` for writes), which fails instead of
+//! faulting (`VIctory`'s `safecopy.rs` is the behavioural reference: a copy that fails,
+//! never a fault on our threads). A landing into a page `mem` left no-access (bytes left
+//! on the card) opens the page for the copy and puts the guard back.
+//!
+//! Writes do not go through `WriteProcessMemory`: before its copy it asks the OS for the
+//! protection of the region written, an answer whose cost grows with the size of the
+//! allocation holding it (about 3 ms per 4 KiB written into a touched gigabyte, measured),
+//! and landings are many small writes into large title allocations, made while `mem`'s
+//! lock is held. `NtWriteVirtualMemory` is the copy alone: it changes no protection, and
+//! fails where a page is not writable, which then goes page by page ([`writable`]).
 //!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
@@ -14,10 +21,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::guards::{Access, allows, protect, protection_of, without_write};
+use super::guards::{Access, allows, protect, protection_of_asked, without_write};
 use super::table::{self, Entry};
 use crate::card::TitleMemory;
 use crate::guard::OS_PAGE;
@@ -32,20 +40,57 @@ fn unmapped(at: Addr, len: usize) -> MemError {
     MemError::Unmapped(Span::new(at, at.saturating_add(len as u64)))
 }
 
-/// Writes through the OS's copy; whether all of it was written.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The system's copy into a process's memory (`WriteProcessMemory` without its
+    /// question about the region's protection first): an NTSTATUS, negative on failure.
+    fn NtWriteVirtualMemory(
+        process: HANDLE,
+        base: *mut c_void,
+        buffer: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+}
+
+/// Writes through the OS's copy; whether all of it was written. A page that is not
+/// writable fails it (a part may be written: writing it again writes the same bytes).
 fn os_write(at: Addr, bytes: &[u8]) -> bool {
     let mut done = 0usize;
     // SAFETY: our own process; the OS checks the range and fails instead of faulting.
-    let ok = unsafe {
-        WriteProcessMemory(
+    let status = unsafe {
+        NtWriteVirtualMemory(
             GetCurrentProcess(),
-            at as *const c_void,
+            at as *mut c_void,
             bytes.as_ptr().cast(),
             bytes.len(),
             &raw mut done,
         )
     };
-    ok != 0 && done == bytes.len()
+    status >= 0 && done == bytes.len()
+}
+
+/// Writes that went page by page ([`writable`]), their pages, and the questions to the OS
+/// about a page's protection they needed (the table did not say), since the last
+/// [`take_write_counts`].
+static SLOW_WRITES: AtomicU64 = AtomicU64::new(0);
+static SLOW_PAGES: AtomicU64 = AtomicU64::new(0);
+static SLOW_QUERIES: AtomicU64 = AtomicU64::new(0);
+
+/// For the run's 5-second line: writes that went page by page, their pages, and the
+/// questions to the OS they asked, since the last call.
+#[must_use]
+pub fn take_write_counts() -> [u64; 3] {
+    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES].map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// The protection a page whose own is `own` is opened with for a write: read-write, with
+/// execute kept where it had it (code the title runs from it meanwhile still runs).
+const fn opened(own: u32) -> u32 {
+    const READ_WRITE: u32 = 0x04;
+    const EXECUTE_READ_WRITE: u32 = 0x40;
+    // PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY.
+    if own & 0xf0 != 0 { EXECUTE_READ_WRITE } else { READ_WRITE }
 }
 
 /// Runs `f` with `page` writable (and readable), then gives it back the protection it had;
@@ -58,7 +103,6 @@ fn os_write(at: Addr, bytes: &[u8]) -> bool {
 /// opening and leave the OS read-only under an entry that says open. Other pages are not
 /// opened by anyone else while `mem` (the caller) holds them.
 fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
-    const READ_WRITE: u32 = 0x04;
     let usable = |p: u32| allows(p, Access::Write) && allows(p, also);
     loop {
         match table::get(page) {
@@ -67,8 +111,8 @@ fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
                 if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
                 }
-                let opened = protect(page, OS_PAGE, if usable(own) { own } else { READ_WRITE });
-                let r = opened.then(f);
+                let open = protect(page, OS_PAGE, if usable(own) { own } else { opened(own) });
+                let r = open.then(f);
                 protect(page, OS_PAGE, without_write(own));
                 table::set(page, Entry::ReadOnly { own, head });
                 return r;
@@ -76,11 +120,13 @@ fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
             _ => {
                 // From the table where it knows (no question to the OS, whose cost grows
                 // with the allocation).
-                let was = protection_of(page)?;
+                let (was, asked) = protection_of_asked(page);
+                SLOW_QUERIES.fetch_add(u64::from(asked), Ordering::Relaxed);
+                let was = was?;
                 if usable(was) {
                     return Some(f());
                 }
-                if !protect(page, OS_PAGE, READ_WRITE) {
+                if !protect(page, OS_PAGE, opened(was)) {
                     return None;
                 }
                 let r = f();
@@ -120,19 +166,23 @@ impl TitleMemory for ProcessTitle {
         }
         let end = at + bytes.len() as u64;
         let first = at & !(OS_PAGE - 1);
-        // The OS's copy makes a read-only page writable for the copy and puts back the
-        // protection it found: over a read-only guard of ours that a title write is opening
-        // meanwhile, it would put the guard back under an entry that says open, and the
-        // title's next write there would fault for nothing ours. Such pages go one by one,
-        // claimed in the table first ([`writable`]); the others in one copy.
+        // Pages under a read-only guard of ours go one by one, claimed in the table first
+        // ([`writable`]): opened without the claim, a page a title write is opening
+        // meanwhile could be closed again under an entry that says open, and the title's
+        // next write there would fault for nothing ours. The others go in one copy, which
+        // fails where a page is not writable: a page the title itself made read-only or
+        // execute-read then goes page by page too, opened for the copy and given back its
+        // protection (`WriteProcessMemory`, used before, opened some such pages itself).
         let guarded = (first..end)
             .step_by(OS_PAGE as usize)
             .any(|p| matches!(table::get(p), Entry::ReadOnly { .. } | Entry::Opening(_)));
         if !guarded && os_write(at, bytes) {
             return Ok(());
         }
+        SLOW_WRITES.fetch_add(1, Ordering::Relaxed);
         let mut page = first;
         while page < end {
+            SLOW_PAGES.fetch_add(1, Ordering::Relaxed);
             let from = page.max(at);
             let to = (page + OS_PAGE).min(end);
             let part = &bytes[(from - at) as usize..(to - at) as usize];
@@ -290,6 +340,121 @@ mod tests {
         assert_eq!(&back[..], &bytes[..]);
         // SAFETY: ours, from above.
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// Fresh committed pages of our own, read-write, `n` of them.
+    fn pages(n: u64) -> u64 {
+        // SAFETY: fresh pages of our own, freed by the caller.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), (n * OS_PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(base, 0);
+        base
+    }
+
+    fn free(base: u64) {
+        // SAFETY: ours, from `pages`.
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    fn read_back(at: u64, n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, n as u64));
+        ProcessTitle.read(at, phys, &mut out).unwrap();
+        out
+    }
+
+    /// Pages the title itself made read-only or execute-read (no guard of ours): the
+    /// one-copy write fails on them, and the page-by-page path opens each for its copy and
+    /// gives it back its protection, execute kept; a write over a writable page and such
+    /// a page lands whole.
+    #[test]
+    fn writes_land_in_pages_the_title_made_read_only_or_execute_read() {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY};
+        let base = pages(3);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 3 * OS_PAGE));
+        let mut t = ProcessTitle;
+        assert!(protect(base + OS_PAGE, OS_PAGE, PAGE_READONLY));
+        assert!(protect(base + 2 * OS_PAGE, OS_PAGE, PAGE_EXECUTE_READ));
+        assert!(!os_write(base + OS_PAGE, &[1]), "the one copy changes no protection");
+        // Within the read-only page.
+        t.write(base + OS_PAGE + 8, phys, &[7; 16]).unwrap();
+        assert_eq!(read_back(base + OS_PAGE + 8, 16), vec![7; 16]);
+        assert_eq!(protection_now(base + OS_PAGE), Some(PAGE_READONLY));
+        // Across the writable page and the read-only one.
+        let bytes: Vec<u8> = (0..64).collect();
+        t.write(base + OS_PAGE - 32, phys, &bytes).unwrap();
+        assert_eq!(read_back(base + OS_PAGE - 32, 64), bytes);
+        assert_eq!(protection_now(base), Some(PAGE_READWRITE));
+        assert_eq!(protection_now(base + OS_PAGE), Some(PAGE_READONLY));
+        // Into the execute-read page: opened with execute kept, and given it back.
+        assert_eq!(opened(PAGE_EXECUTE_READ), 0x40, "execute-read-write while open");
+        assert_eq!(opened(PAGE_READONLY), PAGE_READWRITE);
+        t.write(base + 2 * OS_PAGE, phys, &[0xc3; 4]).unwrap();
+        assert_eq!(read_back(base + 2 * OS_PAGE, 4), vec![0xc3; 4]);
+        assert_eq!(protection_now(base + 2 * OS_PAGE), Some(PAGE_EXECUTE_READ));
+        assert!(protect(base, 3 * OS_PAGE, PAGE_READWRITE));
+        free(base);
+    }
+
+    /// A write into memory that is only reserved, or not there at all, is refused, never a
+    /// fault.
+    #[test]
+    fn writes_to_unmapped_memory_are_refused() {
+        // SAFETY: a fresh reservation of our own, freed at the end.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), (2 * OS_PAGE) as usize, MEM_RESERVE, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(base, 0);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 2 * OS_PAGE));
+        let mut t = ProcessTitle;
+        assert!(matches!(t.write(base + 16, phys, &[1; 8]), Err(MemError::Unmapped(_))));
+        assert!(t.write(base + OS_PAGE - 4, phys, &[1; 8]).is_err());
+        free(base);
+    }
+
+    /// A page under a read-only guard of ours is claimed for the write (the table says
+    /// opening meanwhile) and closed again after, with the entry back as it was.
+    #[test]
+    fn writes_into_our_read_only_guards_take_the_claim() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        let base = pages(1);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, OS_PAGE));
+        let ro = Entry::ReadOnly { own: PAGE_READWRITE, head: true };
+        table::set(base, ro);
+        assert!(protect(base, OS_PAGE, without_write(PAGE_READWRITE)));
+        let mut t = ProcessTitle;
+        t.write(base + 0x40, phys, &[9; 32]).unwrap();
+        assert_eq!(read_back(base + 0x40, 32), vec![9; 32]);
+        assert_eq!(table::get(base), ro, "the claim given back");
+        assert_eq!(protection_now(base), Some(PAGE_READONLY), "the guard put back");
+        table::set(base, Entry::Free);
+        assert!(protect(base, OS_PAGE, PAGE_READWRITE));
+        free(base);
+    }
+
+    /// The cost of a small write into a large allocation: `WriteProcessMemory` asked the
+    /// OS for the region's protection first, at about 3 ms per write into a touched
+    /// gigabyte. Run with `cargo test --release -p vcs-mem --lib -- --ignored
+    /// small_writes_into`.
+    #[test]
+    #[ignore = "a timing: a gigabyte committed and touched"]
+    fn small_writes_into_a_large_allocation_cost_what_their_bytes_cost() {
+        const GIB: u64 = 1 << 30;
+        let base = pages(GIB / OS_PAGE);
+        // SAFETY: the gigabyte just committed; every page touched, as the title's are.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 1, GIB as usize) };
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, GIB));
+        let mut t = ProcessTitle;
+        let bytes = vec![5u8; OS_PAGE as usize];
+        let n = 64u32;
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            t.write(base + u64::from(i) * 64 * OS_PAGE, phys, &bytes).unwrap();
+        }
+        let each = start.elapsed() / n;
+        free(base);
+        assert!(each < std::time::Duration::from_micros(50), "{each:?} a write");
     }
 
     #[test]
