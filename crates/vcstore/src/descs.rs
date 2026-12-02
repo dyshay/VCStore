@@ -62,6 +62,8 @@ use vcs_graph::{TimeSource, WriteLabel};
 use vcs_mem::{Backing, Guards, PhysSpan, SharedMem, Span, Staging, TitleMemory};
 use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device};
 
+use crate::desc_time::{CheckTimes, Split, TimedHost, TimedMem};
+
 /// Staging views (made once per content, copied into the visible heap).
 const STAGING: u32 = 1 << 18;
 
@@ -190,6 +192,8 @@ struct Inner {
     direct: Option<u64>,
     checks: u64,
     busy: Duration,
+    /// Where the checks' time went ([`crate::desc_time`]).
+    times: CheckTimes,
     tables: TableCounters,
 }
 
@@ -299,6 +303,7 @@ impl DescRun {
                 direct: None,
                 checks: 0,
                 busy: Duration::ZERO,
+                times: CheckTimes::default(),
                 tables: TableCounters::default(),
             }),
             told: Mutex::new(Vec::new()),
@@ -491,13 +496,21 @@ impl DescRun {
         }
         // Textures added or removed since the last check: direct slots naming their bytes
         // are made again, with the new generation (`DescHeap::resource_moved`).
+        let marking = Instant::now();
         for span in vcs_device::layer().registry.take_moved() {
             inner.heap.resource_moved(span.start..span.end);
         }
+        let moved = marking.elapsed();
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
-        inner.heap.check_at_submission(&mut inner.title, &mut inner.host);
-        inner.busy += start.elapsed();
+        let split = Split::default();
+        inner.heap.check_at_submission(
+            &mut TimedMem { mem: &mut inner.title, split: &split },
+            &mut TimedHost { host: &mut inner.host, split: &split },
+        );
+        let took = start.elapsed();
+        inner.busy += took;
+        inner.times.add(&split, moved, took);
         for r in vcs_desc::d3d12::new_refusals() {
             tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
         }
@@ -557,7 +570,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -585,7 +598,8 @@ impl DescRun {
             c.ring_held,
             t.outside,
             self.host.fill_counters(),
-            self.host.fill_reasons()
+            self.host.fill_reasons(),
+            inner.times.line()
         )
     }
 }
