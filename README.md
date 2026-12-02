@@ -38,7 +38,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 **Next:**
 
 - Measure the read-only textures' check on its worker in a longer boot.
-- Descriptor tables past the direct region.
+- The title's samplers on the host (tables past the direct region are done: boot 82 skips 1 work).
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
