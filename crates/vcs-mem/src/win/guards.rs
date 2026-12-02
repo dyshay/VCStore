@@ -384,6 +384,52 @@ fn reopen_opened(changed: &[(u64, Entry)]) {
     }
 }
 
+/// Guard changes under way, for the fault handler: what it sees of a page (the table,
+/// then the OS, then the table) is one moment of it only if no change of ours was under
+/// way or began meanwhile. A change can take a page's guard off and put it back, or put
+/// one on and take it off, between two of the handler's looks, and the entry reads the
+/// same at both ends (it has no room for a version): the handler, with no guard in the
+/// table and the OS closing the page, then took the title's write for the title's own
+/// fault and passed it on. Two counts, bumped once per call (not per page).
+pub(super) mod changes {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BEGUN: AtomicU64 = AtomicU64::new(0);
+    static ENDED: AtomicU64 = AtomicU64::new(0);
+
+    /// A change of guards under way, until dropped.
+    pub(crate) struct Changing(());
+
+    impl Drop for Changing {
+        fn drop(&mut self) {
+            ENDED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Begins a change: before the first entry or protection it changes.
+    pub(crate) fn begin() -> Changing {
+        BEGUN.fetch_add(1, Ordering::SeqCst);
+        Changing(())
+    }
+
+    /// The counts now (begun, ended), read before a look.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Seen(u64, u64);
+
+    pub(crate) fn seen() -> Seen {
+        // Ended first: a change ended after this read and begun before the next is seen as
+        // under way (begun > ended), never as none.
+        let ended = ENDED.load(Ordering::SeqCst);
+        Seen(BEGUN.load(Ordering::SeqCst), ended)
+    }
+
+    /// Whether no change was under way at `before` and none began since.
+    pub(crate) fn quiet_since(before: Seen) -> bool {
+        let Seen(begun, ended) = before;
+        begun == ended && seen() == before
+    }
+}
+
 /// Test hooks: a fault handler acting between two steps of ours.
 #[cfg(test)]
 pub(crate) mod hooks {
@@ -433,6 +479,7 @@ impl WinGuards {
     ///   it), the claim is seen here, waited out, and the page reopened; if it came after,
     ///   the handler's own protection is the last word, as its entry says.
     pub(crate) fn set_guard_between(&mut self, va: Span, guard: Guard, between: &mut dyn FnMut()) {
+        let _changing = changes::begin();
         self.guard_calls += 1;
         stats::call(va.len().div_ceil(OS_PAGE));
         let mut runs = Runs::default();
@@ -603,6 +650,7 @@ pub fn title_mapped(at: u64, len: u64, protect: u32) {
 /// alike (after the title's call, usually one).
 pub fn title_protected(at: u64, len: u64) {
     let Some(va) = Span::at(at, len) else { return };
+    let _changing = changes::begin();
     let mut runs = Runs::default();
     let mut asked = Asked::default();
     let mut changed: Vec<(u64, Entry)> = Vec::new();
