@@ -62,6 +62,7 @@ use crate::ranges::{HOT_STREAK, Ranges, Seen};
 use crate::replay::Harness;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
+use crate::short::{CopyOut, FetchedMap, LandJob, LandOut};
 
 /// Bytes of a page of the host's protections (a guard covers whole pages).
 const OS_PAGE_BYTES: u64 = 0x1000;
@@ -263,6 +264,36 @@ struct Pending {
     named: usize,
 }
 
+/// A submission's spans as physical pieces: reads, writes (named first, then unnamed) and
+/// labels with their values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Resolved {
+    reads: Vec<(Span, PhysSpan)>,
+    writes: Vec<(Span, PhysSpan)>,
+    named: usize,
+    labels: Vec<(PhysSpan, u64)>,
+}
+
+/// What a submission reads and writes, by backing: each piece and the address it was
+/// reached through.
+type Wanted = Vec<(Backing, Vec<(Span, Via)>)>;
+
+/// A submission decided and not yet published: what its copies are and what to publish
+/// once they are made ([`crate::short`]).
+#[derive(Debug)]
+struct Prepared {
+    fence: Fence,
+    /// [`ClassMem::map_gen`] when it was decided.
+    map_gen: u64,
+    sub: Submission,
+    unnamed: Vec<Span>,
+    resolved: Resolved,
+    /// The pieces to copy (marked fresh at the decision), each with the address read.
+    copies: Vec<(Addr, PhysSpan)>,
+    /// What [`Config::check_every`] compares, when due.
+    check: Option<Wanted>,
+}
+
 /// What the mechanisms did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct MechStats {
@@ -313,6 +344,16 @@ pub struct MechStats {
     pub landed_on_fault: u64,
     /// Reads of the card's current copy that landing bytes left on it took.
     pub card_reads_now: u64,
+    /// Short holds (`VCSTORE_MEM_SHORT_HOLDS`, [`crate::short`]): submissions whose copies
+    /// were read outside the lock, and of those, made again under it (the address space
+    /// changed under their spans, or a read failed).
+    pub short_submits: u64,
+    pub short_submits_redone: u64,
+    /// Landings whose read-backs were fetched outside the lock, the card questions their
+    /// end answered from the fetch, and those it had to ask the card (under the lock).
+    pub short_lands: u64,
+    pub short_land_hits: u64,
+    pub short_land_misses: u64,
     /// Bytes our own code read from the card's copy.
     pub card_reads: u64,
     /// Bytes in stagings of submissions still in flight.
@@ -395,6 +436,13 @@ pub struct ClassMem<T, C, O> {
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
+    /// Bumped by every change of the address space or of the locks: a submission begun
+    /// before a change checks its spans again at its end ([`crate::short`]).
+    map_gen: u64,
+    /// A submission begun and not ended ([`crate::short`]).
+    prepared: Option<Prepared>,
+    /// The read-backs fetched outside the lock, while a landing ends ([`crate::short`]).
+    fetched: Option<FetchedMap>,
     /// Tests only: arm without asking once more (to show the replay catches it).
     #[cfg(test)]
     skip_once_more: bool,
@@ -444,6 +492,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             buffers: crate::card::Buffers::default(),
             check_due: false,
             check_cursor: 0,
+            map_gen: 0,
+            prepared: None,
+            fetched: None,
             #[cfg(test)]
             skip_once_more: false,
         }
@@ -1108,63 +1159,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     // --- Copies -------------------------------------------------------------------------
 
-    /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
-    /// a GPU write in flight.
-    fn copy_in(&mut self, va: Addr, phys: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
-        // What not to copy: in flight, kept on the card, fresh. Its gaps by one sorted
-        // sweep (`uncovered`), not a map built piece by piece: the pieces are thousands
-        // for a range a whole heap's works read.
-        let mut skip: Vec<Span> = Vec::new();
-        let mut in_flight = 0;
-        if let Some(m) = self.in_flight.get(&phys.backing) {
-            for (s, _) in m.overlapping(phys.span) {
-                in_flight += s.len();
-                skip.push(s);
-            }
-        }
-        self.stats.kept_on_card += in_flight;
-        skip.extend(self.on_card_parts(phys));
-        // Fresh, except where that is a copy still waiting on another queue: two queues are
-        // not ordered, so this submission may run before that copy has (it copies them
-        // again, on its own queue).
-        let mut elsewhere: Vec<Span> = match (self.queue, self.copies.get(&phys.backing)) {
-            (Some(q), Some(queues)) => queues
-                .iter()
-                .filter(|&(&other, _)| other != q)
-                .flat_map(|(_, m)| m.overlapping(phys.span))
-                .map(|(s, _)| s)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if let Some(m) = self.fresh.get(&phys.backing) {
-            let fresh = m.overlapping(phys.span).into_iter().map(|(s, ())| s);
-            if elsewhere.is_empty() {
-                skip.extend(fresh);
-            } else {
-                for f in fresh {
-                    let still = crate::span::uncovered(f, &mut elsewhere);
-                    let held: u64 = still.iter().map(|s| s.len()).sum();
-                    self.stats.bytes_in_other_queue += f.len() - held;
-                    skip.extend(still);
-                }
-            }
-        }
-        for part in crate::span::uncovered(phys.span, &mut skip) {
-            let piece = PhysSpan::new(phys.backing, part);
-            let at = va + (part.start - phys.span.start);
-            let t = Instant::now();
-            // Read straight into the staging (a kept buffer: `Buffers`).
-            let title = &mut self.title;
-            staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out))?;
-            self.ranges
-                .book_mut()
-                .note_copy_in(piece, t.elapsed().as_nanos() as u64);
-            self.stats.bytes_in += part.len();
-            self.make_fresh(piece);
-        }
-        Ok(())
-    }
-
     /// Lands `phys` as submission `fence` left it.
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
@@ -1274,7 +1268,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     }
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
-                    let changed = self.card.changed(sub.fence, piece)?;
+                    let changed = self.card_changed(sub.fence, piece)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
                     self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
@@ -1283,6 +1277,54 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.card.release(sub.fence);
         }
         Ok(())
+    }
+
+    /// What submission `fence` changed in `piece`: from the fetch made outside the lock
+    /// when it holds `piece` ([`crate::short`]), else from the card.
+    fn card_changed(&mut self, fence: Fence, piece: PhysSpan) -> Result<Vec<Span>, MemError> {
+        if let Some(m) = &self.fetched {
+            if let Some(changed) = m.changed(fence, piece) {
+                self.stats.short_land_hits += 1;
+                return Ok(changed);
+            }
+            if !m.is_empty() {
+                self.stats.short_land_misses += 1;
+            }
+        }
+        self.card.changed(fence, piece)
+    }
+
+    /// What [`land_passed`](Self::land_passed) would ask the card about now, to fetch
+    /// outside the lock ([`crate::short`]): the spans each submission it would land still
+    /// holds in flight, of its writes (labels are a few bytes, asked under the lock).
+    fn landing_jobs(&self) -> Vec<LandJob> {
+        let mut jobs = Vec::new();
+        for sub in &self.pending {
+            if sub.fence > self.passed && !self.passed_alone.contains(&sub.fence) {
+                continue;
+            }
+            if sub.targets.iter().any(|&t| self.locked(t)) {
+                break;
+            }
+            let Some(source) = self.card.land_source(sub.fence) else {
+                continue;
+            };
+            for &target in &sub.targets[..sub.writes] {
+                let Some(m) = self.in_flight.get(&target.backing) else {
+                    continue;
+                };
+                for (span, f) in m.overlapping(target.span) {
+                    if f == sub.fence {
+                        jobs.push(LandJob {
+                            fence: sub.fence,
+                            piece: PhysSpan::new(target.backing, span),
+                            source: Arc::clone(&source),
+                        });
+                    }
+                }
+            }
+        }
+        jobs
     }
 
     /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
@@ -1449,11 +1491,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let t = Instant::now();
         let before = crate::landing::totals();
         let over = PhysSpan::new(backing, Span::new(first.start, last.end));
-        let mut buf = self.buffers.take(buffer_len(&self.title, over.span.len()));
-        if let Err(e) = self.card.read_back(fence, over, &mut buf) {
-            self.buffers.give(buf);
-            return Err(e);
-        }
+        let len = buffer_len(&self.title, over.span.len());
+        // The read-back fetched outside the lock when it holds these runs, else the card's.
+        let fetched = self.fetched.as_mut().and_then(|m| m.take_bytes(fence, over));
+        let (owned, from, slot) = if let Some((i, bytes, from)) = fetched {
+            (bytes, from, Some(i))
+        } else {
+            let mut buf = self.buffers.take(len);
+            if let Err(e) = self.card.read_back(fence, over, &mut buf) {
+                self.buffers.give(buf);
+                return Err(e);
+            }
+            (buf, 0, None)
+        };
         // Newer than anything left on the card there (before the write: the fresh marking
         // looks at what stays on the card).
         if let Some(m) = self.on_card.get_mut(&backing)
@@ -1463,8 +1513,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.remove(p);
             }
         }
-        let written = self.write_title_parts(Some(fence), over, &buf, parts);
-        self.buffers.give(buf);
+        let written = self.write_title_parts(Some(fence), over, &owned[from..from + len], parts);
+        match (slot, self.fetched.as_mut()) {
+            (Some(i), Some(m)) => m.put(fence, backing, i, owned),
+            _ => self.buffers.give(owned),
+        }
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
         }
@@ -1747,6 +1800,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn release(&mut self, span: Span) -> Result<(), MemError> {
+        self.map_gen += 1;
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
@@ -1766,6 +1820,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn section_gone(&mut self, section: SectionId) -> Result<(), MemError> {
+        self.map_gen += 1;
         if !self.space.section_gone(section)? {
             self.forget_backing(Backing::Section(section));
         }
@@ -1773,6 +1828,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn map_pages(&mut self, at: Addr, pages: &[u64], prot: Protection) -> Result<(), MemError> {
+        self.map_gen += 1;
         let span = AddressSpace::pages_span(at, pages.len())
             .ok_or(MemError::NotReserved(Span::new(at, at)))?;
         let old = self.space.mapped(span);
@@ -1790,6 +1846,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn pages_freed(&mut self, pages: &[u64]) -> Result<(), MemError> {
+        self.map_gen += 1;
         for &n in pages {
             let phys = physical_page(n).ok_or(MemError::BadPage(n))?;
             if let Some(&(va, _)) = self.space.views_of(phys).first() {
@@ -1818,6 +1875,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         offset: u64,
         prot: Protection,
     ) -> Result<(), MemError> {
+        self.map_gen += 1;
         let old = self.space.mapped(span);
         self.land_unshown(span, &old)?;
         self.unguard(&old);
@@ -1833,6 +1891,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn unmap(&mut self, span: Span) -> Result<(), MemError> {
+        self.map_gen += 1;
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
@@ -1856,6 +1915,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn allocate(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
+        self.map_gen += 1;
         let backing = self.space.commit_private(span, Protection::READ_WRITE)?;
         self.remapped(span);
         self.attrs.insert(span, attrs);
@@ -1880,6 +1940,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn free(&mut self, span: Span) -> Result<(), MemError> {
+        self.map_gen += 1;
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
@@ -1949,6 +2010,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn lock(&mut self, span: Span) -> Result<LockId, MemError> {
+        self.map_gen += 1;
         let phys = self
             .space
             .mapped(span)
@@ -1977,6 +2039,22 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
         self.retire_one_inner(fence)
+    }
+
+    fn submit_begin(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<Option<CopyOut>, MemError> {
+        self.submit_begin_inner(sub, unnamed)
+    }
+
+    fn submit_end(&mut self, copied: CopyOut) -> Result<(), MemError> {
+        self.submit_end_inner(copied)
+    }
+
+    fn land_begin(&mut self, fence: Fence) -> Result<Option<LandOut>, MemError> {
+        self.land_begin_inner(fence)
+    }
+
+    fn land_end(&mut self, fetched: LandOut) -> Result<(), MemError> {
+        self.land_end_inner(fetched)
     }
 
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
@@ -2053,12 +2131,27 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn submit_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
-        if sub.fence <= self.submitted {
-            return Err(MemError::FenceOrder {
-                last: self.submitted,
-                got: sub.fence,
-            });
+        let p = self.submit_decide(sub, unnamed)?;
+        let mut staging = Staging::reusing(sub.fence, self.buffers.take(0));
+        let mut took = Vec::with_capacity(p.copies.len());
+        for &(at, piece) in &p.copies {
+            let t = Instant::now();
+            // Read straight into the staging (a kept buffer: `Buffers`).
+            let title = &mut self.title;
+            let len = buffer_len(title, piece.span.len());
+            if let Err(e) = staging.push_with(piece, len, |out| title.read(at, piece, out)) {
+                // Nothing of it goes to the card: what the decision marked fresh is not.
+                self.unmark(&p.copies);
+                self.buffers.give(staging.into_bytes());
+                return Err(e);
+            }
+            took.push(t.elapsed().as_nanos() as u64);
         }
+        self.submit_publish(p, staging, &took)
+    }
+
+    /// A submission's spans resolved to physical pieces.
+    fn resolve_sub(&self, sub: &Submission, unnamed: &[Span]) -> Result<Resolved, MemError> {
         let mut reads = Vec::new();
         for &span in &sub.reads {
             reads.extend(self.space.resolve(span)?);
@@ -2082,21 +2175,52 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 _ => return Err(MemError::BadLabel(label.at)),
             }
         }
-        if let Some(&(va, _)) = reads.iter().chain(&writes).find(|&&(_, p)| self.locked(p)) {
+        Ok(Resolved {
+            reads,
+            writes,
+            named,
+            labels,
+        })
+    }
+
+    /// Refuses a submission over a range the CPU locks.
+    fn refuse_locked(&self, r: &Resolved) -> Result<(), MemError> {
+        if let Some(&(va, _)) = r.reads.iter().chain(&r.writes).find(|&&(_, p)| self.locked(p)) {
             return Err(MemError::Locked(va));
         }
-        if let Some(&(phys, _)) = labels.iter().find(|&&(p, _)| self.locked(p)) {
+        if let Some(&(phys, _)) = r.labels.iter().find(|&&(p, _)| self.locked(p)) {
             return Err(MemError::Locked(phys.span));
         }
+        Ok(())
+    }
 
-        let mut views: Vec<(Span, PhysSpan)> = reads.iter().chain(&writes).copied().collect();
-        for (label, &(phys, _)) in sub.labels.iter().zip(&labels) {
+    /// Everything of a submission up to its copies: its checks, the blocks' writes learnt,
+    /// and the pieces to copy, marked fresh now ([`crate::short`], the begin). Nothing is
+    /// published.
+    fn submit_decide(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<Prepared, MemError> {
+        if sub.fence <= self.submitted {
+            return Err(MemError::FenceOrder {
+                last: self.submitted,
+                got: sub.fence,
+            });
+        }
+        let resolved = self.resolve_sub(sub, unnamed)?;
+        self.refuse_locked(&resolved)?;
+        let Resolved {
+            reads,
+            writes,
+            labels,
+            ..
+        } = &resolved;
+
+        let mut views: Vec<(Span, PhysSpan)> = reads.iter().chain(writes).copied().collect();
+        for (label, &(phys, _)) in sub.labels.iter().zip(labels) {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
         self.card.shown(&views);
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
-        for &(va, phys) in reads.iter().chain(&writes) {
+        for &(va, phys) in reads.iter().chain(writes) {
             wanted
                 .entry(phys.backing)
                 .or_default()
@@ -2121,7 +2245,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for key in keys {
             self.sync_block(key);
         }
-        // ...then copy what is not fresh, into a staging this submission owns.
+        // ...then what to copy: what is not fresh, into a staging this submission owns.
         // Due every `check_every` submissions; taken by the first from there that reads or
         // writes title memory (many submissions name none: a fixed stride would keep
         // landing on those).
@@ -2134,11 +2258,155 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if check.is_some() {
             self.check_due = false;
         }
-        let mut staging = Staging::reusing(sub.fence, self.buffers.take(0));
+        let mut copies = Vec::new();
         for (backing, pieces) in wanted {
             for (span, via) in pieces {
-                self.copy_in(via.0, PhysSpan::new(backing, span), &mut staging)?;
+                self.copy_plan(via.0, PhysSpan::new(backing, span), &mut copies);
             }
+        }
+        Ok(Prepared {
+            fence: sub.fence,
+            map_gen: self.map_gen,
+            sub: sub.clone(),
+            unnamed: unnamed.to_vec(),
+            resolved,
+            copies,
+            check,
+        })
+    }
+
+    /// The pieces copied by a submission that never reached the card: not fresh after all.
+    fn unmark(&mut self, copies: &[(Addr, PhysSpan)]) {
+        for &(_, piece) in copies {
+            self.stale(piece);
+        }
+    }
+
+    /// [`Mem::submit_begin`]: decided under the lock, its copies to read outside it, when
+    /// the title side has a reader for other threads ([`crate::short`]).
+    fn submit_begin_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<Option<CopyOut>, MemError> {
+        let reader = match self.title.shared_reader() {
+            Some(r) if self.title.carries_bytes() => r,
+            _ => return self.submit_inner(sub, unnamed).map(|()| None),
+        };
+        // One begun at a time: one never ended goes nowhere, so nothing it copied is fresh.
+        if let Some(old) = self.prepared.take() {
+            self.unmark(&old.copies);
+        }
+        let p = self.submit_decide(sub, unnamed)?;
+        let staging = Staging::reusing(sub.fence, self.buffers.take(0));
+        if p.copies.is_empty() {
+            return self.submit_publish(p, staging, &[]).map(|()| None);
+        }
+        self.stats.short_submits += 1;
+        let out = CopyOut {
+            fence: p.fence,
+            copies: p.copies.clone(),
+            staging,
+            reader,
+            took: Vec::with_capacity(p.copies.len()),
+            failed: None,
+        };
+        self.prepared = Some(p);
+        Ok(Some(out))
+    }
+
+    /// [`Mem::submit_end`]: publishes the submission begun, or, if the address space
+    /// changed under its spans or a copy failed, undoes it and makes it again whole.
+    fn submit_end_inner(&mut self, out: CopyOut) -> Result<(), MemError> {
+        let p = match self.prepared.take() {
+            Some(p) if p.fence == out.fence => p,
+            other => {
+                self.prepared = other;
+                return Err(MemError::Card("a submission ended that was not begun"));
+            }
+        };
+        let same = out.failed.is_none()
+            && (p.map_gen == self.map_gen
+                || self
+                    .resolve_sub(&p.sub, &p.unnamed)
+                    .is_ok_and(|r| r == p.resolved && self.refuse_locked(&r).is_ok()));
+        if !same {
+            self.stats.short_submits_redone += 1;
+            self.unmark(&p.copies);
+            self.buffers.give(out.staging.into_bytes());
+            return self.submit_inner(&p.sub, &p.unnamed);
+        }
+        self.submit_publish(p, out.staging, &out.took)
+    }
+
+    /// The pieces of `phys` (reached at `va`) to copy: neither fresh (for this queue) nor
+    /// covered by a GPU write in flight nor left on the card. Each is marked fresh now.
+    fn copy_plan(&mut self, va: Addr, phys: PhysSpan, out: &mut Vec<(Addr, PhysSpan)>) {
+        // What not to copy: in flight, kept on the card, fresh. Its gaps by one sorted
+        // sweep (`uncovered`), not a map built piece by piece: the pieces are thousands
+        // for a range a whole heap's works read.
+        let mut skip: Vec<Span> = Vec::new();
+        let mut in_flight = 0;
+        if let Some(m) = self.in_flight.get(&phys.backing) {
+            for (s, _) in m.overlapping(phys.span) {
+                in_flight += s.len();
+                skip.push(s);
+            }
+        }
+        self.stats.kept_on_card += in_flight;
+        skip.extend(self.on_card_parts(phys));
+        // Fresh, except where that is a copy still waiting on another queue: two queues are
+        // not ordered, so this submission may run before that copy has (it copies them
+        // again, on its own queue).
+        let mut elsewhere: Vec<Span> = match (self.queue, self.copies.get(&phys.backing)) {
+            (Some(q), Some(queues)) => queues
+                .iter()
+                .filter(|&(&other, _)| other != q)
+                .flat_map(|(_, m)| m.overlapping(phys.span))
+                .map(|(s, _)| s)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(m) = self.fresh.get(&phys.backing) {
+            let fresh = m.overlapping(phys.span).into_iter().map(|(s, ())| s);
+            if elsewhere.is_empty() {
+                skip.extend(fresh);
+            } else {
+                for f in fresh {
+                    let still = crate::span::uncovered(f, &mut elsewhere);
+                    let held: u64 = still.iter().map(|s| s.len()).sum();
+                    self.stats.bytes_in_other_queue += f.len() - held;
+                    skip.extend(still);
+                }
+            }
+        }
+        for part in crate::span::uncovered(phys.span, &mut skip) {
+            let piece = PhysSpan::new(phys.backing, part);
+            out.push((va + (part.start - phys.span.start), piece));
+            self.make_fresh(piece);
+        }
+    }
+
+    /// A decided submission whose copies are in `staging` goes to the card and is
+    /// published: its staging, its execution, its writes in flight, its landing to come.
+    /// `took`: nanoseconds each copy took.
+    fn submit_publish(&mut self, p: Prepared, staging: Staging, took: &[u64]) -> Result<(), MemError> {
+        let Prepared {
+            fence,
+            resolved,
+            copies,
+            check,
+            ..
+        } = p;
+        let Resolved {
+            reads,
+            writes,
+            named,
+            labels,
+        } = resolved;
+        let sub = Submission {
+            fence,
+            ..Submission::default()
+        };
+        for (&(_, piece), &ns) in copies.iter().zip(took) {
+            self.ranges.book_mut().note_copy_in(piece, ns);
+            self.stats.bytes_in += piece.span.len();
         }
         if let Some(wanted) = check {
             self.check_against_card(sub.fence, &wanted, &staging);
@@ -2402,6 +2670,49 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn retire_one_inner(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.retire_one_passed(fence)?;
+        self.land_passed()
+    }
+
+    /// [`Mem::land_begin`]: [`retire_one`](Mem::retire_one) up to its landing, and what
+    /// the landing will ask the card, to fetch outside the lock ([`crate::short`]). With
+    /// nothing to fetch, it lands now.
+    fn land_begin_inner(&mut self, fence: Fence) -> Result<Option<LandOut>, MemError> {
+        self.retire_one_passed(fence)?;
+        let jobs = if self.title.carries_bytes() { self.landing_jobs() } else { Vec::new() };
+        if jobs.is_empty() {
+            return self.land_passed().map(|()| None);
+        }
+        self.stats.short_lands += 1;
+        let spare = self.buffers.lend(jobs.len().min(4));
+        Ok(Some(LandOut {
+            jobs,
+            spare,
+            fetched: Vec::new(),
+            bytes: 0,
+        }))
+    }
+
+    /// [`Mem::land_end`]: lands what passed, as [`retire_one`](Mem::retire_one) does, its
+    /// questions to the card answered from `out` where it holds them.
+    fn land_end_inner(&mut self, out: LandOut) -> Result<(), MemError> {
+        let LandOut { spare, fetched, .. } = out;
+        for b in spare {
+            self.buffers.give(b);
+        }
+        self.fetched = Some(FetchedMap::new(fetched));
+        let landed = self.land_passed();
+        if let Some(m) = self.fetched.take() {
+            for b in m.into_buffers() {
+                self.buffers.give(b);
+            }
+        }
+        landed
+    }
+
+    /// [`retire_one`](Mem::retire_one) before its landing: `fence` passed on its own
+    /// queue, its staging dropped.
+    fn retire_one_passed(&mut self, fence: Fence) -> Result<(), MemError> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
@@ -2427,7 +2738,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.buffers.give(st.into_bytes());
             }
         }
-        self.land_passed()
+        Ok(())
     }
 }
 

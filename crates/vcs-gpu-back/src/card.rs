@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use vcs_mem::{Backing, CardMemory, CardSubmission, Fence, MemError, PAGE_64K, PhysSpan, Span};
+use vcs_mem::{Backing, CardMemory, CardSubmission, Fence, LandSource, MemError, PAGE_64K, PhysSpan, Span};
 // The D3D12 namespace is used by many names here.
 #[allow(clippy::wildcard_imports)]
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1637,6 +1637,27 @@ impl CardMemory for D3d12Card {
         }
         card.read_back.fetch_add(from.span.len(), Ordering::Relaxed);
         Ok(())
+    }
+
+    fn land_source(&self, fence: Fence) -> Option<Arc<dyn LandSource>> {
+        Some(Arc::new(D3d12Source(Arc::clone(&self.0), fence)))
+    }
+}
+
+/// What one passed submission left on the card, for the lander to read back and compare
+/// without `mem`'s lock (`vcs_mem::short`): the card's own answers ([`D3d12Card`]'s
+/// `read_back` and `changed`, which take only this card's state lock while they read).
+/// After its fence is released it answers no more (the plan is gone), so it never reads
+/// another submission's bytes.
+struct D3d12Source(Arc<CardShared>, Fence);
+
+impl LandSource for D3d12Source {
+    fn read_back(&self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        D3d12Card(Arc::clone(&self.0)).read_back(self.1, from, out)
+    }
+
+    fn changed(&self, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        D3d12Card(Arc::clone(&self.0)).changed(self.1, from)
     }
 }
 

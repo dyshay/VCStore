@@ -191,6 +191,16 @@ impl Buffers {
         self.spare.push(b);
     }
 
+    /// Up to `n` kept buffers, the largest first: lent to work done outside `mem`'s lock,
+    /// given back with [`give`](Self::give).
+    pub fn lend(&mut self, n: usize) -> Vec<Vec<u8>> {
+        self.spare.sort_by_key(Vec::capacity);
+        let at = self.spare.len().saturating_sub(n);
+        let lent = self.spare.split_off(at);
+        self.kept -= lent.iter().map(|b| b.capacity() as u64).sum::<u64>();
+        lent
+    }
+
     /// Frees every buffer kept (memory is short).
     pub fn trim(&mut self) {
         self.spare.clear();
@@ -202,6 +212,35 @@ impl Buffers {
     pub const fn kept(&self) -> u64 {
         self.kept
     }
+}
+
+/// What one passed submission left on the card, readable from any thread without
+/// `mem`'s lock ([`CardMemory::land_source`]): the same answers as
+/// [`CardMemory::read_back`] and [`CardMemory::changed`] for that submission. Those
+/// bytes are fixed once the fence has passed and stay readable until
+/// [`CardMemory::release`]; after it, the calls fail (they never read another
+/// submission's bytes).
+pub trait LandSource: Send + Sync {
+    /// [`CardMemory::read_back`] for this submission.
+    ///
+    /// # Errors
+    /// The card's, or released.
+    fn read_back(&self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
+    /// [`CardMemory::changed`] for this submission.
+    ///
+    /// # Errors
+    /// The card's, or released.
+    fn changed(&self, from: PhysSpan) -> Result<Vec<Span>, MemError>;
+}
+
+/// Reads title memory from any thread without `mem`'s lock
+/// ([`TitleMemory::shared_reader`]): the same as [`TitleMemory::read`].
+pub trait TitleRead: Send + Sync {
+    /// [`TitleMemory::read`].
+    ///
+    /// # Errors
+    /// The title side's (an address no longer mapped).
+    fn read(&self, at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
 }
 
 /// The card's copy of title memory.
@@ -278,6 +317,13 @@ pub trait CardMemory {
     /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
     /// a readback buffer made when they are needed, not after every submission).
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
+    /// What passed submission `fence` left, readable without `mem`'s lock, so the lander
+    /// reads it back and compares it outside that lock (`VCSTORE_MEM_SHORT_HOLDS`,
+    /// [`crate::shared`]). `None` (the default): read under the lock, as before.
+    fn land_source(&self, fence: Fence) -> Option<Arc<dyn LandSource>> {
+        let _ = fence;
+        None
+    }
 }
 
 /// A card behind a box (the core picks the device's card or one in RAM at run time).
@@ -318,6 +364,9 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         (**self).read_now(from, out)
     }
+    fn land_source(&self, fence: Fence) -> Option<Arc<dyn LandSource>> {
+        (**self).land_source(fence)
+    }
 }
 
 /// The title's side.
@@ -351,6 +400,12 @@ pub trait TitleMemory {
     /// themselves, by physical span.
     fn carries_bytes(&self) -> bool {
         true
+    }
+    /// A reader of this side for other threads, so a submission's copies are read
+    /// outside `mem`'s lock (`VCSTORE_MEM_SHORT_HOLDS`, [`crate::shared`]). `None` (the
+    /// default): read under the lock, as before.
+    fn shared_reader(&self) -> Option<Arc<dyn TitleRead>> {
+        None
     }
     /// Replaces the little-endian value of `bytes` (4 or 8) bytes at `at` with `f` of it,
     /// and returns the new value: a label whose value depends on the one there. Sides
@@ -631,7 +686,7 @@ pub struct FakeCard {
     pub changed_only: bool,
     /// Per submission: each target, the parts of it the submission wrote, and its bytes
     /// after the submission.
-    snapshots: HashMap<Fence, Vec<Snapshot>>,
+    snapshots: HashMap<Fence, Arc<Vec<Snapshot>>>,
     digests: Vec<(Fence, u64)>,
     executed: Fence,
     passed: Fence,
@@ -721,7 +776,7 @@ impl CardMemory for FakeCard {
             self.pages.read(target, &mut buf);
             snap.push((target, parts, buf));
         }
-        self.snapshots.insert(sub.fence, snap);
+        self.snapshots.insert(sub.fence, Arc::new(snap));
         self.executed = sub.fence;
         Ok(())
     }
@@ -738,28 +793,11 @@ impl CardMemory for FakeCard {
         if fence > self.passed {
             return Err(MemError::Card("read back before its fence passed"));
         }
-        // The last snapshot entry holding `from` is the one written last (labels after
-        // writes).
         let snap = self
             .snapshots
             .get(&fence)
             .ok_or(MemError::Card("no readback for this fence"))?;
-        let (target, parts, bytes) = snap
-            .iter()
-            .rev()
-            .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
-            .ok_or(MemError::Card("not written by this submission"))?;
-        let at = (from.span.start - target.span.start) as usize;
-        out.copy_from_slice(&bytes[at..at + out.len()]);
-        if self.changed_only {
-            let mut kept = vec![0; out.len()];
-            for p in parts.iter().filter_map(|p| p.intersect(from.span)) {
-                let r = (p.start - from.span.start) as usize..(p.end - from.span.start) as usize;
-                kept[r.clone()].copy_from_slice(&out[r]);
-            }
-            out.copy_from_slice(&kept);
-        }
-        Ok(())
+        snapshot_read_back(snap, from, out, self.changed_only)
     }
 
     fn read_back_is_whole(&self) -> bool {
@@ -797,15 +835,15 @@ impl CardMemory for FakeCard {
             .snapshots
             .get(&fence)
             .ok_or(MemError::Card("no readback for this fence"))?;
-        let (_, parts, _) = snap
-            .iter()
-            .rev()
-            .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
-            .ok_or(MemError::Card("not written by this submission"))?;
-        Ok(parts
-            .iter()
-            .filter_map(|p| p.intersect(from.span))
-            .collect())
+        snapshot_changed(snap, from)
+    }
+
+    fn land_source(&self, fence: Fence) -> Option<Arc<dyn LandSource>> {
+        if fence > self.passed {
+            return None;
+        }
+        let snap = Arc::clone(self.snapshots.get(&fence)?);
+        Some(Arc::new(FakeSource(snap, self.changed_only)))
     }
 
     fn release(&mut self, fence: Fence) {
@@ -815,6 +853,112 @@ impl CardMemory for FakeCard {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         self.pages.read(from, out);
         Ok(())
+    }
+}
+
+/// The bytes of `from` in a submission's snapshot: the last target holding it is the one
+/// written last (labels after writes).
+/// `changed_only`: only the bytes the submission changed (zeros elsewhere), as a card
+/// that finds the changes itself reads back ([`CardMemory::read_back_is_whole`]).
+fn snapshot_read_back(snap: &[Snapshot], from: PhysSpan, out: &mut [u8], changed_only: bool) -> Result<(), MemError> {
+    let (target, parts, bytes) = snap
+        .iter()
+        .rev()
+        .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
+        .ok_or(MemError::Card("not written by this submission"))?;
+    let at = (from.span.start - target.span.start) as usize;
+    out.copy_from_slice(&bytes[at..at + out.len()]);
+    if changed_only {
+        let mut kept = vec![0; out.len()];
+        for p in parts.iter().filter_map(|p| p.intersect(from.span)) {
+            let r = (p.start - from.span.start) as usize..(p.end - from.span.start) as usize;
+            kept[r.clone()].copy_from_slice(&out[r]);
+        }
+        out.copy_from_slice(&kept);
+    }
+    Ok(())
+}
+
+/// The parts of `from` a submission's snapshot says it wrote.
+fn snapshot_changed(snap: &[Snapshot], from: PhysSpan) -> Result<Vec<Span>, MemError> {
+    let (_, parts, _) = snap
+        .iter()
+        .rev()
+        .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
+        .ok_or(MemError::Card("not written by this submission"))?;
+    Ok(parts.iter().filter_map(|p| p.intersect(from.span)).collect())
+}
+
+/// [`FakeCard`]'s [`LandSource`]: its snapshot of one submission, shared.
+struct FakeSource(Arc<Vec<Snapshot>>, bool);
+
+impl LandSource for FakeSource {
+    fn read_back(&self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        snapshot_read_back(&self.0, from, out, self.1)
+    }
+
+    fn changed(&self, from: PhysSpan) -> Result<Vec<Span>, MemError> {
+        snapshot_changed(&self.0, from)
+    }
+}
+
+/// The title's memory in RAM, kept by physical address and shared between threads:
+/// [`FakeTitle`] with a [`TitleRead`] for other threads (tests of `mem` under many
+/// threads, [`crate::shared`]). A test's CPU write is [`store`](Self::store).
+#[derive(Clone, Debug, Default)]
+pub struct SharedTitle {
+    /// Its bytes.
+    pub pages: Arc<std::sync::Mutex<Pages>>,
+}
+
+impl SharedTitle {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pages> {
+        self.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Writes `bytes` at `to` (a test's CPU write).
+    pub fn store(&self, to: PhysSpan, bytes: &[u8]) {
+        self.lock().write(to, bytes);
+    }
+
+    /// Reads `out.len()` bytes at `from`.
+    pub fn load(&self, from: PhysSpan, out: &mut [u8]) {
+        self.lock().read(from, out);
+    }
+}
+
+impl TitleMemory for SharedTitle {
+    fn read(&mut self, _at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.lock().read(phys, out);
+        Ok(())
+    }
+
+    fn write(&mut self, _at: Addr, phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
+        self.lock().write(phys, bytes);
+        Ok(())
+    }
+
+    fn shared_reader(&self) -> Option<Arc<dyn TitleRead>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl TitleRead for SharedTitle {
+    fn read(&self, _at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.lock().read(phys, out);
+        Ok(())
+    }
+}
+
+impl Contents for SharedTitle {
+    fn runs(&self, phys: PhysSpan, out: &mut Runs) {
+        self.lock().runs(phys, out);
+    }
+}
+
+impl FakeTitleSide for SharedTitle {
+    fn fill(&mut self, phys: PhysSpan, seed: u64) {
+        self.lock().fill(phys, seed);
     }
 }
 

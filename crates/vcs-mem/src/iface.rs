@@ -454,6 +454,44 @@ pub trait Mem {
     fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
         Err(MemError::FenceNotSubmitted(fence))
     }
+
+    // --- Short holds of a shared `mem`'s lock (`crate::short`) ---------------------------
+
+    /// [`submit_unnamed_writes`](Mem::submit_unnamed_writes) in two holds of the lock:
+    /// this decides it and returns the title bytes to copy, which the caller reads with
+    /// the lock released ([`crate::short::CopyOut::run`]) and gives to
+    /// [`submit_end`](Mem::submit_end). `None`: the submission is made whole already (the
+    /// default, and when there is nothing to copy).
+    fn submit_begin(
+        &mut self,
+        submission: &Submission,
+        unnamed: &[Span],
+    ) -> Result<Option<crate::short::CopyOut>, MemError> {
+        self.submit_unnamed_writes(submission, unnamed).map(|()| None)
+    }
+    /// Ends the submission [`submit_begin`](Mem::submit_begin) began.
+    fn submit_end(&mut self, copied: crate::short::CopyOut) -> Result<(), MemError> {
+        let _ = copied;
+        Err(MemError::Card("a submission ended that was not begun"))
+    }
+    /// [`retire_one`](Mem::retire_one) in two holds of the lock: this notes the fence
+    /// passed and returns what its landing will read from the card, which the caller
+    /// fetches with the lock released ([`crate::short::LandOut::fetch`]) and gives to
+    /// [`land_end`](Mem::land_end). `None`: retired whole already (the default).
+    fn land_begin(&mut self, fence: Fence) -> Result<Option<crate::short::LandOut>, MemError> {
+        self.retire_one(fence).map(|()| None)
+    }
+    /// Ends the landing [`land_begin`](Mem::land_begin) began.
+    fn land_end(&mut self, fetched: crate::short::LandOut) -> Result<(), MemError> {
+        let _ = fetched;
+        Ok(())
+    }
+    /// The shared front this `mem` is a handle of, if it is one: a caller holding a lock
+    /// of its own around this `mem` releases it for the front's short holds
+    /// ([`crate::SharedMem::retire_one`]).
+    fn shared_front(&self) -> Option<std::sync::Arc<crate::SharedMem>> {
+        None
+    }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
     /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;

@@ -179,6 +179,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         self.inner.read_now(from, out)
     }
+
+    fn land_source(&self, fence: Fence) -> Option<Arc<dyn vcs_mem::LandSource>> {
+        self.inner.land_source(fence)
+    }
 }
 
 /// [`MemBridge`] over a `vcs_mem::Mem` whose card is a [`Tap`].
@@ -521,10 +525,18 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
-        let mut mem = self.mem();
-        if let Err(e) = mem.retire_one(Fence(seq)) {
+        // With short holds of a shared `mem` (`VCSTORE_MEM_SHORT_HOLDS`), the retire runs
+        // without this bridge's own lock: the submitting thread takes it for each
+        // submission, and must not wait for the card's read-back done outside `mem`'s.
+        let front = self.mem().shared_front().filter(|f| f.short_holds());
+        let retired = match &front {
+            Some(f) => f.retire_one(Fence(seq)),
+            None => self.mem().retire_one(Fence(seq)),
+        };
+        if let Err(e) = retired {
             self.refused("a retire", &e);
         }
+        let mut mem = self.mem();
         if !performed_on_pass(labels) {
             return;
         }

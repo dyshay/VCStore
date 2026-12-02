@@ -465,7 +465,10 @@ impl FrameThread {
                         // from an answer.
                         // The longest hold of mem's lock in the last 5 s, and where.
                         let (held, longest, at) = vcs_mem::shared::holds::take();
-                        tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
+                        // By holder (the place that took it): time held, holds, longest,
+                        // and how many found it busy and waited, for how long.
+                        let holders = vcs_mem::shared::holds::holders_line(8);
+                        tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), holders = %holders, "mem's lock in the last 5 s");
                         let g = vcs_mem::win::guard_stats::take();
                         tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, "guards in the last 5 s");
                         // Card memory behind title memory (tiles mapped for pages in use).

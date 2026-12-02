@@ -248,8 +248,16 @@ fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() ->
     }
 }
 
-impl TitleMemory for ProcessTitle {
-    fn read(&mut self, at: Addr, _phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+/// The process's pages read from any thread: the OS's copy keeps no state of ours.
+impl crate::card::TitleRead for ProcessTitle {
+    fn read(&self, at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        Self::read_pages(at, phys, out)
+    }
+}
+
+impl ProcessTitle {
+    /// [`TitleMemory::read`]: a copy that fails instead of faulting.
+    fn read_pages(at: Addr, _phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         if out.is_empty() {
             return Ok(());
         }
@@ -269,6 +277,16 @@ impl TitleMemory for ProcessTitle {
         } else {
             Err(unmapped(at, out.len()))
         }
+    }
+}
+
+impl TitleMemory for ProcessTitle {
+    fn read(&mut self, at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        Self::read_pages(at, phys, out)
+    }
+
+    fn shared_reader(&self) -> Option<std::sync::Arc<dyn crate::card::TitleRead>> {
+        Some(std::sync::Arc::new(Self))
     }
 
     fn write(&mut self, at: Addr, _phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {

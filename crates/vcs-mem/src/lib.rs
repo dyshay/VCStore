@@ -35,6 +35,8 @@
 //! 9. **The shared front** ([`shared`]): many threads at once. Calls that only say what
 //!    happened never wait for the submitting thread (journaled while it holds the core),
 //!    and the fault handler takes no lock it holds.
+//!    With short holds ([`short`], `VCSTORE_MEM_SHORT_HOLDS`), the lander's read-backs
+//!    and a submission's copies run with the core released.
 //! 10. **Windows** (`win`): [`Guards`] with `VirtualProtect` and write-watch, the one
 //!     fault handler (guards, and the gaps of the HLE's mapping changes), and the title's
 //!     side ([`TitleMemory`] on the process's own pages, copies that fail instead of
@@ -110,6 +112,7 @@ pub mod range_map;
 pub mod ranges;
 pub mod replay;
 pub mod shared;
+pub mod short;
 pub mod side;
 pub mod space;
 pub mod span;
@@ -121,7 +124,7 @@ pub mod win;
 
 pub use card::{
     CardMemory, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
-    Staging, TitleMemory,
+    LandSource, SharedTitle, Staging, TitleMemory, TitleRead,
 };
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};
 pub use classed::{ClassMem, Config, FakeClassMem, MechStats, Phase};
@@ -135,6 +138,7 @@ pub use range_map::{Piece, RangeMap};
 pub use ranges::{Ranges, Seen};
 pub use replay::{Checks, Harness, ReplayReport, replay, replay_against_oracle, replay_with};
 pub use shared::{FaultRing, SharedCounters, SharedHandle, SharedMem, Told, held_here};
+pub use short::{CopyOut, LandOut};
 pub use side::{SideReader, SideSummary, WithSide};
 pub use space::AddressSpace;
 pub use span::{Addr, Backing, PAGE_64K, PhysSpan, Span};

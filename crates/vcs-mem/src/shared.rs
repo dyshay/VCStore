@@ -19,6 +19,16 @@
 //!
 //! Every way in drains the journal and the ring before its own call, so `mem` sees
 //! things in the order they happened on the threads that saw them.
+//!
+//! **Short holds** (`VCSTORE_MEM_SHORT_HOLDS=1`, off by default while it is measured,
+//! [`SharedMem::short_holds`]): the lander's retire ([`SharedMem::retire_one`]) and a
+//! submission ([`SharedMem::submit`]) take the core twice, for their decisions and their
+//! bookkeeping, and read the card's bytes back, or copy the title's bytes to a staging,
+//! with it released in between. The invariants that keep this exact are in
+//! [`crate::short`]. Off: each holds the core throughout, as before.
+//!
+//! How long the core is held and waited for, by the place that took it, is in [`holds`]
+//! (the run's 5-second line).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -187,6 +197,22 @@ pub struct SharedMem {
     faults_ring: AtomicU64,
     faults_waited: AtomicU64,
     refused: AtomicU64,
+    /// Short holds (module documentation).
+    short: AtomicBool,
+}
+
+/// `VCSTORE_MEM_SHORT_HOLDS=1` (off by default, being measured): the lander's retire and
+/// a submission hold `mem`'s lock only for their decisions and bookkeeping, and read the
+/// card back or copy title bytes with it released ([`crate::short`]). Read once.
+fn short_holds_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VCSTORE_MEM_SHORT_HOLDS").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("mem: short holds of its lock, copies and read-backs outside it (VCSTORE_MEM_SHORT_HOLDS)");
+        }
+        on
+    })
 }
 
 fn unpoison<T>(r: Result<T, PoisonError<T>>) -> T {
@@ -205,20 +231,31 @@ pub fn held_here() -> bool {
 }
 
 /// The core, held: counted on this thread while it lives.
-struct Held<'a>(MutexGuard<'a, Box<dyn Mem + Send>>, std::time::Instant, &'static std::panic::Location<'static>);
+struct Held<'a>(
+    MutexGuard<'a, Box<dyn Mem + Send>>,
+    std::time::Instant,
+    &'static std::panic::Location<'static>,
+    /// How long it was waited for, if it was busy.
+    Option<std::time::Duration>,
+);
 
 impl<'a> Held<'a> {
     #[track_caller]
     fn new(guard: MutexGuard<'a, Box<dyn Mem + Send>>) -> Self {
+        Self::waited(guard, None)
+    }
+
+    #[track_caller]
+    fn waited(guard: MutexGuard<'a, Box<dyn Mem + Send>>, waited: Option<std::time::Duration>) -> Self {
         HOLDING.set(HOLDING.get() + 1);
-        Self(guard, std::time::Instant::now(), std::panic::Location::caller())
+        Self(guard, std::time::Instant::now(), std::panic::Location::caller(), waited)
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         HOLDING.set(HOLDING.get() - 1);
-        holds::held(self.1.elapsed(), self.2);
+        holds::held(self.1.elapsed(), self.2, self.3);
     }
 }
 
@@ -233,13 +270,84 @@ pub mod holds {
     static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
     static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
     static WHERE: Mutex<Option<&'static Location<'static>>> = Mutex::new(None);
+    static BY: Mutex<Vec<Holder>> = Mutex::new(Vec::new());
 
-    pub(super) fn held(took: Duration, at: &'static Location<'static>) {
-        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    /// One place in our code that took the core, since the last [`take_holders`].
+    #[derive(Clone, Copy, Debug)]
+    pub struct Holder {
+        pub at: &'static Location<'static>,
+        /// Holds, their time and the longest.
+        pub holds: u64,
+        pub held_ns: u64,
+        pub longest_ns: u64,
+        /// Holds that found the core busy (contended), and the time they waited for it.
+        pub contended: u64,
+        pub waited_ns: u64,
+    }
+
+    fn ns_of(d: Duration) -> u64 {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn held(took: Duration, at: &'static Location<'static>, waited: Option<Duration>) {
+        let ns = ns_of(took);
         TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
         if ns > LONGEST_NS.load(Ordering::Relaxed) && LONGEST_NS.fetch_max(ns, Ordering::Relaxed) < ns {
             *WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
         }
+        let mut by = BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = if let Some(i) = by.iter().position(|h| std::ptr::eq(h.at, at)) {
+            i
+        } else {
+            by.push(Holder {
+                at,
+                holds: 0,
+                held_ns: 0,
+                longest_ns: 0,
+                contended: 0,
+                waited_ns: 0,
+            });
+            by.len() - 1
+        };
+        let h = &mut by[i];
+        h.holds += 1;
+        h.held_ns += ns;
+        h.longest_ns = h.longest_ns.max(ns);
+        if let Some(w) = waited {
+            h.contended += 1;
+            h.waited_ns += ns_of(w);
+        }
+    }
+
+    /// Every place that took the core since the last call, the longest held first.
+    #[must_use]
+    pub fn take_holders() -> Vec<Holder> {
+        let mut v = std::mem::take(&mut *BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        v.sort_by_key(|h| std::cmp::Reverse(h.held_ns));
+        v
+    }
+
+    /// [`take_holders`] in one line, the `most` longest held: `file:line held ms/holds
+    /// (longest ms), contended n waited ms`.
+    #[must_use]
+    pub fn holders_line(most: usize) -> String {
+        take_holders()
+            .iter()
+            .take(most)
+            .map(|h| {
+                let file = h.at.file().rsplit(['/', '\\']).next().unwrap_or(h.at.file());
+                format!(
+                    "{file}:{} {} ms/{} (longest {} ms), contended {} waited {} ms",
+                    h.at.line(),
+                    h.held_ns / 1_000_000,
+                    h.holds,
+                    h.longest_ns / 1_000_000,
+                    h.contended,
+                    h.waited_ns / 1_000_000
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// The time the core was held in all, the longest hold and where it was taken, since
@@ -283,7 +391,54 @@ impl SharedMem {
             faults_ring: AtomicU64::new(0),
             faults_waited: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            short: AtomicBool::new(short_holds_asked()),
         })
+    }
+
+    /// Whether the lander's retire and submissions take short holds (module
+    /// documentation; `VCSTORE_MEM_SHORT_HOLDS`).
+    #[must_use]
+    pub fn short_holds(&self) -> bool {
+        self.short.load(Ordering::Relaxed)
+    }
+
+    /// Turns short holds on or off (tests; a run reads `VCSTORE_MEM_SHORT_HOLDS`).
+    pub fn set_short_holds(&self, on: bool) {
+        self.short.store(on, Ordering::Relaxed);
+    }
+
+    /// [`Mem::retire_one`], from the lander. With short holds: the core taken to begin the
+    /// landing, released while the card's bytes are read back and compared, taken again
+    /// to land them ([`crate::short`]).
+    ///
+    /// # Errors
+    /// What `mem` refuses.
+    pub fn retire_one(&self, fence: Fence) -> Result<(), MemError> {
+        if !self.short_holds() {
+            return self.with(|m| m.retire_one(fence));
+        }
+        let Some(mut out) = self.with(|m| m.land_begin(fence))? else {
+            return Ok(());
+        };
+        out.fetch();
+        self.with(|m| m.land_end(out))
+    }
+
+    /// [`Mem::submit_unnamed_writes`], from the submitting thread. With short holds: the
+    /// core taken to decide the submission, released while the title's bytes are copied
+    /// to its staging, taken again to publish it ([`crate::short`]).
+    ///
+    /// # Errors
+    /// What `mem` refuses.
+    pub fn submit(&self, submission: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        if !self.short_holds() {
+            return self.with(|m| m.submit_unnamed_writes(submission, unnamed));
+        }
+        let Some(mut out) = self.with(|m| m.submit_begin(submission, unnamed))? else {
+            return Ok(());
+        };
+        out.run();
+        self.with(|m| m.submit_end(out))
     }
 
     /// Gives `mem` back, if this is the last handle.
@@ -326,7 +481,15 @@ impl SharedMem {
 
     #[track_caller]
     fn hold(&self) -> Held<'_> {
-        let mut core = Held::new(unpoison(self.core.lock()));
+        let mut core = match self.core.try_lock() {
+            Ok(g) => Held::new(g),
+            Err(TryLockError::Poisoned(p)) => Held::new(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let t = std::time::Instant::now();
+                let g = unpoison(self.core.lock());
+                Held::waited(g, Some(t.elapsed()))
+            }
+        };
         self.catch_up(&mut core);
         core
     }
@@ -477,6 +640,9 @@ impl Mem for SharedHandle {
         self.0.with(|m| m.unlock(lock))
     }
     fn submit(&mut self, submission: &Submission) -> Result<(), MemError> {
+        if self.0.short_holds() {
+            return self.0.submit(submission, &[]);
+        }
         self.0.with(|m| m.submit(submission))
     }
     // Every method with a default body is forwarded too: the default here would answer
@@ -486,7 +652,7 @@ impl Mem for SharedHandle {
         submission: &Submission,
         unnamed: &[Span],
     ) -> Result<(), MemError> {
-        self.0.with(|m| m.submit_unnamed_writes(submission, unnamed))
+        self.0.submit(submission, unnamed)
     }
     fn submit_on(
         &mut self,
@@ -500,7 +666,26 @@ impl Mem for SharedHandle {
         self.0.with(|m| m.retire(fence))
     }
     fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
-        self.0.with(|m| m.retire_one(fence))
+        self.0.retire_one(fence)
+    }
+    fn submit_begin(
+        &mut self,
+        submission: &Submission,
+        unnamed: &[Span],
+    ) -> Result<Option<crate::short::CopyOut>, MemError> {
+        self.0.with(|m| m.submit_begin(submission, unnamed))
+    }
+    fn submit_end(&mut self, copied: crate::short::CopyOut) -> Result<(), MemError> {
+        self.0.with(|m| m.submit_end(copied))
+    }
+    fn land_begin(&mut self, fence: Fence) -> Result<Option<crate::short::LandOut>, MemError> {
+        self.0.with(|m| m.land_begin(fence))
+    }
+    fn land_end(&mut self, fetched: crate::short::LandOut) -> Result<(), MemError> {
+        self.0.with(|m| m.land_end(fetched))
+    }
+    fn shared_front(&self) -> Option<Arc<SharedMem>> {
+        Some(Arc::clone(&self.0))
     }
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
