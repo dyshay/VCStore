@@ -10,7 +10,11 @@
 //! - **Another texture over it** ([`Why::Overlap`]): a new description whose bytes overlap
 //!   a copy's, and which is not the same texture seen another way (same address,
 //!   dimension, width and height: a view of fewer mips, or of another format of its size,
-//!   keeps both). The title reuses the memory for another texture.
+//!   keeps both). The title reuses the memory for another texture. The old copy is only
+//!   marked then (superseded), and released at a later turn once no direct slot names its
+//!   address ([`ViewCopies::settle`]): a slot still naming it may still be drawn, and
+//!   releasing it made that slot read null, and its copy made again when the slot was
+//!   written again (20,000 copies made again in a boot).
 //! - **Unmapped** ([`Why::Unmapped`]): `mem` no longer maps all of its bytes (checked a
 //!   few copies at a time, [`ViewCopies::sweep`]).
 //! - **A title texture over it** ([`Why::TitleResource`]): the title created a texture
@@ -31,10 +35,14 @@
 //! recorded but not submitted may hold a table naming it), then until every queue has
 //! passed what it had executed then ([`Releases`]).
 //!
-//! **Idle** (`VCSTORE_VIEW_IDLE`): a copy no direct slot names and no table made for a
-//! draw named in [`IDLE_AFTER`] is idle: its title bytes are no longer read and hashed for
-//! changes, nor filled again; once a slot or a table names it again, it is checked at the
-//! next submission. **LRU** (`VCSTORE_VIEW_LRU`, which needs the idle state): while the
+//! **Idle** (`VCSTORE_VIEW_IDLE`): a copy no table made for a draw named (nor a view made
+//! of it) in [`IDLE_AFTER`] is idle: its title bytes are no longer read and hashed for
+//! changes, nor filled again; once a table names it again, it is checked at the next
+//! submission. Direct slots naming it do not keep it busy: the title keeps views of its
+//! whole streaming pool in its heap, so with them nearly no copy went idle (16 % in a
+//! boot). A copy a shader reads only by an index into the direct region is so taken for
+//! idle: it is not filled again while idle (its bytes may go stale), and the LRU still
+//! never releases a copy a direct slot names. **LRU** (`VCSTORE_VIEW_LRU`, which needs the idle state): while the
 //! live copies take more bytes than the cap (the card's local budget, less what the rest
 //! of the process uses there and [`HEADROOM`]), idle copies are released, the longest idle
 //! first. A copy released wrongly is made and filled again when a view names it.
@@ -110,6 +118,8 @@ pub struct ViewCounters {
     /// Idle now, and copies woken (named again while idle).
     pub idle: u64,
     pub woken: u64,
+    /// Superseded copies kept because a direct slot still names them (now).
+    pub superseded_kept: u64,
     /// The cap on the copies' bytes (`VCSTORE_VIEW_LRU`; 0: none known).
     pub cap: u64,
 }
@@ -122,6 +132,8 @@ struct Copy {
     named: Instant,
     idle: bool,
     doomed: Option<Why>,
+    /// Another texture's description overlaps it: released once no direct slot names it.
+    superseded: bool,
 }
 
 /// The copies' bookkeeping (module documentation). No device: `D3d12Host` acts on what
@@ -136,6 +148,9 @@ pub struct ViewCopies {
     longest: u64,
     next: u32,
     doomed: Vec<ResourceId>,
+    /// Copies another texture's description overlaps, released at a turn once no direct
+    /// slot names them ([`Self::settle`]).
+    superseded: Vec<ResourceId>,
     /// The generation of the views of each address where a copy was released.
     generations: HashMap<u64, u32>,
     released_generations: u32,
@@ -196,6 +211,7 @@ impl ViewCopies {
             longest: 0,
             next: 0,
             doomed: Vec::new(),
+            superseded: Vec::new(),
             generations: HashMap::new(),
             released_generations: 0,
             tombstones: HashMap::new(),
@@ -240,10 +256,15 @@ impl ViewCopies {
                 self.counters.revived += 1;
                 continue;
             }
-            self.doom(o, Why::Overlap);
+            if let Some(c) = self.copies.get_mut(&o)
+                && !c.superseded
+            {
+                c.superseded = true;
+                self.superseded.push(o);
+            }
         }
         self.by_key.insert(key, id);
-        self.copies.insert(id, Copy { key, end, bytes, named: now, idle: false, doomed: None });
+        self.copies.insert(id, Copy { key, end, bytes, named: now, idle: false, doomed: None, superseded: false });
         self.by_start.entry(start).or_default().push(id);
         self.longest = self.longest.max(end - start);
         self.counters.live += 1;
@@ -267,6 +288,25 @@ impl ViewCopies {
             c.doomed = Some(why);
             self.doomed.push(id);
         }
+    }
+
+    /// The superseded copies no direct slot names now (`referenced`) are released; the
+    /// others wait for a later turn.
+    pub fn settle(&mut self, referenced: &dyn Fn(u64) -> bool) {
+        let mut kept = Vec::new();
+        for id in std::mem::take(&mut self.superseded) {
+            let Some(c) = self.copies.get(&id) else { continue };
+            if c.doomed.is_some() {
+                continue;
+            }
+            if referenced(c.key.0) {
+                kept.push(id);
+            } else {
+                self.doom(id, Why::Overlap);
+            }
+        }
+        self.counters.superseded_kept = kept.len() as u64;
+        self.superseded = kept;
     }
 
     /// Slots or tables named the views at `addresses`: their copies are in use. The copies
@@ -309,14 +349,9 @@ impl ViewCopies {
 
     /// Looks at the next [`SWEEP`] copies (from where the last sweep stopped, by address):
     /// those `unmapped` says `mem` no longer maps all of are released; with idle copies on, a
-    /// copy is idle when `referenced` finds no direct slot naming its address and it was
-    /// not named for [`Self::idle_after`]. The copies that went idle and those that woke.
-    pub fn sweep(
-        &mut self,
-        now: Instant,
-        referenced: &dyn Fn(u64) -> bool,
-        unmapped: &mut Unmapped<'_>,
-    ) -> (Vec<ResourceId>, Vec<ResourceId>) {
+    /// copy is idle when no table or view named it for [`Self::idle_after`]. The copies that
+    /// went idle and those that woke.
+    pub fn sweep(&mut self, now: Instant, unmapped: &mut Unmapped<'_>) -> (Vec<ResourceId>, Vec<ResourceId>) {
         let mut picked: Vec<(ResourceId, u64)> = Vec::with_capacity(SWEEP);
         let from = self.cursor;
         let mut next = None;
@@ -337,7 +372,7 @@ impl ViewCopies {
         let spans: Vec<(u64, u64)> = picked.iter().map(|&(id, start)| (start, self.copies.get(&id).map_or(start + 1, |c| c.end))).collect();
         let gone = if spans.is_empty() { Vec::new() } else { unmapped(&spans) };
         let (mut slept, mut woke) = (Vec::new(), Vec::new());
-        for (k, &(id, start)) in picked.iter().enumerate() {
+        for (k, &(id, _)) in picked.iter().enumerate() {
             if gone.get(k).copied().unwrap_or(false) {
                 self.doom(id, Why::Unmapped);
                 continue;
@@ -347,7 +382,7 @@ impl ViewCopies {
             if c.doomed.is_some() {
                 continue;
             }
-            let idle = !referenced(start) && now.saturating_duration_since(c.named) >= after;
+            let idle = now.saturating_duration_since(c.named) >= after;
             if idle != c.idle {
                 c.idle = idle;
                 if idle {

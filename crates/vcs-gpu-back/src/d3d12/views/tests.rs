@@ -25,12 +25,12 @@ fn an_overlapping_description_retires_the_old_copy() {
     let fewer = v.ask(key(0x10_0000, 256, 1, 28), 0x4_0000, now);
     let other_format = v.ask(key(0x10_0000, 256, 9, 29), 0x5_0000, now);
     assert!(matches!(fewer, Asked::New(_)) && matches!(other_format, Asked::New(_)));
-    assert!(v.take_doomed(now).is_empty(), "the same texture seen another way");
+    assert!({ v.settle(&never); v.take_doomed(now) }.is_empty(), "the same texture seen another way");
     assert_eq!(v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now), Asked::Made { id: a, woke: false });
     // Another texture, starting inside the first one's bytes.
     assert_eq!(v.generation(0x10_0000), 0);
     let b = v.ask(key(0x12_0000, 128, 1, 28), 0x1_0000, now).id();
-    let gone = v.take_doomed(now);
+    let gone = { v.settle(&never); v.take_doomed(now) };
     let mut ids: Vec<u32> = gone.iter().map(|g| g.0.0).collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![a.0, fewer.id().0, other_format.id().0]);
@@ -42,7 +42,7 @@ fn an_overlapping_description_retires_the_old_copy() {
     assert_eq!((c.live, c.live_bytes, c.released), (1, 0x1_0000, [3, 0, 0, 0]));
     // Bytes that do not overlap: nothing released.
     v.ask(key(0x13_0000, 128, 1, 28), 0x1_0000, now);
-    assert!(v.take_doomed(now).is_empty());
+    assert!({ v.settle(&never); v.take_doomed(now) }.is_empty());
     let _ = b;
 }
 
@@ -55,24 +55,45 @@ fn two_textures_used_together_are_kept_together() {
     let (large, small) = (key(0x20_0000, 256, 1, 28), key(0x20_0000, 64, 1, 28));
     v.ask(large, 0x4_0000, now);
     v.ask(small, 0x4000, now);
-    assert_eq!(v.take_doomed(now).len(), 1, "the large one released for the small one");
+    assert_eq!({ v.settle(&never); v.take_doomed(now) }.len(), 1, "the large one released for the small one");
     let generation = v.generation(0x20_0000);
     v.ask(large, 0x4_0000, now);
-    assert!(v.take_doomed(now).is_empty(), "the large one again: kept with the small one");
+    assert!({ v.settle(&never); v.take_doomed(now) }.is_empty(), "the large one again: kept with the small one");
     assert_eq!(v.counters().revived, 1);
     for _ in 0..3 {
         v.ask(small, 0x4000, now);
         v.ask(large, 0x4_0000, now);
-        assert!(v.take_doomed(now).is_empty());
+        assert!({ v.settle(&never); v.take_doomed(now) }.is_empty());
     }
     assert_eq!(v.generation(0x20_0000), generation);
     // Long after, the tombstone is gone: a release again.
     let (first, second) = (key(0x30_0000, 256, 1, 28), key(0x30_0000, 64, 1, 28));
     v.ask(first, 0x4_0000, now);
     v.ask(second, 0x4000, now);
-    assert_eq!(v.take_doomed(now).len(), 1);
+    assert_eq!({ v.settle(&never); v.take_doomed(now) }.len(), 1);
     v.ask(first, 0x4_0000, now + TOMBSTONE_FOR + Duration::from_secs(1));
-    assert_eq!(v.take_doomed(now).len(), 1, "the second released for the first");
+    assert_eq!({ v.settle(&never); v.take_doomed(now) }.len(), 1, "the second released for the first");
+}
+
+/// A copy another texture's description overlaps is released only once no direct slot
+/// names its address: a slot naming it may still be drawn.
+#[test]
+fn a_superseded_copy_waits_for_no_direct_slot_to_name_it() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new(None, false);
+    let old = v.ask(key(0x70_0000, 256, 1, 28), 0x4_0000, now).id();
+    v.ask(key(0x71_0000, 64, 1, 28), 0x4000, now);
+    let named = std::cell::Cell::new(true);
+    let referenced = |a: u64| a == 0x70_0000 && named.get();
+    for _ in 0..3 {
+        v.settle(&referenced);
+        assert!(v.take_doomed(now).is_empty(), "a direct slot names it");
+    }
+    assert_eq!(v.counters().superseded_kept, 1);
+    named.set(false);
+    v.settle(&referenced);
+    assert_eq!(v.take_doomed(now).iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(), vec![(old, Why::Overlap)]);
+    assert_eq!(v.counters().superseded_kept, 0);
 }
 
 /// Unmapped copies and copies under a new title texture are released; the sweep goes
@@ -91,43 +112,43 @@ fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
         spans.iter().map(|s| s.0 == 0x100_0000 + 5 * 0x1_0000).collect()
     };
     for _ in 0..3 {
-        v.sweep(now, &never, &mut unmapped);
+        v.sweep(now, &mut unmapped);
     }
     // Two sweeps and the 7 left, then round from the first again.
     assert_eq!(asked, 3 * SWEEP, "a sweep at a time");
     assert!(n < 3 * SWEEP as u64);
     v.title_textures(&[(0x100_0000 + 9 * 0x1_0000 + 0x100, 0x100_0000 + 9 * 0x1_0000 + 0x200)], &|a| a == 0x100_0000 + 9 * 0x1_0000);
     v.title_textures(&[(0x100_0000 + 10 * 0x1_0000, 0x100_0000 + 11 * 0x1_0000)], &never);
-    let gone = v.take_doomed(now);
+    let gone = { v.settle(&never); v.take_doomed(now) };
     assert_eq!(gone.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>(), vec![(Why::Unmapped, 0x100_0000 + 5 * 0x1_0000), (Why::TitleResource, 0x100_0000 + 9 * 0x1_0000)]);
     assert_eq!(v.counters().released, [0, 1, 1, 0]);
 }
 
-/// With idle copies on: a copy no direct slot names and no table named lately goes idle;
-/// naming it again wakes it; one a direct slot names never goes idle.
+/// With idle copies on: a copy no table named lately goes idle, whether a direct slot names
+/// it or not; naming it again wakes it.
 #[test]
 fn copies_named_by_nothing_go_idle_and_wake_when_named() {
     let now = Instant::now();
     let mut v = ViewCopies::new(Some(IDLE_AFTER), false);
     let a = v.ask(key(0x40_0000, 64, 1, 28), 0x4000, now).id();
     let b = v.ask(key(0x50_0000, 64, 1, 28), 0x4000, now).id();
-    let referenced = |addr: u64| addr == 0x50_0000;
-    let (slept, woke) = v.sweep(now + Duration::from_millis(100), &referenced, &mut mapped);
+    let (slept, woke) = v.sweep(now + Duration::from_millis(100), &mut mapped);
     assert!(slept.is_empty() && woke.is_empty(), "named lately");
     let later = now + IDLE_AFTER + Duration::from_millis(1);
-    let (slept, _) = v.sweep(later, &referenced, &mut mapped);
-    assert_eq!(slept, vec![a], "b: a direct slot names it");
-    assert_eq!(v.counters().idle, 1);
-    assert_eq!(v.named(&[0x40_0000], later), vec![a]);
+    let (slept, _) = v.sweep(later, &mut mapped);
+    assert_eq!(slept, vec![a, b]);
+    assert_eq!(v.counters().idle, 2);
+    assert_eq!(v.named(&[0x40_0000, 0x50_0000], later), vec![a, b]);
     assert_eq!(v.counters().idle, 0);
-    let (slept, _) = v.sweep(later + IDLE_AFTER * 2, &referenced, &mut mapped);
+    v.named(&[0x50_0000], later + IDLE_AFTER * 2);
+    let (slept, _) = v.sweep(later + IDLE_AFTER * 2, &mut mapped);
     assert_eq!(slept, vec![a]);
     assert_eq!(v.ask(key(0x40_0000, 64, 1, 28), 0x4000, later), Asked::Made { id: a, woke: true });
-    assert_eq!(v.counters().woken, 2);
+    assert_eq!(v.counters().woken, 3);
     // Off: nothing goes idle.
     let mut off = ViewCopies::new(None, false);
     off.ask(key(0x40_0000, 64, 1, 28), 0x4000, now);
-    assert_eq!(off.sweep(later + IDLE_AFTER * 9, &never, &mut mapped), (vec![], vec![]));
+    assert_eq!(off.sweep(later + IDLE_AFTER * 9, &mut mapped), (vec![], vec![]));
     let _ = b;
 }
 
@@ -144,7 +165,7 @@ fn over_the_cap_the_longest_idle_go_first() {
     let late = now + IDLE_AFTER * 4;
     // The last one is in use.
     v.named(&[0x60_0000 + 3 * 0x10_0000], late);
-    v.sweep(late, &never, &mut mapped);
+    v.sweep(late, &mut mapped);
     assert_eq!(v.counters().idle, 3);
     // 4 MiB live, all the card uses: a cap of 2 MiB.
     v.set_budget(HEADROOM + (2 << 20), 4 << 20);
@@ -161,7 +182,7 @@ fn over_the_cap_the_longest_idle_go_first() {
         ids.push(v.ask(key(0x60_0000 + k * 0x10_0000, 64, 1, 28), 1 << 20, now + Duration::from_millis(k)).id());
     }
     v.named(&[0x60_0000 + 3 * 0x10_0000], late);
-    v.sweep(late, &never, &mut mapped);
+    v.sweep(late, &mut mapped);
     v.set_budget(HEADROOM + (2 << 20), 4 << 20);
     v.over_cap(&never);
     let gone = v.take_doomed(late);
@@ -172,7 +193,7 @@ fn over_the_cap_the_longest_idle_go_first() {
     // Without the LRU, nothing.
     let mut off = ViewCopies::new(Some(IDLE_AFTER), false);
     off.ask(key(0x60_0000, 64, 1, 28), 1 << 30, now);
-    off.sweep(late, &never, &mut mapped);
+    off.sweep(late, &mut mapped);
     off.set_budget(HEADROOM + 1, 1 << 30);
     off.over_cap(&never);
     assert!(off.take_doomed(late).is_empty());
