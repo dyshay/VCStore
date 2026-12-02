@@ -38,7 +38,9 @@ impl Gap {
     #[must_use = "the gap closes when this is dropped"]
     pub fn open(ranges: Vec<(usize, usize)>) -> Self {
         super::handler::install();
-        let id = NEXT.fetch_add(1, Ordering::Relaxed) as u64;
+        // Counted before anything is unmapped: a fault handler that looked at no change
+        // sees this one began ([`opened`]).
+        let id = NEXT.fetch_add(1, Ordering::SeqCst) as u64;
         RANGES.lock().unwrap_or_else(PoisonError::into_inner).push((id, ranges));
         OPEN.fetch_add(1, Ordering::SeqCst);
         MINE.set(MINE.get() + 1);
@@ -62,6 +64,12 @@ fn in_a_gap(ranges: &[(u64, Vec<(usize, usize)>)], at: usize) -> bool {
         .iter()
         .flat_map(|(_, r)| r)
         .any(|&(base, len)| (base..base + len).contains(&at))
+}
+
+/// How many changes have been opened so far (fault handler: whether one began while it
+/// looked).
+pub(super) fn opened() -> usize {
+    NEXT.load(Ordering::SeqCst)
 }
 
 /// What the handler does with a fault at `at`.

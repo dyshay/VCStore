@@ -221,11 +221,22 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let access = Access::from_code(record.ExceptionInformation[0]);
     let at = record.ExceptionInformation[1];
-    if matches!(gap::wait_out(at), Seen::Waited) {
-        counted(0);
-        return CONTINUE_EXECUTION;
+    // A change of mapping that begins after the gap was looked at may take the page away
+    // before the OS is asked: the page is closed and no guard of ours, though the title
+    // never gave it up. Looked at again then, so its gap is waited out.
+    let mut answer = Answer::NotOurs;
+    for _ in 0..64 {
+        let opened = gap::opened();
+        if matches!(gap::wait_out(at), Seen::Waited) {
+            counted(0);
+            return CONTINUE_EXECUTION;
+        }
+        answer = respond(at as u64, access, &mut || {});
+        if answer != Answer::NotOurs || gap::opened() == opened {
+            break;
+        }
     }
-    match respond(at as u64, access, &mut || {}) {
+    match answer {
         Answer::Guard { read_only } => {
             counted(if read_only { 1 } else { 2 });
             CONTINUE_EXECUTION
