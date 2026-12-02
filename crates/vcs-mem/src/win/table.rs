@@ -157,6 +157,22 @@ pub fn replace(at: u64, from: Entry, to: Entry) -> bool {
     done
 }
 
+/// Notes `entry` for the page holding `at` if nothing is noted there (compare and swap
+/// from [`Entry::Free`]): whether it was. An entry of ours, or a fault handler's claim,
+/// stays.
+#[must_use]
+#[track_caller]
+pub fn note_if_free(at: u64, entry: Entry) -> bool {
+    let Some((t, i)) = index(at) else { return false };
+    let done = leaf_or_make(t)[i]
+        .compare_exchange(0, entry.encode(), Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if done {
+        super::ring::record(super::ring::Kind::Replaced, at, 1, entry.encode(), std::panic::Location::caller());
+    }
+    done
+}
+
 /// Forgets the page holding `at` if no guard of ours is over it (its own protection may
 /// not be its own any more: the page shows other memory, or none).
 #[track_caller]

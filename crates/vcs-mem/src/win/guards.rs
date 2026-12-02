@@ -578,6 +578,25 @@ impl Guards for WinGuards {
     }
 }
 
+/// The HLE mapped a view over `[at, at + len)` with the host protection `protect`: its
+/// pages with nothing noted are noted open with it, so that a guard put on them later
+/// asks the OS nothing (the view is a region of its own: each view cost a question when
+/// first guarded). Only where nothing is noted: an entry of ours or a fault handler's
+/// claim stays, and a guard put on meanwhile keeps its entry.
+pub fn title_mapped(at: u64, len: u64, protect: u32) {
+    let Some(va) = Span::at(at, len) else { return };
+    if protect & table::PROTECT_MASK != protect || protect == 0 {
+        return;
+    }
+    let mut seeded = 0;
+    for page in pages(va) {
+        if table::note_if_free(page, Entry::Open(protect)) {
+            seeded += 1;
+        }
+    }
+    stats::seeded(seeded);
+}
+
 /// The title changed the protection of `[at, at + len)` (the HLE, after its own
 /// `VirtualProtect`): the pages the table knows keep the new protection as their own,
 /// and guarded ones get the guard back on top. The OS is asked once per region of pages
@@ -874,6 +893,31 @@ mod tests {
         assert_eq!(now(later + PAGE), PAGE_READONLY, "from the table, not asked");
         os.set_guard(Span::new(base, base + len), Guard::Open);
         free(&mut os, base, len);
+    }
+
+    /// A view the HLE just mapped is noted open with the protection it was mapped with:
+    /// the first guard on it asks the OS nothing (here the OS was changed behind the
+    /// table's back to tell). An entry of ours already there is kept.
+    #[test]
+    fn a_mapped_view_is_guarded_without_a_question() {
+        let mut os = WinGuards::default();
+        let base = alloc(2 * BLOCK);
+        let (first, second) = (Span::new(base, base + BLOCK), Span::new(base + BLOCK, base + 2 * BLOCK));
+        os.set_guard(second, Guard::ReadOnly);
+        title_mapped(base, 2 * BLOCK, PAGE_READWRITE);
+        assert_eq!(table::get(base + PAGE), Entry::Open(PAGE_READWRITE));
+        assert_eq!(
+            table::get(base + BLOCK),
+            Entry::ReadOnly { own: PAGE_READWRITE, head: true },
+            "a guard of ours stays"
+        );
+        assert!(protect(base + 3 * PAGE, PAGE, PAGE_EXECUTE_READWRITE));
+        os.set_guard(first, Guard::ReadOnly);
+        assert_eq!(now(base + 3 * PAGE), PAGE_READONLY, "from the table, not asked");
+        assert_eq!(now(base + BLOCK + PAGE), PAGE_READONLY);
+        os.set_guard(Span::new(base, base + 2 * BLOCK), Guard::Open);
+        assert_eq!(now(base + 3 * PAGE), PAGE_READWRITE, "the protection it was mapped with");
+        free(&mut os, base, 2 * BLOCK);
     }
 
     #[test]

@@ -2933,6 +2933,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some(slice) if done => {
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
+                noted_mapped(op.at, PAGE);
                 mem::view_mapped(op.at, PAGE, slice.section.handle as u64, (slice.index * PAGE) as u64, Protection::READ_WRITE);
                 physical.views.insert(op.at, (PAGE, slice));
             }
@@ -3078,10 +3079,17 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
         return false;
     }
     shown_mut().note(base, len, &slice);
+    noted_mapped(base, len);
     // What the range shows now, read-write.
     mem::view_mapped(base, len, slice.section.handle as u64, (slice.index * PAGE) as u64, Protection::READ_WRITE);
     physical.views.insert(base, (len, slice));
     true
+}
+
+/// `mem`'s guard table is told the protection a view was just mapped with
+/// ([`show_as`]: read-write), so a guard put on it later asks the host nothing.
+fn noted_mapped(base: usize, len: usize) {
+    vcs_mem::win::title_mapped(base as u64, len as u64, PAGE_READWRITE);
 }
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
