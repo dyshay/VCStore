@@ -57,8 +57,20 @@ pub struct Counters {
     pub unknown_reach: u32,
     /// Bytes reached by unnamed writes.
     pub unnamed_bytes: u64,
+    /// Root views at address 0 (a null view: the shader reads zeros and its writes go
+    /// nowhere): they name no memory ([`null_root_views`]).
+    pub null_root_views: u32,
     /// The stream was damaged: the commands stop where it was.
     pub damaged: bool,
+}
+
+/// Root views at address 0 the builds met, for the run's line ([`null_root_views`]).
+static NULL_ROOT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Root views at address 0 met since the last call (they name no memory).
+#[must_use]
+pub fn null_root_views() -> u64 {
+    NULL_ROOT_VIEWS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A list built from its stream.
@@ -583,6 +595,7 @@ impl Builder<'_> {
         for (slot, value) in &args {
             match *value {
                 RootValue::Constants { .. } => {}
+                RootValue::Cbv(a) | RootValue::Srv(a) | RootValue::Uav(a) if self.null_root(a) => {}
                 RootValue::Cbv(a) => {
                     let reach = self.reach(a).min(CBV_MAX);
                     u.read_at(a, reach);
@@ -625,6 +638,19 @@ impl Builder<'_> {
                 }
             }
         }
+    }
+
+    /// A root view at `addr` names no memory when its address is 0 (a null view, which
+    /// a title binds where a program does not use the slot): counted, here and for the
+    /// run's line. Before, its guessed reach named `0..64 KiB`, which `mem` does not map,
+    /// and `mem` refused the whole submission.
+    fn null_root(&mut self, addr: u64) -> bool {
+        if addr != 0 {
+            return false;
+        }
+        self.counters.null_root_views += 1;
+        NULL_ROOT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Bytes a view at `addr` may reach: to its resource's end, or a guess.

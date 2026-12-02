@@ -502,3 +502,27 @@ fn a_damaged_stream_stops_where_it_is_damaged() {
     assert!(b.counters.damaged);
     assert_eq!(b.list.len(), 1);
 }
+
+/// Null root views (address 0, bound where a program does not use the slot) name no
+/// memory: before, their guessed reach named `0..64 KiB`, which `mem` does not map, and
+/// it refused the whole submission, labels with it.
+#[test]
+fn null_root_views_name_no_memory() {
+    let o = objects();
+    let mut calls = graphics_state();
+    for (slot, value) in [(0, RootValue::Cbv(0)), (1, RootValue::Uav(0)), (3, RootValue::Srv(0))] {
+        calls.push(Call::SetRoot { bind: Bind::Graphics, slot, value });
+    }
+    calls.push(draw_indexed());
+    let built = build(&stream_of(&calls), &o);
+    let (w, _) = &works(&built.list)[0];
+    let m = &w.memory;
+    let at_zero = |s: &Span| s.start < 0x1_0000;
+    assert!(!m.reads.iter().any(at_zero), "{:?}", m.reads);
+    assert!(!m.unnamed.iter().any(at_zero), "{:?}", m.unnamed);
+    assert!(!m.writes.iter().any(at_zero), "{:?}", m.writes);
+    assert_eq!(built.counters.null_root_views, 3);
+    // The other inputs are named as before.
+    assert!(m.reads.contains(&span(0x30_0000, 0x800)));
+    assert!(m.reads.contains(&span(0x70_0000, 0x4000)));
+}

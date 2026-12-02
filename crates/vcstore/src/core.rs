@@ -330,6 +330,10 @@ impl FrameThread {
                         if let Some(e) = &encoded {
                             tracing::info!("encoded: {e}");
                         }
+                        let null_root_views = vcs_gpu_front::build::null_root_views();
+                        if null_root_views > 0 {
+                            tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");
+                        }
                         // Card memory behind title memory (tiles mapped for pages in use).
                         if let Some(c) = &card {
                             let n = c.counters();
