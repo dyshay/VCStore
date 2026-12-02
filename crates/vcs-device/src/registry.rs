@@ -35,6 +35,9 @@ pub struct Registry {
     numbers: RwLock<HashMap<usize, u32>>,
     /// Render-target and depth views by the address of their descriptor.
     views: RwLock<HashMap<u64, TargetView>>,
+    /// Every resource span ever added, by start (the furthest end), for the census of
+    /// views made from memory: an address a released resource held.
+    ever: RwLock<BTreeMap<u64, u64>>,
     /// Spans where a texture was added or removed since [`Registry::take_moved`] last
     /// ran, at most [`MOVED_KEPT`] (then [`Registry::moved_lost`] counts the rest).
     moved: RwLock<Vec<Span>>,
@@ -71,6 +74,7 @@ impl Registry {
             },
         );
         write(&self.by_start).entry(span.start).or_default().push((span.end, id));
+        write(&self.ever).entry(span.start).and_modify(|e| *e = (*e).max(span.end)).or_insert(span.end);
         if kind == ResKind::Texture {
             self.moved(span);
         }
@@ -97,6 +101,13 @@ impl Registry {
     /// [`take_moved`](Self::take_moved) calls.
     pub fn moved_lost(&self) -> u64 {
         self.moved_lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether a resource ever held `addr` (looking at the 64 spans that start nearest
+    /// below it: a census, not an answer to act on).
+    #[must_use]
+    pub fn ever_held(&self, addr: u64) -> bool {
+        read(&self.ever).range(..=addr).rev().take(64).any(|(_, &end)| addr < end)
     }
 
     /// The title released resource `id`.

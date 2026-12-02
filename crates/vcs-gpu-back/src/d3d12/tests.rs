@@ -719,8 +719,8 @@ fn device_makes_and_fills_a_texture_for_an_image_view_with_no_resource() {
     let vcs_desc::View::Image(view) = vcs_desc::decode_view(words).expect("decoded") else { panic!("an image") };
     let desc = fill::desc_of_view(&view).expect("described");
     assert_eq!((desc.width, desc.height, desc.format, desc.layout, desc.address), (64, 64, 28, 0x100 | 5, address));
-    let (id, copy) = host.view_texture(desc).expect("made");
-    assert_eq!(host.view_texture(desc).expect("again").0, id, "one texture per description");
+    let (id, copy) = host.view_texture(desc, ViewAddress::NeverResource).expect("made");
+    assert_eq!(host.view_texture(desc, ViewAddress::NeverResource).expect("again").0, id, "one texture per description");
     host.before_segment(q);
     let back = super::buffer(&device, u64::from(256 * height), D3D12_HEAP_TYPE_READBACK).expect("readback");
     let rec = host.open(HostKind::Direct).expect("open");
@@ -815,4 +815,22 @@ fn device_read_only_copies_are_writable_where_the_format_allows() {
     }
     assert_eq!(host.fill_counters().fills, filled, "its title bytes changed: not filled again");
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// The census of view copies counts them by where their address lies, the addresses with
+/// more than one and what differs between them, and those asked for lately. No device.
+#[test]
+fn the_view_census_counts_by_address_and_by_what_differs() {
+    let mut c = ViewCensus::default();
+    let key = |mips: u16, format: u32| (0x1000u64, 3u32, 256u64, 256u32, 1u16, mips, format, 0x100u32);
+    c.made(ResourceId(VIEW_TEXTURES), key(9, 28), ViewAddress::LiveResource, 1 << 20);
+    c.made(ResourceId(VIEW_TEXTURES + 1), key(1, 28), ViewAddress::LiveResource, 1 << 20);
+    c.made(ResourceId(VIEW_TEXTURES + 2), key(1, 29), ViewAddress::ReleasedResource, 1 << 20);
+    let other = (0x9000u64, 3u32, 64u64, 64u32, 1u16, 1u16, 28u32, 0x100u32);
+    c.made(ResourceId(VIEW_TEXTURES + 3), other, ViewAddress::NeverResource, 1 << 20);
+    assert_eq!(c.made, [2, 1, 1]);
+    assert_eq!(c.shared_addresses, 1, "one address, three descriptions");
+    assert_eq!(c.differs, [0, 0, 0, 0, 1, 1, 0], "mips once, then the format once");
+    let line = c.line(Duration::from_secs(10));
+    assert!(line.contains("asked for in the last 10 s 4 of 4"), "{line}");
 }

@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vcs_graph::{Plane, ResourceId, TimeSource};
 use vcs_mem::{PhysSpan, Staging};
@@ -224,6 +224,8 @@ pub struct D3d12Host {
     read_only: fill::ReadOnly,
     /// Host textures for image views made from memory, by description.
     view_textures: Mutex<HashMap<ViewTextureKey, ResourceId>>,
+    /// What those are made for ([`ViewCensus`]).
+    view_census: Mutex<ViewCensus>,
     /// Debug-layer message kinds reported so far ([`Self::debug_report`]).
     debug_seen: Mutex<std::collections::HashSet<i32>>,
 }
@@ -231,6 +233,71 @@ pub struct D3d12Host {
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
 /// layout.
 type ViewTextureKey = (u64, u32, u64, u32, u16, u16, u32, u32);
+
+/// Where the address of an image view made from memory lies, for [`ViewCensus`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewAddress {
+    /// Inside a resource the title has now.
+    LiveResource,
+    /// Inside one it released.
+    ReleasedResource,
+    /// In no resource the title ever made.
+    NeverResource,
+}
+
+/// The census of the host textures made for image views from memory: how many and how
+/// many bytes by where their address lies; addresses with more than one (and which part
+/// of the description differs from the last one made there); and how many were asked for
+/// by a view made lately. Copies are never released, so made is live.
+#[derive(Default)]
+struct ViewCensus {
+    made: [u64; 3],
+    bytes: [u64; 3],
+    /// The last description made at each address and how many were, and the addresses
+    /// with more than one.
+    last: HashMap<u64, (ViewTextureKey, u32)>,
+    shared_addresses: u64,
+    /// Counts of the part that differs from the address's last description: dimension,
+    /// width, height, layers, mips, format, layout.
+    differs: [u64; 7],
+    /// When each was last asked for (a view of it made).
+    asked: HashMap<ResourceId, Instant>,
+}
+
+impl ViewCensus {
+    fn made(&mut self, id: ResourceId, key: ViewTextureKey, at: ViewAddress, bytes: u64) {
+        let k = at as usize;
+        self.made[k] += 1;
+        self.bytes[k] += bytes;
+        let (last, n) = self.last.entry(key.0).or_insert((key, 0));
+        *n += 1;
+        let old = std::mem::replace(last, key);
+        if *n == 2 {
+            self.shared_addresses += 1;
+        }
+        if *n >= 2 {
+            let fields = [old.1 != key.1, old.2 != key.2, old.3 != key.3, old.4 != key.4, old.5 != key.5, old.6 != key.6, old.7 != key.7];
+            for (n, d) in self.differs.iter_mut().zip(fields) {
+                *n += u64::from(d);
+            }
+        }
+        self.asked.insert(id, Instant::now());
+    }
+
+    fn line(&self, within: Duration) -> String {
+        let lately = self.asked.values().filter(|t| t.elapsed() <= within).count();
+        format!(
+            "view copies made {:?} (live, released, never a resource), bytes {:?} MiB, addresses with more than one {}, differing in [dimension, width, height, layers, mips, format, layout] {:?}, asked for in the last {} s {} of {}",
+            self.made,
+            self.bytes.map(|b| b >> 20),
+            self.shared_addresses,
+            self.differs,
+            within.as_secs(),
+            lately,
+            self.asked.len()
+        )
+    }
+}
 
 /// The first number of the host's own textures for image views made from memory (above
 /// the title's resources' numbers).
@@ -287,6 +354,7 @@ impl D3d12Host {
             timers: timing::Timers::default(),
             read_only: fill::ReadOnly::default(),
             view_textures: Mutex::new(HashMap::new()),
+            view_census: Mutex::new(ViewCensus::default()),
             debug_seen: Mutex::new(std::collections::HashSet::new()),
         })
     }
@@ -385,18 +453,35 @@ impl D3d12Host {
     /// A host texture for an image view the title made from memory, with no resource:
     /// one per description (address, size, format, layout), made on first ask and filled
     /// as the read-only textures' copies are, under a number of the host's own.
-    pub fn view_texture(&self, desc: crate::resources::TitleResourceDesc) -> Option<(ResourceId, ID3D12Resource)> {
+    pub fn view_texture(&self, desc: crate::resources::TitleResourceDesc, at: ViewAddress) -> Option<(ResourceId, ID3D12Resource)> {
         let key = (desc.address, desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.layout);
-        let id = {
+        let (id, new) = {
             let mut v = lock(&self.view_textures);
             let n = v.len() as u32;
-            *v.entry(key).or_insert_with(|| {
+            let mut new = false;
+            let id = *v.entry(key).or_insert_with(|| {
                 let id = ResourceId(VIEW_TEXTURES + n);
                 self.read_only.told(id, desc);
+                new = true;
                 id
-            })
+            });
+            (id, new)
         };
+        let mut census = lock(&self.view_census);
+        if new {
+            census.made(id, key, at, fill::title_bytes(&desc).unwrap_or(0));
+        } else {
+            census.asked.insert(id, Instant::now());
+        }
+        drop(census);
         Some((id, self.read_only_copy(id)?))
+    }
+
+    /// The census of view copies ([`ViewCensus`]), for the run's line; "lately" is the
+    /// last `within`.
+    #[must_use]
+    pub fn view_census(&self, within: Duration) -> String {
+        lock(&self.view_census).line(within)
     }
 
     /// A copy of an image view was not made: `mem` maps nothing at its address (counted

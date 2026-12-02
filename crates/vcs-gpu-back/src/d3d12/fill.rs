@@ -111,6 +111,11 @@ pub struct FillCounters {
     /// textures: `made - view_made`, `bytes - view_bytes`).
     pub view_made: u64,
     pub view_bytes: u64,
+    /// Of the worker's bytes hashed, those of view copies; view copies filled again and
+    /// their bytes.
+    pub worker_view_bytes: u64,
+    pub view_refills: u64,
+    pub view_refill_bytes: u64,
     /// Copies of image views not made: `mem` maps nothing at their address.
     pub unmapped_views: u64,
 }
@@ -653,7 +658,12 @@ impl ReadOnly {
                     st.counters.fills += 1;
                     st.counters.bytes += len;
                     if is_view(id) {
-                        st.counters.view_bytes += len;
+                        if again {
+                            st.counters.view_refills += 1;
+                            st.counters.view_refill_bytes += len;
+                        } else {
+                            st.counters.view_bytes += len;
+                        }
                     }
                     st.counters.refills += u64::from(again);
                     // The first fill of a large copy (a frame, a screen) is said, to follow
@@ -706,11 +716,13 @@ fn check_loop(state: &Weak<Mutex<State>>) {
                 .collect()
         };
         let (found, checked, bytes) = check(&jobs, &mut buf, &title_read);
+        let view_bytes: u64 = jobs.iter().filter(|j| is_view(j.id)).map(|j| j.bytes).sum();
         {
             let mut g = lock(&st);
             g.counters.passes += 1;
             g.counters.worker_checked += checked;
             g.counters.worker_bytes += bytes;
+            g.counters.worker_view_bytes += view_bytes;
             g.counters.worker_ns += start.elapsed().as_nanos() as u64;
             g.counters.worker_changed += found.len() as u64;
             g.found.extend(found);

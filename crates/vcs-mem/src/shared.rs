@@ -205,18 +205,53 @@ pub fn held_here() -> bool {
 }
 
 /// The core, held: counted on this thread while it lives.
-struct Held<'a>(MutexGuard<'a, Box<dyn Mem + Send>>);
+struct Held<'a>(MutexGuard<'a, Box<dyn Mem + Send>>, std::time::Instant, &'static std::panic::Location<'static>);
 
 impl<'a> Held<'a> {
+    #[track_caller]
     fn new(guard: MutexGuard<'a, Box<dyn Mem + Send>>) -> Self {
         HOLDING.set(HOLDING.get() + 1);
-        Self(guard)
+        Self(guard, std::time::Instant::now(), std::panic::Location::caller())
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         HOLDING.set(HOLDING.get() - 1);
+        holds::held(self.1.elapsed(), self.2);
+    }
+}
+
+/// How long the core is held, by the place in our code that took it: the longest hold
+/// since the last [`take`](holds::take), for the run's 5-second line. A few ns a hold.
+pub mod holds {
+    use std::panic::Location;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static WHERE: Mutex<Option<&'static Location<'static>>> = Mutex::new(None);
+
+    pub(super) fn held(took: Duration, at: &'static Location<'static>) {
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+        if ns > LONGEST_NS.load(Ordering::Relaxed) && LONGEST_NS.fetch_max(ns, Ordering::Relaxed) < ns {
+            *WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+        }
+    }
+
+    /// The time the core was held in all, the longest hold and where it was taken, since
+    /// the last call.
+    #[must_use]
+    pub fn take() -> (Duration, Duration, Option<&'static Location<'static>>) {
+        let at = WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        (
+            Duration::from_nanos(TOTAL_NS.swap(0, Ordering::Relaxed)),
+            Duration::from_nanos(LONGEST_NS.swap(0, Ordering::Relaxed)),
+            at,
+        )
     }
 }
 
@@ -289,6 +324,7 @@ impl SharedMem {
         }
     }
 
+    #[track_caller]
     fn hold(&self) -> Held<'_> {
         let mut core = Held::new(unpoison(self.core.lock()));
         self.catch_up(&mut core);
@@ -296,6 +332,7 @@ impl SharedMem {
     }
 
     /// Runs `f` on the core, after what waits.
+    #[track_caller]
     pub fn with<R>(&self, f: impl FnOnce(&mut dyn Mem) -> R) -> R {
         let mut core = self.hold();
         f(&mut **core)

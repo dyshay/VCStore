@@ -284,7 +284,15 @@ impl DescRun {
                 made.view_unmapped();
                 return None;
             }
-            let (_, r) = made.view_texture(desc)?;
+            let registry = &vcs_device::layer().registry;
+            let at = if registry.resource_at(desc.address).is_some() {
+                vcs_gpu_back::d3d12::ViewAddress::LiveResource
+            } else if registry.ever_held(desc.address) {
+                vcs_gpu_back::d3d12::ViewAddress::ReleasedResource
+            } else {
+                vcs_gpu_back::d3d12::ViewAddress::NeverResource
+            };
+            let (_, r) = made.view_texture(desc, at)?;
             // SAFETY: a resource of ours.
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
@@ -581,7 +589,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -610,7 +618,8 @@ impl DescRun {
             t.outside,
             self.host.fill_counters(),
             self.host.fill_reasons(),
-            inner.times.line()
+            inner.times.line(),
+            self.host.view_census(Duration::from_secs(10))
         )
     }
 }
