@@ -890,6 +890,7 @@ fn device_fills_tiny_textures_and_their_mips() {
     host.before_segment(q);
     let c = host.fill_counters();
     assert_eq!((c.fills, c.unsupported), (2, 0), "{c:?} {:?}", host.fill_reasons());
+    assert_eq!((c.ring_fills, c.own_buffers), (2, 0), "detiled into the upload ring");
     let fence = host.queue_fence(q);
     assert!(host.wait_cpu(&[(fence, host.executed(q))], Duration::from_secs(10)).unwrap());
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
@@ -982,4 +983,43 @@ fn device_a_released_view_copy_waits_for_the_open_list_and_its_fence() {
     assert!(host.wait_cpu(&[(host.queue_fence(q), host.executed(q))], Duration::from_secs(10)).unwrap());
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
     drop(memory);
+}
+
+/// Fills go through the upload ring again and again, its space freed as the queue passes
+/// each fill (far more bytes than the ring holds in all), every copy right.
+#[test]
+fn device_fills_reuse_the_upload_ring() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    // 64 MiB of 4 MiB textures, filled 8 times over: 512 MiB through a 256 MiB ring.
+    let mut keep = Vec::new();
+    for id in 1..=16u32 {
+        let memory = vec![id as u8; (4 << 20) + 0x1_0000];
+        let skip = (memory.as_ptr() as usize).next_multiple_of(0x1_0000) - memory.as_ptr() as usize;
+        let address = memory.as_ptr() as u64 + skip as u64;
+        let desc = TitleResourceDesc { dimension: 3, width: 1024, height: 1024, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0x100, address };
+        host.created(ResourceId(id), &desc).expect("told");
+        host.read_only_copy(ResourceId(id)).expect("made");
+        keep.push(memory);
+    }
+    host.before_segment(q);
+    for round in 0..8u8 {
+        for m in &mut keep {
+            m.fill(round.wrapping_mul(31));
+        }
+        // The worker finds the change within a pass; the fills follow at a submission.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let want = 16 * (u64::from(round) + 2);
+        while host.fill_counters().fills < want && std::time::Instant::now() < deadline {
+            host.before_segment(q);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let c = host.fill_counters();
+    assert!(c.fills >= 16 * 9, "{c:?}");
+    assert!(c.ring_fills > c.own_buffers, "{c:?}");
+    assert!(host.wait_cpu(&[(host.queue_fence(q), host.executed(q))], Duration::from_secs(10)).unwrap());
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }

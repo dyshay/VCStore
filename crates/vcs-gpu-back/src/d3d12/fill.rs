@@ -61,6 +61,48 @@ use super::{D3d12Host, buffer};
 pub const REFRESH_BYTES: u64 = 64 << 20;
 /// The worker starts a pass over the filled textures at most this often.
 pub const PASS_EVERY: Duration = Duration::from_millis(200);
+/// Bytes of the upload ring fills are detiled into ([`FillRing`]).
+pub const FILL_RING: u64 = 256 << 20;
+
+/// One upload buffer, mapped for its life, that fills are detiled into: space taken while
+/// a fill list is recorded, tagged with the fence value it was executed at, and free again
+/// once its queue has passed that value ([`crate::ring::Ring`]). Before it, each fill made
+/// and released an upload buffer of its own: a creation and a release of a committed
+/// resource per fill (a sixth of the submitting thread while a world loaded). A fill the
+/// ring cannot take now (larger than it, or its space still in use) gets a buffer of its
+/// own, as before (counted).
+struct FillRing {
+    buffer: ID3D12Resource,
+    mapped: *mut u8,
+    ring: crate::ring::Ring,
+    /// Regions taken by the list being recorded, tagged once it is executed.
+    recorded: Vec<u64>,
+}
+
+// SAFETY: the mapping is written only under the fill state's lock, in regions no queue
+// reads (the ring hands out a region once its last copy has run).
+unsafe impl Send for FillRing {}
+// SAFETY: as above.
+unsafe impl std::marker::Sync for FillRing {}
+
+impl FillRing {
+    fn new(host: &D3d12Host, bytes: u64) -> Option<Self> {
+        let buffer = buffer(host.device(), bytes, D3D12_HEAP_TYPE_UPLOAD).ok()?;
+        let mut mapped = std::ptr::null_mut();
+        let none = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: an upload buffer of ours, mapped once for its life.
+        unsafe { buffer.Map(0, Some(&raw const none), Some(&raw mut mapped)) }.ok()?;
+        Some(Self { buffer, mapped: mapped.cast(), ring: crate::ring::Ring::new(bytes), recorded: Vec::new() })
+    }
+}
+
+/// Where a recorded fill's bytes wait for its copy: a region of the ring, or a buffer of
+/// its own.
+enum Staged {
+    Ring,
+    Own(ID3D12Resource),
+}
+
 /// Bytes of first fills per submission (the rest go with the next ones).
 pub const FILL_BYTES: u64 = 512 << 20;
 
@@ -127,6 +169,10 @@ pub struct FillCounters {
     pub woken: u64,
     /// View copies released (`super::views`).
     pub retired: u64,
+    /// Fills detiled into the upload ring, and those that took a buffer of their own (the
+    /// ring could not take them then).
+    pub ring_fills: u64,
+    pub own_buffers: u64,
 }
 
 fn ns_of(d: Duration) -> u64 {
@@ -172,9 +218,11 @@ struct State {
     entries: HashMap<ResourceId, Entry>,
     /// Copies made, in the order they are checked for changes.
     order: Vec<ResourceId>,
-    /// Upload buffers until their copies have run: the buffer, the queue's fence, the
-    /// value.
+    /// Upload buffers of their own (a fill the ring could not take) until their copies have
+    /// run: the buffer, the queue's fence, the value.
     uploads: Vec<(ID3D12Resource, ID3D12Fence, u64)>,
+    /// The upload ring fills are detiled into ([`FillRing`]), made at the first fill.
+    ring: Option<FillRing>,
     counters: FillCounters,
     /// Copies not filled, by reason: how many, and the first's description.
     reasons: Vec<(&'static str, u64, String)>,
@@ -578,6 +626,9 @@ impl ReadOnly {
             let done = unsafe { f.GetCompletedValue() };
             done < *v
         });
+        if let Some(r) = st.ring.as_mut() {
+            r.ring.free(|f| host.completed(f));
+        }
         // First fills, then a turn of the change check.
         let mut todo: Vec<(ResourceId, Texture, Vec<u8>, u64, bool)> = Vec::new();
         let mut budget = FILL_BYTES;
@@ -695,6 +746,9 @@ impl ReadOnly {
             }
             return;
         };
+        if st.ring.is_none() {
+            st.ring = FillRing::new(host, FILL_RING);
+        }
         let mut any = false;
         for (id, t, bytes, d, again) in todo {
             let Some(res) = host.resource(id) else {
@@ -704,13 +758,19 @@ impl ReadOnly {
                 }
                 continue;
             };
-            let recorded = record(host, &mut rec, id, &res, &t, &bytes);
+            let recorded = record(host, &mut rec, id, &res, &t, &bytes, st.ring.as_mut());
             let len = bytes.len() as u64;
             give_buffer(&mut st.pool, bytes);
             match recorded {
-                Ok(upload) => {
+                Ok(staged) => {
                     any = true;
-                    st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
+                    match staged {
+                        Staged::Ring => st.counters.ring_fills += 1,
+                        Staged::Own(upload) => {
+                            st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
+                            st.counters.own_buffers += 1;
+                        }
+                    }
                     if let Some(e) = st.entries.get_mut(&id) {
                         e.digest = Some(d);
                         e.bytes = len;
@@ -746,11 +806,16 @@ impl ReadOnly {
                 }
             }
         }
-        let Ok(list) = host.close(rec) else { return };
-        if !any {
-            return;
+        // The ring's regions are tagged with the value the list ran at; a list that did not
+        // run frees them at once (value 0 has passed).
+        let fence = host.queue_fence(queue);
+        let value = host.close(rec).ok().filter(|_| any).and_then(|list| host.execute(queue, vec![list]).ok());
+        if let Some(r) = st.ring.as_mut() {
+            for id in std::mem::take(&mut r.recorded) {
+                r.ring.tag(id, (fence, value.unwrap_or(0)));
+            }
         }
-        if let Ok(value) = host.execute(queue, vec![list]) {
+        if let Some(value) = value {
             for u in st.uploads.iter_mut().filter(|u| u.2 == 0) {
                 u.2 = value;
             }
@@ -867,8 +932,17 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     Some((t, bytes, d))
 }
 
-/// Records the fill of `res` from `bytes` (laid out as `t`); the upload buffer it reads.
-fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3D12Resource, texture: &Texture, bytes: &[u8]) -> Result<ID3D12Resource, &'static str> {
+/// Records the fill of `res` from `bytes` (laid out as `t`), detiled into a region of
+/// `ring` if it has room, else into an upload buffer of its own; where the bytes wait.
+fn record(
+    host: &D3d12Host,
+    rec: &mut super::D3d12Rec,
+    id: ResourceId,
+    res: &ID3D12Resource,
+    texture: &Texture,
+    bytes: &[u8],
+    ring: Option<&mut FillRing>,
+) -> Result<Staged, &'static str> {
     let device = host.device();
     // SAFETY: a resource of ours.
     let d = unsafe { res.GetDesc() };
@@ -895,12 +969,30 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
         .max()
         .unwrap_or(0);
     let total = total.max(end);
-    let upload = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
-    let mut p = std::ptr::null_mut();
-    // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.
-    unsafe { upload.Map(0, None, Some(&raw mut p)) }.map_err(|_| "no upload buffer")?;
-    // SAFETY: the mapping is `total` bytes long.
-    let out = unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), usize::try_from(total).map_err(|_| "too large")?) };
+    let len = usize::try_from(total).map_err(|_| "too large")?;
+    // A region of the ring (placed footprints start on 512 bytes), else a buffer of its own.
+    let region = ring.and_then(|r| {
+        let region = r.ring.alloc(total.max(256), u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)).ok()?;
+        // Tagged with the list's fence whatever happens below (an untagged region would
+        // hold the ring).
+        r.recorded.push(region.id);
+        Some((r.buffer.clone(), region.offset, r.mapped))
+    });
+    let (upload, base, p, staged) = if let Some((b, offset, mapped)) = region {
+        // SAFETY: the region lies in the ring's mapping (its offset fits: the ring is
+        // smaller than the address space).
+        let p = unsafe { mapped.add(offset as usize) };
+        (b, offset, p, Staged::Ring)
+    } else {
+        let b = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.
+        unsafe { b.Map(0, None, Some(&raw mut p)) }.map_err(|_| "no upload buffer")?;
+        (b.clone(), 0, p.cast::<u8>(), Staged::Own(b))
+    };
+    // SAFETY: the region (or the buffer's mapping) is `total` bytes long, and no queue reads
+    // it until the copy recorded here runs.
+    let out = unsafe { std::slice::from_raw_parts_mut(p, len) };
     for i in 0..n {
         let (mip, slice) = (i % mips, i / mips);
         let f = feet[i as usize];
@@ -941,13 +1033,14 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
             // SAFETY: as above, for the upload buffer (kept until the copy has run).
             pResource: unsafe { std::mem::transmute_copy(&upload) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + f.Offset, ..*f } },
         };
         // SAFETY: an open list of ours; both locations are alive.
         unsafe { rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None) };
     }
     host.barriers(rec, &[barrier(false)]);
-    Ok(upload)
+    drop(upload);
+    Ok(staged)
 }
 
 #[cfg(test)]
