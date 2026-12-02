@@ -129,6 +129,15 @@ pub struct TargetNote {
     /// left on the card.
     pub landed: Vec<(String, u64)>,
     pub left: u64,
+    /// Microseconds for the target: all of it, sorting its runs by class, and landing
+    /// them; runs landed through a section's window, the OS's copies, and inserts into
+    /// the fresh map, while landing them.
+    pub us: u64,
+    pub sort_us: u64,
+    pub land_us: u64,
+    pub window_runs: u64,
+    pub os_writes: u64,
+    pub fresh_inserts: u64,
 }
 
 static NOTES: std::sync::Mutex<Vec<TargetNote>> = std::sync::Mutex::new(Vec::new());
@@ -143,12 +152,12 @@ pub fn note_target(note: TargetNote) {
     NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(note);
 }
 
-/// The retire's targets with the most runs, most first (`most` of them), for the log of a
-/// slow retire.
+/// The retire's targets that took the longest (then with the most runs), most first
+/// (`most` of them), for the log of a slow retire.
 #[must_use]
 pub fn top_targets(most: usize) -> Vec<TargetNote> {
     let mut v = std::mem::take(&mut *NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    v.sort_by_key(|n| std::cmp::Reverse(n.runs));
+    v.sort_by_key(|n| std::cmp::Reverse((n.us, n.runs)));
     v.truncate(most);
     v
 }

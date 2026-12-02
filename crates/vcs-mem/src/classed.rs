@@ -199,12 +199,18 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
 /// ([`ClassMem::same_as_card`]) only when those are at most this many times the runs'.
 const COMPARE_GAPS: u64 = 4;
 
-/// Counts one more run under `name` in a landing's tally.
-fn tally(by: &mut Vec<(String, u64)>, name: &str) {
-    match by.iter_mut().find(|(n, _)| n == name) {
-        Some((_, k)) => *k += 1,
-        None => by.push((name.to_owned(), 1)),
+/// The blocks the runs `parts` (sorted, disjoint) of `backing` touch, each once, in order:
+/// the runs' blocks come in order, so a block repeats only right after itself.
+fn keys_in_order(backing: Backing, parts: &[Span]) -> Vec<Key> {
+    let mut keys: Vec<Key> = Vec::new();
+    for &p in parts {
+        for key in keys_of(PhysSpan::new(backing, p)) {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+            }
+        }
     }
+    keys
 }
 
 /// A submission whose writes are not landed yet.
@@ -1114,33 +1120,81 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if parts.is_empty() {
             return Ok(());
         }
+        let began = Instant::now();
         let records = self.ranges.book().records(outer);
-        let mut land: Vec<Span> = Vec::new();
+        let mut land: Vec<Span> = Vec::with_capacity(parts.len());
         let mut leave: Vec<Span> = Vec::new();
-        let mut landed_by: Vec<(String, u64)> = Vec::new();
+        // Runs landed with no record over them, and by class (in `Class::ALL`'s order).
+        let mut landed_none = 0u64;
+        let mut landed_by = [0u64; Class::ALL.len()];
+        let class_index = |c: Class| Class::ALL.iter().position(|&a| a == c).unwrap_or(0);
         let mut lazy: Vec<Option<bool>> = vec![None; records.len()];
         let mut r = 0;
-        for &part in parts {
-            let mut at = part.start;
-            while at < part.end {
-                while r < records.len() && records[r].0.span.end <= at {
-                    r += 1;
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts[i];
+            while r < records.len() && records[r].0.span.end <= part.start {
+                r += 1;
+            }
+            // The runs from this one on that one record holds whole, or that lie before
+            // the next record: taken together, one decision for all of them.
+            let next = records.get(r).map(|(p, _)| p.span);
+            let group_end = match next {
+                None => u64::MAX,
+                Some(p) if p.start >= part.end => p.start,
+                Some(p) if p.start <= part.start && part.end <= p.end => p.end,
+                Some(_) => 0,
+            };
+            if group_end != 0 {
+                let j = i + parts[i..].partition_point(|q| q.end <= group_end);
+                let group = &parts[i..j];
+                match next.filter(|p| p.start <= part.start) {
+                    None => {
+                        land.extend_from_slice(group);
+                        landed_none += group.len() as u64;
+                    }
+                    Some(p) => {
+                        let class = records[r].1.class;
+                        let stays = class == Class::G
+                            || (named
+                                && class == Class::S
+                                && *lazy[r].get_or_insert_with(|| self.lazy_s_in(PhysSpan::new(outer.backing, p))));
+                        if stays {
+                            if class == Class::S {
+                                self.stats.left_on_card_s += group.iter().map(|q| q.len()).sum::<u64>();
+                            }
+                            leave.extend_from_slice(group);
+                        } else {
+                            land.extend_from_slice(group);
+                            landed_by[class_index(class)] += group.len() as u64;
+                        }
+                    }
                 }
-                let Some((p, rec)) = records.get(r).filter(|(p, _)| p.span.start < part.end) else {
+                i = j;
+                continue;
+            }
+            // A run across a record's edge: cut at the records.
+            let mut at = part.start;
+            let mut k = r;
+            while at < part.end {
+                while k < records.len() && records[k].0.span.end <= at {
+                    k += 1;
+                }
+                let Some((p, rec)) = records.get(k).filter(|(p, _)| p.span.start < part.end) else {
                     // No record over the rest: landed.
                     land.push(Span::new(at, part.end));
-                    tally(&mut landed_by, "none");
+                    landed_none += 1;
                     break;
                 };
                 if p.span.start > at {
                     land.push(Span::new(at, p.span.start));
-                    tally(&mut landed_by, "none");
+                    landed_none += 1;
                     at = p.span.start;
                     continue;
                 }
                 let piece = Span::new(at, part.end.min(p.span.end));
                 let stays = rec.class == Class::G
-                    || (named && rec.class == Class::S && *lazy[r].get_or_insert_with(|| self.lazy_s_in(*p)));
+                    || (named && rec.class == Class::S && *lazy[k].get_or_insert_with(|| self.lazy_s_in(*p)));
                 if stays {
                     if rec.class == Class::S {
                         self.stats.left_on_card_s += piece.len();
@@ -1148,11 +1202,31 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     leave.push(piece);
                 } else {
                     land.push(piece);
-                    tally(&mut landed_by, &format!("{:?}", rec.class));
+                    landed_by[class_index(rec.class)] += 1;
                 }
                 at = piece.end;
             }
+            i += 1;
         }
+        let landed_by: Vec<(String, u64)> = (landed_none > 0)
+            .then(|| ("none".to_owned(), landed_none))
+            .into_iter()
+            .chain(
+                Class::ALL
+                    .iter()
+                    .zip(landed_by)
+                    .filter(|&(_, n)| n > 0)
+                    .map(|(c, n)| (format!("{c:?}"), n)),
+            )
+            .collect();
+        let sorted = began.elapsed();
+        let left = leave.len() as u64;
+        self.leave_on_card_parts(outer.backing, &leave);
+        let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
+        let t_land = Instant::now();
+        let landed = self.land_parts(fence, outer.backing, &land);
+        let land_took = t_land.elapsed();
+        let d = crate::landing::totals().since(&before);
         crate::landing::note_target(crate::landing::TargetNote {
             fence: fence.0,
             phys: outer,
@@ -1160,10 +1234,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             runs: parts.len() as u64,
             bytes: parts.iter().map(|p| p.len()).sum(),
             landed: landed_by,
-            left: leave.len() as u64,
+            left,
+            us: began.elapsed().as_micros() as u64,
+            sort_us: sorted.as_micros() as u64,
+            land_us: land_took.as_micros() as u64,
+            window_runs: d.window_runs,
+            os_writes: d.os_writes,
+            fresh_inserts: self.stats.fresh_inserts - fresh_before,
         });
-        self.leave_on_card_parts(outer.backing, &leave);
-        self.land_parts(fence, outer.backing, &land)
+        landed
     }
 
     /// Leaves runs of `backing` on the card (newer there than in title memory): each
@@ -1177,8 +1256,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.stats.left_on_card += p.len();
             m.insert(p, ());
         }
-        let keys: BTreeSet<Key> = parts.iter().flat_map(|&p| keys_of(PhysSpan::new(backing, p))).collect();
-        for key in keys {
+        for key in keys_in_order(backing, parts) {
             self.block(key);
             self.apply_guard(key);
         }
@@ -1208,8 +1286,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         let written = self.write_title_parts(over, &buf, parts);
-        let keys: BTreeSet<Key> = parts.iter().flat_map(|&p| keys_of(PhysSpan::new(backing, p))).collect();
-        for key in keys {
+        for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
         }
         let ns = t.elapsed().as_nanos() as u64;
@@ -2473,6 +2550,22 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// The blocks a landing's runs touch, each once and in order, however many runs
+    /// fall in each and whether a run crosses into the next block.
+    #[test]
+    fn a_landing_s_blocks_come_once_each() {
+        let b = Backing::Section(1);
+        let parts: Vec<Span> = (0..0x300).map(|i| s(i * 0x100, i * 0x100 + 2)).collect();
+        let mut with_edge = parts.clone();
+        with_edge.push(s(3 * P - 1, 3 * P + 1));
+        with_edge.push(s(5 * P + 4, 5 * P + 8));
+        assert_eq!(keys_in_order(b, &parts), vec![(b, 0), (b, 1), (b, 2)]);
+        assert_eq!(
+            keys_in_order(b, &with_edge),
+            vec![(b, 0), (b, 1), (b, 2), (b, 3), (b, 5)]
+        );
     }
 
     /// A check falls due every `check_every` submissions and is taken by the first from

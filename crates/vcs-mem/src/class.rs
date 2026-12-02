@@ -351,14 +351,30 @@ impl ClassBook {
     /// One landing of several runs of `backing` (sorted, disjoint): their bytes under
     /// each class, one copy out for each class they touch, `nanos` shared by bytes.
     pub fn note_copy_out_parts(&mut self, backing: crate::span::Backing, parts: &[crate::span::Span], nanos: u64) {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return;
+        };
         let total: u64 = parts.iter().map(|p| p.len()).sum::<u64>().max(1);
+        // The records over all the runs, looked up once; the runs walk them in order.
+        let records = self.records(PhysSpan::new(backing, crate::span::Span::new(first.start, last.end)));
         let mut by: Vec<(Class, u64)> = Vec::new();
+        let mut add = |class: Class, bytes: u64| match by.iter_mut().find(|(c, _)| *c == class) {
+            Some((_, b)) => *b += bytes,
+            None => by.push((class, bytes)),
+        };
+        let mut r = 0;
         for &p in parts {
-            for (class, bytes) in self.split(PhysSpan::new(backing, p)) {
-                match by.iter_mut().find(|(c, _)| *c == class) {
-                    Some((_, b)) => *b += bytes,
-                    None => by.push((class, bytes)),
-                }
+            while r < records.len() && records[r].0.span.end <= p.start {
+                r += 1;
+            }
+            let mut known = 0;
+            for (s, rec) in records[r..].iter().take_while(|(s, _)| s.span.start < p.end) {
+                let bytes = s.span.end.min(p.end) - s.span.start.max(p.start);
+                known += bytes;
+                add(rec.class, bytes);
+            }
+            if known < p.len() {
+                add(Class::S, p.len() - known);
             }
         }
         for (class, bytes) in by {
@@ -476,6 +492,29 @@ mod tests {
 
     fn s(a: u64, b: u64) -> Span {
         Span::new(a, b)
+    }
+
+    /// A landing's runs are counted under the classes of the bytes they cover, a run
+    /// across a record's edge under both, bytes with no record under S: the records are
+    /// looked up once for all the runs.
+    #[test]
+    fn a_landing_s_runs_count_under_the_classes_they_cover() {
+        let mut book = ClassBook::new();
+        let b = Backing::Section(3);
+        book.ensure(PhysSpan::new(b, s(0x100, 0x200)), Class::G, Cause::Allocated);
+        book.ensure(PhysSpan::new(b, s(0x300, 0x400)), Class::ColdCtoG, Cause::Allocated);
+        let parts = [s(0x0, 0x80), s(0x1f0, 0x210), s(0x220, 0x230), s(0x380, 0x390), s(0x3f8, 0x408)];
+        book.note_copy_out_parts(b, &parts, 1000);
+        let c = book.counters();
+        assert_eq!(c.get(Class::G).bytes_out, 0x10);
+        assert_eq!(c.get(Class::ColdCtoG).bytes_out, 0x10 + 0x8);
+        assert_eq!(c.get(Class::S).bytes_out, 0x80 + 0x10 + 0x10 + 0x8);
+        for class in [Class::G, Class::ColdCtoG, Class::S] {
+            assert_eq!(c.get(class).copies_out, 1, "{class:?}");
+        }
+        let nanos: u64 = Class::ALL.iter().map(|&k| c.get(k).nanos).sum();
+        assert!((997..=1000).contains(&nanos), "time shared by bytes: {nanos}");
+        assert_eq!(c.get(Class::HotCtoG).copies_out, 0);
     }
 
     fn p(n: u64, a: u64, b: u64) -> PhysSpan {

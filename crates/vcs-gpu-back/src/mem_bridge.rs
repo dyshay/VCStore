@@ -459,7 +459,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 opening_ms = d.opening_ns / 1_000_000,
                 "a slow retire (mem's lock held throughout)"
             );
-            // Which targets left the most changed runs, and in which class they landed.
+            // Which targets took the longest, their changed runs, and in which class they landed.
             for n in vcs_mem::landing::top_targets(6) {
                 tracing::warn!(
                     seq,
@@ -471,6 +471,12 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                     bytes = n.bytes,
                     landed = ?n.landed,
                     left_on_card = n.left,
+                    ms = n.us / 1000,
+                    sort_ms = n.sort_us / 1000,
+                    land_ms = n.land_us / 1000,
+                    window_runs = n.window_runs,
+                    os_writes = n.os_writes,
+                    fresh_inserts = n.fresh_inserts,
                     "a slow retire's target (changed runs the card left)"
                 );
             }
