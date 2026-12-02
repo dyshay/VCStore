@@ -9,6 +9,22 @@
 //! console's front end. A signature whose arguments the host cannot express is refused
 //! by [`Signature::host`], and counted by the front, never run wrongly.
 //!
+//! **Mesh dispatches** (`VCSTORE_MESH_INDIRECT=1`, off by default, being measured: a
+//! risky new path). The console's mesh dispatch argument has the host's layout (three
+//! group counts, 12 bytes), so with the switch on a signature of it is made on the host
+//! and its records run as mesh dispatches under the bound mesh pipeline, bound as
+//! graphics with no vertex or index buffers. Records may hold garbage in Y and Z, and a
+//! dimension past 65,535 or a product past 2^22 groups is undefined on the host (it can
+//! hang the card): before recording, a record whose words are readable on the CPU and
+//! whose Y or Z is not 1 or whose X is past 65,535 skips its execution
+//! ([`mesh_records_ok`], counted as [`MESH_RECORD`]). Without the switch such a
+//! signature is refused, as before. The console's mesh dispatch with a payload
+//! (`DispatchMeshX`) has another layout and stays refused.
+//!
+//! **Census** (always on, log only): the first [`CENSUS_SAMPLES`] executions of each
+//! signature are logged with their record's three work dwords as the CPU sees them, and
+//! the first execution under each pipeline with that pipeline's stages ([`Census`]).
+//!
 //! The records' check on the CPU at submission (counts past what the host can run are
 //! zeroed record by record, never all the records after one) is [`check_records`];
 //! calling it at submission, once the segment's waits are met, belongs to the
@@ -146,6 +162,8 @@ pub enum WorkKind {
     Draw,
     DrawIndexed,
     Dispatch,
+    /// A mesh dispatch: bound as graphics, with no vertex or index buffers.
+    DispatchMesh,
 }
 
 /// An argument of the host's indirect execution, at its byte offset in the record.
@@ -154,12 +172,29 @@ pub enum HostArgument {
     Draw,
     DrawIndexed,
     Dispatch,
+    /// A mesh dispatch (`VCSTORE_MESH_INDIRECT=1` only).
+    DispatchMesh,
     VertexBuffer { slot: u32 },
     IndexBuffer,
     Constant { root: u32, offset: u32, count: u32 },
     Cbv { root: u32 },
     Srv { root: u32 },
     Uav { root: u32 },
+}
+
+/// `VCSTORE_MESH_INDIRECT=1` (off by default, being measured): signatures of the
+/// console's mesh dispatch argument are made on the host and run (module notes). Read
+/// once.
+#[must_use]
+pub fn mesh_indirect() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VCSTORE_MESH_INDIRECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VCSTORE_MESH_INDIRECT: indirect mesh dispatches run on the host (records checked on the CPU)");
+        }
+        on
+    })
 }
 
 /// Why the host cannot run a signature as it is.
@@ -230,16 +265,37 @@ impl Signature {
             Argument::Dispatch | Argument::DispatchX | Argument::DispatchFlagged { .. } => {
                 Some(WorkKind::Dispatch)
             }
+            Argument::DispatchMesh => Some(WorkKind::DispatchMesh),
             _ => None,
         })
+    }
+
+    /// The byte offset of the record's (last) work, its draw or dispatch, in a record.
+    #[must_use]
+    pub fn work_offset(&self) -> Option<u32> {
+        let mut at = 0u32;
+        let mut found = None;
+        for a in &self.args {
+            if a.is_work() {
+                found = Some(at);
+            }
+            at = at.checked_add(a.bytes()?)?;
+        }
+        found
     }
 
     /// The host's layout of the record: its arguments, packed from offset 0, and the
     /// stride. Padding is accepted only at the record's end (then it is stride), the
     /// dispatch's trailing flags word likewise, and a break-batch dword too (the host has
     /// no batch binning to steer). A dispatch whose signature flags count threads is
-    /// refused.
+    /// refused. A mesh dispatch is run only with `VCSTORE_MESH_INDIRECT=1`
+    /// ([`Signature::host_for`]).
     pub fn host(&self) -> Result<(Vec<HostArgument>, u32), Refused> {
+        self.host_for(mesh_indirect())
+    }
+
+    /// [`Signature::host`], with mesh dispatches run if `mesh`.
+    pub fn host_for(&self, mesh: bool) -> Result<(Vec<HostArgument>, u32), Refused> {
         let need = self.record_bytes().ok_or(Refused::Size)?;
         if need > self.stride {
             return Err(Refused::Stride);
@@ -269,6 +325,8 @@ impl Signature {
                 Argument::Dispatch | Argument::DispatchFlagged { .. } | Argument::DispatchX => {
                     HostArgument::Dispatch
                 }
+                // The host's layout: three group counts.
+                Argument::DispatchMesh if mesh => HostArgument::DispatchMesh,
                 Argument::VertexBuffer { slot } => HostArgument::VertexBuffer { slot },
                 Argument::IndexBuffer => HostArgument::IndexBuffer,
                 Argument::Constant {
@@ -310,7 +368,12 @@ impl Signature {
     /// [`Signature::host`] for pipelines whose root signature is the translated
     /// shaders' own (every pipeline the encoder runs): no root arguments.
     pub fn host_without_roots(&self) -> Result<(Vec<HostArgument>, u32), Refused> {
-        let (args, stride) = self.host()?;
+        self.host_without_roots_for(mesh_indirect())
+    }
+
+    /// [`Signature::host_without_roots`], with mesh dispatches run if `mesh`.
+    pub fn host_without_roots_for(&self, mesh: bool) -> Result<(Vec<HostArgument>, u32), Refused> {
+        let (args, stride) = self.host_for(mesh)?;
         if args.iter().any(|a| {
             matches!(
                 a,
@@ -405,12 +468,24 @@ type Judged<T> = Result<(T, Signature), crate::Skip>;
 /// signature is judged once, and counted once in [`signature_counts`].
 pub struct HostSignatures<T> {
     made: std::sync::Mutex<std::collections::HashMap<crate::stream::SignatureId, Judged<T>>>,
+    /// Mesh dispatches are made on the host ([`Signature::host_for`]).
+    mesh: bool,
 }
 
 impl<T> Default for HostSignatures<T> {
+    /// Mesh dispatches as `VCSTORE_MESH_INDIRECT` says.
     fn default() -> Self {
+        Self::new(mesh_indirect())
+    }
+}
+
+impl<T> HostSignatures<T> {
+    /// An empty table; mesh dispatches are made on the host if `mesh`.
+    #[must_use]
+    pub fn new(mesh: bool) -> Self {
         Self {
             made: std::sync::Mutex::default(),
+            mesh,
         }
     }
 }
@@ -436,7 +511,7 @@ impl<T: Clone> HostSignatures<T> {
                 tracing::warn!(id = id.0, "an indirect execution names a command signature the device never made");
                 Err(NEVER_MADE)
             }
-            Some(sig) => match sig.host_without_roots() {
+            Some(sig) => match sig.host_without_roots_for(self.mesh) {
                 Err(why) => {
                     *counts::REFUSED
                         .lock()
@@ -559,7 +634,7 @@ pub fn check_records(sig: &Signature, bytes: &mut [u8], records: u32, limits: Li
             Argument::Draw | Argument::DrawIndexed => {
                 u64::from(w(0)) * u64::from(w(1)) > limits.vertex_instances
             }
-            Argument::Dispatch | Argument::DispatchX | Argument::DispatchFlagged { .. } => {
+            Argument::Dispatch | Argument::DispatchX | Argument::DispatchFlagged { .. } | Argument::DispatchMesh => {
                 (0..3).any(|i| w(i) > limits.groups)
             }
             _ => false,
@@ -574,6 +649,78 @@ pub fn check_records(sig: &Signature, bytes: &mut [u8], records: u32, limits: Li
         }
     }
     out
+}
+
+/// The reason an indirect mesh dispatch is skipped when one of its records, read on
+/// the CPU, has Y or Z not 1 or X past 65,535 ([`mesh_records_ok`]).
+pub const MESH_RECORD: crate::Skip =
+    crate::Skip::Unsupported("an indirect mesh dispatch record with Y or Z not 1, or X past 65,535 (checked on the CPU)");
+
+/// Whether one mesh dispatch record's group counts are safe to run: Y and Z 1, X at
+/// most 65,535 (the host's limit per dimension; with Y = Z = 1 the product stays under
+/// the host's 2^22). Stricter than the host on purpose: records were seen with garbage
+/// in Y and Z, and a dimension or product past the host's limits can hang the card.
+#[must_use]
+pub const fn mesh_record_ok(x: u32, y: u32, z: u32) -> bool {
+    y == 1 && z == 1 && x <= 65_535
+}
+
+/// Whether the first `records` records of `sig` in `bytes` (the argument buffer from
+/// the first record, as the CPU reads it) are all safe mesh dispatches
+/// ([`mesh_record_ok`]): `Err(index)` names the first that is not. A record past
+/// `bytes` is not checked.
+pub fn mesh_records_ok(sig: &Signature, bytes: &[u8], records: u32) -> Result<(), u32> {
+    let Some(at) = sig.work_offset() else { return Ok(()) };
+    for r in 0..command_count(records, None) {
+        let base = r as usize * sig.stride as usize + at as usize;
+        if base + 12 > bytes.len() {
+            break;
+        }
+        let w = |i: usize| word(bytes, base + 4 * i);
+        if !mesh_record_ok(w(0), w(1), w(2)) {
+            return Err(r);
+        }
+    }
+    Ok(())
+}
+
+/// Executions of each signature logged by the census.
+pub const CENSUS_SAMPLES: u32 = 64;
+
+/// What the indirect census has logged: executions per signature (up to
+/// [`CENSUS_SAMPLES`]) and the pipelines whose stages it has named.
+#[derive(Default)]
+pub struct Census {
+    seen: std::sync::Mutex<std::collections::HashMap<u32, u32>>,
+    pipelines: std::sync::Mutex<std::collections::HashSet<u32>>,
+}
+
+impl Census {
+    /// One more execution of signature `id`: its index if it is one of the first
+    /// [`CENSUS_SAMPLES`], to be logged.
+    pub fn sample(&self, id: crate::stream::SignatureId) -> Option<u32> {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = seen.entry(id.0).or_default();
+        (*n < CENSUS_SAMPLES).then(|| {
+            *n += 1;
+            *n - 1
+        })
+    }
+
+    /// Whether pipeline `id` is bound under an indirect execution for the first time.
+    pub fn first_pipeline(&self, id: crate::stream::PipelineId) -> bool {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.0)
+    }
+}
+
+/// The run's census.
+#[must_use]
+pub fn census() -> &'static Census {
+    static CENSUS: std::sync::OnceLock<Census> = std::sync::OnceLock::new();
+    CENSUS.get_or_init(Census::default)
 }
 
 #[cfg(test)]
@@ -649,8 +796,8 @@ mod tests {
         assert_eq!(groups.host_without_roots(), Ok((vec![HostArgument::Dispatch], 12)));
         let rooted = sig(24, vec![Argument::Cbv { root: 1 }, Argument::DispatchX]);
         assert_eq!(rooted.host_without_roots(), Err(Refused::RootArguments));
-        let mesh = sig(12, vec![Argument::DispatchMesh]);
-        assert_eq!(mesh.host(), Err(Refused::Kind(Argument::DispatchMesh)));
+        let mesh_x = sig(16, vec![Argument::DispatchMeshX]);
+        assert_eq!(mesh_x.host_for(true), Err(Refused::Kind(Argument::DispatchMeshX)), "a payload the host has not");
         let unknown = sig(32, vec![Argument::Unknown { kind: 50 }, Argument::Draw]);
         assert_eq!(unknown.host(), Err(Refused::Size));
         let vb = sig(52, vec![Argument::VertexBuffer { slot: 1 }, Argument::IndexBuffer, Argument::DrawIndexed]);
@@ -659,6 +806,64 @@ mod tests {
             Ok((vec![HostArgument::VertexBuffer { slot: 1 }, HostArgument::IndexBuffer, HostArgument::DrawIndexed], 52)),
             "vertex and index buffers are not root arguments"
         );
+    }
+
+    /// The title's mesh signature (one mesh dispatch, 12 bytes) is refused without
+    /// `VCSTORE_MESH_INDIRECT`, and with it made on the host as a mesh dispatch.
+    #[test]
+    fn a_mesh_signature_runs_only_under_the_switch() {
+        let mesh = sig(12, vec![Argument::DispatchMesh]);
+        assert_eq!(mesh.host_for(false), Err(Refused::Kind(Argument::DispatchMesh)));
+        assert_eq!(mesh.host_without_roots_for(true), Ok((vec![HostArgument::DispatchMesh], 12)));
+        assert_eq!(mesh.work(), Some(WorkKind::DispatchMesh));
+        assert_eq!(mesh.work_offset(), Some(0));
+        let padded = sig(16, vec![Argument::DispatchMesh, Argument::Padding { bytes: 4 }]);
+        assert_eq!(padded.host_for(true), Ok((vec![HostArgument::DispatchMesh], 16)));
+        let rooted = sig(20, vec![Argument::Cbv { root: 0 }, Argument::DispatchMesh]);
+        assert_eq!(rooted.host_without_roots_for(true), Err(Refused::RootArguments));
+        assert_eq!(rooted.work_offset(), Some(8));
+        let off = HostSignatures::<u32>::new(false);
+        let on = HostSignatures::<u32>::new(true);
+        let make = |_: &[HostArgument], stride: u32| Some(stride);
+        let id = crate::stream::SignatureId(0x4d45_5348);
+        assert_eq!(
+            off.get(id, || Some(mesh.clone()), make).map(|r| r.0),
+            Err(crate::Skip::Unsupported(Refused::Kind(Argument::DispatchMesh).reason()))
+        );
+        assert_eq!(on.get(id, || Some(mesh.clone()), make).map(|r| r.0), Ok(12));
+    }
+
+    #[test]
+    fn mesh_records_with_y_or_z_not_one_or_x_past_the_limit_are_refused() {
+        assert!(mesh_record_ok(0, 1, 1));
+        assert!(mesh_record_ok(65_535, 1, 1));
+        assert!(!mesh_record_ok(65_536, 1, 1));
+        assert!(!mesh_record_ok(4, 0, 1), "Y 0 is refused too: records were seen with garbage there");
+        assert!(!mesh_record_ok(4, 1, 7));
+        let s = sig(16, vec![Argument::Padding { bytes: 4 }, Argument::DispatchMesh]);
+        let mut bytes = Vec::new();
+        for rec in [[0u32, 3, 1, 1], [0, 9, 1, 2], [0, 1, 1, 1]] {
+            for w in rec {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        assert_eq!(mesh_records_ok(&s, &bytes, 1), Ok(()));
+        assert_eq!(mesh_records_ok(&s, &bytes, 3), Err(1));
+        assert_eq!(mesh_records_ok(&s, &bytes[..20], 3), Ok(()), "a record past the bytes read is not checked");
+        let limits = Limits { groups: 2, ..Limits::default() };
+        assert_eq!(check_records(&s, &mut bytes, 1, limits).zeroed, vec![0], "check_records knows mesh dispatches");
+    }
+
+    #[test]
+    fn the_census_logs_64_executions_per_signature_and_each_pipeline_once() {
+        use crate::stream::{PipelineId, SignatureId};
+        let c = Census::default();
+        let got: Vec<_> = (0..70).filter_map(|_| c.sample(SignatureId(1))).collect();
+        assert_eq!(got, (0..CENSUS_SAMPLES).collect::<Vec<_>>());
+        assert_eq!(c.sample(SignatureId(2)), Some(0), "counted per signature");
+        assert!(c.first_pipeline(PipelineId(5)));
+        assert!(!c.first_pipeline(PipelineId(5)));
+        assert!(c.first_pipeline(PipelineId(6)));
     }
 
     #[test]

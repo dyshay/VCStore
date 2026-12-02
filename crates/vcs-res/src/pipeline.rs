@@ -805,6 +805,27 @@ pub fn host_binding_of(serial: u32) -> HostAsk {
     ask
 }
 
+/// The stages of the title pipeline whose packet carries `serial`, each with
+/// its container's short hash as logged at its first bind (`stage:hash`,
+/// space-separated), for diagnostics; `None` for a serial no live pipeline
+/// has. Known at creation: no host pipeline is asked for.
+#[must_use]
+pub fn pipeline_stages(serial: u32) -> Option<String> {
+    let this = {
+        let serials = serials();
+        let this = *serials.get(&serial)? as This;
+        object::add_ref_alive(this).then_some(this)?
+    };
+    let stages = pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| format!("{}:{}", s.stage, s.hash))
+        .collect::<Vec<_>>()
+        .join(" ");
+    release(this);
+    Some(stages)
+}
+
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 

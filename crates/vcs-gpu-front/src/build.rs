@@ -477,6 +477,12 @@ impl Builder<'_> {
                         self.graphics(u, true);
                         Some(Bind::Graphics)
                     }
+                    // A mesh dispatch reads no vertex or index buffers.
+                    Some(crate::indirect::WorkKind::DispatchMesh) => {
+                        self.targets(u);
+                        self.roots(Bind::Graphics, u);
+                        Some(Bind::Graphics)
+                    }
                     None => None,
                 }
             }
@@ -547,6 +553,28 @@ impl Builder<'_> {
     /// A draw's targets, input buffers and graphics root arguments.
     fn graphics(&mut self, u: &mut Uses, indexed: bool) {
         let o = self.objects;
+        self.targets(u);
+        let mut inputs: Vec<(u64, u64)> = self
+            .state
+            .vertex
+            .values()
+            .map(|v| (v.addr, u64::from(v.bytes)))
+            .collect();
+        if indexed && let Some(ib) = self.state.index {
+            inputs.push((ib.addr, u64::from(ib.bytes)));
+        }
+        for (addr, bytes) in inputs {
+            u.read_at(addr, bytes);
+            if let Some((id, info)) = o.resource_at(addr) {
+                u.whole(id, &info, State::SHADER_RESOURCE);
+            }
+        }
+        self.roots(Bind::Graphics, u);
+    }
+
+    /// What the bound render and depth targets of a draw are.
+    fn targets(&mut self, u: &mut Uses) {
+        let o = self.objects;
         for c in &self.state.colors {
             u.access(c.sub, State::RENDER_TARGET);
             if let Some(info) = o.resource(c.sub.resource) {
@@ -564,22 +592,6 @@ impl Builder<'_> {
                 u.target(&info, true, !d.read_only);
             }
         }
-        let mut inputs: Vec<(u64, u64)> = self
-            .state
-            .vertex
-            .values()
-            .map(|v| (v.addr, u64::from(v.bytes)))
-            .collect();
-        if indexed && let Some(ib) = self.state.index {
-            inputs.push((ib.addr, u64::from(ib.bytes)));
-        }
-        for (addr, bytes) in inputs {
-            u.read_at(addr, bytes);
-            if let Some((id, info)) = o.resource_at(addr) {
-                u.whole(id, &info, State::SHADER_RESOURCE);
-            }
-        }
-        self.roots(Bind::Graphics, u);
     }
 
     /// What the root arguments of `bind` read and write.

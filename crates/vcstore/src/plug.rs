@@ -303,6 +303,18 @@ impl HostObjects for TitleObjects {
             vcs_gpu_front::d3d12::make_command_signature(device, args, stride)
         })
     }
+    fn console_signature(&self, id: SignatureId) -> Option<vcs_gpu_front::Signature> {
+        use vcs_gpu_front::Objects;
+        vcs_device::layer().registry.signature(id)
+    }
+    fn read_title(&self, addr: u64, out: &mut [u8]) -> bool {
+        use vcs_mem::TitleMemory;
+        let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+        vcs_mem::win::ProcessTitle.read(addr, none, out).is_ok()
+    }
+    fn pipeline_stages(&self, id: PipelineId) -> Option<String> {
+        vcs_res::pipeline_stages(id.0)
+    }
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         self.card.as_ref()?.locate_title(addr, len)
     }

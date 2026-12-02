@@ -315,6 +315,8 @@ struct WithSignatures {
     device: ID3D12Device,
     console: std::collections::HashMap<SignatureId, crate::indirect::Signature>,
     host: crate::indirect::HostSignatures<ID3D12CommandSignature>,
+    /// Title memory as the CPU reads it: bytes from an address (none: unreadable).
+    cpu: Option<(u64, Vec<u8>)>,
 }
 
 impl HostObjects for WithSignatures {
@@ -335,6 +337,20 @@ impl HostObjects for WithSignatures {
     }
     fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         self.objects.table(bind, slot, handle)
+    }
+    fn console_signature(&self, id: SignatureId) -> Option<crate::indirect::Signature> {
+        self.console.get(&id).cloned()
+    }
+    fn read_title(&self, addr: u64, out: &mut [u8]) -> bool {
+        let Some((at, bytes)) = &self.cpu else { return false };
+        let Some(from) = addr.checked_sub(*at).and_then(|o| usize::try_from(o).ok()) else { return false };
+        match bytes.get(from..from + out.len()) {
+            Some(b) => {
+                out.copy_from_slice(b);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -383,6 +399,7 @@ fn an_indirect_dispatch_runs_the_groups_its_record_names() {
         device: device.clone(),
         console: [(id, Signature { stride: 16, args: vec![Argument::DispatchX] })].into(),
         host: crate::indirect::HostSignatures::default(),
+        cpu: None,
     });
     let mut state = State::default();
     for c in [
@@ -402,6 +419,208 @@ fn an_indirect_dispatch_runs_the_groups_its_record_names() {
         let want = if i < 128 { i * 3 + 7 } else { 0 };
         assert_eq!(v, want, "word {i}: two groups of 64, no more");
     }
+}
+
+/// A mesh program of our own: group `x` of a dispatch fills the quarter-wide column `x`
+/// of the target (two triangles), its root signature empty.
+const MESH_MS: &str = r#"
+struct V { float4 p : SV_Position; };
+[RootSignature("RootFlags(0)")]
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID, out vertices V v[4], out indices uint3 t[2]) {
+    SetMeshOutputCounts(4, 2);
+    float l = -1.0 + g.x * 0.5;
+    float r = l + 0.5;
+    v[0].p = float4(l, -1, 0, 1);
+    v[1].p = float4(r, -1, 0, 1);
+    v[2].p = float4(l, 1, 0, 1);
+    v[3].p = float4(r, 1, 0, 1);
+    t[0] = uint3(0, 1, 2);
+    t[1] = uint3(1, 3, 2);
+}
+"#;
+const MESH_PS: &str = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
+
+/// The PC shader compiler (`VCSTORE_PC_DXC`, else the newest Windows SDK's), for shader
+/// model 6.5 programs FXC cannot compile.
+fn dxc(src: &str, profile: &str) -> Option<Vec<u8>> {
+    let exe = match std::env::var_os("VCSTORE_PC_DXC") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => vcs_shader::emit::validator::Validator::default_path()?.with_file_name("dxc.exe"),
+    };
+    if !exe.exists() {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("vcs-gpu-front-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (hlsl, out) = (dir.join(format!("{profile}.hlsl")), dir.join(format!("{profile}.dxil")));
+    std::fs::write(&hlsl, src).ok()?;
+    let status = std::process::Command::new(exe)
+        .args(["-nologo", "-T", profile, "-E", "main", "-Fo"])
+        .arg(&out)
+        .arg(&hlsl)
+        .status()
+        .ok()?;
+    assert!(status.success(), "dxc failed for {profile}");
+    std::fs::read(out).ok()
+}
+
+/// A stream subobject: its type, then its description, pointer-aligned.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+/// The pipeline-state stream of [`mesh_pipeline`].
+#[repr(C)]
+struct MeshStream {
+    root: Sub<*mut std::ffi::c_void>,
+    ms: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+/// A mesh pipeline drawing [`MESH_MS`] in green into one RGBA8 target, with its root
+/// signature; `None` where the device has no mesh shaders or no compiler is found.
+fn mesh_pipeline(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a query into a struct of the size given.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            std::ptr::from_mut(&mut o7).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok || o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+        eprintln!("no mesh shaders on this device; skipped");
+        return None;
+    }
+    let (Some(ms), Some(ps)) = (dxc(MESH_MS, "ms_6_5"), dxc(MESH_PS, "ps_6_5")) else {
+        eprintln!("no dxc.exe; skipped");
+        return None;
+    };
+    // SAFETY: the root signature the mesh program carries.
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &ms) }.expect("root");
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let raster = D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: D3D12_CULL_MODE_NONE,
+        DepthClipEnable: true.into(),
+        ..Default::default()
+    };
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut stream = MeshStream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(&ms)),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(&ps)),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<MeshStream>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+    };
+    let d2: ID3D12Device2 = device.cast().expect("device 2");
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    let pso: ID3D12PipelineState = unsafe { d2.CreatePipelineState(&raw const desc) }.expect("mesh pipeline");
+    Some((root, pso))
+}
+
+/// An indirect mesh dispatch (`VCSTORE_MESH_INDIRECT`): the title's 12-byte mesh
+/// signature is made on the host, and its record, read from title memory on the card,
+/// runs as many mesh groups as it names under the bound mesh pipeline, with no vertex
+/// or index buffers. A record whose Y is not 1 (read on the CPU) is skipped before
+/// recording, and the mesh signature under a pipeline with no mesh stage is refused.
+#[test]
+fn an_indirect_mesh_dispatch_runs_the_groups_its_record_names() {
+    use crate::indirect::{Argument, Signature};
+    let Some((device, _one)) = device() else { return };
+    let Some((root, pso)) = mesh_pipeline(&device) else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let record = |x: u32, y: u32| -> Vec<u8> { [x, y, 1].iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let put = |bytes: &[u8]| {
+        let upload = buffer(&device, 16, D3D12_HEAP_TYPE_UPLOAD).expect("upload");
+        // SAFETY: an upload buffer of 16 bytes, mapped for the write only.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&raw mut p)).expect("map");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            upload.Unmap(0, None);
+        }
+        // SAFETY: an open list of ours.
+        rig.run(|r| unsafe { r.list.CopyBufferRegion(&memory, 0x100, &upload, 0, bytes.len() as u64) });
+    };
+    let id = SignatureId(17);
+    let commands = |mesh: bool, cpu: Vec<u8>| {
+        let binding = crate::binding::Binding { stages: vec![crate::binding::StageBinding::default()], mesh, ..Default::default() };
+        D3d12Commands::new(WithSignatures {
+            objects: Objects {
+                memory: memory.clone(),
+                root: Some(root.clone()),
+                pipeline: Some(pso.clone()),
+                binding: Some(std::sync::Arc::new(binding)),
+            },
+            device: device.clone(),
+            console: [(id, Signature { stride: 12, args: vec![Argument::DispatchMesh] })].into(),
+            host: crate::indirect::HostSignatures::new(true),
+            cpu: Some((BASE + 0x100, cpu)),
+        })
+    };
+    let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
+    rig.host.register(ResourceId(3), &rt, ResKind::Texture);
+    let view = TargetView { sub: Subresource::new(3, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    let mut state = State::default();
+    for c in [
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetTargets { colors: vec![view], depth: None },
+        Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+    ] {
+        state.apply(&c);
+    }
+    let op = Call::ExecuteIndirect { signature: id, max: 1, args: BASE + 0x100, count: None };
+    let clear = work(None, State::default(), Call::ClearTarget { view, color: [0.0; 4] });
+    let w = work(Some(Bind::Graphics), state, op);
+
+    // Two groups: the left half of the target, nothing right of it.
+    let two = record(2, 1);
+    put(&two);
+    let c = commands(true, two);
+    rig.run(|r| c.record(&rig.host, r, &clear, &[], &mut Vec::new()).expect("cleared"));
+    rig.run(|r| c.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    let row = read_texture(&rig, &rt, 16, 16);
+    for x in 0..16 {
+        let want: &[u8] = if x < 8 { &[0, 255, 0, 255] } else { &[0, 0, 0, 0] };
+        assert_eq!(&row[4 * x..4 * x + 4], want, "pixel {x}: two groups of a quarter each");
+    }
+
+    // Y not 1 on the CPU: skipped before anything is recorded.
+    let bad = record(1, 7);
+    let c = commands(true, bad);
+    let mut skipped = None;
+    rig.run(|r| skipped = c.record(&rig.host, r, &w, &[], &mut Vec::new()).err());
+    assert_eq!(skipped, Some(crate::indirect::MESH_RECORD));
+
+    // A mesh dispatch under a pipeline with no mesh stage.
+    let c = commands(false, record(1, 1));
+    let mut refused = None;
+    rig.run(|r| refused = c.record(&rig.host, r, &w, &[], &mut Vec::new()).err());
+    assert_eq!(refused, Some(Skip::Unsupported("a mesh dispatch under a pipeline with no mesh stage")));
 }
 
 const VS: &str = r#"

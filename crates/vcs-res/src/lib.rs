@@ -92,6 +92,7 @@ pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
     signature::layout(this).map(|(s, a)| (s, a.to_vec()))
 }
 
+pub use pipeline::pipeline_stages;
 #[cfg(windows)]
 pub use pipeline::{
     HostAsk, HostLayout, LayoutStage, LayoutView, LayoutWord, WordKind, host_binding_of, host_pipeline_of,
