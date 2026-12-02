@@ -21,7 +21,7 @@ pub mod table;
 pub mod title;
 
 pub use gap::Gap;
-pub use guards::{WinGuards, own_protection, title_protected};
+pub use guards::{WinGuards, own_protection, stats as guard_stats, title_protected};
 pub use handler::{set_opens_block, set_sink};
 pub use title::{ProcessTitle, take_write_counts, write_totals};
 

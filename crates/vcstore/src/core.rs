@@ -377,6 +377,11 @@ impl FrameThread {
                         // The card's memory (local and system, budget and use) and the
                         // process's page faults: what memory pressure the run is under.
                         machine.line(adapter.as_ref());
+                        // What guards cost the OS: calls, pages, questions about a page's
+                        // protection (each a page-table walk of its region) and pages noted
+                        // from an answer.
+                        let g = vcs_mem::win::guard_stats::take();
+                        tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, "guards in the last 5 s");
                         // Card memory behind title memory (tiles mapped for pages in use).
                         if let Some(c) = &card {
                             let n = c.counters();

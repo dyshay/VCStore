@@ -142,16 +142,112 @@ fn settled(page: u64) -> Entry {
 /// The protection of the page at `at` now (`None` if it is not committed), and the end of
 /// the pages from it that are alike: one `VirtualQuery`.
 fn region_now(at: u64) -> (Option<u32>, u64) {
+    let start = std::time::Instant::now();
     let next = (at & !(OS_PAGE - 1)) + OS_PAGE;
     // SAFETY: plain data the query fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of its size; any address may be asked about.
     let n = unsafe { VirtualQuery(at as *const c_void, &raw mut info, size_of_val(&info)) };
+    let region = if n == 0 { 0 } else { info.RegionSize as u64 };
+    stats::query(start.elapsed(), region);
     if n == 0 {
         return (None, next);
     }
     let end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
     ((info.State == MEM_COMMIT).then_some(info.Protect), end.max(next))
+}
+
+/// Pages from a page asked about that are noted with its protection (`Open`, nothing of
+/// ours there): the OS's answer covers its whole region of pages alike, and a guard put
+/// on a page next to it later then needs no question. At most this many bytes.
+const SEED_BYTES: u64 = 16 << 20;
+
+/// The protection of `page`, never seen: asked of the OS (through `asked`), and noted for
+/// the rest of its region of pages alike, up to [`SEED_BYTES`], where nothing is noted
+/// yet. The question costs in proportion to the region's size (a page-table walk), and
+/// a block was asked about for each guard put on: thousands of questions over the same
+/// large allocations held `mem`'s lock in a loading boot.
+fn asked_and_seeded(page: u64, asked: &mut Asked) -> Option<u32> {
+    let cached = asked.0.is_some_and(|(_, end)| page < end);
+    let own = asked.at(page)?;
+    if cached {
+        return Some(own);
+    }
+    let end = asked.0.map_or(page, |(_, end)| end).min(page.saturating_add(SEED_BYTES));
+    let mut seeded = 0;
+    for p in (page + OS_PAGE..end).step_by(OS_PAGE as usize) {
+        // Only where nothing is noted (no handler claims a page with no entry).
+        if table::get(p) == Entry::Free {
+            table::set(p, Entry::Open(own));
+            seeded += 1;
+        }
+    }
+    stats::seeded(seeded);
+    Some(own)
+}
+
+/// What guards cost the OS, for the run's 5-second line ([`take_stats`]).
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static QUERIES: AtomicU64 = AtomicU64::new(0);
+    static QUERY_NS: AtomicU64 = AtomicU64::new(0);
+    static QUERY_LONGEST_NS: AtomicU64 = AtomicU64::new(0);
+    static REGION_BYTES: AtomicU64 = AtomicU64::new(0);
+    static REGION_LARGEST: AtomicU64 = AtomicU64::new(0);
+    static SEEDED: AtomicU64 = AtomicU64::new(0);
+
+    /// Since the last [`take`]: guard calls and their pages; questions to the OS about a
+    /// page's protection, their time and the longest, the bytes of the regions they
+    /// answered for and the largest; pages noted from an answer.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GuardStats {
+        pub calls: u64,
+        pub pages: u64,
+        pub queries: u64,
+        pub query_ms: u64,
+        pub query_longest_us: u64,
+        pub region_mib: u64,
+        pub region_largest_mib: u64,
+        pub seeded_pages: u64,
+    }
+
+    pub(super) fn call(pages: u64) {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        PAGES.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    pub(super) fn query(took: Duration, region: u64) {
+        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        QUERIES.fetch_add(1, Ordering::Relaxed);
+        QUERY_NS.fetch_add(ns, Ordering::Relaxed);
+        QUERY_LONGEST_NS.fetch_max(ns, Ordering::Relaxed);
+        REGION_BYTES.fetch_add(region, Ordering::Relaxed);
+        REGION_LARGEST.fetch_max(region, Ordering::Relaxed);
+    }
+
+    pub(super) fn seeded(pages: u64) {
+        SEEDED.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    /// The counts since the last call.
+    #[must_use]
+    pub fn take() -> GuardStats {
+        let t = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        GuardStats {
+            calls: t(&CALLS),
+            pages: t(&PAGES),
+            queries: t(&QUERIES),
+            query_ms: t(&QUERY_NS) / 1_000_000,
+            query_longest_us: t(&QUERY_LONGEST_NS) / 1_000,
+            region_mib: t(&REGION_BYTES) >> 20,
+            region_largest_mib: t(&REGION_LARGEST) >> 20,
+            seeded_pages: t(&SEEDED),
+        }
+    }
 }
 
 /// The protection of the committed page at `at` now; `None` if it is not committed.
@@ -338,6 +434,7 @@ impl WinGuards {
     ///   the handler's own protection is the last word, as its entry says.
     pub(crate) fn set_guard_between(&mut self, va: Span, guard: Guard, between: &mut dyn FnMut()) {
         self.guard_calls += 1;
+        stats::call(va.len().div_ceil(OS_PAGE));
         let mut runs = Runs::default();
         let mut asked = Asked::default();
         let mut opened = Vec::new();
@@ -354,7 +451,7 @@ impl WinGuards {
                     // Nothing of ours there: nothing to lift.
                     None if guard == Guard::Open => None,
                     // Never seen: its protection now is its own.
-                    None => asked.at(page),
+                    None => asked_and_seeded(page, &mut asked),
                 };
                 // A lift notes the page open after the protection changes (below).
                 if guard == Guard::Open {
@@ -759,6 +856,24 @@ mod tests {
         assert_eq!(now(target), PAGE_READONLY, "the table and the OS agree");
         os.set_guard(block, Guard::Open);
         free(&mut os, base, BLOCK);
+    }
+
+    /// A guard on one block of a large allocation asks the OS once and notes the answer
+    /// for the pages around it: a guard on another block of it later follows the table,
+    /// with no question (here the OS was changed behind the table's back to tell).
+    #[test]
+    fn one_question_notes_its_region_for_the_next_guards() {
+        let mut os = WinGuards::default();
+        let len = 16 * BLOCK;
+        let base = alloc(len);
+        os.set_guard(Span::new(base, base + BLOCK), Guard::ReadOnly);
+        let later = base + 5 * BLOCK;
+        assert_eq!(table::get(later + PAGE), Entry::Open(PAGE_READWRITE), "noted from the first answer");
+        assert!(protect(later, BLOCK, PAGE_EXECUTE_READWRITE));
+        os.set_guard(Span::new(later, later + BLOCK), Guard::ReadOnly);
+        assert_eq!(now(later + PAGE), PAGE_READONLY, "from the table, not asked");
+        os.set_guard(Span::new(base, base + len), Guard::Open);
+        free(&mut os, base, len);
     }
 
     #[test]
