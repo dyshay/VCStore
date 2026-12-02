@@ -94,6 +94,30 @@ pub struct FillCounters {
     pub worker_ns: u64,
     pub worker_changed: u64,
     pub worker_stale: u64,
+    /// The submitting thread's fills ([`ReadOnly::fill`], which holds the state's lock
+    /// throughout): calls, their time and the longest.
+    pub fill_calls: u64,
+    pub fill_ns: u64,
+    pub fill_longest_ns: u64,
+    /// Waits for that lock where the title creates and releases textures
+    /// ([`ReadOnly::told`], [`ReadOnly::forget`], the latter also when a copy cannot be
+    /// made): their time and the longest wait.
+    pub title_wait_ns: u64,
+    pub title_wait_longest_ns: u64,
+}
+
+fn ns_of(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The state's lock for a title thread, its wait counted.
+fn lock_for_title(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    let start = Instant::now();
+    let mut st = lock(m);
+    let ns = ns_of(start.elapsed());
+    st.counters.title_wait_ns = st.counters.title_wait_ns.saturating_add(ns);
+    st.counters.title_wait_longest_ns = st.counters.title_wait_longest_ns.max(ns);
+    st
 }
 
 struct Entry {
@@ -301,12 +325,12 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None });
     }
 
     /// The title released `id`.
     pub fn forget(&self, id: ResourceId) {
-        let mut st = lock(&self.0);
+        let mut st = lock_for_title(&self.0);
         if st.entries.remove(&id).is_some_and(|e| e.made) {
             st.order.retain(|r| *r != id);
         }
@@ -383,6 +407,16 @@ impl ReadOnly {
     /// Fills, on `queue`, the copies not filled yet and those whose bytes changed
     /// (module documentation).
     pub fn fill(&self, host: &D3d12Host, queue: HostQueueId) {
+        let start = Instant::now();
+        self.fill_locked(host, queue);
+        let ns = ns_of(start.elapsed());
+        let mut st = lock(&self.0);
+        st.counters.fill_calls += 1;
+        st.counters.fill_ns = st.counters.fill_ns.saturating_add(ns);
+        st.counters.fill_longest_ns = st.counters.fill_longest_ns.max(ns);
+    }
+
+    fn fill_locked(&self, host: &D3d12Host, queue: HostQueueId) {
         let mut st = lock(&self.0);
         st.uploads.retain(|(_, f, v)| {
             // SAFETY: a fence of ours.
@@ -799,6 +833,27 @@ mod tests {
         assert_eq!(found, vec![(ResourceId(2), 9), (ResourceId(4), 11)]);
         assert_eq!(checked, 5);
         assert_eq!(n, mem[..5].iter().map(|m| m.len() as u64).sum::<u64>());
+    }
+
+    #[test]
+    fn a_title_thread_waiting_for_a_fill_is_counted() {
+        let ro = ReadOnly::default();
+        let held = lock(&ro.0);
+        let other = Arc::clone(&ro.0);
+        let title = std::thread::spawn(move || {
+            let ro = ReadOnly(other);
+            let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
+            ro.told(ResourceId(1), desc);
+            ro.forget(ResourceId(1));
+        });
+        // The lock is held as a fill holds it, while the title thread asks for it.
+        std::thread::sleep(Duration::from_millis(60));
+        drop(held);
+        title.join().expect("the title thread");
+        let c = ro.counters();
+        assert!(c.title_wait_longest_ns >= 50_000_000, "{c:?}");
+        assert!(c.title_wait_ns >= c.title_wait_longest_ns);
+        assert_eq!(c.fill_calls, 0);
     }
 
     /// GB/s of the hash and of the one it replaced. Not a check: run it with
