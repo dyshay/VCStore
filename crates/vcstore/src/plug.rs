@@ -20,9 +20,11 @@
 //! work); descriptor tables at their byte offset in the title's view heap, whose slots
 //! `vcs-desc` places on the host's heap at their own index, and tables outside the part
 //! the host mirrors so, and one-view tables for root views, made in the host heap's ring
-//! ([`crate::descs`]). **Not yet:** host command signatures. Each work that needs something missing
-//! is skipped and counted by reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second
-//! line).
+//! ([`crate::descs`]); host command signatures, made on first use from the signature the
+//! title made through the device layer (`vcs_gpu_front::indirect::HostSignatures`: those
+//! whose arguments the host cannot express are refused by reason, counted in the run's
+//! 5-second line). Each work that needs something missing is skipped and counted by
+//! reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second line).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,6 +92,7 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
         let objects = TitleObjects {
             card: ctx.and_then(|c| c.card.clone()),
             desc: ctx.and_then(|c| c.desc.clone()),
+            device: ctx.map(|c| c.host.device().clone()),
             ..TitleObjects::default()
         };
         let e = FrontEncoder::new(D3d12Commands::new(objects));
@@ -117,6 +120,21 @@ pub struct TitleObjects {
     card: Option<Arc<CardShared>>,
     /// The title's view heaps on the host.
     desc: Option<Arc<crate::descs::DescRun>>,
+    /// The host device command signatures are made on.
+    device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device>,
+    /// The host's command signatures, by the title's.
+    signatures: vcs_gpu_front::indirect::HostSignatures<ID3D12CommandSignature>,
+}
+
+/// The host signature of the title's signature `id`, from the signatures the device layer
+/// learnt (`objects`), made by `make` the first time.
+fn host_signature<T: Clone>(
+    objects: &impl vcs_gpu_front::Objects,
+    table: &vcs_gpu_front::indirect::HostSignatures<T>,
+    id: SignatureId,
+    make: impl FnOnce(&[vcs_gpu_front::indirect::HostArgument], u32) -> Option<T>,
+) -> Result<(T, vcs_gpu_front::Signature), Skip> {
+    table.get(id, || objects.signature(id), make)
 }
 
 /// Where a translated pipeline takes the title's root arguments, from the resource side's
@@ -279,8 +297,11 @@ impl HostObjects for TitleObjects {
         // Every title pipeline is translated: its host root signature is its own.
         None
     }
-    fn command_signature(&self, _: SignatureId) -> Option<ID3D12CommandSignature> {
-        None
+    fn command_signature(&self, id: SignatureId) -> Result<(ID3D12CommandSignature, vcs_gpu_front::Signature), Skip> {
+        let device = self.device.as_ref().ok_or(Skip::Missing("host device"))?;
+        host_signature(&*vcs_device::layer().registry, &self.signatures, id, |args, stride| {
+            vcs_gpu_front::d3d12::make_command_signature(device, args, stride)
+        })
     }
     fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         self.card.as_ref()?.locate_title(addr, len)
@@ -342,6 +363,43 @@ impl Encoder<D3d12Host> for DropEncoder {
 
 #[cfg(test)]
 mod tests {
+    use vcs_gpu_front::indirect::{HostArgument, HostSignatures, NEVER_MADE};
+    use vcs_gpu_front::{Argument, Signature, SignatureId, Skip};
+
+    /// A signature the title made through the device (registered at creation) reaches
+    /// the host when an indirect execution names it: before, the host side had no
+    /// command signature at all and every indirect execution was skipped.
+    #[test]
+    fn a_signature_the_title_made_reaches_the_host() {
+        let registry = vcs_device::registry::Registry::new();
+        let draw = registry.add_signature(0x1000, Signature { stride: 20, args: vec![Argument::DrawIndexed] });
+        let padded = registry.add_signature(
+            0x2000,
+            Signature { stride: 32, args: vec![Argument::DispatchX, Argument::BreakBatch, Argument::Padding { bytes: 12 }] },
+        );
+        let rooted = registry.add_signature(
+            0x3000,
+            Signature { stride: 24, args: vec![Argument::Constant { root: 2, offset: 0, count: 1 }, Argument::DrawIndexed] },
+        );
+        let table = HostSignatures::<u32>::default();
+        let made = std::cell::RefCell::new(Vec::new());
+        let make = |args: &[HostArgument], stride: u32| {
+            let mut m = made.borrow_mut();
+            m.push((args.to_vec(), stride));
+            Some(m.len() as u32)
+        };
+        assert_eq!(super::host_signature(&registry, &table, draw, make).map(|r| r.0), Ok(1));
+        assert_eq!(super::host_signature(&registry, &table, padded, make).map(|r| r.0), Ok(2));
+        // Made once: the second use takes the first one.
+        assert_eq!(super::host_signature(&registry, &table, draw, make).map(|r| r.0), Ok(1));
+        assert_eq!(*made.borrow(), vec![(vec![HostArgument::DrawIndexed], 20), (vec![HostArgument::Dispatch], 32)]);
+        // Root constants would land in the translated root signature's parameters.
+        assert!(matches!(super::host_signature(&registry, &table, rooted, make), Err(Skip::Unsupported(_))));
+        // A signature the device never saw is told apart from one the host refused.
+        assert_eq!(super::host_signature(&registry, &table, SignatureId(999_999), make).map(|r| r.0), Err(NEVER_MADE));
+        assert_eq!(made.borrow().len(), 2);
+    }
+
     /// Translated shaders clamp a sampler index they compute to the sampler heap's guard
     /// (`vcs_desc::HostHeaps::clamps`), laid out on a heap of every host's size; the
     /// encoder binds its own sampler heap: it must hold every slot up to that guard.

@@ -425,6 +425,12 @@ impl FrameThread {
                         if let Some(e) = &encoded {
                             tracing::info!("encoded: {e}");
                         }
+                        // The title's command signatures: made on the host, or refused by
+                        // reason (whole run).
+                        let sigs = vcs_gpu_front::indirect::signature_counts();
+                        if !sigs.is_empty() {
+                            tracing::info!("{sigs}");
+                        }
                         let null_root_views = vcs_gpu_front::build::null_root_views();
                         if null_root_views > 0 {
                             tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");

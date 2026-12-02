@@ -250,8 +250,14 @@ extern "system" fn create_signature(this: This, desc: *const u8, root: This, iid
     let hr = made(this, desc, root, iid, out);
     // SAFETY: the title's out pointer, written on success.
     if hr == S_OK && let Some(&s) = (unsafe { out.as_ref() }) && !s.is_null() && let Some((stride, args)) = vcs_res::command_signature(s) {
-        let args = args.iter().filter_map(|a| vcs_gpu_front::Argument::from_desc(a[0], [a[1], a[2], a[3]])).collect();
-        crate::layer().registry.add_signature(s as usize, vcs_gpu_front::Signature { stride, args });
+        // Every argument is kept, an unknown type too: a signature read with one missing
+        // would put the others at the wrong offsets.
+        let args: Vec<_> = args.iter().map(|a| vcs_gpu_front::Argument::of_desc(a[0], [a[1], a[2], a[3]])).collect();
+        let id = crate::layer().registry.add_signature(s as usize, vcs_gpu_front::Signature { stride, args: args.clone() });
+        vcs_gpu_front::indirect::note_registered();
+        tracing::info!(id = id.0, stride, ?args, "command signature made by the title");
+    } else if hr < 0 {
+        tracing::warn!(hr = format_args!("{hr:#x}"), "CreateCommandSignature refused");
     }
     hr
 }

@@ -43,6 +43,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
   stagings with wide stores, split large segments across workers.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
+- Indirect execution on the host (command signatures are now made): a boot that shows the 3D scene, and the signatures refused by reason.
 
 ## Build and run
 

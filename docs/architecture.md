@@ -184,7 +184,8 @@ New in VCStore.
 - Each run logs to `%LOCALAPPDATA%\vcstore\runs\<date-time>`.
 - `mem` is the classes with the Windows guards on the title's own pages (`--mem-oracle`: "always copy", a diagnostic).
 - The command translator plugs in at one place (`crates/vcstore/src/plug.rs`): `vcs-device`'s device layer and front, `vcs-gpu-front`'s Direct3D 12 encoder over the resource side's host pipelines, title memory on the card (root views, vertex, index and constant buffers at their title address in the window buffer) and `vcs-desc`'s heaps on the host (descriptor tables in the title's view heap)
-- Works that need something missing (host command signatures, the title's samplers) are skipped and counted by reason, every 5 s in the log, with card memory mapped and `desc`'s counts
+- Host command signatures made on first use from the one the title made through the device layer (no root arguments: the host's root parameters are the translated shaders'); a signature the host cannot run as the title meant (root arguments, a pipeline or descriptor table set per record, bytes before the work, mesh or ray dispatches, dispatches counted in threads) is refused once, counted by reason every 5 s in the log
+- Works that need something missing (the title's samplers) are skipped and counted by reason, every 5 s in the log, with card memory mapped and `desc`'s counts
 - The frame thread takes the title's calls a few at a time and declares its queues.
 - `mem`'s card is the device's (`--no-gpu`: kept in RAM).
 - Frame captures for sharing progress: the first presented frame and the last image, and one every `VCSTORE_CAPTURE_EVERY_S` seconds (off by default), at most 200, as PNGs in the run folder's `frames\` (read back from our own swap chain).
