@@ -393,13 +393,19 @@ pub fn exiting() {
     #[cfg(test)]
     EXITING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    run_at_exit(&ONCE);
+    vcs_core::logging::flush(std::time::Duration::from_millis(500));
+}
+
+/// Runs what [`at_exit`] gathered, the first time `once` is passed; what one
+/// call takes is gone for the others.
+fn run_at_exit(once: &std::sync::Once) {
+    once.call_once(|| {
         let all = std::mem::take(&mut *AT_EXIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for f in all {
             f();
         }
     });
-    vcs_core::logging::flush(std::time::Duration::from_millis(500));
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
@@ -1628,8 +1634,12 @@ mod tests {
         fn note() {
             RAN.fetch_add(1, Ordering::Relaxed);
         }
+        // A once of its own: another test's way out (a lifecycle end) may
+        // have used the process's already, or take `note` and run it itself.
+        let once = std::sync::Once::new();
         at_exit(note);
-        exiting();
+        run_at_exit(&once);
+        run_at_exit(&once);
         exiting();
         assert_eq!(RAN.load(Ordering::Relaxed), 1);
     }
