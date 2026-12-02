@@ -1257,9 +1257,9 @@ mod tests {
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 6, 1), E_INVALIDARG);
     }
 
-    /// The context arrays and the heap exist once per process: tests that
-    /// allocate from them run one at a time (a concurrent allocation could
-    /// take a freed range a test expects back).
+    /// The context arrays and the heap exist once per process: every test
+    /// that allocates from them holds this lock (a concurrent allocation
+    /// could take a freed range a test expects back).
     static CONTEXT_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -1301,6 +1301,9 @@ mod tests {
     /// tests share the heap, so the counts are lower bounds.)
     #[test]
     fn heap_state_counts_each_heap() {
+        // Its block could otherwise land in the range
+        // `heap_reuses_freed_addresses` has just freed and checks.
+        let _serial = lock(&CONTEXT_TESTS);
         let mut ptr = std::ptr::null_mut();
         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
         let mut state = ApuHeapState::default();
