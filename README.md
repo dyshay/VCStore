@@ -110,11 +110,12 @@ p90).
 In the title, across one night's boots: 0.5 presents a second before the
 `CLZERO`/`MWAITX` work (#59), about 3.2 after it; the first picture came
 with #58. With `VCSTORE_MEM_CLASSES=1` the title runs twice as fast (6.5
-presents a second, about 100 times fewer bytes staged), but some frames
-come out black where "always copy" shows the menu in every frame: being
-investigated.
+presents a second, about 100 times fewer bytes staged) and shows the same
+menu; both modes alternate the menu with black stretches about every 250
+title frames (the title's own cycle, likely an idle state showing the
+still-paused movie). A byte check of what the classes stage is next.
 
-**Next:** the black frames with the classes (what they lose against "always copy"), then the classes by default. The intro movie still pauses: the title's main thread waits on a word the card writes, and the write does not reach title memory; `VCSTORE_WATCH_WAITED=1` says whether a CPU thread writes it. Then descriptor tables past the direct region. Diagnostics, off by default: `VCSTORE_SAMPLE=1` (the main thread sampled every millisecond), `VCSTORE_TRACE_IMPORTS=1` (5 s of the title's imports from a movie's pause), `VCSTORE_WATCH_WAITED=1`. Also: measure `VCSTORE_FAULT_OPENS_BLOCK` in a run; on the submission path, decode lists off the title's thread, copy `mem`'s stagings with wide stores, and split large segments across workers (`docs/submit-2026-12-01.md`).
+**Next:** a byte check of what the classes stage against title memory, then the classes by default. The intro movie still pauses: the title's main thread waits on a word the card writes, and the write does not reach title memory; `VCSTORE_WATCH_WAITED=1` says whether a CPU thread writes it. Then descriptor tables past the direct region. Diagnostics, off by default: `VCSTORE_SAMPLE=1` (the main thread sampled every millisecond), `VCSTORE_TRACE_IMPORTS=1` (5 s of the title's imports from a movie's pause), `VCSTORE_WATCH_WAITED=1`. Also: measure `VCSTORE_FAULT_OPENS_BLOCK` in a run; on the submission path, decode lists off the title's thread, copy `mem`'s stagings with wide stores, and split large segments across workers (`docs/submit-2026-12-01.md`).
 
 **Cards:** NVIDIA first (RTX 4090 for measurements); correctness checked on
 WARP and by AMD testers. Hardware ray tracing and DLSS come after
