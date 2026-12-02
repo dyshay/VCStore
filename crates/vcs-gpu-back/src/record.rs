@@ -50,8 +50,25 @@ pub struct EncodeWork<'a> {
     pub accesses: &'a [Access],
 }
 
+/// One command of a segment as [`Encoder::begin`] sees it, before any is recorded.
+pub enum Ahead<'a> {
+    /// A work, as [`Encoder::encode`] will be handed it.
+    Work(EncodeWork<'a>),
+    /// A command that may write title memory the encoder does not see (a DMA operation,
+    /// a label write).
+    Opaque,
+}
+
 /// Turns the title's commands into host commands. Runs on the workers.
 pub trait Encoder<H: Host>: Send + Sync + 'static {
+    /// Whether [`Encoder::begin`] wants each segment's commands before they are
+    /// recorded. Default: no (nothing is built for it).
+    fn plans(&self) -> bool {
+        false
+    }
+    /// The segment's commands, before the first is recorded into `rec` (only when
+    /// [`Encoder::plans`]): to plan work that covers several of them. Default: nothing.
+    fn begin(&self, _host: &H, _rec: &mut H::Recording, _ahead: &[Ahead<'_>]) {}
     /// Records one command, and adds to `memory` the title memory it reads and writes.
     fn encode(&self, host: &H, rec: &mut H::Recording, work: &EncodeWork<'_>, memory: &mut MemUse);
     /// Console barrier actions with no host barrier: some may
@@ -135,6 +152,25 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
         // Title memory written by earlier works of the segment and not ordered yet.
         let mut written: Vec<vcs_mem::Span> = Vec::new();
         let mut title_barriers = 0;
+        if self.encoder.plans() {
+            let ahead: Vec<Ahead<'_>> = work
+                .commands
+                .iter()
+                .enumerate()
+                .filter_map(|(index, command)| match command {
+                    Command::Work { words, accesses } => Some(Ahead::Work(EncodeWork {
+                        segment: work.id,
+                        queue: work.queue,
+                        index,
+                        words,
+                        accesses,
+                    })),
+                    Command::Dma(_) | Command::WriteLabel(_) => Some(Ahead::Opaque),
+                    Command::Barrier { .. } | Command::WaitMemory(_) => None,
+                })
+                .collect();
+            self.encoder.begin(&self.host, &mut rec, &ahead);
+        }
         for (index, command) in work.commands.iter().enumerate() {
             barriers.clear();
             while let Some((_, b)) = internal.next_if(|(at, _)| *at <= index) {

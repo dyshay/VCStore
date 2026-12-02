@@ -63,5 +63,5 @@ pub use lander::Lander;
 pub use mem_bridge::{MemBridge, MemOver, MemUse, Tap};
 pub use pacing::{BadPeriod, FrameClockHandle, Frames, Pacer, PresentRefusal};
 pub use present::{PresentOutcome, Presenter};
-pub use record::{Encoder, Recorded, Recorder};
+pub use record::{Ahead, Encoder, Recorded, Recorder};
 pub use resources::{TitleResourceDesc, TitleResources};

@@ -445,6 +445,12 @@ impl Builder<'_> {
                 self.roots(Bind::Compute, u);
                 Some(Bind::Compute)
             }
+            // A mesh dispatch reads no vertex or index buffers.
+            Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => {
+                self.targets(u);
+                self.roots(Bind::Graphics, u);
+                Some(Bind::Graphics)
+            }
             Call::ExecuteIndirect {
                 signature,
                 max,

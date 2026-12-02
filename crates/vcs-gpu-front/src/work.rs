@@ -252,6 +252,8 @@ pub const fn is_work(call: &Call) -> bool {
             | Call::DrawIndexed { .. }
             | Call::Dispatch { .. }
             | Call::DispatchX { .. }
+            | Call::DispatchMesh { .. }
+            | Call::DispatchMeshX { .. }
             | Call::ExecuteIndirect { .. }
             | Call::CopyBuffer { .. }
             | Call::CopyResource { .. }

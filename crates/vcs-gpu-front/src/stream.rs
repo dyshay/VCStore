@@ -180,6 +180,22 @@ pub enum Call {
         z: u32,
         flags: u32,
     },
+    /// A mesh dispatch: groups of the bound pipeline's mesh program. The console's is
+    /// one-dimensional (Y and Z must be 1).
+    DispatchMesh {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    /// The console's mesh launch with its extra fields: `flags` 1 launches the
+    /// amplification program (writing records at `args`), 0 the mesh program, with its
+    /// payload read from `payload` when that is not 0.
+    DispatchMeshX {
+        x: u32,
+        flags: u64,
+        args: u64,
+        payload: u64,
+    },
     CopyBuffer {
         dst: vcs_graph::ResourceId,
         dst_offset: u64,
@@ -285,6 +301,8 @@ pub mod op {
     pub const DISPATCH: u16 = 22;
     pub const DISPATCH_X: u16 = 23;
     pub const EXECUTE_INDIRECT: u16 = 24;
+    pub const DISPATCH_MESH: u16 = 25;
+    pub const DISPATCH_MESH_X: u16 = 26;
     pub const COPY_BUFFER: u16 = 30;
     pub const COPY_RESOURCE: u16 = 31;
     pub const COPY_MEMORY: u16 = 32;
@@ -438,6 +456,14 @@ pub fn put(stream: &mut Vec<u32>, call: &Call) {
         Call::DispatchX { x, y, z, flags } => {
             p.u32(*x).u32(*y).u32(*z).u32(*flags);
             op::DISPATCH_X
+        }
+        Call::DispatchMesh { x, y, z } => {
+            p.u32(*x).u32(*y).u32(*z);
+            op::DISPATCH_MESH
+        }
+        Call::DispatchMeshX { x, flags, args, payload } => {
+            p.u32(*x).u64(*flags).u64(*args).u64(*payload);
+            op::DISPATCH_MESH_X
         }
         Call::CopyBuffer {
             dst,
@@ -712,6 +738,17 @@ fn decode_one(code: u16, body: &[u32]) -> Result<Option<Call>, Short> {
             z: t.u32()?,
             flags: t.u32()?,
         },
+        op::DISPATCH_MESH => Call::DispatchMesh {
+            x: t.u32()?,
+            y: t.u32()?,
+            z: t.u32()?,
+        },
+        op::DISPATCH_MESH_X => Call::DispatchMeshX {
+            x: t.u32()?,
+            flags: t.u64()?,
+            args: t.u64()?,
+            payload: t.u64()?,
+        },
         op::COPY_BUFFER => Call::CopyBuffer {
             dst: vcs_graph::ResourceId(t.u32()?),
             dst_offset: t.u64()?,
@@ -902,6 +939,13 @@ mod tests {
                 y: 5,
                 z: 6,
                 flags: 1,
+            },
+            Call::DispatchMesh { x: 7, y: 1, z: 1 },
+            Call::DispatchMeshX {
+                x: 9,
+                flags: 1,
+                args: 1 << 36,
+                payload: 0x1_0000_0010,
             },
             Call::CopyBuffer {
                 dst: ResourceId(1),

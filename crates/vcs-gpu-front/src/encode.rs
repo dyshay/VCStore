@@ -66,6 +66,30 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// Records the composition of `planes` into the presenter's output. Default:
     /// nothing (composition is the resource side's).
     fn compose(&self, _host: &H, _rec: &mut H::Recording, _queue: Queue, _planes: &[Plane]) {}
+
+    /// Whether [`HostCommands::begin`] wants each segment's works before they are
+    /// recorded. Default: no.
+    fn plans(&self) -> bool {
+        false
+    }
+
+    /// The segment's works, before the first is recorded into `rec` (only when
+    /// [`HostCommands::plans`]): each with its index in the segment, `None` for a command
+    /// that may write title memory unseen (or a work whose words are damaged).
+    /// [`recording_index`] names the work [`HostCommands::record`] is then given.
+    /// Default: nothing.
+    fn begin(&self, _host: &H, _rec: &mut H::Recording, _works: &[Option<(usize, Work)>]) {}
+}
+
+thread_local! {
+    static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The index in its segment of the work being recorded on this thread, while
+/// [`FrontEncoder`] hands it to [`HostCommands::record`].
+#[must_use]
+pub fn recording_index() -> Option<usize> {
+    INDEX.with(std::cell::Cell::get)
 }
 
 /// The kind of a work, as the counters name it.
@@ -74,6 +98,7 @@ pub const fn kind(op: &Call) -> &'static str {
     match op {
         Call::Draw { .. } | Call::DrawIndexed { .. } => "draw",
         Call::Dispatch { .. } | Call::DispatchX { .. } => "dispatch",
+        Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => "mesh",
         Call::ExecuteIndirect { .. } => "indirect",
         Call::CopyBuffer { .. } | Call::CopyResource { .. } | Call::CopyMemory { .. } => "copy",
         Call::FillMemory { .. } => "fill",
@@ -211,6 +236,21 @@ impl<C> FrontEncoder<C> {
 }
 
 impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
+    fn plans(&self) -> bool {
+        self.commands.plans()
+    }
+
+    fn begin(&self, host: &H, rec: &mut H::Recording, ahead: &[vcs_gpu_back::Ahead<'_>]) {
+        let works: Vec<Option<(usize, Work)>> = ahead
+            .iter()
+            .map(|a| match a {
+                vcs_gpu_back::Ahead::Work(w) => Work::read(w.words).ok().map(|work| (w.index, work)),
+                vcs_gpu_back::Ahead::Opaque => None,
+            })
+            .collect();
+        self.commands.begin(host, rec, &works);
+    }
+
     fn encode(&self, host: &H, rec: &mut H::Recording, work: &EncodeWork<'_>, memory: &mut MemUse) {
         let w = match Work::read(work.words) {
             Ok(w) => w,
@@ -229,7 +269,9 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                 || vcs_mem::traced::hits_any(&w.memory.unnamed));
         let mut held = Vec::new();
         crate::marker::start(work.segment, work.index);
+        INDEX.with(|i| i.set(Some(work.index)));
         let recorded = self.commands.record(host, rec, &w, work.accesses, &mut held);
+        INDEX.with(|i| i.set(None));
         crate::marker::drop_note();
         // The host tables made for it are given their fence with the segment's.
         memory.tables.extend(held);

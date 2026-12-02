@@ -13,13 +13,20 @@
 //! risky new path). The console's mesh dispatch argument has the host's layout (three
 //! group counts, 12 bytes), so with the switch on a signature of it is made on the host
 //! and its records run as mesh dispatches under the bound mesh pipeline, bound as
-//! graphics with no vertex or index buffers. Records may hold garbage in Y and Z, and a
-//! dimension past 65,535 or a product past 2^22 groups is undefined on the host (it can
-//! hang the card): before recording, a record whose words are readable on the CPU and
-//! whose Y or Z is not 1 or whose X is past 65,535 skips its execution
-//! ([`mesh_records_ok`], counted as [`MESH_RECORD`]). Without the switch such a
-//! signature is refused, as before. The console's mesh dispatch with a payload
-//! (`DispatchMeshX`) has another layout and stays refused.
+//! graphics with no vertex or index buffers. Records may hold garbage in Y and Z (the
+//! console's mesh launches are one-dimensional), and a dimension past 65,535 or a
+//! product past 2^22 groups is undefined on the host (it can hang the card). Records
+//! the card wrote may not be readable on the CPU yet, so they are made safe on the card:
+//! a small compute pass copies each record into a buffer of the list's own as
+//! (X if X <= 65,535 else 0, 1, 1) ([`normalise_mesh`], `d3d12`'s `NORMALISE`), counting
+//! the records it changed, and the execution reads that copy ([`mesh_clamps`]). The
+//! executions of a segment whose records no earlier work of the segment may write share
+//! one pass ([`crate::meshclamp`]). Without the switch such a signature is refused, as
+//! before. The console's mesh dispatch with a payload (`DispatchMeshX`) has another
+//! layout and stays refused.
+//!
+//! Direct mesh dispatches (`DispatchMesh`, and `DispatchMeshX` launching the mesh
+//! program with no payload) run under the same switch ([`direct_mesh`]).
 //!
 //! **Census** (always on, log only): the first [`CENSUS_SAMPLES`] executions of each
 //! signature are logged with their record's three work dwords as the CPU sees them, and
@@ -651,37 +658,111 @@ pub fn check_records(sig: &Signature, bytes: &mut [u8], records: u32, limits: Li
     out
 }
 
-/// The reason an indirect mesh dispatch is skipped when one of its records, read on
-/// the CPU, has Y or Z not 1 or X past 65,535 ([`mesh_records_ok`]).
-pub const MESH_RECORD: crate::Skip =
-    crate::Skip::Unsupported("an indirect mesh dispatch record with Y or Z not 1, or X past 65,535 (checked on the CPU)");
+/// The most groups a mesh dispatch runs in X on the host (with Y = Z = 1 the product
+/// stays under the host's 2^22).
+pub const MESH_X_MAX: u32 = 65_535;
 
-/// Whether one mesh dispatch record's group counts are safe to run: Y and Z 1, X at
-/// most 65,535 (the host's limit per dimension; with Y = Z = 1 the product stays under
-/// the host's 2^22). Stricter than the host on purpose: records were seen with garbage
-/// in Y and Z, and a dimension or product past the host's limits can hang the card.
+/// What the normalise pass makes of one mesh dispatch record's group counts (the CPU
+/// model of `d3d12`'s `NORMALISE`): X kept up to [`MESH_X_MAX`], else 0 (nothing runs);
+/// Y and Z 1. Also whether X was zeroed and whether Y or Z was not 1.
 #[must_use]
-pub const fn mesh_record_ok(x: u32, y: u32, z: u32) -> bool {
-    y == 1 && z == 1 && x <= 65_535
+pub const fn normalise_mesh(x: u32, y: u32, z: u32) -> ([u32; 3], bool, bool) {
+    let past = x > MESH_X_MAX;
+    ([if past { 0 } else { x }, 1, 1], past, y != 1 || z != 1)
 }
 
-/// Whether the first `records` records of `sig` in `bytes` (the argument buffer from
-/// the first record, as the CPU reads it) are all safe mesh dispatches
-/// ([`mesh_record_ok`]): `Err(index)` names the first that is not. A record past
-/// `bytes` is not checked.
-pub fn mesh_records_ok(sig: &Signature, bytes: &[u8], records: u32) -> Result<(), u32> {
-    let Some(at) = sig.work_offset() else { return Ok(()) };
-    for r in 0..command_count(records, None) {
-        let base = r as usize * sig.stride as usize + at as usize;
-        if base + 12 > bytes.len() {
-            break;
+/// The groups in X a direct mesh dispatch runs on the host, or why it does not run:
+/// with `VCSTORE_MESH_INDIRECT` off (`on`), none; past [`MESH_X_MAX`], none; Y and Z
+/// are taken as 1 (the console's launches are one-dimensional); the console's launch
+/// with fields of its own runs only as a plain launch of the mesh program (flags 0, no
+/// amplification records, no payload).
+pub fn direct_mesh(op: &crate::stream::Call, on: bool) -> Result<u32, crate::Skip> {
+    use crate::Skip::Unsupported;
+    use crate::stream::Call;
+    let x = match *op {
+        Call::DispatchMesh { x, .. } => x,
+        Call::DispatchMeshX { x, flags, args, payload } => {
+            if flags != 0 {
+                return Err(Unsupported("a mesh launch of the amplification program (DispatchMeshX flags)"));
+            }
+            if args != 0 {
+                return Err(Unsupported("a mesh launch that names amplification records"));
+            }
+            if payload != 0 {
+                return Err(Unsupported("a mesh launch with a payload"));
+            }
+            x
         }
-        let w = |i: usize| word(bytes, base + 4 * i);
-        if !mesh_record_ok(w(0), w(1), w(2)) {
-            return Err(r);
-        }
+        _ => return Err(Unsupported("not a mesh dispatch")),
+    };
+    if !on {
+        return Err(Unsupported("a mesh dispatch (VCSTORE_MESH_INDIRECT off)"));
     }
-    Ok(())
+    if x > MESH_X_MAX {
+        return Err(Unsupported("a mesh dispatch of more groups than the host runs"));
+    }
+    Ok(x)
+}
+
+/// What the normalise pass did (whole run): records copied, passes recorded, and, as
+/// the card counted them, records whose X was zeroed and records whose Y or Z was not 1
+/// (`None` where the card's count cannot be read).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshClamps {
+    pub records: u64,
+    pub passes: u64,
+    pub x_zeroed: Option<u64>,
+    pub yz_forced: Option<u64>,
+}
+
+impl std::fmt::Display for MeshClamps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+        write!(
+            f,
+            "indirect mesh records normalised {} in {} passes; X past 65,535 zeroed {}, Y or Z not 1 {}",
+            self.records,
+            self.passes,
+            n(self.x_zeroed),
+            n(self.yz_forced)
+        )
+    }
+}
+
+mod clamps {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    pub static RECORDS: AtomicU64 = AtomicU64::new(0);
+    pub static PASSES: AtomicU64 = AtomicU64::new(0);
+    /// Reads the card's two counts.
+    pub type Reader = Box<dyn Fn() -> [u64; 2] + Send + Sync>;
+    pub static CARD: Mutex<Option<Reader>> = Mutex::new(None);
+}
+
+/// A normalise pass of `records` records was recorded.
+pub fn note_normalised(records: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    clamps::RECORDS.fetch_add(records, Relaxed);
+    clamps::PASSES.fetch_add(1, Relaxed);
+}
+
+/// Where the card's counts of the normalise pass are read from (the latest given).
+pub fn set_clamp_reader(read: Box<dyn Fn() -> [u64; 2] + Send + Sync>) {
+    *clamps::CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(read);
+}
+
+/// The run's [`MeshClamps`] so far.
+#[must_use]
+pub fn mesh_clamps() -> MeshClamps {
+    use std::sync::atomic::Ordering::Relaxed;
+    let card = clamps::CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|r| r());
+    MeshClamps {
+        records: clamps::RECORDS.load(Relaxed),
+        passes: clamps::PASSES.load(Relaxed),
+        x_zeroed: card.map(|c| c[0]),
+        yz_forced: card.map(|c| c[1]),
+    }
 }
 
 /// Executions of each signature logged by the census.
@@ -834,24 +915,49 @@ mod tests {
     }
 
     #[test]
-    fn mesh_records_with_y_or_z_not_one_or_x_past_the_limit_are_refused() {
-        assert!(mesh_record_ok(0, 1, 1));
-        assert!(mesh_record_ok(65_535, 1, 1));
-        assert!(!mesh_record_ok(65_536, 1, 1));
-        assert!(!mesh_record_ok(4, 0, 1), "Y 0 is refused too: records were seen with garbage there");
-        assert!(!mesh_record_ok(4, 1, 7));
+    fn mesh_records_keep_x_up_to_the_limit_and_take_y_and_z_as_one() {
+        assert_eq!(normalise_mesh(0, 1, 1), ([0, 1, 1], false, false));
+        assert_eq!(normalise_mesh(65_535, 1, 1), ([65_535, 1, 1], false, false));
+        assert_eq!(normalise_mesh(65_536, 1, 1), ([0, 1, 1], true, false));
+        assert_eq!(normalise_mesh(4, 0, 1), ([4, 1, 1], false, true), "Y 0 is garbage too: records were seen so");
+        assert_eq!(normalise_mesh(4, 1, 0xdead_beef), ([4, 1, 1], false, true));
+        assert_eq!(normalise_mesh(u32::MAX, 9, 9), ([0, 1, 1], true, true));
         let s = sig(16, vec![Argument::Padding { bytes: 4 }, Argument::DispatchMesh]);
         let mut bytes = Vec::new();
-        for rec in [[0u32, 3, 1, 1], [0, 9, 1, 2], [0, 1, 1, 1]] {
-            for w in rec {
-                bytes.extend_from_slice(&w.to_le_bytes());
-            }
+        for w in [0u32, 3, 1, 1] {
+            bytes.extend_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(mesh_records_ok(&s, &bytes, 1), Ok(()));
-        assert_eq!(mesh_records_ok(&s, &bytes, 3), Err(1));
-        assert_eq!(mesh_records_ok(&s, &bytes[..20], 3), Ok(()), "a record past the bytes read is not checked");
         let limits = Limits { groups: 2, ..Limits::default() };
         assert_eq!(check_records(&s, &mut bytes, 1, limits).zeroed, vec![0], "check_records knows mesh dispatches");
+    }
+
+    #[test]
+    fn direct_mesh_dispatches_run_plain_mesh_launches_only() {
+        use crate::stream::Call;
+        let mesh = |x, y, z| Call::DispatchMesh { x, y, z };
+        let x = |x, flags, args, payload| Call::DispatchMeshX { x, flags, args, payload };
+        assert_eq!(direct_mesh(&mesh(5, 1, 1), true), Ok(5));
+        assert_eq!(direct_mesh(&mesh(5, 3, 0), true), Ok(5), "Y and Z taken as 1");
+        assert_eq!(direct_mesh(&mesh(65_535, 1, 1), true), Ok(65_535));
+        assert!(direct_mesh(&mesh(65_536, 1, 1), true).is_err());
+        assert_eq!(
+            direct_mesh(&mesh(5, 1, 1), false),
+            Err(crate::Skip::Unsupported("a mesh dispatch (VCSTORE_MESH_INDIRECT off)"))
+        );
+        assert_eq!(direct_mesh(&x(7, 0, 0, 0), true), Ok(7));
+        assert_eq!(direct_mesh(&x(7, 0, 0, 0x1000), true), Err(crate::Skip::Unsupported("a mesh launch with a payload")));
+        assert!(direct_mesh(&x(7, 1, 0x100, 0x1000), true).is_err(), "an amplification launch");
+        assert!(direct_mesh(&x(7, 0, 0x100, 0), true).is_err());
+        assert!(direct_mesh(&Call::Dispatch { x: 1, y: 1, z: 1 }, true).is_err());
+    }
+
+    #[test]
+    fn the_clamp_line_says_what_the_card_counted() {
+        let c = MeshClamps { records: 9, passes: 2, x_zeroed: Some(1), yz_forced: None };
+        assert_eq!(
+            c.to_string(),
+            "indirect mesh records normalised 9 in 2 passes; X past 65,535 zeroed 1, Y or Z not 1 unknown"
+        );
     }
 
     #[test]

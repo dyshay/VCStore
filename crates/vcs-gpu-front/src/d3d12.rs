@@ -19,6 +19,10 @@
 //! views, both ends stay in one state. A barrier between unordered accesses follows each
 //! pass, so the next work sees its bytes. Copy lists, which run no shader, copy with the
 //! host's copy when the two ends lie in different buffers, and refuse otherwise (counted).
+//!
+//! **Mesh dispatches** (`VCSTORE_MESH_INDIRECT`): direct ones run on the list's sixth
+//! interface; indirect ones read records a normalise pass copied and made safe first
+//! ([`normalise`]), planned per segment ([`crate::meshclamp`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -444,6 +448,9 @@ pub struct D3d12Commands<O> {
     views: Mutex<Option<Views>>,
     kernels: OnceLock<Option<Kernels>>,
     heaps: OnceLock<Option<OwnHeaps>>,
+    normaliser: OnceLock<Option<normalise::Normaliser>>,
+    /// Whether mesh dispatches run (`None`: `VCSTORE_MESH_INDIRECT` says).
+    mesh: Option<bool>,
     composition: compose::Composition,
 }
 
@@ -454,8 +461,21 @@ impl<O: HostObjects> D3d12Commands<O> {
             views: Mutex::new(None),
             kernels: OnceLock::new(),
             heaps: OnceLock::new(),
+            normaliser: OnceLock::new(),
+            mesh: None,
             composition: compose::Composition::new(),
         }
+    }
+
+    /// Mesh dispatches run, or not, whatever `VCSTORE_MESH_INDIRECT` says (tests).
+    #[must_use]
+    pub const fn with_mesh(mut self, on: bool) -> Self {
+        self.mesh = Some(on);
+        self
+    }
+
+    fn mesh(&self) -> bool {
+        self.mesh.unwrap_or_else(crate::indirect::mesh_indirect)
     }
 
     /// Binds a view heap and a sampler heap on `rec`, once per list, before any root
@@ -1014,9 +1034,95 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
         self.composition.record(host, rec, planes);
     }
+
+    fn plans(&self) -> bool {
+        self.mesh()
+    }
+
+    /// Plans the segment's normalise passes ([`crate::meshclamp`]).
+    fn begin(&self, _host: &D3d12Host, rec: &mut D3d12Rec, works: &[Option<(usize, Work)>]) {
+        use crate::meshclamp::{Item, Writes};
+        if rec.kind == HostKind::Copy {
+            return;
+        }
+        let o = &self.objects;
+        let mut members = std::collections::HashMap::new();
+        let mut items = Vec::with_capacity(works.len());
+        let mut any = false;
+        for w in works {
+            let Some((index, work)) = w else {
+                items.push(Item { index: 0, records: None, writes: Writes::Unknown });
+                continue;
+            };
+            let member = match work.op {
+                Call::ExecuteIndirect { signature, max, args, .. } => o
+                    .command_signature(signature)
+                    .ok()
+                    .filter(|(_, c)| c.work() == Some(crate::indirect::WorkKind::DispatchMesh))
+                    .and_then(|(_, c)| mesh_member(*index, &c, max, args)),
+                _ => None,
+            };
+            let records = member.as_ref().and_then(|m| vcs_mem::Span::at(m.args, m.span()));
+            any |= records.is_some();
+            // A program whose writes through tables are not listed (the title's root
+            // signature), or whose pipeline is not known yet, may write anything.
+            let open = work.bind.is_some()
+                && work
+                    .state
+                    .pipeline
+                    .is_none_or(|p| !matches!(o.pipeline(p), Ok(HostPipeline { root: Some(_), .. })));
+            let writes = if open {
+                Writes::Unknown
+            } else {
+                let mut w = work.memory.writes.clone();
+                w.extend_from_slice(&work.memory.unnamed);
+                w.extend(self.table_writes(work));
+                Writes::Known(w)
+            };
+            if let Some(m) = member {
+                members.insert(*index, m);
+            }
+            items.push(Item { index: *index, records, writes });
+        }
+        if !any {
+            return;
+        }
+        let batches = crate::meshclamp::plan(items)
+            .into_iter()
+            .map(|b| {
+                let m = b.members.iter().filter_map(|i| members.get(i).cloned()).collect();
+                (b.at, m, b.ordered)
+            })
+            .collect();
+        normalise::list_state(rec).plan(batches);
+    }
+}
+
+/// The normalise pass's view of an indirect mesh execution of `console` (`max` records
+/// from `args`), when its record has the mesh dispatch at a known place.
+fn mesh_member(index: usize, console: &crate::indirect::Signature, max: u32, args: u64) -> Option<normalise::Member> {
+    Some(normalise::Member {
+        index,
+        args,
+        records: crate::indirect::command_count(max, None).max(1),
+        stride: console.stride,
+        bytes: console.record_bytes()?,
+        work: console.work_offset()?,
+    })
 }
 
 impl<O: HostObjects> D3d12Commands<O> {
+    fn normaliser(&self, host: &D3d12Host) -> Result<&normalise::Normaliser, Skip> {
+        self.normaliser
+            .get_or_init(|| {
+                normalise::Normaliser::new(host.device())
+                    .inspect_err(|e| tracing::error!(error = %e, "the mesh normalise pass did not build"))
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(Skip::Unsupported("the indirect mesh normalise pass"))
+    }
+
     /// The indirect census (always on, log only; `crate::indirect::Census`): the first
     /// executions of each signature with their record's work dwords as the CPU reads
     /// them, and the first execution under each pipeline with its stages. Asking for the
@@ -1070,7 +1176,13 @@ impl<O: HostObjects> D3d12Commands<O> {
     fn record_work(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, held: &mut Vec<u64>) -> Result<(), Skip> {
         if matches!(
             work.op,
-            Call::Dispatch { .. } | Call::DispatchX { .. } | Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }
+            Call::Dispatch { .. }
+                | Call::DispatchX { .. }
+                | Call::DispatchMesh { .. }
+                | Call::DispatchMeshX { .. }
+                | Call::Draw { .. }
+                | Call::DrawIndexed { .. }
+                | Call::ExecuteIndirect { .. }
         ) {
             // Heaps before root signatures (those of translated pipelines index them).
             self.heaps(host, rec)?;
@@ -1088,6 +1200,15 @@ impl<O: HostObjects> D3d12Commands<O> {
                 mark(list, &work.op);
                 // SAFETY: an open list with its compute state set just now.
                 unsafe { list.Dispatch(x, y, z) };
+            }
+            Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => {
+                let x = crate::indirect::direct_mesh(&work.op, self.mesh())?;
+                let l6: ID3D12GraphicsCommandList6 = list.cast().map_err(unknown("mesh dispatches"))?;
+                // SAFETY: an open list with its graphics state set by `graphics`.
+                self.graphics(host, list, state, Inputs::Mesh, held, || unsafe {
+                    mark(list, &work.op);
+                    l6.DispatchMesh(x, 1, 1);
+                })?;
             }
             Call::Draw {
                 vertices,
@@ -1125,21 +1246,20 @@ impl<O: HostObjects> D3d12Commands<O> {
                 // Every record the execution may read lies in the one buffer it is given.
                 let n = crate::indirect::command_count(max, None).max(1);
                 let span = u64::from(n - 1) * u64::from(console.stride) + u64::from(console.record_bytes().unwrap_or(console.stride));
-                let (a, a_off) = o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?;
+                let kind = console.work();
+                let (a, a_off) = if kind == Some(crate::indirect::WorkKind::DispatchMesh) {
+                    // The records as a normalise pass copied them, made safe on the card.
+                    let member = mesh_member(0, &console, max, args).ok_or(Skip::Unsupported("an indirect mesh signature of unknown layout"))?;
+                    let index = crate::encode::recording_index();
+                    let member = normalise::Member { index: index.unwrap_or(0), ..member };
+                    self.normaliser(host)?.records(host, rec, o, index, &member)?
+                } else {
+                    o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?
+                };
                 let c = match count {
                     Some(c) => Some(o.locate(c, 4).ok_or(Skip::Missing("indirect count on the card"))?),
                     None => None,
                 };
-                let kind = console.work();
-                if kind == Some(crate::indirect::WorkKind::DispatchMesh) {
-                    // The records as the CPU reads them (`VCSTORE_MESH_INDIRECT`'s guard):
-                    // garbage in Y or Z, or X past the host's limit, skips the execution.
-                    let mut bytes = vec![0u8; usize::try_from(span).unwrap_or(0)];
-                    if !bytes.is_empty() && o.read_title(args, &mut bytes) && let Err(r) = crate::indirect::mesh_records_ok(&console, &bytes, n) {
-                        tracing::debug!(signature = signature.0, record = r, "an indirect mesh dispatch skipped by its record");
-                        return Err(crate::indirect::MESH_RECORD);
-                    }
-                }
                 // SAFETY: an open list; objects alive until it has run.
                 let run = || unsafe {
                     mark(list, &work.op);
@@ -1272,6 +1392,7 @@ impl<O: HostObjects> D3d12Commands<O> {
 }
 
 pub mod compose;
+pub mod normalise;
 
 #[cfg(test)]
 mod tests;

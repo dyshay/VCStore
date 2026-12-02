@@ -351,6 +351,18 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     put(this, &Call::DispatchX { x, y, z, flags });
 }
 
+/// A mesh dispatch (the list's sixth interface): Y and Z are 1 on the console.
+extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    put(this, &Call::DispatchMesh { x, y, z });
+}
+
+/// The console's mesh launch: `flags` picks the amplification or the mesh program, with
+/// the amplification records' and the payload's addresses. The encoder runs only a plain
+/// launch of the mesh program and says why it skips the others.
+extern "system" fn dispatch_mesh_x(this: This, x: u32, flags: u64, args: u64, payload: u64) {
+    put(this, &Call::DispatchMeshX { x, flags, args, payload });
+}
+
 /// A buffer's title address and bytes. Title buffers live in `mem`'s card copy of title
 /// memory: the host makes no copy of a buffer (only of textures the card writes), so the
 /// encoder finds no host resource for one and a copy naming it by resource was skipped
@@ -905,6 +917,8 @@ const fn list_table() -> [*const (); 160] {
     f[0x2d8 / 8] = write64_top as *const ();
     f[0x2e0 / 8] = write_end_of_shader as *const ();
     f[0x2f8 / 8] = kickoff as *const ();
+    f[0x320 / 8] = dispatch_mesh_x as *const ();
+    f[0x408 / 8] = dispatch_mesh as *const ();
     f[0x418 / 8] = sync_top as *const ();
     f[0x420 / 8] = sync_bottom as *const ();
     f[0x458 / 8] = reset_x as *const ();
@@ -993,6 +1007,8 @@ mod tests {
         call::<extern "system" fn(This, u64, u32, u32, u32, u32)>(l, 0x248)(l, 0x1000, 3, 1, 0xff, 0);
         call::<extern "system" fn(This, u64, u32, u32, u32)>(l, 0x238)(l, 0x2000, 7, 0, 0);
         call::<extern "system" fn(This, u32, u32, u32, u32)>(l, 0x280)(l, 2, 1, 1, 4);
+        call::<extern "system" fn(This, u32, u32, u32)>(l, 0x408)(l, 6, 1, 1);
+        call::<extern "system" fn(This, u32, u64, u64, u64)>(l, 0x320)(l, 3, 0, 0, 0x1_0000_0010);
         let calls = calls_of(l);
         assert_eq!(
             calls,
@@ -1018,6 +1034,8 @@ mod tests {
                     flags: 0
                 },
                 Call::DispatchX { x: 2, y: 1, z: 1, flags: 4 },
+                Call::DispatchMesh { x: 6, y: 1, z: 1 },
+                Call::DispatchMeshX { x: 3, flags: 0, args: 0, payload: 0x1_0000_0010 },
             ]
         );
         // Reset empties it.

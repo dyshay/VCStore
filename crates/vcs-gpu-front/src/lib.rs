@@ -23,6 +23,8 @@
 //!   what it recorded and of what it skipped, by reason ([`encode::EncodeStats`]);
 //!   [`d3d12`] records Direct3D 12 commands (dispatch, draw, indexed draw, indirect
 //!   execution, copies, clears); [`fake`] logs them on the CPU.
+//! - [`meshclamp`]: which indirect mesh executions of a segment share one normalise
+//!   pass (`VCSTORE_MESH_INDIRECT`).
 //! - [`marker`]: a line per recorded work for device-removed reports
 //!   (`VCSTORE_DRAW_MARKERS`, a diagnostic).
 //!
@@ -47,6 +49,7 @@ pub mod encode;
 pub mod fake;
 pub mod indirect;
 pub mod marker;
+pub mod meshclamp;
 pub mod objects;
 pub mod stream;
 pub mod words;

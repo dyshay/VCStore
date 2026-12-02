@@ -161,6 +161,10 @@ pub struct D3d12Rec {
     /// Whether an encoder has bound its pair of shader-visible heaps (views and
     /// samplers) on this list; false when the list is opened.
     pub heaps_set: bool,
+    /// What an encoder keeps for this list while it is recorded (its plan, its place in
+    /// buffers of its own); `None` when the list is opened, dropped when it is closed.
+    /// Objects the card reads must not live only here.
+    pub own: Option<Box<dyn std::any::Any + Send>>,
     list7: Option<ID3D12GraphicsCommandList7>,
     regions: Vec<u64>,
     /// Its timestamps' first slot, when lists are timed.
@@ -1194,6 +1198,7 @@ impl Host for D3d12Host {
             alloc,
             kind,
             heaps_set: false,
+            own: None,
             list7,
             regions: Vec::new(),
             stamp,

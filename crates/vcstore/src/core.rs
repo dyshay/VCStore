@@ -431,6 +431,10 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        let clamps = vcs_gpu_front::indirect::mesh_clamps();
+                        if clamps.passes > 0 {
+                            tracing::info!("{clamps}");
+                        }
                         let null_root_views = vcs_gpu_front::build::null_root_views();
                         if null_root_views > 0 {
                             tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");
