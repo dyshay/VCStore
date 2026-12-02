@@ -532,7 +532,8 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         if label.performed_late() {
             self.counters.late_labels += 1;
         }
-        let stagings = self.bridge.submit(seq, &MemUse::default(), &[label]);
+        let memory = MemUse { queue: Some(queue), ..MemUse::default() };
+        let stagings = self.bridge.submit(seq, &memory, &[label]);
         if !stagings.is_empty() {
             tracing::warn!("mem staged bytes for a label; they are not copied");
         }
@@ -572,7 +573,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
 impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
     type Buffer = Recorded<H::List>;
 
-    fn execute(&mut self, queue: Queue, stitch: &[Barrier], buffer: Recorded<H::List>) {
+    fn execute(&mut self, queue: Queue, stitch: &[Barrier], mut buffer: Recorded<H::List>) {
         let start = Instant::now();
         if queue == Queue::GRAPHICS {
             self.drain_inbox();
@@ -613,6 +614,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
                 "trace-addr submitted: a segment that writes it"
             );
         }
+        buffer.memory.queue = Some(queue);
         let stagings = self.bridge.submit(seq, &buffer.memory, &[]);
         // Title memory the submission reaches is mapped on the card before its uploads.
         let hq = self.state(queue).map(|s| s.host).ok();

@@ -33,13 +33,18 @@ struct Inner {
 
 impl Inner {
     fn holds(&self, wait: &WaitMemory) -> bool {
-        let bytes = match wait.width {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        self.value(wait.addr, wait.width).is_some_and(|v| wait.holds_for(v))
+    }
+
+    /// The value at `addr` now, if it can be read.
+    fn value(&self, addr: u64, width: Width) -> Option<u64> {
+        let bytes = match width {
             Width::W32 => 4,
             Width::W64 => 8,
         };
         let mut buf = [0u8; 8];
-        self.looks.fetch_add(1, Ordering::Relaxed);
-        (self.read)(wait.addr, &mut buf[..bytes]) && wait.holds_for(u64::from_le_bytes(buf))
+        (self.read)(addr, &mut buf[..bytes]).then(|| u64::from_le_bytes(buf))
     }
 }
 
@@ -154,6 +159,11 @@ impl MemoryWaits for CpuWaits {
         self.inner.pending.lock().unwrap_or_else(PoisonError::into_inner).push((wait, wake));
         self.inner.poked.notify_all();
     }
+
+    /// The value a held wait sees, in the run's line when the graph is stuck.
+    fn peek(&self, addr: u64, width: Width) -> Option<u64> {
+        self.inner.value(addr, width)
+    }
 }
 
 /// Reads title memory with the OS's copy, which fails instead of faulting.
@@ -186,6 +196,7 @@ mod tests {
             true
         }));
         assert_eq!(waits.known_value(at, Width::W32), None);
+        assert_eq!(waits.peek(at, Width::W32), Some(0), "what a stuck line shows");
 
         let (tx, rx) = mpsc::channel();
         let t = tx.clone();

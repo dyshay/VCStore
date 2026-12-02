@@ -35,6 +35,8 @@ pub struct MemUse {
     pub writes: Vec<Span>,
     pub unnamed: Vec<Span>,
     pub tables: Vec<u64>,
+    /// The title queue the submission runs on, for the log when `mem` refuses part of it.
+    pub queue: Option<vcs_graph::Queue>,
 }
 
 impl MemUse {
@@ -169,6 +171,48 @@ pub struct MemOver<M> {
     mem: Mutex<M>,
     taken: Taken,
     errors: AtomicU64,
+    /// Ranges cut out of its submissions where `mem` maps nothing.
+    cuts: AtomicU64,
+    /// Ranges `mem` does not map that were cut out of submissions, each said once.
+    gaps_said: Mutex<std::collections::HashSet<(u64, u64)>>,
+}
+
+/// Times a submission's ranges are cut down where `mem` maps nothing, before it is given
+/// its fence and labels alone.
+const CUT_TRIES: usize = 4;
+
+/// Ranges cut out of submissions where `mem` maps nothing, and their bytes, since the last
+/// [`take_cuts`].
+static CUTS: AtomicU64 = AtomicU64::new(0);
+static CUT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// For the run's 5-second line: ranges cut out of submissions where `mem` maps nothing,
+/// and their bytes, since the last call.
+#[must_use]
+pub fn take_cuts() -> (u64, u64) {
+    (CUTS.swap(0, Ordering::Relaxed), CUT_BYTES.swap(0, Ordering::Relaxed))
+}
+
+/// Takes `gap` out of `spans` (a span over it is cut in two); the bytes taken.
+fn cut_out(spans: &mut Vec<Span>, gap: Span) -> u64 {
+    let mut cut = 0;
+    let mut out = Vec::with_capacity(spans.len());
+    for &s in spans.iter() {
+        let (from, to) = (s.start.max(gap.start), s.end.min(gap.end));
+        if from >= to {
+            out.push(s);
+            continue;
+        }
+        cut += to - from;
+        if s.start < from {
+            out.push(Span::new(s.start, from));
+        }
+        if to < s.end {
+            out.push(Span::new(to, s.end));
+        }
+    }
+    *spans = out;
+    cut
 }
 
 impl<M: Mem + Send + 'static> MemOver<M> {
@@ -177,6 +221,8 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             mem: Mutex::new(mem),
             taken,
             errors: AtomicU64::new(0),
+            cuts: AtomicU64::new(0),
+            gaps_said: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -189,6 +235,12 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     #[must_use]
     pub fn errors(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
+    }
+
+    /// Ranges cut out of submissions where `mem` maps nothing.
+    #[must_use]
+    pub fn cuts(&self) -> u64 {
+        self.cuts.load(Ordering::Relaxed)
     }
 
     fn refused(&self, what: &str, e: &MemError) {
@@ -242,18 +294,68 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             });
         }
         // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
+        let mut unnamed = unnamed;
         let mut mem = self.mem();
-        if let Err(e) = mem.submit_unnamed_writes(&sub, &unnamed) {
+        let mut tries = 0;
+        loop {
+            let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
+                Ok(()) => break,
+                Err(e) => e,
+            };
+            // A range `mem` does not map (a view the encoder could not size, at an address
+            // nothing is placed at): cut out of the submission, which is given again. `mem`
+            // checks every range before it changes anything, so the same fence is given
+            // again whole.
+            if let MemError::Unmapped(gap) = e
+                && tries < CUT_TRIES
+            {
+                tries += 1;
+                // Cut from the merged spans (as the backend gives them), so a range cut out
+                // of many found spans takes one try.
+                if !merge {
+                    sub.reads = vcs_mem::span::merged(&sub.reads);
+                    sub.writes = vcs_mem::span::merged(&sub.writes);
+                    unnamed = vcs_mem::span::merged(&unnamed);
+                }
+                let cut = cut_out(&mut sub.reads, gap) + cut_out(&mut sub.writes, gap) + cut_out(&mut unnamed, gap);
+                if cut > 0 {
+                    CUTS.fetch_add(1, Ordering::Relaxed);
+                    self.cuts.fetch_add(1, Ordering::Relaxed);
+                    CUT_BYTES.fetch_add(cut, Ordering::Relaxed);
+                    if lock(&self.gaps_said).insert((gap.start, gap.end)) {
+                        let labels: Vec<String> = sub.labels.iter().map(|l| format!("{:#x}={:#x}", l.at, l.value)).collect();
+                        tracing::warn!(
+                            seq,
+                            queue = ?memory.queue,
+                            gap = format_args!("{:#x}..{:#x}", gap.start, gap.end),
+                            cut,
+                            ?labels,
+                            "a submission named title memory mem does not map: that range is cut out (said once per range)"
+                        );
+                    }
+                    continue;
+                }
+            }
             self.refused("a submission", &e);
             // `mem` still takes the number (a refused submission changes nothing): every
-            // number the lander retires is one `mem` was told of.
+            // number the lander retires is one `mem` was told of. Its set labels are kept:
+            // a queue may wait for them.
             let bare = Submission {
                 fence: Fence(seq),
+                labels: std::mem::take(&mut sub.labels),
                 ..Submission::default()
             };
             if let Err(e) = mem.submit(&bare) {
-                self.refused("a submission's fence", &e);
+                self.refused("a submission's fence and labels", &e);
+                let fence = Submission {
+                    fence: Fence(seq),
+                    ..Submission::default()
+                };
+                if let Err(e) = mem.submit(&fence) {
+                    self.refused("a submission's fence", &e);
+                }
             }
+            break;
         }
         drop(mem);
         self.taken.take()
@@ -320,6 +422,7 @@ mod tests {
             writes: Vec::new(),
             unnamed: Vec::new(),
             tables: Vec::new(),
+            queue: None,
         };
         let label = WriteLabel::set(0x10_8000, Width::W32, 0xABCD);
         let st = bridge.submit(1, &use_, &[]);
@@ -337,6 +440,7 @@ mod tests {
             writes: Vec::new(),
             unnamed: vec![Span::new(0x10_2000, 0x10_3000)],
             tables: Vec::new(),
+            queue: None,
         };
         let _ = bridge.submit(3, &unnamed, &[]);
         bridge.passed(3, &[], &|_| 0);
@@ -381,17 +485,55 @@ mod tests {
         let label = WriteLabel::set(0x10_8000, Width::W64, 7);
         let _ = bridge.submit(1, &MemUse::default(), &[]);
         let _ = bridge.submit(2, &MemUse::default(), &[label]);
-        // Reads an unmapped range: refused, but its number is still taken.
+        // Reads an unmapped range: cut out, the rest taken.
         let bad = MemUse {
             reads: vec![Span::new(0x50_0000, 0x50_0100)],
             ..MemUse::default()
         };
         let _ = bridge.submit(3, &bad, &[]);
-        assert_eq!(bridge.errors(), 1);
+        assert_eq!((bridge.errors(), bridge.cuts()), (0, 1), "cut, not refused");
+        // A label `mem` does not map: refused, but its number is still taken.
+        let _ = bridge.submit(4, &MemUse::default(), &[WriteLabel::set(0x50_0000, Width::W64, 1)]);
+        assert_eq!(bridge.errors(), 2, "the submission, then its fence and labels");
         bridge.passed(2, &[label], &|_| 0);
         bridge.passed(1, &[], &|_| 0);
         bridge.passed(3, &[], &|_| 0);
-        assert_eq!(bridge.errors(), 1, "no retire refused");
+        bridge.passed(4, &[], &|_| 0);
+        assert_eq!(bridge.errors(), 2, "no retire refused");
+    }
+
+    #[test]
+    fn a_range_is_cut_out_of_the_spans_that_cover_it() {
+        let mut spans = vec![Span::new(0, 0x100), Span::new(0x200, 0x400), Span::new(0x500, 0x600)];
+        assert_eq!(cut_out(&mut spans, Span::new(0x80, 0x300)), 0x80 + 0x100);
+        assert_eq!(spans, vec![Span::new(0, 0x80), Span::new(0x300, 0x400), Span::new(0x500, 0x600)]);
+        assert_eq!(cut_out(&mut spans, Span::new(0x520, 0x540)), 0x20);
+        assert_eq!(spans[2..], [Span::new(0x500, 0x520), Span::new(0x540, 0x600)]);
+        assert_eq!(cut_out(&mut spans, Span::new(0x700, 0x800)), 0);
+    }
+
+    /// A submission that names memory `mem` does not map (a null view's guessed reach at
+    /// address 0) loses only that range: its mapped reads are still staged, and the set
+    /// label beside it lands when it passes. Before, `mem` refused it whole and only its
+    /// fence was kept: the label never landed and a queue waiting for it waited for ever.
+    #[test]
+    fn an_unmapped_range_is_cut_and_the_rest_of_its_submission_kept() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let bridge = MemOver::new(mem, taken);
+        let label = WriteLabel::set(BASE + 0x8000, Width::W64, 0x4339);
+        let used = MemUse {
+            reads: vec![Span::new(BASE, BASE + 0x100)],
+            unnamed: vec![Span::new(0, 0x1_0000)],
+            ..MemUse::default()
+        };
+        let staged = bridge.submit(1, &used, &[label]);
+        assert!(!staged.is_empty(), "its mapped reads are staged");
+        assert_eq!(staged[0].fence, Fence(1));
+        assert_eq!(bridge.errors(), 0);
+        bridge.passed(1, &[label], &|_| 0);
+        assert_eq!(bridge.mem().word(BASE + 0x8000), 0x4339, "the label landed");
+        assert_eq!(bridge.errors(), 0);
     }
 
     /// The fake title's bytes behind either `mem`.
@@ -710,6 +852,7 @@ mod tests {
                     Vec::new()
                 },
                 tables: Vec::new(),
+                queue: None,
             };
             let labels: Vec<WriteLabel> = if rng.below(3) == 0 {
                 vec![WriteLabel::set(A + 5 * PG + 8 * rng.below(16), Width::W64, seq)]
@@ -754,7 +897,7 @@ mod tests {
         let (a, b) = (found.mem().stats(), merged.mem().stats());
         assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out));
         assert!(a.bytes_in > 0 && a.bytes_out > 0, "the frames copied and landed");
-        assert!(found.errors() > 0, "some submissions were refused (unmapped)");
+        assert!(found.cuts() > 0, "some submissions named unmapped ranges, cut out");
         assert!(spans_merged * 5 < spans_found * 4, "{spans_merged} of {spans_found}");
     }
 

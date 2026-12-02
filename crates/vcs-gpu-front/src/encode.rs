@@ -283,6 +283,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             writes: w.memory.writes,
             unnamed: w.memory.unnamed,
             tables: Vec::new(),
+            queue: None,
         })
     }
 

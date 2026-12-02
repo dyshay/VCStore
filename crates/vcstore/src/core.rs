@@ -340,6 +340,8 @@ impl FrameThread {
                             // Writes into title memory (landings) that went page by page,
                             // their pages and their questions to the OS: each is slow.
                             let [slow_writes, slow_pages, slow_queries] = vcs_mem::win::take_write_counts();
+                            // Ranges cut out of submissions where mem maps nothing.
+                            let (cut_ranges, cut_bytes) = vcs_gpu_back::mem_bridge::take_cuts();
                             tracing::info!(
                                 mapped_mib = n.mapped >> 20,
                                 read_back_mib = n.read_back >> 20,
@@ -351,6 +353,8 @@ impl FrameThread {
                                 slow_writes,
                                 slow_pages,
                                 slow_queries,
+                                cut_ranges,
+                                cut_bytes,
                                 "card: title memory mapped"
                             );
                         }
