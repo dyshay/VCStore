@@ -143,6 +143,18 @@ fn open_guard(page: u64, own: u32, head: bool) {
     open_claimed(&claimed[..n]);
 }
 
+/// Notes a write fault, then opens its page: once the page is writable, another thread's
+/// write to it does not fault, so the core must already have the note. Opened first, a
+/// submission taken between the opening and the note would not count that write and
+/// would leave the card's copy stale. (A note the core takes before the opening ends is
+/// safe: the core re-guards a page only once no handler is opening it.) Whether the
+/// note was taken.
+fn note_then_open(note: impl FnOnce() -> bool, open: impl FnOnce()) -> bool {
+    let noted = note();
+    open();
+    noted
+}
+
 /// What a guard of ours says of a fault at `at`: whether it was ours and is answered.
 fn guard_fault(at: u64, access: Access) -> bool {
     let page = at & !(OS_PAGE - 1);
@@ -157,9 +169,15 @@ fn guard_fault(at: u64, access: Access) -> bool {
                 if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
                 }
-                open_guard(page, own, head);
-                if let Some(sink) = SINK.get()
-                    && !sink.fault_seen(at, true)
+                let sink = SINK.get();
+                let noted = note_then_open(
+                    || sink.is_some_and(|s| s.fault_seen(at, true)),
+                    || open_guard(page, own, head),
+                );
+                // The ring was full: the core takes the fault itself, now the page is open
+                // (it may re-guard the page, which waits for the opening to end).
+                if let Some(sink) = sink
+                    && !noted
                     && !held_here()
                 {
                     sink.fault_now(at, true);
@@ -217,5 +235,29 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     } else {
         counted(4);
         CONTINUE_SEARCH
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::note_then_open;
+
+    /// The note is in the ring before the page is writable, taken or not.
+    #[test]
+    fn a_write_fault_is_noted_before_its_page_opens() {
+        for taken in [true, false] {
+            let order = RefCell::new(Vec::new());
+            let noted = note_then_open(
+                || {
+                    order.borrow_mut().push("note");
+                    taken
+                },
+                || order.borrow_mut().push("open"),
+            );
+            assert_eq!(noted, taken);
+            assert_eq!(*order.borrow(), ["note", "open"]);
+        }
     }
 }
