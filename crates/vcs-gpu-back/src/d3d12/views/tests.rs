@@ -96,6 +96,30 @@ fn a_superseded_copy_waits_for_no_direct_slot_to_name_it() {
     assert_eq!(v.counters().superseded_kept, 0);
 }
 
+/// Superseded copies are looked at a slice at a time, in turn: each is released within a
+/// few turns once no slot names it.
+#[test]
+fn superseded_copies_are_looked_at_a_slice_at_a_time() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new(None, false);
+    let n = SWEEP as u64 + 100;
+    for k in 0..n {
+        let at = 0x1000_0000 + k * 0x10_0000;
+        v.ask(key(at, 256, 1, 28), 0x4_0000, now);
+        v.ask(key(at + 0x1_0000, 64, 1, 28), 0x4000, now);
+    }
+    let named = std::cell::Cell::new(true);
+    let referenced = |_: u64| named.get();
+    v.settle(&referenced);
+    assert_eq!(v.counters().superseded_kept, n);
+    named.set(false);
+    v.settle(&referenced);
+    assert_eq!(v.take_doomed(now).len(), SWEEP, "one slice");
+    v.settle(&referenced);
+    assert_eq!(v.take_doomed(now).len(), 100, "the rest at the next turn");
+    assert_eq!(v.counters().superseded_kept, 0);
+}
+
 /// Unmapped copies and copies under a new title texture are released; the sweep goes
 /// round all copies, a few at a time.
 #[test]

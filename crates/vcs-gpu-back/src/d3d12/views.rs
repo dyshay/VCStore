@@ -150,7 +150,7 @@ pub struct ViewCopies {
     doomed: Vec<ResourceId>,
     /// Copies another texture's description overlaps, released at a turn once no direct
     /// slot names them ([`Self::settle`]).
-    superseded: Vec<ResourceId>,
+    superseded: std::collections::VecDeque<ResourceId>,
     /// The generation of the views of each address where a copy was released.
     generations: HashMap<u64, u32>,
     released_generations: u32,
@@ -211,7 +211,7 @@ impl ViewCopies {
             longest: 0,
             next: 0,
             doomed: Vec::new(),
-            superseded: Vec::new(),
+            superseded: std::collections::VecDeque::new(),
             generations: HashMap::new(),
             released_generations: 0,
             tombstones: HashMap::new(),
@@ -260,7 +260,7 @@ impl ViewCopies {
                 && !c.superseded
             {
                 c.superseded = true;
-                self.superseded.push(o);
+                self.superseded.push_back(o);
             }
         }
         self.by_key.insert(key, id);
@@ -290,23 +290,26 @@ impl ViewCopies {
         }
     }
 
-    /// The superseded copies no direct slot names now (`referenced`) are released; the
-    /// others wait for a later turn.
+    /// Looks at the next [`SWEEP`] superseded copies (in turn, from where the last call
+    /// stopped): those no direct slot names now (`referenced`) are released, the others
+    /// wait for a later turn. Called at the sweep's pace: looking at every superseded copy
+    /// at every submission (10,000 kept while a world loaded) took a tenth of the
+    /// submitting thread.
     pub fn settle(&mut self, referenced: &dyn Fn(u64) -> bool) {
-        let mut kept = Vec::new();
-        for id in std::mem::take(&mut self.superseded) {
+        let n = self.superseded.len().min(SWEEP);
+        for _ in 0..n {
+            let Some(id) = self.superseded.pop_front() else { break };
             let Some(c) = self.copies.get(&id) else { continue };
             if c.doomed.is_some() {
                 continue;
             }
             if referenced(c.key.0) {
-                kept.push(id);
+                self.superseded.push_back(id);
             } else {
                 self.doom(id, Why::Overlap);
             }
         }
-        self.counters.superseded_kept = kept.len() as u64;
-        self.superseded = kept;
+        self.counters.superseded_kept = self.superseded.len() as u64;
     }
 
     /// Slots or tables named the views at `addresses`: their copies are in use. The copies

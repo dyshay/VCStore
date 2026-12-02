@@ -558,8 +558,8 @@ impl D3d12Host {
             if !moved.is_empty() {
                 v.title_textures(moved, texture_at);
             }
-            v.settle(referenced);
             let (slept, woke) = if v.sweep_due(now) {
+                v.settle(referenced);
                 let turned = v.sweep(now, unmapped);
                 v.over_cap(referenced);
                 turned
