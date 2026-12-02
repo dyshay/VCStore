@@ -93,7 +93,7 @@ mod tests {
     /// process's.
     static FAULTING: Mutex<()> = Mutex::new(());
 
-    fn faulting() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn faulting() -> std::sync::MutexGuard<'static, ()> {
         FAULTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

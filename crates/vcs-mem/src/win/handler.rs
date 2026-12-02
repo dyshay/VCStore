@@ -225,32 +225,74 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         counted(0);
         return CONTINUE_EXECUTION;
     }
-    let read_only = matches!(table::get(at as u64 & !(OS_PAGE - 1)), Entry::ReadOnly { .. });
-    if guard_fault(at as u64, access) {
-        counted(if read_only { 1 } else { 2 });
-        return CONTINUE_EXECUTION;
-    }
-    // A change of mapping, or a guard, may have ended between the fault and this look:
-    // the page is there again, and the access is made again.
-    if protection_now(at as u64).is_some_and(|p| allows(p, access)) {
-        counted(3);
-        CONTINUE_EXECUTION
-    } else {
-        counted(4);
-        // What the table and the OS said of the page (the first few): a write the page's
-        // own protection allows, refused here, is a guard of ours out of step with the OS.
-        if PASSED_SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-            let page = at as u64 & !(OS_PAGE - 1);
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                ?access,
-                entry = ?table::get(page),
-                now = ?protection_now(at as u64).map(|p| format!("{p:#x}")),
-                "an access violation passed on (not a guard of ours, as the table says)"
-            );
+    match respond(at as u64, access, &mut || {}) {
+        Answer::Guard { read_only } => {
+            counted(if read_only { 1 } else { 2 });
+            CONTINUE_EXECUTION
         }
-        CONTINUE_SEARCH
+        Answer::Again => {
+            counted(3);
+            CONTINUE_EXECUTION
+        }
+        Answer::NotOurs => {
+            counted(4);
+            // What the table and the OS said of the page (the first few): a write the
+            // page's own protection allows, refused here, is a guard of ours out of step
+            // with the OS.
+            if PASSED_SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                let page = at as u64 & !(OS_PAGE - 1);
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    ?access,
+                    entry = ?table::get(page),
+                    now = ?protection_now(at as u64).map(|p| format!("{p:#x}")),
+                    "an access violation passed on (not a guard of ours, as the table says)"
+                );
+            }
+            CONTINUE_SEARCH
+        }
     }
+}
+
+/// What came of an access violation ([`respond`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// A guard of ours, answered (`read_only`: a read-only one opened for a write).
+    Guard { read_only: bool },
+    /// The page allows the access now: made again.
+    Again,
+    /// Not ours: to the next handler.
+    NotOurs,
+}
+
+/// Looks at the table and the OS until they agree on what the fault at `at` was.
+///
+/// The fault was taken while the page closed the access. Between it and our looks, the
+/// core may open the page and close it again (a block's guard lifted, then put back,
+/// within microseconds): the table can say "open" at the first look and the OS
+/// "read-only" at the next, with our guard back on. That is no fault of the title's: the
+/// table is read again and a guard found there now is answered as any other. Only a page
+/// that the table leaves unguarded and the OS still closes is passed on. `between`
+/// runs between the looks (tests put the core's changes there).
+fn respond(at: u64, access: Access, between: &mut dyn FnMut()) -> Answer {
+    let page = at & !(OS_PAGE - 1);
+    // Each round follows one change of the core's; a handful is plenty.
+    for _ in 0..8 {
+        let before = table::get(page);
+        if guard_fault(at, access) {
+            return Answer::Guard { read_only: matches!(before, Entry::ReadOnly { .. }) };
+        }
+        between();
+        if protection_now(at).is_some_and(|p| allows(p, access)) {
+            return Answer::Again;
+        }
+        // Looked at again only if a guard of ours is there now that was not at the look.
+        let now = table::get(page);
+        if now == before || !matches!(now, Entry::ReadOnly { .. } | Entry::NoAccess(_) | Entry::Opening(_)) {
+            return Answer::NotOurs;
+        }
+    }
+    Answer::NotOurs
 }
 
 #[cfg(test)]
@@ -258,6 +300,48 @@ mod tests {
     use std::cell::RefCell;
 
     use super::note_then_open;
+
+    /// Boot 76: a write faults while the page is guarded read-only; before the handler
+    /// looks, the core lifts the block's guard (the table says open, the OS read-write),
+    /// then, between the handler's look at the table and its look at the OS, puts it back
+    /// (table read-only first, then the OS). The fault is ours and is answered: the page
+    /// ends open for the write. The handler before passed it on (the table said open, the
+    /// OS read-only), and the title died.
+    #[test]
+    fn a_guard_put_back_between_the_handlers_looks_is_still_answered() {
+        use std::ffi::c_void;
+
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+
+        use super::{Access, Answer, OS_PAGE, protect, protection_now, respond, table, Entry};
+
+        // Not while the test of the process-wide sink runs: an answered fault goes to it.
+        let _one = crate::win::tests::faulting();
+        // SAFETY: a fresh page of our own, freed at the end.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(page, 0);
+        // The guard lifted: open on both sides.
+        table::set(page, Entry::Open(PAGE_READWRITE));
+        let mut put_back = || {
+            table::set(page, Entry::ReadOnly { own: PAGE_READWRITE, head: false });
+            protect(page, OS_PAGE, PAGE_READONLY);
+        };
+        let answer = respond(page + 0xfc0, Access::Write, &mut put_back);
+        assert_eq!(answer, Answer::Guard { read_only: true }, "answered, not passed on");
+        assert_eq!(table::get(page), Entry::Open(PAGE_READWRITE));
+        assert_eq!(protection_now(page), Some(PAGE_READWRITE), "the write can go on");
+        // A page the table leaves unguarded and the OS closes is still the title's own.
+        table::set(page, Entry::Free);
+        protect(page, OS_PAGE, PAGE_READONLY);
+        assert_eq!(respond(page, Access::Write, &mut || {}), Answer::NotOurs);
+        // SAFETY: ours, from above.
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
 
     /// The note is in the ring before the page is writable, taken or not.
     #[test]
