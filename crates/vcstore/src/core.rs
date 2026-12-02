@@ -448,6 +448,19 @@ fn log_seams(gpu: bool, mem: &str) {
     }
 }
 
+/// Names the console the title runs on to both crates that answer by it: the HLE (device
+/// type, memory) and `vcs-res`, whose pipe configuration gpu-back's texture fills tile
+/// by. Series S has fewer pipes, so its XOR-mode textures lie elsewhere in memory.
+fn choose_console(series_s: bool) {
+    let (hle, res) = if series_s {
+        (vcs_hle::console::Console::SeriesS, vcs_res::console::Console::SeriesS)
+    } else {
+        (vcs_hle::console::Console::SeriesX, vcs_res::console::Console::SeriesX)
+    };
+    vcs_hle::console::set(hle);
+    vcs_res::console::set(res);
+}
+
 /// What [`log_at_end`] reads: `mem` and the command front of the run.
 static AT_END: std::sync::OnceLock<(Arc<SharedMem>, Arc<StreamFront>)> = std::sync::OnceLock::new();
 
@@ -467,11 +480,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     if let Some(dir) = cfg.prepare_page_files()? {
         vcs_hle::modules::xmem::use_page_files(dir);
     }
-    vcs_hle::console::set(if run.series_s {
-        vcs_hle::console::Console::SeriesS
-    } else {
-        vcs_hle::console::Console::SeriesX
-    });
+    choose_console(run.series_s);
     tracing::info!("console {}", vcs_hle::console::current().name());
     // However the run ends (the title exits or crashes, or the window closes), the log
     // ends with every graphics call left unanswered, with counts.
@@ -578,6 +587,17 @@ mod tests {
     use vcs_gpu_back::d3d12::Readback;
     use vcs_gpu_back::{Host, HostKind, HostPriority};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+
+    /// `--series-s` reaches every crate that answers by the console: gpu-back's fills
+    /// tile with the Series S pipes, as the HLE's layouts do; Series X again without it.
+    #[test]
+    fn the_console_chosen_reaches_the_hle_and_the_texture_fills() {
+        for series_s in [true, false] {
+            choose_console(series_s);
+            assert_eq!(vcs_hle::console::current() == vcs_hle::console::Console::SeriesS, series_s);
+            assert_eq!(vcs_res::console::current().pipes(), vcs_hle::console::current().pipes(), "series_s={series_s}");
+        }
+    }
 
     /// Keeps the captures the chain takes.
     struct Keep(Arc<Mutex<Vec<Readback>>>);
