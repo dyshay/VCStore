@@ -75,6 +75,17 @@ impl<V: Piece> RangeMap<V> {
         (at < *end).then(|| (Span::new(start, *end), v))
     }
 
+    /// Whether any piece overlaps `span` (without collecting them).
+    #[must_use]
+    pub fn overlaps(&self, span: Span) -> bool {
+        !span.is_empty()
+            && self
+                .pieces
+                .range(..span.end)
+                .next_back()
+                .is_some_and(|(_, (end, _))| *end > span.start)
+    }
+
     /// The pieces that overlap `span`, clipped to it, with their values skipped to the
     /// clipped start.
     #[must_use]

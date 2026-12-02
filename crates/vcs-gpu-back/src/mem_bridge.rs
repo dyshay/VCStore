@@ -1056,10 +1056,15 @@ mod tests {
 
     #[test]
     fn merged_spans_stage_and_land_what_the_found_spans_do() {
+        // Which bytes a landing compares depends on the cutting (`fresh_by_compare`).
+        let cut_free = |cfg: vcs_mem::Config| vcs_mem::Config {
+            fresh_by_compare: false,
+            ..cfg
+        };
         for seed in [0x9e37_79b9_7f4a_7c15, 0x2545_f491_4f6c_dd1d, 1234] {
-            merged_matches_found(seed, vcs_mem::Config::default(), 0);
-            merged_matches_found(seed, vcs_mem::Config::quiet(2), 0);
-            merged_matches_found(seed, vcs_mem::Config::quiet(1), 0x180);
+            merged_matches_found(seed, cut_free(vcs_mem::Config::default()), 0);
+            merged_matches_found(seed, cut_free(vcs_mem::Config::quiet(2)), 0);
+            merged_matches_found(seed, cut_free(vcs_mem::Config::quiet(1)), 0x180);
         }
     }
 }
