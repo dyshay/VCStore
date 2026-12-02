@@ -14,7 +14,7 @@
 //
 // Clean-room implementation from AMD's public manuals; written without reading VIctory's or XCL's console_insn
 
-//! `VCSTORE_PATCH_WAIT_SITES=1` (off by default, being measured): the first time a plain
+//! The first time a plain
 //! `MONITORX` (`0F 01 FA`) or `MWAITX` (`0F 01 FB`) faults at a place, the place is rewritten
 //! so it no longer faults; a title's spin-wait then runs without exceptions.
 //!
@@ -36,7 +36,7 @@
 //! before the store faults on them once more: [`was_patched`] tells the handler to let it
 //! run the place again.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
@@ -44,12 +44,6 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Places patched so far (and places that could not be: tried once only).
 static SITES: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
-
-/// Whether `VCSTORE_PATCH_WAIT_SITES` is on (set and not `0`).
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_PATCH_WAIT_SITES").is_some_and(|v| v != "0"))
-}
 
 /// What a site became.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +74,17 @@ pub(crate) fn patch_once(at: u64, mwaitx: bool) -> bool {
     result.is_ok()
 }
 
-/// Whether `at` is a place patched here (a thread may still fault there once).
-pub(crate) fn was_patched(at: u64) -> bool {
-    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-    sites.iter().any(|&(s, ok)| ok && s == at)
+/// Whether `at`, whose bytes are now `now`, is a place patched here and still holds the
+/// patch (a thread that fetched the old bytes may fault there once more).
+pub(crate) fn was_patched(at: u64, now: [Option<u8>; 3]) -> bool {
+    let patch_there = matches!(
+        now,
+        [Some(0xf3), Some(0x90), Some(0x90)] | [Some(0x0f), Some(0x1f), Some(_)]
+    );
+    patch_there && {
+        let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        sites.iter().any(|&(s, ok)| ok && s == at)
+    }
 }
 
 /// Rewrites the instruction at `at` as the module says.
@@ -267,13 +268,22 @@ mod tests {
     #[test]
     fn a_place_is_tried_once() {
         let page = CodePage::new(32, &[0x0f, 0x01, 0xfb]);
-        assert!(!was_patched(page.at(32)));
+        let now = |p: &CodePage| {
+            let b = p.bytes(32, 3);
+            [Some(b[0]), Some(b[1]), Some(b[2])]
+        };
+        assert!(!was_patched(page.at(32), now(&page)));
         assert!(patch_once(page.at(32), true));
-        assert!(was_patched(page.at(32)));
+        assert!(was_patched(page.at(32), now(&page)));
         assert!(patch_once(page.at(32), true), "known: not patched again");
         assert_eq!(page.bytes(32, 3), [0xf3, 0x90, 0x90]);
+        // The place no longer holds the patch (other code mapped there): not ours.
+        assert!(!was_patched(
+            page.at(32),
+            [Some(0x0f), Some(0x0b), Some(0xcc)]
+        ));
         let other = CodePage::new(32, &[0x90, 0x90, 0x90]);
         assert!(!patch_once(other.at(32), true));
-        assert!(!was_patched(other.at(32)));
+        assert!(!was_patched(other.at(32), now(&other)));
     }
 }

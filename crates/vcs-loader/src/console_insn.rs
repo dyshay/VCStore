@@ -87,12 +87,13 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
     let Some(decoded) = decode(|i| code.byte(i)) else {
         // A wait site patched by another thread while this one had fetched the old bytes:
         // the place runs again, now as the patch.
-        if site_patch::enabled() && site_patch::was_patched(context.Rip) {
+        let now = [code.byte(0), code.byte(1), code.byte(2)];
+        if site_patch::was_patched(context.Rip, now) {
             return EMULATED;
         }
         return NOT_EMULATED;
     };
-    if site_patch::enabled() && decoded.len == 3 {
+    if decoded.len == 3 {
         match decoded.insn {
             Insn::Monitorx { .. } => {
                 site_patch::patch_once(context.Rip, false);
