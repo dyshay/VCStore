@@ -84,6 +84,12 @@ pub struct Config {
     /// A named card write into a C→G hot range while the CPU is still writing it keeps
     /// it hot instead of making it S (which the next writes made hot again).
     pub keep_hot: bool,
+    /// A diagnostic, 0 (off) by default: every this many submissions, the bytes a
+    /// submission reads that `mem` did not stage because it holds the card's copy fresh
+    /// are read back from the card and compared with the title's ([`MechStats::checks`]);
+    /// the first ranges that differ are logged with their class and block. Slow (a read
+    /// of the card per range): for finding a missed write, not for measuring.
+    pub check_every: u64,
 }
 
 impl Config {
@@ -93,6 +99,7 @@ impl Config {
         interpreted_changed_only: true,
         lazy_s: true,
         keep_hot: true,
+        check_every: 0,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -242,6 +249,14 @@ pub struct MechStats {
     pub staged_peak: u64,
     /// The most submissions holding a staging at once.
     pub staged_peak_subs: u64,
+    /// Submissions checked against the card ([`Config::check_every`]).
+    pub checks: u64,
+    /// Bytes compared there: read, not staged, held fresh on the card.
+    pub checked_bytes: u64,
+    /// Of those, bytes whose card copy differed from the title's.
+    pub check_differing_bytes: u64,
+    /// Ranges (pieces of a submission's reads) with differing bytes.
+    pub check_differing_ranges: u64,
 }
 
 impl MechStats {
@@ -1544,11 +1559,17 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.sync_block(key);
         }
         // ...then copy what is not fresh, into a staging this submission owns.
+        let check = (self.cfg.check_every > 0
+            && (self.stats.submissions + 1).is_multiple_of(self.cfg.check_every))
+        .then(|| wanted.clone());
         let mut staging = Staging::new(sub.fence);
         for (backing, pieces) in wanted {
             for (span, via) in pieces {
                 self.copy_in(via.0, PhysSpan::new(backing, span), &mut staging)?;
             }
+        }
+        if let Some(wanted) = check {
+            self.check_against_card(sub.fence, &wanted, &staging);
         }
         if !staging.is_empty() {
             let staging = Arc::new(staging);
@@ -1634,6 +1655,108 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.stats.submissions += 1;
         self.ranges.advance();
         Ok(())
+    }
+
+    /// [`Config::check_every`]: the bytes of `wanted` (what the submission reads and
+    /// writes) that `mem` holds fresh on the card, so did not stage, compared with the
+    /// card's copy now. Left out: what this or a submission still in flight staged (its
+    /// copy may not have run yet), what a card write in flight covers and what `mem` left
+    /// on the card (the card's copy is the newer one there).
+    fn check_against_card(
+        &mut self,
+        fence: Fence,
+        wanted: &[(Backing, Vec<(Span, Via)>)],
+        staging: &Staging,
+    ) {
+        /// Bytes compared per checked submission at most.
+        const BUDGET: u64 = 64 << 20;
+        /// Differing ranges logged per checked submission.
+        const LOGGED: u64 = 8;
+        let mut skip: HashMap<Backing, RangeMap<()>> = HashMap::new();
+        for st in self.staged.iter().map(AsRef::as_ref).chain(std::iter::once(staging)) {
+            for (to, _) in st.slices() {
+                skip.entry(to.backing).or_default().insert(to.span, ());
+            }
+        }
+        for (b, m) in &self.in_flight {
+            for (s, _) in m.pieces() {
+                skip.entry(*b).or_default().insert(s, ());
+            }
+        }
+        for (b, m) in &self.on_card {
+            for (s, ()) in m.pieces() {
+                skip.entry(*b).or_default().insert(s, ());
+            }
+        }
+        let (mut read, mut checked, mut differing, mut ranges, mut unread) = (0, 0, 0, 0, 0);
+        let (mut title, mut card) = (Vec::new(), Vec::new());
+        for (backing, pieces) in wanted {
+            for &(span, via) in pieces {
+                read += span.len();
+                let parts = skip.get(backing).map_or_else(|| vec![span], |m| m.gaps(span));
+                for part in parts {
+                    if checked + part.len() > BUDGET {
+                        unread += part.len();
+                        continue;
+                    }
+                    let phys = PhysSpan::new(*backing, part);
+                    let at = via.0 + (part.start - span.start);
+                    let n = part.len() as usize;
+                    title.resize(buffer_len(&self.title, part.len()), 0);
+                    card.clear();
+                    card.resize(n, 0);
+                    if self.title.read(at, phys, &mut title).is_err()
+                        || self.card.read_now(phys, &mut card).is_err()
+                    {
+                        unread += part.len();
+                        continue;
+                    }
+                    checked += part.len();
+                    let title = &title[..n];
+                    let diff = title.iter().zip(&card).filter(|(a, b)| a != b).count() as u64;
+                    if diff == 0 {
+                        continue;
+                    }
+                    differing += diff;
+                    ranges += 1;
+                    if ranges <= LOGGED {
+                        let first = title.iter().zip(&card).position(|(a, b)| a != b).unwrap_or(0);
+                        let off = part.start + first as u64;
+                        let key = (*backing, off / PAGE_64K);
+                        tracing::warn!(
+                            fence = fence.0,
+                            at = format_args!("{:#x}", at + first as u64),
+                            range = format_args!("{:#x}+{:#x}", at, part.len()),
+                            ?backing,
+                            offset = format_args!("{off:#x}"),
+                            differing = diff,
+                            card_zero = card.iter().all(|&b| b == 0),
+                            title_zero = title.iter().all(|&b| b == 0),
+                            class = ?self.ranges.class_at(PhysSpan::new(*backing, Span::new(off, off + 1))),
+                            kind = ?self.kind(key),
+                            block = ?self.blocks.get(&key),
+                            fresh = self.is_fresh(PhysSpan::new(*backing, Span::new(off, off + 1))),
+                            watched = self.watched.contains(backing),
+                            "mem check: the card's copy differs from the title's where mem holds it fresh"
+                        );
+                    }
+                }
+            }
+        }
+        self.stats.checks += 1;
+        self.stats.checked_bytes += checked;
+        self.stats.check_differing_bytes += differing;
+        self.stats.check_differing_ranges += ranges;
+        tracing::info!(
+            fence = fence.0,
+            read,
+            staged = staging.len(),
+            checked,
+            differing,
+            ranges,
+            unread,
+            "mem check: a submission's reads against the card"
+        );
     }
 
     fn retire_inner(&mut self, fence: Fence) -> Result<(), MemError> {
@@ -1930,5 +2053,54 @@ mod tests {
         assert_eq!(a, classes_after(merged));
         assert_eq!(a[0], Some(Class::G), "the block the CPU left alone");
         assert_ne!(a[4], Some(Class::G), "the block the CPU just wrote");
+    }
+
+    /// `check_every`: a write `mem` saw is staged and checks clean; a write it missed
+    /// (bytes changed behind its back) shows as card bytes that differ where `mem` holds
+    /// them fresh.
+    #[test]
+    fn the_check_finds_a_write_mem_missed() {
+        let mut m = FakeClassMem::fake(Config {
+            check_every: 1,
+            ..Config::default()
+        });
+        let all = s(0x10 * P, 0x11 * P);
+        m.reserve(all).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+        m.set_attrs(
+            all,
+            Attrs {
+                gpu: GpuAccess::Read,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        let read = |m: &mut FakeClassMem, f: u64| {
+            m.submit(&Submission {
+                fence: Fence(f),
+                reads: vec![all],
+                ..Submission::default()
+            })
+            .unwrap();
+            m.retire(Fence(f)).unwrap();
+        };
+        m.cpu_write(s(0x10 * P, 0x10 * P + 0x100), 1).unwrap();
+        read(&mut m, 1);
+        read(&mut m, 2);
+        // A write `mem` is told of (it faults on the guard): staged again, clean.
+        m.cpu_write(s(0x10 * P + 0x40, 0x10 * P + 0x80), 2).unwrap();
+        read(&mut m, 3);
+        assert_eq!(m.stats().checks, 3);
+        assert!(m.stats().checked_bytes > 0);
+        assert_eq!(m.stats().check_differing_bytes, 0);
+        // Bytes changed behind `mem`'s back: the card's copy is stale and not staged.
+        m.title_mut()
+            .fill(PhysSpan::new(Backing::Section(1), s(0x200, 0x240)), 9);
+        read(&mut m, 4);
+        let st = m.stats();
+        assert_eq!(st.checks, 4);
+        assert_eq!(st.check_differing_ranges, 1);
+        assert!(st.check_differing_bytes > 0 && st.check_differing_bytes <= 0x40);
     }
 }

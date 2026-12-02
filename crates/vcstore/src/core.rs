@@ -72,6 +72,18 @@ fn classes_asked() -> bool {
     std::env::var_os("VCSTORE_MEM_CLASSES").is_some_and(|v| v == "1")
 }
 
+/// `VCSTORE_MEM_CHECK_EVERY=N` (a diagnostic, off by default): every N submissions the
+/// classes compare the bytes a submission reads and they did not stage (held fresh on the
+/// card) with the card's copy, read back, and log the first that differ with their class
+/// and block (`vcs_mem::Config::check_every`). Slow: for finding a missed write.
+fn mem_config() -> vcs_mem::Config {
+    let check_every = std::env::var("VCSTORE_MEM_CHECK_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if check_every > 0 {
+        tracing::info!(check_every, "mem: the card's copy checked against the title's every N submissions (VCSTORE_MEM_CHECK_EVERY)");
+    }
+    vcs_mem::Config { check_every, ..vcs_mem::Config::default() }
+}
+
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
 /// card (`card`), the back end's copies are the card's uploads; in RAM, the card takes
 /// them itself.
@@ -84,7 +96,7 @@ fn memory(card: Option<&Arc<CardShared>>) -> (Arc<SharedMem>, Taken, &'static st
     let title = vcs_mem::win::ProcessTitle;
     let (mem, what): (Box<dyn vcs_mem::Mem + Send>, _) = if classes_asked() {
         (
-            Box::new(ClassMem::new(title, tap, vcs_mem::win::WinGuards::new(), vcs_mem::Config::default())),
+            Box::new(ClassMem::new(title, tap, vcs_mem::win::WinGuards::new(), mem_config())),
             "classes (VCSTORE_MEM_CLASSES=1), Windows guards and write-watch",
         )
     } else {
