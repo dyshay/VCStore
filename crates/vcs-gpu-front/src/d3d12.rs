@@ -349,15 +349,16 @@ fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
 /// host's view heap with the title's descriptors, the view heap stands in (a shader
 /// that reads it reads nulls).
 ///
-/// **The sampler heap holds [`OWN_SAMPLERS`] samplers, every one the default** (point
-/// filtering, clamped, every level). Translated shaders pick a sampler by an index they
-/// compute from the title's data and clamp it only to the sampler heap's direct bound
+/// **Our sampler heap holds [`OWN_SAMPLERS`] samplers, every one the default** (point
+/// filtering, clamped, every level), and stands in until `desc` places the title's
+/// samplers on the host's sampler heap (`D3d12Host::sampler_heap`), which is bound
+/// instead once set. Translated shaders pick a sampler by an index they compute from the
+/// title's data and clamp it only to the sampler heap's direct bound
 /// (`vcs_shader::emit::direct_bounds`: 1024 by default), as if the title's samplers were
-/// laid out on a host heap of every host's size (`vcs_desc::HOST_SAMPLERS`). The title's
-/// samplers are not placed there yet, so each index must still find a sampler: with a
-/// heap of one, every index from 1 read past the heap's end, which is undefined, and an
-/// NVIDIA card hung on the first frame that drew with such an index (a device removed by
-/// a timeout, at a 30-index draw with no loop).
+/// laid out on a host heap of every host's size (`vcs_desc::HOST_SAMPLERS`), so each
+/// index must find a sampler: with a heap of one, every index from 1 read past the heap's
+/// end, which is undefined, and an NVIDIA card hung on the first frame that drew with
+/// such an index (a device removed by a timeout, at a 30-index draw with no loop).
 struct OwnHeaps {
     views: ID3D12DescriptorHeap,
     samplers: ID3D12DescriptorHeap,
@@ -433,8 +434,8 @@ impl<O: HostObjects> D3d12Commands<O> {
     }
 
     /// Binds a view heap and a sampler heap on `rec`, once per list, before any root
-    /// signature of a draw or dispatch is set (module [`OwnHeaps`]): the host's view heap
-    /// when it has one, else ours, with our sampler heap.
+    /// signature of a draw or dispatch is set (module [`OwnHeaps`]): the host's heaps
+    /// when it has them, else ours.
     fn heaps(&self, host: &D3d12Host, rec: &mut D3d12Rec) -> Result<(), Skip> {
         if rec.heaps_set || rec.kind == HostKind::Copy {
             return Ok(());
@@ -449,8 +450,9 @@ impl<O: HostObjects> D3d12Commands<O> {
             .as_ref()
             .ok_or(Skip::Unsupported("shader-visible heaps"))?;
         let views = host.view_heap().unwrap_or_else(|| own.views.clone());
+        let samplers = host.sampler_heap().unwrap_or_else(|| own.samplers.clone());
         // SAFETY: an open list of ours; the heaps live as long as the host and we do.
-        unsafe { rec.list.SetDescriptorHeaps(&[Some(views), Some(own.samplers.clone())]) };
+        unsafe { rec.list.SetDescriptorHeaps(&[Some(views), Some(samplers)]) };
         rec.heaps_set = true;
         Ok(())
     }

@@ -41,18 +41,29 @@
 //!   resource holding the address, from it (or from the 16 bytes below, for a biased
 //!   one) to the resource's end, in a run of the same ring ([`DescRun::root_table`]).
 //!
-//! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own, every
-//! slot the default sampler, as large as the host's so any index a shader computes finds
-//! one: `vcs_gpu_front::d3d12::OWN_SAMPLERS`), and
-//! descriptor tables bound by pipelines with no translation's binding (every title
-//! pipeline is translated).
+//! - **Samplers** (`vcs_desc::SamplerHeap`): the device layer tells of each
+//!   shader-visible sampler heap too; the largest is the one shaders index directly (its
+//!   first slots take the host sampler heap's direct region at their own index). At each
+//!   submission the sampler slots written since the last check are read and the direct
+//!   ones made into host samplers from their words (`vcs_desc::views::host_sampler`:
+//!   filters, address modes, anisotropy, comparison, LOD range and bias, border colour;
+//!   what D3D12 has no equivalent for is made the nearest way and logged once). A sampler
+//!   table's user-data value is its byte offset in the host sampler heap (16 bytes a
+//!   slot): in place in the direct region, else a table of the host's cache made from
+//!   the entries as read at recording, found again by content, held until its list's
+//!   submission has passed ([`DescRun::table_offset`]). Every slot holds the default
+//!   sampler until the title's words take it.
+//!
+//! **Not yet:** descriptor tables bound by pipelines with no translation's binding (every
+//! title pipeline is translated).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
-use vcs_desc::{DescHeap, HeapId, Layout, TitleHeap};
+use vcs_desc::samplers::SAMPLER_SLOT_BYTES;
+use vcs_desc::{DescHeap, HeapId, HeldTable, HostHeaps, Layout, SamplerHeap, SamplerLayout, TitleHeap, TitleSamplerHeap};
 use vcs_gpu_back::card::{CardResolve, CardShared, Images, Textures};
 use vcs_gpu_back::d3d12::D3d12Host;
 use vcs_gpu_back::{MemBridge, MemUse, ResKind};
@@ -70,6 +81,14 @@ const STAGING: u32 = 1 << 18;
 /// Entries a table outside the direct region is made with when its programs' ranges do
 /// not say how many they read (a range not declared, or unbounded).
 pub const TABLE_CAP: u32 = 64;
+
+/// Entries a sampler table outside the direct region is made with when its programs'
+/// ranges do not say how many they read.
+pub const SAMPLER_TABLE_CAP: u32 = 16;
+
+/// Marks a hold of a sampler table among the holds a list carries (`MemUse::tables`),
+/// which are otherwise runs of the view heap's ring.
+const SAMPLER_HOLD: u64 = 1 << 63;
 
 /// Entries of a table in place shown in a draw marker, at most.
 const MARKED_ENTRIES: u32 = 16;
@@ -120,6 +139,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 enum Told {
     Made(u64, u32),
     Gone(u64),
+    SamplersMade(u64, u32),
+    SamplersGone(u64),
 }
 
 /// `vcs-desc`'s `Interpreted` over the process's own pages: written ranges from the
@@ -150,11 +171,11 @@ impl WatchedHeaps {
         let said = told.is_some();
         let last = self.unwatched.insert(span.start, Some(said)).flatten();
         if last != Some(said) {
-            let (slots, base) = (span.len() / 32, format_args!("{:#x}", span.start));
+            let (bytes, base) = (span.len(), format_args!("{:#x}", span.start));
             if said {
-                tracing::info!(slots, %base, "a view heap the system does not watch: only the blocks mem saw written since the last check are read");
+                tracing::info!(bytes, %base, "a descriptor heap the system does not watch: only the blocks mem saw written since the last check are read");
             } else {
-                tracing::warn!(slots, %base, "a view heap the system does not watch, whose writes mem cannot say (no class bookkeeping, or not all of it mapped): read whole at every submission");
+                tracing::warn!(bytes, %base, "a descriptor heap the system does not watch, whose writes mem cannot say (no class bookkeeping, or not all of it mapped): read whole at every submission");
             }
         }
         told.unwrap_or_else(|| vec![span])
@@ -195,6 +216,25 @@ struct Inner {
     /// Where the checks' time went ([`crate::desc_time`]).
     times: CheckTimes,
     tables: TableCounters,
+    /// The title's samplers on the host's sampler heap.
+    samplers: SamplerHeap,
+    /// Registered sampler heaps by base: their id and slots.
+    sampler_heaps: HashMap<u64, (HeapId, u32)>,
+    sampler_direct: Option<u64>,
+    sampler_tables: SamplerTableCounters,
+}
+
+/// The encoder's sampler tables, for the line.
+#[derive(Default)]
+struct SamplerTableCounters {
+    /// Tables bound in place, in the direct region.
+    in_place: u64,
+    /// Tables bound from the cache.
+    cached: u64,
+    /// Of them, made with [`SAMPLER_TABLE_CAP`] entries.
+    capped: u64,
+    /// Asks refused: the cache was full of tables in use.
+    full: u64,
 }
 
 /// The encoder's tables outside the direct region and one-view tables, for the line.
@@ -223,8 +263,12 @@ pub struct DescRun {
     /// The direct heap: its base, the slots that lie in the direct region, and all its
     /// slots.
     direct: RwLock<Option<(u64, u32, u32)>>,
+    /// The title's sampler heaps: base, slots, and whether it is the direct one.
+    sampler_heaps: RwLock<Vec<(u64, u32, bool)>>,
     layout: Layout,
+    sampler_layout: SamplerLayout,
     visible: ID3D12DescriptorHeap,
+    sampler_visible: ID3D12DescriptorHeap,
     /// The back end's host: its fills of the read-only textures' copies, for the line.
     host: Arc<D3d12Host>,
     /// Direct slots of textures found written through by a shader ([`Self::writable`]).
@@ -237,7 +281,7 @@ unsafe impl Send for DescRun {}
 unsafe impl Sync for DescRun {}
 
 impl DescRun {
-    /// The host heaps laid out as `layout`, views made in the card's window buffer and in
+    /// The host heaps laid out as `heaps`, views made in the card's window buffer and in
     /// the copies of the title's textures `host` keeps. `mem` is asked which parts of the
     /// heaps the system does not watch were written (module documentation).
     ///
@@ -245,7 +289,7 @@ impl DescRun {
     /// If the heaps cannot be made.
     pub fn new(
         device: &ID3D12Device,
-        layout: Layout,
+        heaps: HostHeaps,
         card: Arc<CardShared>,
         host: Arc<D3d12Host>,
         mem: Arc<SharedMem>,
@@ -323,10 +367,13 @@ impl DescRun {
             vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
         });
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
+        let layout = heaps.views;
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);
+        let samplers = SamplerHeap::new(heaps.samplers, &mut dhost);
         let visible = dhost.heap().clone();
+        let sampler_visible = dhost.sampler_heap().clone();
         tracing::info!(views = layout.views(), direct = layout.direct(), staging = STAGING, "desc: the title's view heaps on the host");
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -343,11 +390,18 @@ impl DescRun {
                 busy: Duration::ZERO,
                 times: CheckTimes::default(),
                 tables: TableCounters::default(),
+                samplers,
+                sampler_heaps: HashMap::new(),
+                sampler_direct: None,
+                sampler_tables: SamplerTableCounters::default(),
             }),
             told: Mutex::new(Vec::new()),
             direct: RwLock::new(None),
+            sampler_heaps: RwLock::new(Vec::new()),
             layout,
+            sampler_layout: heaps.samplers,
             visible,
+            sampler_visible,
             host: kept,
             written_slots: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -357,6 +411,12 @@ impl DescRun {
     #[must_use]
     pub fn heap(&self) -> ID3D12DescriptorHeap {
         self.visible.clone()
+    }
+
+    /// The shader-visible sampler heap lists are opened with.
+    #[must_use]
+    pub fn sampler_heap(&self) -> ID3D12DescriptorHeap {
+        self.sampler_visible.clone()
     }
 
     /// The byte offset, in the host's view heap, of descriptor table `handle` read and
@@ -369,6 +429,16 @@ impl DescRun {
     /// the ring has no room.
     pub fn table_offset(&self, handle: u64, ask: &TableAsk, held: &mut Vec<u64>) -> Result<u32, Skip> {
         const SLOT: u64 = vcs_desc::heap::VIEW_SLOT_BYTES;
+        let sampler_heap = self
+            .sampler_heaps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(base, slots, _)| (*base..*base + u64::from(*slots) * SAMPLER_SLOT_BYTES).contains(&handle))
+            .copied();
+        if let Some(heap) = sampler_heap {
+            return self.sampler_table(heap, handle, ask, held);
+        }
         let Some((base, direct, all)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
             return Err(Skip::Missing("the title's view heap on the host (none made yet)"));
         };
@@ -447,6 +517,50 @@ impl DescRun {
         bound
     }
 
+    /// The byte offset, in the host's sampler heap, of the sampler table `handle` in the
+    /// title's sampler heap `(base, slots, direct)`, read as `ask` says (module
+    /// documentation); a table made in the cache is held through `held`.
+    fn sampler_table(&self, (base, slots, direct): (u64, u32, bool), handle: u64, ask: &TableAsk, held: &mut Vec<u64>) -> Result<u32, Skip> {
+        const SLOT: u64 = SAMPLER_SLOT_BYTES;
+        if !(handle - base).is_multiple_of(SLOT) {
+            return Err(Skip::Unsupported("a sampler table not at a slot's start"));
+        }
+        let first = ((handle - base) / SLOT) as u32;
+        let in_direct = self.sampler_layout.direct().min(slots);
+        if direct && first < in_direct && (!ask.exact || first + ask.entries <= in_direct) {
+            lock(&self.inner).sampler_tables.in_place += 1;
+            return Ok(first * SLOT as u32);
+        }
+        let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(SAMPLER_TABLE_CAP) };
+        let n = wanted.min(slots - first);
+        let mut raw = vec![0u8; n as usize * SLOT as usize];
+        let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+        if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_err() {
+            return Err(Skip::Missing("a sampler table outside the direct region that title memory does not hold"));
+        }
+        let words: Vec<[u32; 4]> = raw
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|b| std::array::from_fn(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]])))
+            .collect();
+        let mut guard = lock(&self.inner);
+        let inner = &mut *guard;
+        match inner.samplers.table_held(&words, &mut inner.host) {
+            Ok((HeldTable(id), slot)) => {
+                held.push(SAMPLER_HOLD | u64::from(id));
+                inner.sampler_tables.cached += 1;
+                inner.sampler_tables.capped += u64::from(!ask.exact && ask.entries < SAMPLER_TABLE_CAP);
+                Ok(slot * SLOT as u32)
+            }
+            Err(vcs_desc::SamplerError::RanOut { .. }) => {
+                inner.sampler_tables.full += 1;
+                Err(Skip::Missing("room in the host sampler heap's cache for a table (the oldest still in use)"))
+            }
+            Err(_) => Err(Skip::Unsupported("a sampler table longer than the host sampler heap's cache")),
+        }
+    }
+
     /// Each of `words`, a table's entries, in the work's draw marker
     /// (`VCSTORE_DRAW_MARKERS`): what it decodes to, the title resource holding it, and
     /// that resource's host copy ([`D3d12Host::copy_state`]).
@@ -513,8 +627,12 @@ impl DescRun {
         if tables.is_empty() {
             return;
         }
-        let runs: Vec<vcs_desc::RunId> = tables.iter().map(|&r| vcs_desc::RunId(r)).collect();
-        lock(&self.inner).heap.submitted(&runs, vcs_desc::Fence(seq));
+        let (samplers, runs): (Vec<u64>, Vec<u64>) = tables.iter().partition(|&&r| r & SAMPLER_HOLD != 0);
+        let runs: Vec<vcs_desc::RunId> = runs.into_iter().map(vcs_desc::RunId).collect();
+        let samplers: Vec<HeldTable> = samplers.into_iter().map(|r| HeldTable((r & !SAMPLER_HOLD) as u32)).collect();
+        let mut inner = lock(&self.inner);
+        inner.heap.submitted(&runs, vcs_desc::Fence(seq));
+        inner.samplers.submitted(&samplers, vcs_desc::Fence(seq));
     }
 
     /// A submission goes to the card: the title's heaps are checked.
@@ -524,6 +642,7 @@ impl DescRun {
         let inner = &mut *guard;
         let start = Instant::now();
         let mut changed = false;
+        let mut samplers_changed = false;
         for t in told {
             match t {
                 Told::Made(base, slots) => {
@@ -538,7 +657,30 @@ impl DescRun {
                         changed = true;
                     }
                 }
+                Told::SamplersMade(base, slots) => {
+                    let id = inner.samplers.register(TitleSamplerHeap { base, slots });
+                    inner.sampler_heaps.insert(base, (id, slots));
+                    samplers_changed = true;
+                }
+                Told::SamplersGone(base) => {
+                    if let Some((id, _)) = inner.sampler_heaps.remove(&base) {
+                        inner.samplers.unregister(id);
+                        inner.title.forget(base);
+                        samplers_changed = true;
+                    }
+                }
             }
+        }
+        if samplers_changed {
+            // The largest sampler heap is the one translated shaders index.
+            let direct = inner.sampler_heaps.iter().max_by_key(|(b, (_, n))| (*n, std::cmp::Reverse(**b))).map(|(b, (id, n))| (*b, *id, *n));
+            inner.samplers.set_direct(direct.map(|d| d.1));
+            if direct.map(|d| d.0) != inner.sampler_direct {
+                inner.sampler_direct = direct.map(|d| d.0);
+                tracing::info!(base = ?direct.map(|d| format_args!("{:#x}", d.0).to_string()), slots = ?direct.map(|d| d.2), "desc: the title's sampler heap the shaders index");
+            }
+            *self.sampler_heaps.write().unwrap_or_else(PoisonError::into_inner) =
+                inner.sampler_heaps.iter().map(|(&b, &(_, n))| (b, n, Some(b) == inner.sampler_direct)).collect();
         }
         if changed {
             // The largest heap is the one translated shaders index.
@@ -593,11 +735,15 @@ impl DescRun {
             &mut TimedMem { mem: &mut inner.title, split: &split },
             &mut TimedHost { host: &mut inner.host, split: &split },
         );
+        inner.samplers.check_at_submission(&mut inner.title, &mut inner.host);
         let took = start.elapsed();
         inner.busy += took;
         inner.times.add(&split, moved, took);
         for r in vcs_desc::d3d12::new_refusals() {
             tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
+        }
+        for a in vcs_desc::d3d12::new_sampler_approximations() {
+            tracing::warn!("desc: a title sampler the host can only approximate (the first time): {a}");
         }
         for f in vcs_desc::d3d12::new_linearised() {
             tracing::warn!("desc: an unordered-access view in an sRGB format, which D3D12 refuses, is made in its linear twin (stores write unencoded values; the first of its format): {f}");
@@ -607,7 +753,9 @@ impl DescRun {
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables
     /// they used are free.
     pub fn retire(&self, seq: u64) {
-        lock(&self.inner).heap.retire(vcs_desc::Fence(seq));
+        let mut inner = lock(&self.inner);
+        inner.heap.retire(vcs_desc::Fence(seq));
+        inner.samplers.retire(vcs_desc::Fence(seq));
     }
 
     /// The direct heap's slot at title address `at` is written through by a shader: it is
@@ -702,6 +850,32 @@ impl DescRun {
             inner.times.line(),
             self.host.view_census(Duration::from_secs(10)),
             self.host.views_line()
+        ) + &Self::sampler_line(&inner)
+    }
+
+    /// The samplers' part of the line.
+    fn sampler_line(inner: &Inner) -> String {
+        let c = inner.samplers.counters();
+        let t = &inner.sampler_tables;
+        format!(
+            "; samplers: heaps {}, slots read {}, changed {}, invalid {}, unreadable {}, direct made {}, beyond direct {}, refused {}; tables in place {}, cached {} (made {}, found {}, capped {}), evicted {}, full {}, cache used {} of {}",
+            inner.sampler_heaps.len(),
+            c.slots_read,
+            c.slots_changed,
+            c.invalid,
+            c.unreadable,
+            c.direct_made,
+            c.beyond_direct,
+            c.refused,
+            t.in_place,
+            t.cached,
+            c.tables_made,
+            c.tables_found,
+            t.capped,
+            c.tables_evicted,
+            t.full,
+            inner.samplers.cache_used(),
+            inner.samplers.layout().cache().len(),
         )
     }
 }
@@ -712,6 +886,12 @@ impl vcs_device::heap::ViewHeaps for DescRun {
     }
     fn gone(&self, base: u64) {
         lock(&self.told).push(Told::Gone(base));
+    }
+    fn samplers_made(&self, base: u64, slots: u32) {
+        lock(&self.told).push(Told::SamplersMade(base, slots));
+    }
+    fn samplers_gone(&self, base: u64) {
+        lock(&self.told).push(Told::SamplersGone(base));
     }
 }
 

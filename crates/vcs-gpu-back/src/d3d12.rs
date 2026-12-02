@@ -5,8 +5,8 @@
 //!   each with a fence signalled after every `ExecuteCommandLists`.
 //! - **Lists**: kept until their queue's fence passes, then reset and given out again by
 //!   [`Host::open`] (on the workers, so the submitting thread resets nothing). Direct and
-//!   compute lists start with the shader-visible view heap `desc` fills bound
-//!   ([`D3d12Host::set_view_heap`]).
+//!   compute lists start with the shader-visible view and sampler heaps `desc` fills
+//!   bound ([`D3d12Host::set_view_heap`], [`D3d12Host::set_sampler_heap`]).
 //! - **Barriers**: enhanced (`ID3D12GraphicsCommandList7::Barrier`) when
 //!   `D3D12_OPTIONS12` says the runtime has them (the Agility SDK level the program
 //!   ships), legacy `ResourceBarrier` otherwise.
@@ -213,6 +213,7 @@ pub struct D3d12Host {
     pools: [Mutex<Vec<Retired>>; 3],
     resources: RwLock<HashMap<ResourceId, (ID3D12Resource, ResKind)>>,
     view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
+    sampler_heap: RwLock<Option<ID3D12DescriptorHeap>>,
     /// The presenter's output, the texture compositions render into ([`SwapChain`]).
     output: RwLock<Option<ID3D12Resource>>,
     card: RwLock<Option<Box<dyn CardSpace>>>,
@@ -355,6 +356,7 @@ impl D3d12Host {
             ],
             resources: RwLock::new(HashMap::new()),
             view_heap: RwLock::new(None),
+            sampler_heap: RwLock::new(None),
             output: RwLock::new(None),
             card: RwLock::new(None),
             upload: Mutex::new(None),
@@ -418,6 +420,19 @@ impl D3d12Host {
     #[must_use]
     pub fn view_heap(&self) -> Option<ID3D12DescriptorHeap> {
         read(&self.view_heap).clone()
+    }
+
+    /// The shader-visible sampler heap holding the title's samplers
+    /// (`vcs_desc::d3d12::D3d12Host::sampler_heap`), bound with the view heap on every
+    /// direct and compute list opened from now on.
+    pub fn set_sampler_heap(&self, heap: Option<ID3D12DescriptorHeap>) {
+        *write(&self.sampler_heap) = heap;
+    }
+
+    /// The shader-visible sampler heap lists are opened with, if one is set.
+    #[must_use]
+    pub fn sampler_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        read(&self.sampler_heap).clone()
     }
 
     /// The texture compositions render into (the swap chain's output, left in the
@@ -716,8 +731,14 @@ impl D3d12Host {
             return;
         }
         if let Some(heap) = read(&self.view_heap).as_ref() {
-            // SAFETY: an open list of ours and a live heap.
-            unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
+            let samplers = read(&self.sampler_heap).clone();
+            // SAFETY: an open list of ours and live heaps.
+            unsafe {
+                match samplers {
+                    Some(s) => list.SetDescriptorHeaps(&[Some(heap.clone()), Some(s)]),
+                    None => list.SetDescriptorHeaps(&[Some(heap.clone())]),
+                }
+            }
         }
     }
 

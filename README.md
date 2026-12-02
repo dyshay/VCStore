@@ -26,7 +26,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Command lists | `vcs-gpu-front` | Decodes list calls into works; Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
-| Descriptors | `vcs-desc` | Console descriptors on the host's view heap |
+| Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
 | Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats, pipelines and their caches |
 | Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation |
@@ -38,7 +38,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 **Next:**
 
 - Measure the read-only textures' check on its worker in a longer boot.
-- The title's samplers on the host (tables past the direct region are done: boot 82 skips 1 work).
+- A boot with the title's own samplers (filters, addressing, anisotropy, LOD, border) in place of the default one: presents/s, and the `samplers:` counts.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
@@ -84,7 +84,7 @@ flowchart LR
     S["vcs-shader"] --> R["vcs-res / vcs-pipeline"]
     DEV -- "pipeline creation" --> R
     R -- "host pipelines" --> B
-    D["vcs-desc"] -- "view heap" --> B
+    D["vcs-desc"] -- "view and sampler heaps" --> B
     DEV -- "views, samplers" --> D
     M -- "heap blocks written" --> D
     G --> B["vcs-gpu-back<br/>Direct3D 12"]

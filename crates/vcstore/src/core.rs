@@ -248,12 +248,13 @@ impl Gpu {
         }
         // The title's view heaps on the host's (they need the card side for buffer views).
         let desc = card.as_ref().zip(host_heaps(&device)).and_then(|(c, heaps)| {
-            DescRun::new(&device, heaps.views, Arc::clone(c), Arc::clone(&host), Arc::clone(mem))
+            DescRun::new(&device, heaps, Arc::clone(c), Arc::clone(&host), Arc::clone(mem))
                 .inspect_err(|e| tracing::error!(%e, "no host view heap: descriptor tables are skipped"))
                 .ok()
         });
         if let Some(d) = &desc {
             host.set_view_heap(Some(d.heap()));
+            host.set_sampler_heap(Some(d.sampler_heap()));
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
