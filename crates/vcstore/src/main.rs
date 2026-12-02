@@ -64,8 +64,17 @@ fn run_title(run: &cli::Run) -> ExitCode {
     };
     // SAFETY: no other thread runs yet; the logger reads it once, just below.
     unsafe { std::env::set_var("VCSTORE_LOG_FILE", folder.log()) };
+    // The title runs offline (`vcs_hle::modules::net` and `offline`); this
+    // also keeps any `dbghelp` in the process from fetching symbols.
+    // SAFETY: no other thread runs yet.
+    #[cfg(windows)]
+    let symbol_paths = unsafe { vcs_hle::modules::offline::local_symbol_paths_only() };
     vcs_core::logging::init("info");
     tracing::info!(folder = %folder.path().display(), "vcstore {}: run folder", env!("CARGO_PKG_VERSION"));
+    #[cfg(windows)]
+    if !symbol_paths.is_empty() {
+        tracing::info!(variables = ?symbol_paths, "network blocked: symbol servers in the symbol path");
+    }
     let result = start(run, &folder);
     let code = match &result {
         Ok(code) => {

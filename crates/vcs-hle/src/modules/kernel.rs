@@ -318,11 +318,19 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 /// for [`host_override`]: a title that loads the API set by name gets the
 /// host DLL's handle. `user32.dll` is not in our modules' lists, since that
 /// would also make it a pseudo module the title could load, where it is
-/// refused now (the console has no `user32.dll`).
-const HOST_API_SETS: &[(&str, &[&str])] = &[(
-    "user32.dll",
-    &["ext-ms-win-rtcore-ntuser-window-l1-1-0.dll"],
-)];
+/// refused now (the console has no `user32.dll`). `combase.dll` likewise:
+/// COM's and WinRT's API sets load as it, and their network checks
+/// (`modules::offline`) must hold for a function looked up there.
+const HOST_API_SETS: &[(&str, &[&str])] = &[
+    ("user32.dll", &["ext-ms-win-rtcore-ntuser-window-l1-1-0.dll"]),
+    (
+        "combase.dll",
+        &[
+            "api-ms-win-core-com-l1-1-0.dll",
+            "api-ms-win-core-winrt-l1-1-0.dll",
+        ],
+    ),
+];
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.

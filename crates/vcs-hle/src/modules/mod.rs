@@ -30,6 +30,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod offline;
 pub mod rpcrt4;
 pub mod speech;
 #[cfg(windows)]
@@ -111,6 +113,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    #[cfg(windows)]
+    all.extend(offline::modules());
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
