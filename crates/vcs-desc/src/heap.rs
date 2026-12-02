@@ -17,6 +17,15 @@
 //! run of the ring; a table with the same entries (words, generations, usages) made in
 //! the last [`RING_FRAMES`] frames is reused.
 //!
+//! **Tables for lists recorded before their submission** ([`DescHeap::table_held`],
+//! [`DescHeap::one_view`]): the host value a list binds must be known when it is
+//! recorded, which is before its submission and its fence. Such a table is made from the
+//! words the caller read (the title's memory as it is at recording, which is later than
+//! the title's own submission of the work), in a run **held** until the submission is
+//! known ([`DescHeap::submitted`] gives it its fence; [`crate::ring`]). A table with the
+//! same entries made in the last half of the ring is reused (held again), so a reused run
+//! never keeps more than half the ring from being freed behind it.
+//!
 //! Nothing is aliased silently:
 //! - a full ring answers with the fence to wait for ([`DescError::RingFull`]) and counts
 //!   a stall; [`DescHeap::table_or_wait`] waits and retries, and never drops the table;
@@ -171,6 +180,9 @@ pub enum DescError {
     },
     /// The table is longer than the whole ring.
     TableTooLarge(u32),
+    /// The ring has no room, and its oldest run is held by a list not submitted yet: no
+    /// fence to wait for.
+    RingHeld,
 }
 
 /// Counts since the start (`beyond_direct` is a gauge).
@@ -207,6 +219,15 @@ pub struct Counters {
     /// Direct slots made again because their resource was placed again
     /// ([`DescHeap::resource_moved`]).
     pub moved: u64,
+    /// Tables made in the ring for lists recorded before their submission
+    /// ([`DescHeap::table_held`]), and those reused so.
+    pub held_made: u64,
+    pub held_reused: u64,
+    /// One-view tables made ([`DescHeap::one_view`]) and reused.
+    pub one_view_made: u64,
+    pub one_view_reused: u64,
+    /// Times the ring was full with its oldest run held by a list not submitted yet.
+    pub ring_held: u64,
 }
 
 /// What one check found.
@@ -232,6 +253,8 @@ struct TableEntry {
     run: RunId,
     at: HostSlot,
     made: u64,
+    /// The ring slots given out before it was made ([`DescHeap::slots_given`]).
+    given: u64,
 }
 
 type TableKey = Vec<Option<ViewKey>>;
@@ -256,6 +279,8 @@ pub struct DescHeap {
     /// Direct slots a shader writes through: made as read-write views
     /// ([`DescHeap::writable`]).
     writable: BTreeSet<u32>,
+    /// Ring slots given out since the start (the age of a run, for reuse).
+    slots_given: u64,
 }
 
 impl DescHeap {
@@ -299,6 +324,7 @@ impl DescHeap {
             frame: 0,
             counters: Counters::default(),
             writable: BTreeSet::new(),
+            slots_given: 0,
         }
     }
 
@@ -330,6 +356,18 @@ impl DescHeap {
     #[must_use]
     pub fn ring_used(&self) -> u32 {
         self.ring.used()
+    }
+
+    /// Slots of the ring in all.
+    #[must_use]
+    pub fn ring_capacity(&self) -> u32 {
+        self.ring.capacity()
+    }
+
+    /// Runs placed at the ring's start because its end had no room.
+    #[must_use]
+    pub fn ring_wraps(&self) -> u64 {
+        self.ring.wraps()
     }
 
     /// The title made a shader-visible view heap. Its slots are read at the next check.
@@ -683,15 +721,39 @@ impl DescHeap {
             }
             self.tables.remove(&key);
         }
-        let (run, slot) = match self.ring.alloc(n, fence, key.clone()) {
+        let (_, slot) = self.make_in_ring(key, &views, Some(fence), host)?;
+        Ok(Bound::Ring(slot))
+    }
+
+    /// A run of the ring for `key`, made from `views` (null where `None`): used by the
+    /// submission of `fence`, or held (`None`) until [`submitted`](Self::submitted).
+    fn make_in_ring(
+        &mut self,
+        key: TableKey,
+        views: &[Option<View>],
+        fence: Option<Fence>,
+        host: &mut dyn Host,
+    ) -> Result<(RunId, HostSlot), DescError> {
+        let n = views.len() as u32;
+        let (run, slot) = match self.ring.alloc(n, fence.unwrap_or(Fence(0)), key.clone()) {
             Ok(r) => r,
             Err(RingError::Full { wait_for }) => {
                 self.counters.ring_stalls += 1;
                 return Err(DescError::RingFull { wait_for });
             }
+            Err(RingError::Held) => {
+                self.counters.ring_stalls += 1;
+                self.counters.ring_held += 1;
+                return Err(DescError::RingHeld);
+            }
             Err(RingError::TooLarge) => return Err(DescError::TableTooLarge(n)),
         };
-        for (k, (entry, view)) in key.iter().zip(&views).enumerate() {
+        if fence.is_none() {
+            self.ring.hold(run);
+        }
+        let given = self.slots_given;
+        self.slots_given += u64::from(n);
+        for (k, (entry, view)) in key.iter().zip(views).enumerate() {
             let dst = slot + k as u32;
             let (Some(entry), Some(view)) = (entry, view) else {
                 host.null(dst);
@@ -712,9 +774,111 @@ impl DescHeap {
                 run,
                 at: slot,
                 made: self.frame,
+                given,
             },
         );
-        Ok(Bound::Ring(slot))
+        Ok((run, slot))
+    }
+
+    /// A held run of the ring for `key` made from `views`, or one made recently with the
+    /// same key, held again (module documentation). Whether it was reused.
+    fn held_in_ring(
+        &mut self,
+        key: TableKey,
+        views: &[Option<View>],
+        host: &mut dyn Host,
+    ) -> Result<(RunId, HostSlot, bool), DescError> {
+        if let Some(entry) = self.tables.get(&key) {
+            let recent = self.slots_given - entry.given < u64::from(self.ring.capacity() / 2);
+            if recent && self.ring.hold(entry.run) {
+                self.counters.tables_reused += 1;
+                return Ok((entry.run, entry.at, true));
+            }
+            self.tables.remove(&key);
+        }
+        self.make_in_ring(key, views, None, host)
+            .map(|(run, slot)| (run, slot, false))
+    }
+
+    /// The usage of an entry holding `view`: read-write if the program writes through it
+    /// (`written`), raw for a buffer (as the direct region's slots: translated shaders
+    /// read and write the buffers they take from a table as raw bytes).
+    fn entry_usage(view: &View, written: bool) -> Usage {
+        match (written, view) {
+            (true, View::Buffer(_)) => Usage::UavRaw,
+            (true, _) => Usage::Uav,
+            (false, View::Buffer(_)) => Usage::SrvRaw,
+            (false, _) => Usage::Srv,
+        }
+    }
+
+    /// A table for a list recorded before its submission: its entries made from `words`
+    /// (the title's descriptors as the caller read them; `written` lists, by index, the
+    /// entries the program writes through), in a run of the ring held until
+    /// [`submitted`](Self::submitted) is told the run. Returns the run, its first slot,
+    /// and whether it was reused.
+    ///
+    /// # Errors
+    /// A full ring ([`DescError::RingFull`], or [`DescError::RingHeld`]: the caller cannot
+    /// wait for a fence its own list will carry), or a table empty or longer than the
+    /// ring ([`DescError::TableTooLarge`]).
+    pub fn table_held(
+        &mut self,
+        words: &[[u32; 8]],
+        written: &[u32],
+        host: &mut dyn Host,
+    ) -> Result<(RunId, HostSlot, bool), DescError> {
+        if words.is_empty() {
+            return Err(DescError::TableTooLarge(0));
+        }
+        let mut views = Vec::with_capacity(words.len());
+        let mut key: TableKey = Vec::with_capacity(words.len());
+        for (k, w) in words.iter().enumerate() {
+            let view = decode_view(*w).ok().filter(|v| *v != View::Null);
+            key.push(view.and_then(|v| {
+                let usage = Self::entry_usage(&v, written.contains(&(k as u32)));
+                ViewKey::of(&v, host.generation(&v), usage)
+            }));
+            views.push(view);
+        }
+        let r = self.held_in_ring(key, &views, host)?;
+        if r.2 {
+            self.counters.held_reused += 1;
+        } else {
+            self.counters.held_made += 1;
+        }
+        Ok(r)
+    }
+
+    /// A one-view table of `view` used as `usage`, for a list recorded before its
+    /// submission, held as [`table_held`](Self::table_held)'s are.
+    ///
+    /// # Errors
+    /// As [`table_held`](Self::table_held); a null view is [`DescError::TableTooLarge`]`(0)`.
+    pub fn one_view(
+        &mut self,
+        view: View,
+        usage: Usage,
+        host: &mut dyn Host,
+    ) -> Result<(RunId, HostSlot, bool), DescError> {
+        let key = ViewKey::of(&view, host.generation(&view), usage)
+            .ok_or(DescError::TableTooLarge(0))?;
+        let r = self.held_in_ring(vec![Some(key)], &[Some(view)], host)?;
+        if r.2 {
+            self.counters.one_view_reused += 1;
+        } else {
+            self.counters.one_view_made += 1;
+        }
+        Ok(r)
+    }
+
+    /// The lists holding `runs` ([`table_held`](Self::table_held),
+    /// [`one_view`](Self::one_view)) were submitted with `fence`: each run lives until
+    /// that fence has passed ([`retire`](Self::retire)). Each hold is given once.
+    pub fn submitted(&mut self, runs: &[RunId], fence: Fence) {
+        for &r in runs {
+            self.ring.release(r, fence);
+        }
     }
 
     /// [`table`](Self::table), waiting while the ring is full: `wait(fence)` must return

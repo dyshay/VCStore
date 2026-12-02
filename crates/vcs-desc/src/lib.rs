@@ -76,7 +76,7 @@ pub use heap::{
 };
 pub use host::{FakeHost, Host, HostSlot, MakeError, Staged, Usage};
 pub use interp::{FakeTitle, Interpreted};
-pub use ring::{Fence, Ring, RingError};
+pub use ring::{Fence, Ring, RingError, RunId};
 pub use samplers::{
     HOST_SAMPLERS, SamplerCounters, SamplerError, SamplerHeap, SamplerLayout, TitleSamplerHeap,
 };

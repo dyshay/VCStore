@@ -9,6 +9,11 @@
 //! When no contiguous run of the size asked is free, [`Ring::alloc`] answers with the
 //! fence to wait for ([`RingError::Full`]): the oldest run's. It never hands out a slot
 //! a live run holds.
+//!
+//! **Held runs.** A run made for a list recorded before its submission has no fence yet:
+//! it is held ([`Ring::hold`]) until the submission is known ([`Ring::release`] with its
+//! fence). A held run is never freed, whatever fence has passed; a full ring whose oldest
+//! run is held answers [`RingError::Held`] (no fence to wait for yet).
 
 use std::collections::VecDeque;
 
@@ -31,6 +36,9 @@ pub enum RingError {
     },
     /// Longer than the whole ring: no wait helps.
     TooLarge,
+    /// No contiguous room now, and the oldest run is held by work not submitted yet
+    /// ([`Ring::hold`]): there is no fence to wait for until it is.
+    Held,
 }
 
 struct Run<T> {
@@ -39,6 +47,8 @@ struct Run<T> {
     /// Slots skipped at the ring's end before it (when it wrapped).
     pad: u32,
     last_use: Fence,
+    /// Holders not submitted yet ([`Ring::hold`]).
+    held: u32,
     owner: T,
 }
 
@@ -54,6 +64,8 @@ pub struct Ring<T> {
     used: u32,
     runs: VecDeque<Run<T>>,
     first_id: u64,
+    /// Runs placed at the ring's start because the end had no room.
+    wraps: u64,
 }
 
 impl<T> Ring<T> {
@@ -72,7 +84,14 @@ impl<T> Ring<T> {
             used: 0,
             runs: VecDeque::new(),
             first_id: 0,
+            wraps: 0,
         }
+    }
+
+    /// Runs placed at the ring's start because its end had no room, since the start.
+    #[must_use]
+    pub fn wraps(&self) -> u64 {
+        self.wraps
     }
 
     /// Slots in all.
@@ -103,37 +122,42 @@ impl<T> Ring<T> {
             self.tail = self.start;
             self.used = 0;
         }
-        let (at, pad) = if self.runs.is_empty() || self.head < self.tail {
+        let (at, pad, wrapped) = if self.runs.is_empty() || self.head < self.tail {
             // Live slots are [head, tail): room after the tail, else from the start.
             if self.end - self.tail >= len {
-                (self.tail, 0)
+                (self.tail, 0, false)
             } else if self.head - self.start >= len {
-                (self.start, self.end - self.tail)
+                (self.start, self.end - self.tail, true)
             } else {
                 return Err(self.full());
             }
         } else if self.head - self.tail >= len {
             // Live slots wrap: room between the tail and the head only.
-            (self.tail, 0)
+            (self.tail, 0, false)
         } else {
             return Err(self.full());
         };
         self.tail = at + len;
         self.used += pad + len;
+        self.wraps += u64::from(wrapped);
         let id = RunId(self.first_id + self.runs.len() as u64);
         self.runs.push_back(Run {
             at,
             len,
             pad,
             last_use: fence,
+            held: 0,
             owner,
         });
         Ok((id, at))
     }
 
     fn full(&self) -> RingError {
-        RingError::Full {
-            wait_for: self.runs.front().map_or(Fence(0), |r| r.last_use),
+        match self.runs.front() {
+            Some(r) if r.held > 0 => RingError::Held,
+            r => RingError::Full {
+                wait_for: r.map_or(Fence(0), |r| r.last_use),
+            },
         }
     }
 
@@ -160,11 +184,42 @@ impl<T> Ring<T> {
         true
     }
 
+    fn run_mut(&mut self, id: RunId) -> Option<&mut Run<T>> {
+        let k = id.0.checked_sub(self.first_id)?;
+        self.runs.get_mut(usize::try_from(k).ok()?)
+    }
+
+    /// Run `id` is used by a list not submitted yet: it is not freed, whatever fence
+    /// passes, until as many [`release`](Self::release)s as holds. False if it is not
+    /// live.
+    pub fn hold(&mut self, id: RunId) -> bool {
+        let Some(run) = self.run_mut(id) else {
+            return false;
+        };
+        run.held += 1;
+        true
+    }
+
+    /// A holder of run `id` was submitted with `fence`: the run lives until it has passed
+    /// (and until its other holders are submitted). False if it is not live or not held.
+    pub fn release(&mut self, id: RunId, fence: Fence) -> bool {
+        let Some(run) = self.run_mut(id).filter(|r| r.held > 0) else {
+            return false;
+        };
+        run.held -= 1;
+        run.last_use = run.last_use.max(fence);
+        true
+    }
+
     /// The card has passed `done`: frees the oldest runs whose last use it covers, in
-    /// order, and gives back their owners.
+    /// order (none held), and gives back their owners.
     pub fn retire(&mut self, done: Fence) -> Vec<T> {
         let mut freed = Vec::new();
-        while self.runs.front().is_some_and(|r| r.last_use <= done) {
+        while self
+            .runs
+            .front()
+            .is_some_and(|r| r.held == 0 && r.last_use <= done)
+        {
             let Some(run) = self.runs.pop_front() else {
                 break;
             };
@@ -274,7 +329,7 @@ mod tests {
                             done = done.max(wait_for.0);
                             ring.retire(Fence(done));
                         }
-                        Err(RingError::TooLarge) => unreachable!(),
+                        Err(RingError::TooLarge | RingError::Held) => unreachable!(),
                     }
                 }
                 2 => {
@@ -290,5 +345,46 @@ mod tests {
             check_disjoint(&ring);
             assert!(ring.used() <= ring.capacity());
         }
+    }
+
+    #[test]
+    fn a_held_run_is_never_freed_until_released() {
+        let mut ring = Ring::new(0, 8);
+        let (a, _) = ring.alloc(4, Fence(0), 0).unwrap();
+        assert!(ring.hold(a));
+        let (b, _) = ring.alloc(4, Fence(2), 1).unwrap();
+        // Every fence passed, the held run (and the one behind it) stays.
+        assert!(ring.retire(Fence(100)).is_empty());
+        assert_eq!(ring.alloc(1, Fence(3), 2), Err(RingError::Held));
+        // Two holders: freed once both are submitted and their fences passed.
+        assert!(ring.hold(a));
+        assert!(ring.release(a, Fence(5)));
+        assert!(ring.retire(Fence(100)).is_empty());
+        assert!(ring.release(a, Fence(7)));
+        assert!(!ring.release(a, Fence(8)), "no holder left");
+        assert!(ring.retire(Fence(6)).is_empty());
+        assert_eq!(ring.alloc(1, Fence(8), 2), Err(RingError::Full { wait_for: Fence(7) }));
+        assert_eq!(ring.retire(Fence(7)), vec![0, 1]);
+        assert!(!ring.hold(b), "freed runs cannot be held");
+    }
+
+    #[test]
+    fn wraps_are_counted() {
+        let mut ring = Ring::new(0, 10);
+        ring.alloc(6, Fence(1), 0).unwrap();
+        ring.retire(Fence(1));
+        ring.alloc(3, Fence(2), 1).unwrap();
+        ring.alloc(3, Fence(2), 2).unwrap();
+        assert_eq!(ring.wraps(), 0);
+        ring.retire(Fence(2));
+        assert_eq!(ring.wraps(), 0);
+        let (_, a) = ring.alloc(2, Fence(3), 3).unwrap();
+        assert_eq!(a, 0, "the ring emptied: it starts again from its start");
+        ring.alloc(7, Fence(3), 4).unwrap();
+        let (_, c) = ring.alloc(1, Fence(4), 5).unwrap();
+        assert_eq!(c, 9);
+        ring.retire(Fence(3));
+        let (_, d) = ring.alloc(4, Fence(5), 6).unwrap();
+        assert_eq!((d, ring.wraps()), (0, 1));
     }
 }

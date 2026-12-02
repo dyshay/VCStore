@@ -565,3 +565,196 @@ fn random_load_never_shows_a_wrong_view() {
     assert!(c.tables_made > 0 && c.ring_stalls > 0, "{c:?}");
     assert_eq!(c.no_view, 0);
 }
+
+/// The words of `n` slots of the world's title heap from `first`.
+fn words_at(w: &World, first: u32, n: u32) -> Vec<[u32; 8]> {
+    let reg = w.heap.heaps[0].as_ref().unwrap();
+    (first..first + n)
+        .map(|i| reg.shadow.get(i as usize).copied().unwrap_or([0; 8]))
+        .collect()
+}
+
+#[test]
+fn a_held_table_shows_what_its_words_decode_to() {
+    // A table past the direct region (16 slots): its slots in the ring are the views its
+    // words decode to, raw for buffers, read-write for the entry written through.
+    let mut w = world(40, 32);
+    w.put(30, image(0x1_0000));
+    w.put(31, buffer(0x2000));
+    w.put(33, buffer(0x3000));
+    w.check();
+    let words = words_at(&w, 30, 4);
+    let (run, at, reused) = w.heap.table_held(&words, &[3], &mut w.host).unwrap();
+    assert!(!reused);
+    assert!(w.heap.layout().ring().contains(&at));
+    assert_eq!(w.host.at(at), Some(expected(image(0x1_0000), Usage::Srv)));
+    assert_eq!(w.host.at(at + 1), Some(expected(buffer(0x2000), Usage::SrvRaw)));
+    assert_eq!(w.host.at(at + 2), Some(None));
+    assert_eq!(w.host.at(at + 3), Some(expected(buffer(0x3000), Usage::UavRaw)));
+    // The same words again: the same run, held once more.
+    let again = w.heap.table_held(&words, &[3], &mut w.host).unwrap();
+    assert_eq!(again, (run, at, true));
+    // Another usage of the same words is another table.
+    let (_, other, _) = w.heap.table_held(&words, &[], &mut w.host).unwrap();
+    assert_ne!(other, at);
+    let c = w.heap.counters();
+    assert_eq!((c.held_made, c.held_reused), (2, 1));
+}
+
+#[test]
+fn a_held_table_lives_until_every_holder_was_submitted_and_passed() {
+    // 47 ring slots: two tables of 20 fit, a third does not.
+    let mut w = world(24, 64);
+    for s in 0..24 {
+        w.put(s, buffer(0x1000 * u64::from(s + 1)));
+    }
+    w.check();
+    let (a, at_a, _) = w.heap.table_held(&words_at(&w, 0, 20), &[], &mut w.host).unwrap();
+    // Reused by a second list before the first was submitted.
+    assert_eq!(w.heap.table_held(&words_at(&w, 0, 20), &[], &mut w.host).unwrap().0, a);
+    let (b, _, _) = w.heap.table_held(&words_at(&w, 1, 20), &[], &mut w.host).unwrap();
+    // Nothing submitted yet: no fence frees anything, and a full ring says so.
+    w.heap.retire(Fence(1_000));
+    assert_eq!(
+        w.heap.table_held(&words_at(&w, 2, 20), &[], &mut w.host),
+        Err(DescError::RingHeld)
+    );
+    assert_eq!(w.heap.counters().ring_held, 1);
+    // The first list (both tables) goes out with fence 5, the second (a again) with 6.
+    w.heap.submitted(&[a, b], Fence(5));
+    w.heap.retire(Fence(5));
+    assert_eq!(
+        w.heap.table_held(&words_at(&w, 2, 20), &[], &mut w.host),
+        Err(DescError::RingHeld),
+        "a waits for its last holder"
+    );
+    for k in 0..20 {
+        assert_eq!(
+            w.host.at(at_a + k),
+            Some(expected(buffer(0x1000 * u64::from(k + 1)), Usage::SrvRaw))
+        );
+    }
+    w.heap.submitted(&[a], Fence(6));
+    assert_eq!(
+        w.heap.table_held(&words_at(&w, 2, 20), &[], &mut w.host),
+        Err(DescError::RingFull { wait_for: Fence(6) }),
+    );
+    w.heap.retire(Fence(6));
+    let (_, at_c, _) = w.heap.table_held(&words_at(&w, 2, 20), &[], &mut w.host).unwrap();
+    assert_eq!(at_c, at_a, "the freed run's slots are given again");
+}
+
+#[test]
+fn a_one_view_table_is_the_view_it_was_given() {
+    let mut w = world(24, 32);
+    let Ok(View::Buffer(mut b)) = decode_view(buffer(0x4000)) else {
+        unreachable!()
+    };
+    b.stride = 0;
+    b.records = 4096;
+    b.oob_select = 3;
+    let (run, at, reused) = w.heap.one_view(View::Buffer(b), Usage::UavRaw, &mut w.host).unwrap();
+    assert!(!reused);
+    let made = w.host.at(at).unwrap().unwrap();
+    assert_eq!((made.view, made.usage), (View::Buffer(b), Usage::UavRaw));
+    assert_eq!(w.heap.one_view(View::Buffer(b), Usage::UavRaw, &mut w.host).unwrap(), (run, at, true));
+    assert_eq!(
+        w.heap.one_view(View::Null, Usage::Srv, &mut w.host),
+        Err(DescError::TableTooLarge(0))
+    );
+    let c = w.heap.counters();
+    assert_eq!((c.one_view_made, c.one_view_reused), (1, 1));
+}
+
+/// A run of the ring and what each of its slots must show.
+type Held = (RunId, u32, Vec<Option<Made>>);
+
+#[test]
+fn held_tables_under_a_random_load_never_show_a_wrong_view_and_wrap() {
+    // Lists recorded ahead of their submission: each takes tables (made or reused) held
+    // until it is submitted with the next fence; the card passes fences in order, late.
+    // After every step each table a list not yet passed holds shows exactly its words.
+    let mut w = world(40, 128);
+    for s in 0..40 {
+        let words = if s % 3 == 0 {
+            image(0x1_0000 * u64::from(s + 1))
+        } else {
+            buffer(0x1000 * u64::from(s + 1))
+        };
+        w.put(s, words);
+    }
+    w.check();
+    let mut seed = 11u64;
+    let mut rnd = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    // Lists recorded, not submitted; lists submitted and not passed, with their fence.
+    let mut recording: Vec<Vec<Held>> = vec![Vec::new()];
+    let mut flight: Vec<(u64, Vec<Held>)> = Vec::new();
+    let mut fence = 0u64;
+    let mut done = 0u64;
+    let mut made = 0;
+    for _ in 0..20_000 {
+        match rnd() % 6 {
+            0..=2 => {
+                let first = (rnd() % 30) as u32;
+                let n = 1 + (rnd() % 10) as u32;
+                let written: Vec<u32> = if rnd() % 4 == 0 { vec![0] } else { Vec::new() };
+                let words = words_at(&w, first, n);
+                match w.heap.table_held(&words, &written, &mut w.host) {
+                    Ok((run, at, reused)) => {
+                        made += usize::from(!reused);
+                        let want = words
+                            .iter()
+                            .enumerate()
+                            .map(|(k, wd)| {
+                                let v = decode_view(*wd).ok().filter(|v| *v != View::Null)?;
+                                expected(
+                                    *wd,
+                                    DescHeap::entry_usage(&v, written.contains(&(k as u32))),
+                                )
+                            })
+                            .collect();
+                        recording.last_mut().unwrap().push((run, at, want));
+                    }
+                    Err(DescError::RingFull { .. } | DescError::RingHeld) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            3 => {
+                // The oldest list recorded goes to the card.
+                if recording.len() > 1 || rnd() % 2 == 0 {
+                    let list = recording.remove(0);
+                    fence += 1;
+                    let runs: Vec<RunId> = list.iter().map(|r| r.0).collect();
+                    w.heap.submitted(&runs, Fence(fence));
+                    flight.push((fence, list));
+                }
+                if recording.is_empty() || rnd() % 2 == 0 {
+                    recording.push(Vec::new());
+                }
+            }
+            _ => {
+                done = done.max(fence.saturating_sub(rnd() % 3));
+                w.heap.retire(Fence(done));
+                flight.retain(|(f, _)| *f > done);
+            }
+        }
+        for (_, at, want) in recording
+            .iter()
+            .flatten()
+            .chain(flight.iter().flat_map(|(_, l)| l))
+        {
+            for (k, m) in want.iter().enumerate() {
+                let slot = at + k as u32;
+                assert_eq!(w.host.at(slot), Some(*m), "ring slot {slot} of a held table");
+            }
+        }
+    }
+    assert!(made > 100, "tables were made: {made}");
+    assert!(w.heap.ring_wraps() > 10, "the ring wrapped: {}", w.heap.ring_wraps());
+    assert!(w.heap.counters().held_reused > 10, "{:?}", w.heap.counters());
+}
