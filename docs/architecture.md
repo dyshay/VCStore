@@ -169,6 +169,8 @@ New in VCStore.
 - Tested on the CPU (round trips through the decoder); device tests read a texture, a raw buffer and a sampler written this way in a dispatch.
 - `vcs-mem`'s `ClassMem` answers what it asks of the Interpreted class; one fence type with `vcs-mem`.
 - The direct region's buffer slots are raw views (translated shaders read buffers as bytes); a slot a program writes through (its translation says so) becomes a read-write view; an image view with no texture resource behind it gets a host texture of its own description.
+- View generations: host views are cached by the title's words and the generation of the resource they name, which is the number of the title resource holding the address (never given twice). A texture placed where a released one was (an interface's images on a new screen) therefore gets a view of its own, never the released one's (whose host copy goes once the card is done with it). The device layer's registry keeps the spans where textures were added or removed, and each check passes them to `resource_moved`, so direct slots whose words did not change are made again. Before this, the same words found the old view, and an NVIDIA card hung on the first frames of each new screen (boots 82 to 95; boot 97 went through every setup screen with no removal).
+- Typed nulls: a view that cannot be made (no host copy, refused) reads a null of the kind its host view would have had (image dimension, raw buffer, read-only or read-write); words that are no view get a 2D null. A null read through a view of another kind is undefined, and an NVIDIA card hung on a 2D null read as an array.
 
 ## Program (`vcstore`)
 
