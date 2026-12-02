@@ -173,6 +173,8 @@ pub struct MemOver<M> {
     errors: AtomicU64,
     /// Ranges cut out of its submissions where `mem` maps nothing.
     cuts: AtomicU64,
+    /// The landing totals at the start of the current second, and when it began.
+    second: Mutex<(std::time::Instant, vcs_mem::landing::Totals)>,
     /// Ranges `mem` does not map that were cut out of submissions, each said once.
     gaps_said: Mutex<std::collections::HashSet<(u64, u64)>>,
 }
@@ -262,6 +264,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             taken,
             errors: AtomicU64::new(0),
             cuts: AtomicU64::new(0),
+            second: Mutex::new((std::time::Instant::now(), vcs_mem::landing::Totals::default())),
             gaps_said: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -428,6 +431,55 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
     }
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
+        let before = vcs_mem::landing::totals();
+        let start = std::time::Instant::now();
+        self.passed_inner(seq, labels, clock);
+        self.note_landing(seq, &before, start.elapsed());
+    }
+}
+
+impl<M: Mem + Send + 'static> MemOver<M> {
+    /// The lander's log of landings (`vcs_mem::landing`): a retire over
+    /// [`vcs_mem::landing::SLOW`] with what it landed, and each second in which landing
+    /// took 100 ms or more, or went page by page for 1,000 pages or more.
+    fn note_landing(&self, seq: u64, before: &vcs_mem::landing::Totals, took: std::time::Duration) {
+        let now = vcs_mem::landing::totals();
+        if took >= vcs_mem::landing::SLOW {
+            let d = now.since(before);
+            tracing::warn!(
+                seq,
+                ms = took.as_millis(),
+                lands = d.lands,
+                bytes = d.bytes,
+                land_ms = d.ns / 1_000_000,
+                page_by_page = d.slow_pages,
+                os_questions = d.slow_queries,
+                opening_waits = d.opening_waits,
+                opening_ms = d.opening_ns / 1_000_000,
+                "a slow retire (mem's lock held throughout)"
+            );
+        }
+        let mut second = lock(&self.second);
+        if second.0.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        let d = now.since(&second.1);
+        if d.ns >= 100_000_000 || d.slow_pages >= 1000 {
+            tracing::info!(
+                lands = d.lands,
+                bytes = d.bytes,
+                land_ms = d.ns / 1_000_000,
+                page_by_page = d.slow_pages,
+                opening_waits = d.opening_waits,
+                opening_ms = d.opening_ns / 1_000_000,
+                over_ms = second.0.elapsed().as_millis(),
+                "landing since the last such line"
+            );
+        }
+        *second = (std::time::Instant::now(), now);
+    }
+
+    fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         let mut mem = self.mem();
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);

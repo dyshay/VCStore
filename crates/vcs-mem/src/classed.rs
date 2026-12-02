@@ -976,6 +976,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Lands `phys` as submission `fence` left it.
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
+        let before = crate::landing::totals();
         let mut buf = vec![0; buffer_len(&self.title, phys.span.len())];
         self.card.read_back(fence, phys, &mut buf)?;
         self.write_title(phys, &buf)?;
@@ -984,6 +985,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.ranges
             .book_mut()
             .note_copy_out(phys, t.elapsed().as_nanos() as u64);
+        crate::landing::landed(fence, phys, &before, t.elapsed());
         Ok(())
     }
 

@@ -70,18 +70,30 @@ fn os_write(at: Addr, bytes: &[u8]) -> bool {
     status >= 0 && done == bytes.len()
 }
 
-/// Writes that went page by page ([`writable`]), their pages, and the questions to the OS
-/// about a page's protection they needed (the table did not say), since the last
-/// [`take_write_counts`].
+/// Writes that went page by page ([`writable`]), their pages, the questions to the OS
+/// about a page's protection they needed (the table did not say), the times a claim found
+/// a fault handler opening its page and the time it waited: totals since the start.
 static SLOW_WRITES: AtomicU64 = AtomicU64::new(0);
 static SLOW_PAGES: AtomicU64 = AtomicU64::new(0);
 static SLOW_QUERIES: AtomicU64 = AtomicU64::new(0);
+static OPENING_WAITS: AtomicU64 = AtomicU64::new(0);
+static OPENING_NS: AtomicU64 = AtomicU64::new(0);
+/// The first three as [`take_write_counts`] last took them.
+static TAKEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// For the run's 5-second line: writes that went page by page, their pages, and the
 /// questions to the OS they asked, since the last call.
 #[must_use]
 pub fn take_write_counts() -> [u64; 3] {
-    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES].map(|c| c.swap(0, Ordering::Relaxed))
+    let now = [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES].map(|c| c.load(Ordering::Relaxed));
+    std::array::from_fn(|k| now[k].saturating_sub(TAKEN[k].swap(now[k], Ordering::Relaxed)))
+}
+
+/// The totals since the start: page-by-page writes, their pages, questions to the OS,
+/// waits for a fault handler opening the page, and their nanoseconds (`crate::landing`).
+#[must_use]
+pub fn write_totals() -> [u64; 5] {
+    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES, &OPENING_WAITS, &OPENING_NS].map(|c| c.load(Ordering::Relaxed))
 }
 
 /// The protection a page whose own is `own` is opened with for a write: read-write, with
@@ -106,7 +118,15 @@ fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
     let usable = |p: u32| allows(p, Access::Write) && allows(p, also);
     loop {
         match table::get(page) {
-            Entry::Opening(_) => std::thread::yield_now(),
+            Entry::Opening(_) => {
+                // A fault handler is opening it: waited out, counted.
+                let start = std::time::Instant::now();
+                while matches!(table::get(page), Entry::Opening(_)) {
+                    std::thread::yield_now();
+                }
+                OPENING_WAITS.fetch_add(1, Ordering::Relaxed);
+                OPENING_NS.fetch_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
             Entry::ReadOnly { own, head } => {
                 if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
