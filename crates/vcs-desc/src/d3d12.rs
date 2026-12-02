@@ -289,6 +289,92 @@ impl<M: D3d12Maker> Host for D3d12Host<M> {
         }
     }
 
+    fn null_as(&mut self, slot: HostSlot, dim: crate::views::HostDim, uav: bool) {
+        // The view kinds a null may take.
+        #[allow(clippy::wildcard_imports)]
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+        use crate::views::HostDim;
+        let at = self.cpu(slot);
+        if uav {
+            let (view, anon) = match dim {
+                // Translated shaders write buffers as bytes.
+                HostDim::Buffer => (
+                    D3D12_UAV_DIMENSION_BUFFER,
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } },
+                ),
+                HostDim::Tex1d => (D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0::default()),
+                HostDim::Tex1dArray => (
+                    D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() } },
+                ),
+                HostDim::Tex3d => (
+                    D3D12_UAV_DIMENSION_TEXTURE3D,
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { WSize: u32::MAX, ..Default::default() } },
+                ),
+                HostDim::Tex2d => (D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0::default()),
+                _ => (
+                    D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() } },
+                ),
+            };
+            let format = if dim == HostDim::Buffer { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: view, Anonymous: anon };
+            // SAFETY: a null view into a slot of our heap.
+            unsafe { self.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw const desc), at) };
+            return;
+        }
+        let (view, anon) = match dim {
+            HostDim::Buffer => (
+                D3D12_SRV_DIMENSION_BUFFER,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
+            ),
+            HostDim::Tex1d => (
+                D3D12_SRV_DIMENSION_TEXTURE1D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+            HostDim::Tex1dArray => (
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } },
+            ),
+            HostDim::Tex2d => (
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+            HostDim::Tex2dArray => (
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } },
+            ),
+            HostDim::Tex2dMs => (D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SHADER_RESOURCE_VIEW_DESC_0::default()),
+            HostDim::Tex2dMsArray => (
+                D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { ArraySize: 1, ..Default::default() } },
+            ),
+            HostDim::Tex3d => (
+                D3D12_SRV_DIMENSION_TEXTURE3D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+            HostDim::Cube => (
+                D3D12_SRV_DIMENSION_TEXTURECUBE,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+            HostDim::CubeArray => (
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: 1, ..Default::default() } },
+            ),
+        };
+        let format = if dim == HostDim::Buffer { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: view,
+            Shader4ComponentMapping: IDENTITY_MAPPING,
+            Anonymous: anon,
+        };
+        // SAFETY: a null view into a slot of our heap.
+        unsafe { self.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const desc), at) };
+    }
+
     fn copy(&mut self, slot: HostSlot, from: Staged) {
         let (dst, src) = (self.cpu(slot), self.staged(from));
         // SAFETY: one slot of each of our heaps, of the same type.

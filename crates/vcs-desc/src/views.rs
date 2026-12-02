@@ -134,6 +134,32 @@ fn empty(usage: Usage) -> HostView {
     }
 }
 
+/// The dimension of the null view a slot takes when `view`, used as `usage`, cannot be
+/// made (no host resource holds it, or the host refused it): the dimension its host view
+/// would have had. A shader reads a null view as zeros only through a view of its own
+/// kind; a null of another dimension (a 2D null read as an array, a texture null read as
+/// a buffer) is undefined, and an NVIDIA card hung on one. A null of no kind (null or
+/// invalid words) is taken as 2D.
+#[must_use]
+pub fn null_dim(view: &View, usage: Usage) -> HostDim {
+    let uav = matches!(usage, Usage::Uav | Usage::UavRaw);
+    match view {
+        View::Null => HostDim::Tex2d,
+        View::Buffer(_) => HostDim::Buffer,
+        View::Image(i) => match (i.dim, uav) {
+            (Dim::D1, _) => HostDim::Tex1d,
+            (Dim::D1Array, _) => HostDim::Tex1dArray,
+            (Dim::D2, _) => HostDim::Tex2d,
+            (Dim::D2Array, _) | (Dim::Cube | Dim::D2Msaa | Dim::D2MsaaArray, true) => HostDim::Tex2dArray,
+            (Dim::D3, _) => HostDim::Tex3d,
+            (Dim::D2Msaa, false) => HostDim::Tex2dMs,
+            (Dim::D2MsaaArray, false) => HostDim::Tex2dMsArray,
+            (Dim::Cube, false) if i.base_array == 0 && i.layers() == 6 => HostDim::Cube,
+            (Dim::Cube, false) => HostDim::CubeArray,
+        },
+    }
+}
+
 fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, MakeError> {
     if r.texture.is_some() {
         return Err(MakeError("a buffer view of a texture"));

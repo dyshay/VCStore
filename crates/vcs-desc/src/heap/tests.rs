@@ -758,3 +758,107 @@ fn held_tables_under_a_random_load_never_show_a_wrong_view_and_wrap() {
     assert!(w.heap.ring_wraps() > 10, "the ring wrapped: {}", w.heap.ring_wraps());
     assert!(w.heap.counters().held_reused > 10, "{:?}", w.heap.counters());
 }
+
+/// An image of `dim` at `address`, `layers` layers.
+fn image_of(address: u64, dim: Dim, layers: u32) -> [u32; 8] {
+    ImageView {
+        address,
+        dim,
+        width: 64,
+        height: 64,
+        depth: layers,
+        base_array: 0,
+        format: 56,
+        swizzle: Sel::XYZW,
+        base_level: 0,
+        last_level: 0,
+        tiling: 27,
+        min_lod: 0,
+        bc_swizzle: 0,
+        rest: [0; 3],
+    }
+    .encode()
+}
+
+#[test]
+fn a_null_takes_the_kind_of_the_view_it_stands_for() {
+    use crate::views::{HostDim, null_dim};
+    let view = |w| decode_view(w).unwrap();
+    assert_eq!(null_dim(&view(buffer(0x1000)), Usage::SrvRaw), HostDim::Buffer);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::D2Array, 32)), Usage::Srv), HostDim::Tex2dArray);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::D2, 1)), Usage::Srv), HostDim::Tex2d);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::D3, 1)), Usage::Uav), HostDim::Tex3d);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::Cube, 6)), Usage::Srv), HostDim::Cube);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::Cube, 12)), Usage::Srv), HostDim::CubeArray);
+    assert_eq!(null_dim(&view(image_of(0x1000, Dim::Cube, 6)), Usage::Uav), HostDim::Tex2dArray);
+    assert_eq!(null_dim(&View::Null, Usage::Srv), HostDim::Tex2d);
+}
+
+/// A ring table entry whose view the host cannot make (no host copy) reads a null of its
+/// own kind (an array here: a 2D null read as an array hung an NVIDIA card), also in a
+/// slot that held a made view before.
+#[test]
+fn a_ring_entry_with_no_host_view_is_a_null_of_its_kind_in_a_slot_used_before() {
+    use crate::views::HostDim;
+    let mut w = world(8, 64);
+    // A table of made views, then freed: its slots are given again.
+    let (run, first, _) = w.heap.table_held(&[image(0x5000), buffer(0x6000)], &[], &mut w.host).unwrap();
+    assert!(matches!(w.host.at(first), Some(Some(_))));
+    let used: Vec<u32> = vec![first, first + 1];
+    w.heap.submitted(&[run], Fence(1));
+    w.heap.retire(Fence(1));
+    w.host.refuse_address = Some(0x7000);
+    let mut again = false;
+    for k in 0..200u64 {
+        // A frame per table, as a run's checks begin one (staging is taken back by frame).
+        w.heap.begin_frame(10 + k);
+        let words = [image_of(0x7000, Dim::D2Array, 32), buffer(0x10_0000 + k * 0x100)];
+        let (run, slot, _) = w.heap.table_held(&words, &[], &mut w.host).unwrap();
+        assert_eq!(w.host.at(slot), Some(None), "the entry reads null");
+        assert_eq!(w.host.null_kinds.get(&slot), Some(&(HostDim::Tex2dArray, false)), "a null of the entry's kind");
+        assert!(matches!(w.host.at(slot + 1), Some(Some(_))), "the made entry is a view");
+        assert_eq!(w.host.null_kinds.get(&(slot + 1)), None);
+        again |= used.contains(&slot);
+        w.heap.submitted(&[run], Fence(2 + k));
+        w.heap.retire(Fence(2 + k));
+    }
+    assert!(again, "the ring gave a slot used before");
+}
+
+/// The same for a direct slot: a made view, then words the host cannot make.
+#[test]
+fn a_direct_slot_with_no_host_view_is_a_null_of_its_kind() {
+    use crate::views::HostDim;
+    let mut w = world(8, 64);
+    w.put(3, image(0x5000));
+    w.check();
+    assert!(matches!(w.host.at(3), Some(Some(_))));
+    w.host.refuse_address = Some(0x7000);
+    w.put(3, image_of(0x7000, Dim::D2Array, 32));
+    w.check();
+    assert_eq!(w.host.at(3), Some(None));
+    assert_eq!(w.host.null_kinds.get(&3), Some(&(HostDim::Tex2dArray, false)));
+}
+
+/// The same words naming another resource (a texture placed where a released one was:
+/// another generation) make another view, held table or direct slot: the old resource's
+/// view is never shown for the new one (its host copy may be gone).
+#[test]
+fn the_same_words_over_another_resource_make_another_view() {
+    let mut w = world(8, 64);
+    let (_, first, _) = w.heap.table_held(&[image(0x5000)], &[], &mut w.host).unwrap();
+    assert_eq!(w.host.at(first).flatten().map(|m| m.generation), Some(0));
+    w.put(2, image(0x5000));
+    w.check();
+    assert_eq!(w.host.at(2).flatten().map(|m| m.generation), Some(0));
+    // Another texture at 0x5000: the resource side answers another generation and says
+    // the bytes moved.
+    w.host.generation = 7;
+    w.heap.resource_moved(0x5000..0x6000);
+    let (_, again, reused) = w.heap.table_held(&[image(0x5000)], &[], &mut w.host).unwrap();
+    assert!(!reused, "not the old table");
+    assert_eq!(w.host.at(again).flatten().map(|m| m.generation), Some(7));
+    // The direct slot, whose words did not change, is made again at the next check.
+    w.check();
+    assert_eq!(w.host.at(2).flatten().map(|m| m.generation), Some(7));
+}

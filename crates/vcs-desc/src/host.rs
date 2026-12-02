@@ -53,6 +53,13 @@ pub trait Host {
     fn staging(&self) -> u32;
     /// Writes a null view at `slot` of the shader-visible heap.
     fn null(&mut self, slot: HostSlot);
+    /// Writes at `slot` a null view of dimension `dim`, read-write if `uav`: the null a
+    /// view that could not be made takes ([`crate::views::null_dim`]), so the shader
+    /// reads it through a view of its own kind. Default: [`null`](Self::null).
+    fn null_as(&mut self, slot: HostSlot, dim: crate::views::HostDim, uav: bool) {
+        let _ = (dim, uav);
+        self.null(slot);
+    }
     /// Copies staged view `from` to `slot` of the shader-visible heap.
     fn copy(&mut self, slot: HostSlot, from: Staged);
     /// Copies staged views to consecutive slots from `first`.
@@ -110,6 +117,9 @@ pub struct FakeHost {
     pub samplers_made: u64,
     /// [`Host::make_sampler`] fails for samplers with this LOD bias.
     pub refuse_lod_bias: Option<i16>,
+    /// The kind of each null written by [`Host::null_as`] (dimension, read-write), by
+    /// slot; a slot written since by anything else has none.
+    pub null_kinds: std::collections::HashMap<HostSlot, (crate::views::HostDim, bool)>,
 }
 
 impl FakeHost {
@@ -126,6 +136,7 @@ impl FakeHost {
             sampler_slots: vec![None; crate::samplers::HOST_SAMPLERS as usize],
             samplers_made: 0,
             refuse_lod_bias: None,
+            null_kinds: std::collections::HashMap::new(),
         }
     }
 
@@ -155,6 +166,12 @@ impl Host for FakeHost {
 
     fn null(&mut self, slot: HostSlot) {
         self.visible[slot as usize] = Some(None);
+        self.null_kinds.remove(&slot);
+    }
+
+    fn null_as(&mut self, slot: HostSlot, dim: crate::views::HostDim, uav: bool) {
+        self.visible[slot as usize] = Some(None);
+        self.null_kinds.insert(slot, (dim, uav));
     }
 
     fn copy(&mut self, slot: HostSlot, from: Staged) {
@@ -165,6 +182,7 @@ impl Host for FakeHost {
             from.0
         );
         self.visible[slot as usize] = Some(made);
+        self.null_kinds.remove(&slot);
         self.copies += 1;
     }
 

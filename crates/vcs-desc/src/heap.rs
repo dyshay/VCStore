@@ -52,6 +52,12 @@ use crate::host::{Host, HostSlot, Usage};
 use crate::interp::Interpreted;
 use crate::ring::{Fence, Ring, RingError, RunId};
 
+/// The null `slot` takes when `view`, used as `usage`, cannot be made: one of the kind
+/// its host view would have been ([`crate::views::null_dim`]).
+fn null_for(host: &mut dyn Host, slot: HostSlot, view: &View, usage: Usage) {
+    host.null_as(slot, crate::views::null_dim(view, usage), matches!(usage, Usage::Uav | Usage::UavRaw));
+}
+
 /// Bytes of a slot of the console's view heap.
 pub const VIEW_SLOT_BYTES: u64 = 32;
 
@@ -658,7 +664,7 @@ impl DescHeap {
             host.copy(i, staged);
             self.counters.direct_views += 1;
         } else {
-            host.null(i);
+            null_for(host, i, &view, usage);
             self.counters.no_view += 1;
         }
     }
@@ -763,7 +769,7 @@ impl DescHeap {
             if let Some(staged) = staged {
                 host.copy(dst, staged);
             } else {
-                host.null(dst);
+                null_for(host, dst, view, entry.usage);
                 self.counters.no_view += 1;
             }
         }
