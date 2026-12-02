@@ -943,3 +943,43 @@ fn the_view_census_counts_by_address_and_by_what_differs() {
     let line = c.line(Duration::from_secs(10));
     assert!(line.contains("asked for in the last 10 s 4 of 4"), "{line}");
 }
+
+/// A view copy released for another texture over its bytes: its address gets another
+/// generation, it is no longer filled, and its host texture is kept while a list opened
+/// before the release is not executed, then until the queue has passed that list; the
+/// debug layer sees no use of a released resource.
+#[test]
+fn device_a_released_view_copy_waits_for_the_open_list_and_its_fence() {
+    use crate::resources::TitleResourceDesc;
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let memory = vec![3u8; 0x4_0000];
+    let address = (memory.as_ptr() as u64).next_multiple_of(0x1_0000);
+    let desc = |width: u64| TitleResourceDesc { dimension: 3, width, height: width as u32, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0x100, address };
+    let (old, _) = host.view_texture(desc(64), ViewAddress::NeverResource).expect("made");
+    host.before_segment(q);
+    // A list recorded (it could hold a table naming the old copy), not submitted yet.
+    let rec = host.open(HostKind::Direct).expect("open");
+    let (new, _) = host.view_texture(desc(32), ViewAddress::NeverResource).expect("made");
+    assert_ne!(old, new);
+    let never = |_: u64| false;
+    let mut mapped = |s: &[(u64, u64)]| vec![false; s.len()];
+    assert_eq!(host.view_generation(address), 0);
+    assert_eq!(host.views_tick(&[], &never, &mut mapped), vec![address]);
+    assert_ne!(host.view_generation(address), 0);
+    assert!(host.resource(old).is_none(), "no longer the host's");
+    assert!(host.views_line().contains("waiting for lists 1 for fences 0"), "{}", host.views_line());
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    host.views_tick(&[], &never, &mut mapped);
+    assert!(host.views_line().contains("waiting for lists 0"), "{}", host.views_line());
+    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+    host.views_tick(&[], &never, &mut mapped);
+    assert!(host.views_line().contains("waiting for lists 0 for fences 0"), "{}", host.views_line());
+    assert!(host.views_line().starts_with("view copies live 1"), "{}", host.views_line());
+    host.before_segment(q);
+    assert!(host.wait_cpu(&[(host.queue_fence(q), host.executed(q))], Duration::from_secs(10)).unwrap());
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+    drop(memory);
+}

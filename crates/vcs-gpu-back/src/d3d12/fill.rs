@@ -118,6 +118,8 @@ pub struct FillCounters {
     pub view_refill_bytes: u64,
     /// Copies of image views not made: `mem` maps nothing at their address.
     pub unmapped_views: u64,
+    /// View copies released (`super::views`).
+    pub retired: u64,
 }
 
 fn ns_of(d: Duration) -> u64 {
@@ -284,6 +286,16 @@ struct Job {
 pub const HOT: u8 = 16;
 
 impl State {
+    fn remove(&mut self, id: ResourceId) {
+        if self.entries.remove(&id).is_some_and(|e| e.made) {
+            self.order.retain(|r| *r != id);
+            self.fresh.retain(|r| *r != id);
+        }
+        self.hot.remove(&id);
+        self.unread.remove(&id);
+        self.retries.forget(id);
+    }
+
     fn unsupported(&mut self, why: &'static str, d: &TitleResourceDesc) {
         self.counters.unsupported += 1;
         match self.reasons.iter_mut().find(|r| r.0 == why) {
@@ -428,13 +440,14 @@ impl ReadOnly {
 
     /// The title released `id`.
     pub fn forget(&self, id: ResourceId) {
-        let mut st = lock_for_title(&self.0);
-        if st.entries.remove(&id).is_some_and(|e| e.made) {
-            st.order.retain(|r| *r != id);
-            st.fresh.retain(|r| *r != id);
-        }
-        st.unread.remove(&id);
-        st.retries.forget(id);
+        lock_for_title(&self.0).remove(id);
+    }
+
+    /// The host released view copy `id` (`super::views`).
+    pub fn retire(&self, id: ResourceId) {
+        let mut st = lock(&self.0);
+        st.remove(id);
+        st.counters.retired += 1;
     }
 
     /// Texture `id` is written on the card: not filled again once filled.
@@ -703,18 +716,7 @@ fn check_loop(state: &Weak<Mutex<State>>) {
     loop {
         let start = Instant::now();
         let Some(st) = state.upgrade() else { return };
-        let jobs: Vec<Job> = {
-            let g = lock(&st);
-            g.order
-                .iter()
-                .filter(|id| !g.hot.contains_key(id))
-                .filter_map(|id| {
-                    let e = g.entries.get(id)?;
-                    let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
-                    Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
-                })
-                .collect()
-        };
+        let jobs = jobs(&lock(&st));
         let (found, checked, bytes) = check(&jobs, &mut buf, &title_read);
         let view_bytes: u64 = jobs.iter().filter(|j| is_view(j.id)).map(|j| j.bytes).sum();
         {
@@ -730,6 +732,20 @@ fn check_loop(state: &Weak<Mutex<State>>) {
         drop(st);
         std::thread::sleep(PASS_EVERY.saturating_sub(start.elapsed()).max(Duration::from_millis(1)));
     }
+}
+
+/// The filled copies for the worker to hash (not changing lately, not written on the
+/// card).
+fn jobs(g: &State) -> Vec<Job> {
+    g.order
+        .iter()
+        .filter(|id| !g.hot.contains_key(id))
+        .filter_map(|id| {
+            let e = g.entries.get(id)?;
+            let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
+            Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
+        })
+        .collect()
 }
 
 /// One pass of the worker over `jobs`, reading with `read` into `buf`: the copies whose
@@ -1037,6 +1053,28 @@ mod tests {
         }
         let c = ro.counters();
         assert_eq!((c.made, c.view_made), (3, 2));
+    }
+
+    /// A released view copy is gone from every list: not hashed, not checked, not filled.
+    #[test]
+    fn a_retired_view_copy_is_gone_from_every_list() {
+        let ro = ReadOnly::default();
+        let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
+        let (a, b) = (ResourceId(super::super::VIEW_TEXTURES + 1), ResourceId(super::super::VIEW_TEXTURES + 2));
+        for id in [a, b] {
+            ro.told(id, desc);
+            ro.made(id);
+            let mut st = lock(&ro.0);
+            let e = st.entries.get_mut(&id).expect("told");
+            e.digest = Some(7);
+            e.bytes = 64;
+        }
+        lock(&ro.0).hot.insert(b, HOT);
+        ro.retire(b);
+        assert_eq!(jobs(&lock(&ro.0)).iter().map(|j| j.id).collect::<Vec<_>>(), vec![a]);
+        let st = lock(&ro.0);
+        assert!(!st.entries.contains_key(&b) && !st.order.contains(&b) && !st.hot.contains_key(&b));
+        assert_eq!(st.counters.retired, 1);
     }
 
     #[test]

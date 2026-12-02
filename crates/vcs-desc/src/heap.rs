@@ -234,6 +234,9 @@ pub struct Counters {
     pub one_view_reused: u64,
     /// Times the ring was full with its oldest run held by a list not submitted yet.
     pub ring_held: u64,
+    /// Direct slots made null because the host resource their view named is gone
+    /// ([`DescHeap::views_gone`]).
+    pub gone: u64,
 }
 
 /// What one check found.
@@ -495,6 +498,52 @@ impl DescHeap {
             self.moved.extend(slots.iter().copied());
         }
         self.moved.len() - before
+    }
+
+    /// The host released the resources views at `starts` named (copies it made for
+    /// views with no resource behind them, released once the card is done with them):
+    /// the direct slots whose view starts at one of them are, at once,
+    /// - made again at the next check if `live` says their view still has a host
+    ///   resource (another copy at the same address; a title texture placed there),
+    /// - otherwise made null, and their words forgotten, so a title write of the same
+    ///   words later is seen as a change and placed again.
+    ///
+    /// No slot is left naming a released resource. The caller has already changed the
+    /// generation [`Host::generation`] gives for those addresses, so no cached view of the
+    /// released resource is found again (tables included: their key holds it).
+    ///
+    /// Returns the slots made null and the slots to make again.
+    pub fn views_gone(&mut self, starts: &[u64], live: &mut dyn FnMut(&View) -> bool, host: &mut dyn Host) -> (usize, usize) {
+        let slots: Vec<u32> = starts
+            .iter()
+            .filter_map(|a| self.by_address.get(a))
+            .flat_map(|s| s.iter().copied())
+            .collect();
+        let Some(id) = self.direct else {
+            return (0, 0);
+        };
+        let (mut nulled, mut again) = (0, 0);
+        for i in slots {
+            let Some(reg) = self.heaps.get_mut(id.0 as usize).and_then(Option::as_mut) else {
+                break;
+            };
+            let Some(words) = reg.shadow.get_mut(i as usize) else { continue };
+            match decode_view(*words) {
+                Ok(v) if v != View::Null && live(&v) => {
+                    self.moved.insert(i);
+                    again += 1;
+                }
+                _ => {
+                    *words = [0; 8];
+                    self.moved.remove(&i);
+                    self.index_direct(i, None);
+                    host.null(i);
+                    self.counters.gone += 1;
+                    nulled += 1;
+                }
+            }
+        }
+        (nulled, again)
     }
 
     /// Makes the direct slots of [`resource_moved`](Self::resource_moved) again.

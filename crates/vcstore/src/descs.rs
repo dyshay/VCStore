@@ -300,9 +300,13 @@ impl DescRun {
         // A view's generation is the number of the title resource holding its address:
         // a texture placed where a released one was has another number, so the view
         // cache never answers a view of the new one with the old one's host view (whose
-        // host copy is released once the card is done with it).
-        let generations: Arc<vcs_gpu_back::card::Generations> =
-            Arc::new(|address: u64| vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0));
+        // host copy is released once the card is done with it). Mixed with the
+        // generation of the host's copies released at that address (0 where none was:
+        // `vcs_gpu_back::d3d12::views`), for the same reason.
+        let released = Arc::clone(&kept);
+        let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
+            vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
+        });
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
@@ -516,8 +520,33 @@ impl DescRun {
         // Textures added or removed since the last check: direct slots naming their bytes
         // are made again, with the new generation (`DescHeap::resource_moved`).
         let marking = Instant::now();
-        for span in vcs_device::layer().registry.take_moved() {
-            inner.heap.resource_moved(span.start..span.end);
+        let registry = &vcs_device::layer().registry;
+        let moved: Vec<(u64, u64)> = registry.take_moved().into_iter().map(|s| (s.start, s.end)).collect();
+        for &(start, end) in &moved {
+            inner.heap.resource_moved(start..end);
+        }
+        // The host's copies for image views with no resource: those found dead are
+        // released, and the direct slots naming them made null (or made again where
+        // their view still has a host resource) before this submission's check
+        // (`vcs_gpu_back::d3d12::views`).
+        let texture_at = |a: u64| registry.resource_at(a).is_some_and(|(_, info)| info.kind == ResKind::Texture);
+        let mem = inner.title.mem.clone();
+        let mut unmapped = |spans: &[(u64, u64)]| -> Vec<bool> {
+            mem.as_ref().map_or_else(
+                || vec![false; spans.len()],
+                |m| m.with(|m| spans.iter().map(|&(s, e)| m.maps(Span::new(s, e)) == Some(false)).collect()),
+            )
+        };
+        let gone = self.host.views_tick(&moved, &texture_at, &mut unmapped);
+        if !gone.is_empty() {
+            let host = &self.host;
+            let mut live = |v: &vcs_desc::View| match v {
+                vcs_desc::View::Image(i) => {
+                    texture_at(i.address) || vcs_gpu_back::d3d12::fill::desc_of_view(i).is_some_and(|d| host.view_live(&d))
+                }
+                _ => true,
+            };
+            inner.heap.views_gone(&gone, &mut live, &mut inner.host);
         }
         let moved = marking.elapsed();
         inner.checks += 1;
@@ -592,7 +621,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -603,6 +632,7 @@ impl DescRun {
             c.direct_nulls,
             c.no_view,
             c.beyond_direct,
+            c.gone,
             vcs_desc::d3d12::refusals(),
             vcs_desc::d3d12::unmade(),
             t.ring,
@@ -622,7 +652,8 @@ impl DescRun {
             self.host.fill_counters(),
             self.host.fill_reasons(),
             inner.times.line(),
-            self.host.view_census(Duration::from_secs(10))
+            self.host.view_census(Duration::from_secs(10)),
+            self.host.views_line()
         )
     }
 }

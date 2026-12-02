@@ -862,3 +862,37 @@ fn the_same_words_over_another_resource_make_another_view() {
     w.check();
     assert_eq!(w.host.at(2).flatten().map(|m| m.generation), Some(7));
 }
+
+/// A host copy released (its view's generation changed first) leaves no direct slot
+/// naming it: a slot whose view has no host resource any more reads null at once and its
+/// words are forgotten (the title writing the same words again is placed again); a slot at
+/// the same address whose view still has one is made again at the next check, with the
+/// new generation; the cache never answers the old view.
+#[test]
+fn a_released_view_copy_leaves_no_direct_slot_naming_it() {
+    let mut w = world(8, 64);
+    let gone = image_of(0x9000, Dim::D2, 1);
+    let kept = image(0x9000);
+    w.put(1, gone);
+    w.put(2, kept);
+    w.put(3, image(0xA000));
+    w.check();
+    assert_eq!(w.host.at(1).flatten().map(|m| m.generation), Some(0));
+    // The copy of slot 1's description is released; slot 2's (same address, another
+    // description) is not.
+    w.host.generation = 3;
+    let (nulled, again) = w.heap.views_gone(&[0x9000], &mut |v| *v == decode_view(kept).unwrap(), &mut w.host);
+    assert_eq!((nulled, again), (1, 1));
+    assert_eq!(w.host.at(1), Some(None), "null at once");
+    assert_eq!(w.heap.counters().gone, 1);
+    assert_eq!(w.host.at(3).flatten().map(|m| m.generation), Some(0), "another address: untouched");
+    w.check();
+    assert_eq!(w.host.at(2).flatten().map(|m| m.generation), Some(3), "made again, new generation");
+    assert_eq!(w.host.at(1), Some(None), "still null: no write");
+    // The title writes slot 1's words again: placed again.
+    w.put(1, gone);
+    w.check();
+    assert_eq!(w.host.at(1).flatten().map(|m| m.generation), Some(3));
+    // Nothing named at an address no slot names.
+    assert_eq!(w.heap.views_gone(&[0x1234_0000], &mut |_| false, &mut w.host), (0, 0));
+}

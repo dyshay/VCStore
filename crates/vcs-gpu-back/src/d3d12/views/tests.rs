@@ -1,0 +1,133 @@
+//! The view copies' bookkeeping, on the CPU.
+
+use super::*;
+
+fn key(address: u64, width: u64, mips: u16, format: u32) -> Key {
+    (address, 3, width, width as u32, 1, mips, format, 0x105)
+}
+
+fn never(_: u64) -> bool {
+    false
+}
+
+/// A new description over another texture's bytes releases the old copy at the next
+/// take, with another generation for its address and a tombstone; the same texture seen
+/// another way (fewer mips, another format) keeps both.
+#[test]
+fn an_overlapping_description_retires_the_old_copy() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new();
+    let a = v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now).id();
+    let fewer = v.ask(key(0x10_0000, 256, 1, 28), 0x4_0000, now);
+    let other_format = v.ask(key(0x10_0000, 256, 9, 29), 0x5_0000, now);
+    assert!(matches!(fewer, Asked::New(_)) && matches!(other_format, Asked::New(_)));
+    assert!(v.take_doomed(now).is_empty(), "the same texture seen another way");
+    assert_eq!(v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now), Asked::Made(a));
+    // Another texture, starting inside the first one's bytes.
+    assert_eq!(v.generation(0x10_0000), 0);
+    let b = v.ask(key(0x12_0000, 128, 1, 28), 0x1_0000, now).id();
+    let gone = v.take_doomed(now);
+    let mut ids: Vec<u32> = gone.iter().map(|g| g.0.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![a.0, fewer.id().0, other_format.id().0]);
+    assert!(gone.iter().all(|g| g.1 == Why::Overlap && g.2 == 0x10_0000));
+    assert_ne!(v.generation(0x10_0000), 0, "views of the address made again");
+    assert!(!v.live(&key(0x10_0000, 256, 9, 28)));
+    assert!(v.live(&key(0x12_0000, 128, 1, 28)));
+    let c = v.counters();
+    assert_eq!((c.live, c.live_bytes, c.released), (1, 0x1_0000, [3, 0, 0]));
+    // Bytes that do not overlap: nothing released.
+    v.ask(key(0x13_0000, 128, 1, 28), 0x1_0000, now);
+    assert!(v.take_doomed(now).is_empty());
+    let _ = b;
+}
+
+/// A description released for another texture and asked for again soon is kept with it:
+/// no release and remake at every check.
+#[test]
+fn two_textures_used_together_are_kept_together() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new();
+    let (large, small) = (key(0x20_0000, 256, 1, 28), key(0x20_0000, 64, 1, 28));
+    v.ask(large, 0x4_0000, now);
+    v.ask(small, 0x4000, now);
+    assert_eq!(v.take_doomed(now).len(), 1, "the large one released for the small one");
+    let generation = v.generation(0x20_0000);
+    v.ask(large, 0x4_0000, now);
+    assert!(v.take_doomed(now).is_empty(), "the large one again: kept with the small one");
+    assert_eq!(v.counters().revived, 1);
+    for _ in 0..3 {
+        v.ask(small, 0x4000, now);
+        v.ask(large, 0x4_0000, now);
+        assert!(v.take_doomed(now).is_empty());
+    }
+    assert_eq!(v.generation(0x20_0000), generation);
+    // Long after, the tombstone is gone: a release again.
+    let (first, second) = (key(0x30_0000, 256, 1, 28), key(0x30_0000, 64, 1, 28));
+    v.ask(first, 0x4_0000, now);
+    v.ask(second, 0x4000, now);
+    assert_eq!(v.take_doomed(now).len(), 1);
+    v.ask(first, 0x4_0000, now + TOMBSTONE_FOR + Duration::from_secs(1));
+    assert_eq!(v.take_doomed(now).len(), 1, "the second released for the first");
+}
+
+/// Unmapped copies and copies under a new title texture are released; the sweep goes
+/// round all copies, a few at a time.
+#[test]
+fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new();
+    let n = SWEEP as u64 * 2 + 7;
+    for k in 0..n {
+        v.ask(key(0x100_0000 + k * 0x1_0000, 64, 1, 28), 0x4000, now);
+    }
+    let mut asked = 0usize;
+    let mut unmapped = |spans: &[(u64, u64)]| {
+        asked += spans.len();
+        spans.iter().map(|s| s.0 == 0x100_0000 + 5 * 0x1_0000).collect()
+    };
+    for _ in 0..3 {
+        v.sweep(&mut unmapped);
+    }
+    // Two sweeps and the 7 left, then round from the first again.
+    assert_eq!(asked, 3 * SWEEP, "a sweep at a time");
+    assert!(n < 3 * SWEEP as u64);
+    v.title_textures(&[(0x100_0000 + 9 * 0x1_0000 + 0x100, 0x100_0000 + 9 * 0x1_0000 + 0x200)], &|a| a == 0x100_0000 + 9 * 0x1_0000);
+    v.title_textures(&[(0x100_0000 + 10 * 0x1_0000, 0x100_0000 + 11 * 0x1_0000)], &never);
+    let gone = v.take_doomed(now);
+    assert_eq!(gone.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>(), vec![(Why::Unmapped, 0x100_0000 + 5 * 0x1_0000), (Why::TitleResource, 0x100_0000 + 9 * 0x1_0000)]);
+    assert_eq!(v.counters().released, [0, 1, 1]);
+}
+
+/// A released host texture is kept while a list opened before the release is not
+/// executed (it may hold a table naming it), then until every queue passed the marks
+/// taken once it was; dropping a list without executing it counts as done.
+#[test]
+fn a_release_waits_for_the_open_lists_then_for_the_fences() {
+    let lists = Lists::default();
+    let completed = std::cell::Cell::new(0u64);
+    let signalled = std::cell::Cell::new(5u64);
+    let marks = || vec![(HostFenceId(0), signalled.get())];
+    let done = |_: HostFenceId| completed.get();
+    let mut r: Releases<&str> = Releases::default();
+    let recorded = lists.open();
+    let other = lists.open();
+    r.release("copy", lists.now());
+    let after = lists.open();
+    assert_eq!(r.pump(lists.oldest(), &marks, &done), 0);
+    assert_eq!(r.held(), (1, 0), "a list opened before the release is not executed");
+    drop(other);
+    completed.set(100);
+    assert_eq!(r.pump(lists.oldest(), &marks, &done), 0);
+    assert_eq!(r.held(), (1, 0), "still one");
+    // The recorded list is executed: its queue signals 6 for it.
+    signalled.set(6);
+    completed.set(5);
+    drop(recorded);
+    assert_eq!(r.pump(lists.oldest(), &marks, &done), 0, "the queue has not passed 6");
+    assert_eq!(r.held(), (0, 1), "a list opened after the release does not hold it");
+    completed.set(6);
+    assert_eq!(r.pump(lists.oldest(), &marks, &done), 1);
+    assert_eq!(r.held(), (0, 0));
+    drop(after);
+}
