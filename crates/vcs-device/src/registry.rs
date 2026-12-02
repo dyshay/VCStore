@@ -35,7 +35,15 @@ pub struct Registry {
     numbers: RwLock<HashMap<usize, u32>>,
     /// Render-target and depth views by the address of their descriptor.
     views: RwLock<HashMap<u64, TargetView>>,
+    /// Spans where a texture was added or removed since [`Registry::take_moved`] last
+    /// ran, at most [`MOVED_KEPT`] (then [`Registry::moved_lost`] counts the rest).
+    moved: RwLock<Vec<Span>>,
+    moved_lost: std::sync::atomic::AtomicU64,
 }
+
+/// Spans [`Registry::take_moved`] keeps between two calls: a run that never asks (no
+/// descriptor heaps) keeps no more.
+pub const MOVED_KEPT: usize = 1 << 16;
 
 impl Registry {
     #[must_use]
@@ -63,12 +71,40 @@ impl Registry {
             },
         );
         write(&self.by_start).entry(span.start).or_default().push((span.end, id));
+        if kind == ResKind::Texture {
+            self.moved(span);
+        }
         id
+    }
+
+    /// A texture's span changed hands (added or removed).
+    fn moved(&self, span: Span) {
+        let mut m = write(&self.moved);
+        if m.len() < MOVED_KEPT {
+            m.push(span);
+        } else {
+            self.moved_lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The spans where a texture was added or removed since the last call: views naming
+    /// them name another resource now (`vcs_desc::DescHeap::resource_moved`).
+    pub fn take_moved(&self) -> Vec<Span> {
+        std::mem::take(&mut *write(&self.moved))
+    }
+
+    /// Spans not kept because more than [`MOVED_KEPT`] came between two
+    /// [`take_moved`](Self::take_moved) calls.
+    pub fn moved_lost(&self) -> u64 {
+        self.moved_lost.load(Ordering::Relaxed)
     }
 
     /// The title released resource `id`.
     pub fn remove_resource(&self, id: ResourceId) {
         if let Some(info) = write(&self.resources).remove(&id) {
+            if info.kind == ResKind::Texture {
+                self.moved(info.span);
+            }
             let mut by = write(&self.by_start);
             if let Some(v) = by.get_mut(&info.span.start) {
                 v.retain(|&(_, i)| i != id);
@@ -178,5 +214,35 @@ mod tests {
         r.copy_views(0x500, 0x100, 2, 112);
         assert_eq!(r.view(0x500), Some(v));
         assert_eq!(r.view(0x500 + 112), None);
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    /// A texture added or removed is a span views must be made again for; buffers are
+    /// not (their views are of the window buffer, whatever resource holds the bytes).
+    #[test]
+    fn textures_added_and_removed_are_taken_once() {
+        let r = Registry::new();
+        let t = r.add_resource(Span::new(0x1000, 0x2000), ResKind::Texture, 1);
+        let _b = r.add_resource(Span::new(0x8000, 0x9000), ResKind::Buffer, 1);
+        assert_eq!(r.take_moved(), [Span::new(0x1000, 0x2000)]);
+        assert!(r.take_moved().is_empty(), "taken once");
+        r.remove_resource(t);
+        let again = r.add_resource(Span::new(0x1000, 0x2000), ResKind::Texture, 1);
+        assert_ne!(again, t, "a texture placed again has another number");
+        assert_eq!(r.take_moved(), [Span::new(0x1000, 0x2000), Span::new(0x1000, 0x2000)]);
+    }
+
+    #[test]
+    fn spans_past_the_bound_are_counted_not_kept() {
+        let r = Registry::new();
+        for k in 0..=MOVED_KEPT as u64 {
+            r.add_resource(Span::new(k * 0x1000, k * 0x1000 + 0x100), ResKind::Texture, 1);
+        }
+        assert_eq!(r.moved_lost(), 1);
+        assert_eq!(r.take_moved().len(), MOVED_KEPT);
     }
 }

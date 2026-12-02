@@ -274,7 +274,13 @@ impl DescRun {
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
         });
-        let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
+        // A view's generation is the number of the title resource holding its address:
+        // a texture placed where a released one was has another number, so the view
+        // cache never answers a view of the new one with the old one's host view (whose
+        // host copy is released once the card is done with it).
+        let generations: Arc<vcs_gpu_back::card::Generations> =
+            Arc::new(|address: u64| vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0));
+        let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);
@@ -482,6 +488,11 @@ impl DescRun {
             }
             *self.direct.write().unwrap_or_else(PoisonError::into_inner) =
                 direct.map(|(b, _, n)| (b, n.min(self.layout.direct()), n));
+        }
+        // Textures added or removed since the last check: direct slots naming their bytes
+        // are made again, with the new generation (`DescHeap::resource_moved`).
+        for span in vcs_device::layer().registry.take_moved() {
+            inner.heap.resource_moved(span.start..span.end);
         }
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);

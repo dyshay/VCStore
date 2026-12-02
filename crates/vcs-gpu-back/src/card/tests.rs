@@ -330,7 +330,7 @@ fn device_a_descriptor_table_naming_title_memory_is_read_by_a_dispatch() {
     let k = kernel(&rig.device, &KERNEL.replace("SRV(t0)", "DescriptorTable(SRV(t0))"));
     let src = words(0x7ab1e, 256);
     rig.title_write(0x200, &src);
-    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None };
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None, generations: None };
     let mut dhost = DescHost::new(&rig.device, 4096, 256, ViewMaker { resolve }).expect("heaps");
     let mut heap = DescHeap::new(Layout::new(4096, 1024).expect("layout"), &mut dhost);
     // The title's view heap and the words it wrote at slot 5.
@@ -458,7 +458,7 @@ fn device_outlives_the_first_check_of_a_title_heap_past_the_limit() {
     let rig = Rig::over(device, RUN_WINDOW, &[AT]);
     let limit = vcs_desc::d3d12::probe_view_limit(&rig.device);
     let layout = Layout::new(limit.views, Layout::DIRECT_DEFAULT).expect("layout");
-    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None };
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None, generations: None };
     let mut dhost = DescHost::new(&rig.device, layout.views(), 1 << 18, ViewMaker { resolve }).expect("heaps");
     let mut heap = DescHeap::new(layout, &mut dhost);
     let (base, slots) = (RUN_WINDOW.start + (2 << 30), PAST_THE_LIMIT);
@@ -507,7 +507,7 @@ fn device_a_descriptor_table_naming_title_memory_high_in_the_window_is_read() {
     let k = kernel(&rig.device, &KERNEL.replace("SRV(t0)", "DescriptorTable(SRV(t0))"));
     let src = words(0x41d, 256);
     rig.title_write(0x200, &src);
-    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None };
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None, images: None, generations: None };
     let mut dhost = DescHost::new(&rig.device, 4096, 256, ViewMaker { resolve }).expect("heaps");
     let mut heap = DescHeap::new(Layout::new(4096, 1024).expect("layout"), &mut dhost);
     let base = 0x4000_0000;

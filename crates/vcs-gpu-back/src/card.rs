@@ -1056,7 +1056,14 @@ pub struct CardResolve {
     pub textures: Option<Arc<Textures>>,
     /// Host textures for image views no texture resource holds (made from the view).
     pub images: Option<Arc<Images>>,
+    /// The generation of the resource holding an address (`vcs_desc::Host::generation`):
+    /// a number that changes when another resource is placed there, so a view of the new
+    /// one is never taken for a view of the old (`None`: 0 for all).
+    pub generations: Option<Arc<Generations>>,
 }
+
+/// The generation of the resource holding an address ([`CardResolve::generations`]).
+pub type Generations = dyn Fn(u64) -> u32 + Send + Sync;
 
 /// A host texture for an image view no texture resource holds.
 pub type Images = dyn Fn(&vcs_desc::ImageView) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> + Send + Sync;
@@ -1072,6 +1079,15 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
 
     fn image(&self, view: &vcs_desc::ImageView) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
         self.images.as_ref().and_then(|f| f(view))
+    }
+
+    fn generation(&self, view: &vcs_desc::View) -> u32 {
+        let address = match view {
+            vcs_desc::View::Buffer(b) => b.address,
+            vcs_desc::View::Image(i) => i.address,
+            vcs_desc::View::Null => return 0,
+        };
+        self.generations.as_ref().map_or(0, |g| g(address))
     }
 }
 
