@@ -199,6 +199,37 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
 /// ([`ClassMem::same_as_card`]) only when those are at most this many times the runs'.
 const COMPARE_GAPS: u64 = 4;
 
+/// Each view of `views` (as [`AddressSpace::views_of`] gives them), with the parts of
+/// its physical piece no view before it shows: a byte shown through several views
+/// (aliases) is written once, through the first. Views that show disjoint pieces (a
+/// section mapped in 64 KiB views, one after another) are taken whole, with no map; only
+/// overlapping ones are cut, by piece, never by run.
+fn shown_once(views: &[(Span, PhysSpan)]) -> Vec<(Span, PhysSpan, Vec<Span>)> {
+    let mut by_start: Vec<Span> = views.iter().map(|(_, p)| p.span).collect();
+    by_start.sort_unstable_by_key(|s| s.start);
+    let overlap = by_start.windows(2).any(|w| w[1].start < w[0].end);
+    if !overlap {
+        return views.iter().map(|&(va, p)| (va, p, vec![p.span])).collect();
+    }
+    let mut seen: RangeMap<()> = RangeMap::new();
+    views
+        .iter()
+        .map(|&(va, p)| {
+            let shown = seen.gaps(p.span);
+            seen.insert(p.span, ());
+            #[cfg(test)]
+            ALIAS_MAP_OPS.set(ALIAS_MAP_OPS.get() + 1);
+            (va, p, shown)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shown_once`]'s map operations on this thread (tests count their own).
+    static ALIAS_MAP_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The blocks the runs `parts` (sorted, disjoint) of `backing` touch, each once, in order:
 /// the runs' blocks come in order, so a block repeats only right after itself.
 fn keys_in_order(backing: Backing, parts: &[Span]) -> Vec<Key> {
@@ -1301,38 +1332,31 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// go to the title side together. Every run is tried; the first error is returned.
     fn write_title_parts(&mut self, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
         let views = self.space.views_of(over);
-        let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::new();
-        let mut done: RangeMap<()> = RangeMap::new();
-        let aliased = views.len() > 1;
-        for &(va, piece) in &views {
-            // The runs inside this view's piece (`parts` is sorted).
-            let from = parts.partition_point(|p| p.end <= piece.span.start);
-            for &part in parts[from..].iter().take_while(|p| p.start < piece.span.end) {
-                let Some(part) = part.intersect(piece.span) else { continue };
-                let mut put = |g: Span| {
-                    let at = va.start + (g.start - piece.span.start);
-                    let bytes = part_of(buf, (g.start - over.span.start) as usize, g.len());
-                    runs.push((at, PhysSpan::new(over.backing, g), bytes));
-                };
-                if aliased {
-                    // Once per physical byte, through the first view that shows it.
-                    for g in done.gaps(part) {
-                        put(g);
-                    }
-                    done.insert(part, ());
-                } else {
-                    put(part);
+        let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::with_capacity(parts.len());
+        for (va, piece, shown) in shown_once(&views) {
+            for g in shown {
+                // The runs inside this part of the view (`parts` is sorted).
+                let from = parts.partition_point(|p| p.end <= g.start);
+                for &part in parts[from..].iter().take_while(|p| p.start < g.end) {
+                    let Some(part) = part.intersect(g) else { continue };
+                    let at = va.start + (part.start - piece.span.start);
+                    let bytes = part_of(buf, (part.start - over.span.start) as usize, part.len());
+                    runs.push((at, PhysSpan::new(over.backing, part), bytes));
                 }
             }
         }
-        runs.sort_by_key(|r| r.0);
+        if !runs.is_sorted_by_key(|r| r.0) {
+            runs.sort_by_key(|r| r.0);
+        }
         let result = self.title.write_runs(&runs);
         let asked: u64 = parts.iter().map(|p| p.len()).sum();
         let landed: u64 = runs.iter().map(|r| r.1.span.len()).sum();
         // What landed, merged where runs touch.
         let mut merged: Vec<Span> = Vec::new();
         let mut phys: Vec<Span> = runs.iter().map(|r| r.1.span).collect();
-        phys.sort_by_key(|s| s.start);
+        if !phys.is_sorted_by_key(|s| s.start) {
+            phys.sort_by_key(|s| s.start);
+        }
         for s in phys {
             match merged.last_mut() {
                 Some(m) if m.end == s.start => m.end = s.end,
@@ -2550,6 +2574,72 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// A card write into a section the title sees through `views` (each `(address,
+    /// section offset, length)`), every other `stride` bytes changed: what `mem` and the
+    /// oracle hold after its landing, `mem`'s bytes landed, and the alias map's operations.
+    fn land_through_views(views: &[(u64, u64, u64)], write: Span, stride: u64) -> (bool, u64, u64) {
+        use crate::replay::Harness;
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        let mut o = FakeAlwaysCopy::fake();
+        m.card_mut().touch_stride = stride;
+        o.card_mut().touch_stride = stride;
+        let section_len = views.iter().map(|v| v.1 + v.2).max().unwrap();
+        let rw = Attrs {
+            gpu: GpuAccess::ReadWrite,
+            ..Attrs::default()
+        };
+        for x in [&mut m as &mut dyn Harness, &mut o as &mut dyn Harness] {
+            x.section_created(1, section_len).unwrap();
+            for &(at, offset, len) in views {
+                x.reserve(s(at, at + len)).unwrap();
+                x.map_view(s(at, at + len), 1, offset, Protection::READ_WRITE).unwrap();
+                x.set_attrs(s(at, at + len), rw).unwrap();
+            }
+            x.cpu_write(write, 100).unwrap();
+            x.submit_unnamed_writes(
+                &Submission {
+                    fence: Fence(1),
+                    writes: vec![write],
+                    ..Submission::default()
+                },
+                &[write],
+            )
+            .unwrap();
+            x.retire(Fence(1)).unwrap();
+        }
+        let ops = ALIAS_MAP_OPS.get();
+        let same = m.peek_all() == o.peek_all();
+        (same, m.stats().bytes_out, ops)
+    }
+
+    /// A section shown through sixteen 64 KiB views one after another (as the HLE maps
+    /// them) is no alias: a landing of 131,072 runs over all of it takes each view whole,
+    /// with no map, and lands what the oracle lands.
+    #[test]
+    fn adjacent_views_land_without_an_alias_map() {
+        let views: Vec<(u64, u64, u64)> = (0..16).map(|i| (0x100 * P + i * P, i * P, P)).collect();
+        let before = ALIAS_MAP_OPS.get();
+        let (same, bytes_out, ops) = land_through_views(&views, s(0x100 * P, 0x110 * P), 4);
+        assert!(same, "the title's bytes are the oracle's");
+        assert_eq!(bytes_out, 8 * P, "every other four bytes, once");
+        assert_eq!(ops - before, 0, "no alias map");
+    }
+
+    /// Two views of the same 64 KiB of a section (aliases): the card's write through one
+    /// lands once per physical byte, the map cut by view, not by run.
+    #[test]
+    fn aliased_views_land_each_byte_once_cut_by_view() {
+        let views = [(0x100 * P, 0, P), (0x200 * P, 0, P), (0x101 * P, P, P)];
+        let before = ALIAS_MAP_OPS.get();
+        let (same, bytes_out, ops) = land_through_views(&views, s(0x100 * P, 0x100 * P + 0x8000), 2);
+        assert!(same, "the title's bytes are the oracle's, through both views");
+        assert_eq!(bytes_out, 0x4000, "once per physical byte");
+        assert_eq!(ops - before, 2, "one operation for each of the two views showing it");
     }
 
     /// The blocks a landing's runs touch, each once and in order, however many runs

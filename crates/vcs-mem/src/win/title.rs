@@ -122,9 +122,21 @@ fn write_through_windows<'a>(runs: &[(Addr, PhysSpan, &'a [u8])]) -> Vec<(Addr, 
     let windows = super::window::hold();
     let mut rest = Vec::new();
     let (mut n, mut bytes) = (0u64, 0u64);
+    // The last section's window, looked up once for the runs into it (they come together).
+    let mut last: Option<(u64, Option<&dyn super::window::SectionWindow>)> = None;
     for &(at, phys, b) in runs {
         let window = match phys.backing {
-            Backing::Section(id) if !b.is_empty() => windows.at(id, phys.span.start, b.len() as u64),
+            Backing::Section(id) if !b.is_empty() => {
+                let w = match last {
+                    Some((l, w)) if l == id => w,
+                    _ => {
+                        let w = windows.window(id);
+                        last = Some((id, w));
+                        w
+                    }
+                };
+                w.and_then(|w| w.at(phys.span.start, b.len() as u64))
+            }
             _ => None,
         };
         let Some(to) = window else {

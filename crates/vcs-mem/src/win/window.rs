@@ -64,6 +64,12 @@ impl Held {
     /// [`SectionWindow::at`] of `section`'s window, if it has one.
     #[must_use]
     pub fn at(&self, section: SectionId, offset: u64, len: u64) -> Option<usize> {
-        self.0.get(&section)?.at(offset, len)
+        self.window(section)?.at(offset, len)
+    }
+
+    /// `section`'s window, if it has one: looked up once for a landing's runs into it.
+    #[must_use]
+    pub fn window(&self, section: SectionId) -> Option<&dyn SectionWindow> {
+        self.0.get(&section).map(|w| &**w)
     }
 }
