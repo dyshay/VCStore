@@ -69,14 +69,18 @@ const STAGING: u32 = 1 << 18;
 /// not say how many they read (a range not declared, or unbounded).
 pub const TABLE_CAP: u32 = 64;
 
+/// Entries of a table in place shown in a draw marker, at most.
+const MARKED_ENTRIES: u32 = 16;
+
 /// A table entry in a draw marker (`VCSTORE_DRAW_MARKERS`): what its words decode to,
-/// and the title resource that holds its address (`none`: no resource does).
-fn describe_entry(w: &[u32; 8]) -> String {
+/// the title resource that holds its address (`none`: no resource does) and that
+/// resource's host copy.
+fn describe_entry(w: &[u32; 8], host: &D3d12Host) -> String {
     let held = |address: u64| {
-        vcs_device::layer()
-            .registry
-            .resource_at(address)
-            .map_or_else(|| "none".to_owned(), |(r, info)| format!("{r:?} {:#x}+{:#x}", info.span.start, info.span.end - info.span.start))
+        vcs_device::layer().registry.resource_at(address).map_or_else(
+            || "none".to_owned(),
+            |(r, info)| format!("{r:?} {:?} {:#x}+{:#x} ({})", info.kind, info.span.start, info.span.end - info.span.start, host.copy_state(r)),
+        )
     };
     match vcs_desc::decode_view(*w) {
         Ok(vcs_desc::View::Null) => "null".to_owned(),
@@ -329,6 +333,17 @@ impl DescRun {
         if first < direct && (!ask.exact || first + ask.entries <= direct) {
             // In place (a table whose length is not known is taken to end in the
             // direct region, as the title's heap is laid out).
+            if vcs_gpu_front::marker::on() {
+                // What the entries hold now, in the work's draw marker (the host slots
+                // hold what the last check placed).
+                let n = ask.entries.clamp(1, MARKED_ENTRIES).min(all - first);
+                let mut raw = vec![0u8; n as usize * SLOT as usize];
+                let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+                if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_ok() {
+                    let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
+                    self.mark_entries(&words);
+                }
+            }
             return Ok(first * SLOT as u32);
         }
         let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(TABLE_CAP) };
@@ -340,12 +355,7 @@ impl DescRun {
         }
         let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
         // The entries as read, in the work's draw marker (`VCSTORE_DRAW_MARKERS`).
-        vcs_gpu_front::marker::add(|t| {
-            use std::fmt::Write as _;
-            for (k, w) in words.iter().enumerate() {
-                let _ = write!(t, " [{k}: {}]", describe_entry(w));
-            }
-        });
+        self.mark_entries(&words);
         // Textures written through an entry: written on the card from now on, as the
         // direct region's (`writable`).
         for &k in &ask.written {
@@ -367,6 +377,18 @@ impl DescRun {
             }
             Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
         }
+    }
+
+    /// Each of `words`, a table's entries, in the work's draw marker
+    /// (`VCSTORE_DRAW_MARKERS`): what it decodes to, the title resource holding it, and
+    /// that resource's host copy ([`D3d12Host::copy_state`]).
+    fn mark_entries(&self, words: &[[u32; 8]]) {
+        vcs_gpu_front::marker::add(|t| {
+            use std::fmt::Write as _;
+            for (k, w) in words.iter().enumerate() {
+                let _ = write!(t, " [{k}: {}]", describe_entry(w, &self.host));
+            }
+        });
     }
 
     fn ring_error(counters: &mut TableCounters, e: vcs_desc::DescError) -> Skip {

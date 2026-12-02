@@ -406,6 +406,29 @@ impl D3d12Host {
         self.read_only.written_on_card(id);
     }
 
+    /// Title resource `id`'s host copy in one line, for draw markers: its description on
+    /// the host (dimension, size, layers, mips, format) and, for a texture the card only
+    /// reads, the state of its fills ([`fill::ReadOnly::describe`]). `none` when there is
+    /// no host copy yet.
+    #[must_use]
+    pub fn copy_state(&self, id: ResourceId) -> String {
+        let made = self.resource(id).map_or_else(
+            || "no host copy".to_owned(),
+            |r| {
+                // SAFETY: a live resource of ours.
+                let d = unsafe { r.GetDesc() };
+                format!(
+                    "host dim {} {}x{}x{} mips {} format {}",
+                    d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0
+                )
+            },
+        );
+        match self.read_only.describe(id) {
+            Some(f) => format!("{made}; {f}"),
+            None => made,
+        }
+    }
+
     /// What the fills of the read-only textures' copies did.
     #[must_use]
     pub fn fill_counters(&self) -> fill::FillCounters {

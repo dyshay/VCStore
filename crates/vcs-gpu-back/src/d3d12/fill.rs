@@ -109,6 +109,8 @@ struct Entry {
     fill_no: u64,
     /// Written on the card through a view: filled once (its first contents), never again.
     on_card: bool,
+    /// When it was last filled, and on which queue (for draw markers).
+    filled: Option<(std::time::Instant, HostQueueId)>,
 }
 
 #[derive(Default)]
@@ -277,7 +279,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false });
+        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None });
     }
 
     /// The title released `id`.
@@ -296,6 +298,27 @@ impl ReadOnly {
             e.on_card = true;
         }
         st.hot.remove(&id);
+    }
+
+    /// The state of copy `id` in one line, for draw markers: whether it is made, its
+    /// fills so far, whether its bytes are known, written on the card, changing lately
+    /// ("hot"), unreadable, or never to be filled. `None` when the title never told of it
+    /// as a texture the card only reads.
+    #[must_use]
+    pub fn describe(&self, id: ResourceId) -> Option<String> {
+        let st = lock(&self.0);
+        let e = st.entries.get(&id)?;
+        Some(format!(
+            "made {} fills {}{}{}{}{}{}{}",
+            e.made,
+            e.fill_no,
+            e.filled.map_or_else(String::new, |(at, q)| format!(" last {} ms ago on {q:?}", at.elapsed().as_millis())),
+            if e.digest.is_some() { format!(" bytes {}", e.bytes) } else { " never filled".into() },
+            if e.on_card { " on-card" } else { "" },
+            st.hot.get(&id).map_or_else(String::new, |n| format!(" hot {n}")),
+            if st.unread.contains(&id) { " unreadable" } else { "" },
+            if e.skip { " skipped" } else { "" },
+        ))
     }
 
     /// What the fills did.
@@ -428,6 +451,7 @@ impl ReadOnly {
                         e.digest = Some(d);
                         e.bytes = bytes.len() as u64;
                         e.fill_no += 1;
+                        e.filled = Some((std::time::Instant::now(), queue));
                     }
                     st.counters.fills += 1;
                     st.counters.bytes += bytes.len() as u64;
