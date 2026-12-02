@@ -187,6 +187,14 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
     (first..last).map(move |i| (phys.backing, i))
 }
 
+/// Counts one more run under `name` in a landing's tally.
+fn tally(by: &mut Vec<(String, u64)>, name: &str) {
+    match by.iter_mut().find(|(n, _)| n == name) {
+        Some((_, k)) => *k += 1,
+        None => by.push((name.to_owned(), 1)),
+    }
+}
+
 /// A submission whose writes are not landed yet.
 #[derive(Clone, Debug)]
 struct Pending {
@@ -527,19 +535,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .map(|(s, ())| s)
                 .collect()
         })
-    }
-
-    /// Leaves `phys` on the card (its bytes are newer there) and closes its blocks.
-    fn leave_on_card(&mut self, phys: PhysSpan) {
-        self.stats.left_on_card += phys.span.len();
-        self.on_card
-            .entry(phys.backing)
-            .or_default()
-            .insert(phys.span, ());
-        for key in keys_of(phys) {
-            self.block(key);
-            self.apply_guard(key);
-        }
     }
 
     /// Lands the bytes left on the card in `phys` (from the card's current copy) and
@@ -985,7 +980,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.ranges
             .book_mut()
             .note_copy_out(phys, t.elapsed().as_nanos() as u64);
-        crate::landing::landed(fence, phys, &before, t.elapsed());
+        crate::landing::landed(fence, phys, phys.span.len(), &before, t.elapsed());
         Ok(())
     }
 
@@ -1083,10 +1078,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     let changed = self.card.changed(sub.fence, piece)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
-                    for part in changed {
-                        let part = PhysSpan::new(target.backing, part);
-                        self.land_or_leave(sub.fence, part, named)?;
-                    }
+                    self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
                 }
             }
             self.card.release(sub.fence);
@@ -1094,34 +1086,168 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(())
     }
 
-    /// Lands what a card write changed in `phys`, or leaves it on the card: card-only
-    /// bytes, and S bytes of a named write with [`Config::lazy_s`].
-    fn land_or_leave(&mut self, fence: Fence, phys: PhysSpan, named: bool) -> Result<(), MemError> {
-        let mut at = phys.span.start;
-        for (p, r) in self.ranges.book().records(phys) {
-            if p.span.start > at {
-                self.land(
-                    fence,
-                    PhysSpan::new(phys.backing, Span::new(at, p.span.start)),
-                )?;
-            }
-            if r.class == Class::G {
-                self.leave_on_card(p);
-            } else if named && r.class == Class::S && self.lazy_s_in(p) {
-                self.stats.left_on_card_s += p.span.len();
-                self.leave_on_card(p);
-            } else {
-                self.land(fence, p)?;
-            }
-            at = p.span.end;
+    /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
+    /// or leaves it on the card (card-only bytes, and S bytes of a named write with
+    /// [`Config::lazy_s`]), all at once: one look at the classes over `outer`, the runs
+    /// to leave on the card left together, the runs to land landed together
+    /// ([`land_parts`](Self::land_parts)). A submission can leave a million runs of two
+    /// bytes in one buffer; one landing each held `mem`'s lock for seconds.
+    fn land_or_leave_parts(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Result<(), MemError> {
+        if parts.is_empty() {
+            return Ok(());
         }
-        if at < phys.span.end {
-            self.land(
-                fence,
-                PhysSpan::new(phys.backing, Span::new(at, phys.span.end)),
-            )?;
+        let records = self.ranges.book().records(outer);
+        let mut land: Vec<Span> = Vec::new();
+        let mut leave: Vec<Span> = Vec::new();
+        let mut landed_by: Vec<(String, u64)> = Vec::new();
+        let mut lazy: Vec<Option<bool>> = vec![None; records.len()];
+        let mut r = 0;
+        for &part in parts {
+            let mut at = part.start;
+            while at < part.end {
+                while r < records.len() && records[r].0.span.end <= at {
+                    r += 1;
+                }
+                let Some((p, rec)) = records.get(r).filter(|(p, _)| p.span.start < part.end) else {
+                    // No record over the rest: landed.
+                    land.push(Span::new(at, part.end));
+                    tally(&mut landed_by, "none");
+                    break;
+                };
+                if p.span.start > at {
+                    land.push(Span::new(at, p.span.start));
+                    tally(&mut landed_by, "none");
+                    at = p.span.start;
+                    continue;
+                }
+                let piece = Span::new(at, part.end.min(p.span.end));
+                let stays = rec.class == Class::G
+                    || (named && rec.class == Class::S && *lazy[r].get_or_insert_with(|| self.lazy_s_in(*p)));
+                if stays {
+                    if rec.class == Class::S {
+                        self.stats.left_on_card_s += piece.len();
+                    }
+                    leave.push(piece);
+                } else {
+                    land.push(piece);
+                    tally(&mut landed_by, &format!("{:?}", rec.class));
+                }
+                at = piece.end;
+            }
         }
-        Ok(())
+        crate::landing::note_target(crate::landing::TargetNote {
+            fence: fence.0,
+            phys: outer,
+            named,
+            runs: parts.len() as u64,
+            bytes: parts.iter().map(|p| p.len()).sum(),
+            landed: landed_by,
+            left: leave.len() as u64,
+        });
+        self.leave_on_card_parts(outer.backing, &leave);
+        self.land_parts(fence, outer.backing, &land)
+    }
+
+    /// Leaves runs of `backing` on the card (newer there than in title memory): each
+    /// block's guard looked at once.
+    fn leave_on_card_parts(&mut self, backing: Backing, parts: &[Span]) {
+        if parts.is_empty() {
+            return;
+        }
+        let m = self.on_card.entry(backing).or_default();
+        for &p in parts {
+            self.stats.left_on_card += p.len();
+            m.insert(p, ());
+        }
+        let keys: BTreeSet<Key> = parts.iter().flat_map(|&p| keys_of(PhysSpan::new(backing, p))).collect();
+        for key in keys {
+            self.block(key);
+            self.apply_guard(key);
+        }
+    }
+
+    /// Lands the runs `parts` (sorted, disjoint) of `backing` as submission `fence` left
+    /// them, together: one read-back over them, one look at the views showing them, each
+    /// page of title memory opened once for all its runs ([`TitleMemory::write_runs`]),
+    /// one look at each block's guard, the bookkeeping by runs merged where they touch.
+    /// Only the runs' bytes are written: the title's stores in between stay.
+    fn land_parts(&mut self, fence: Fence, backing: Backing, parts: &[Span]) -> Result<(), MemError> {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        let before = crate::landing::totals();
+        let over = PhysSpan::new(backing, Span::new(first.start, last.end));
+        let mut buf = vec![0; buffer_len(&self.title, over.span.len())];
+        self.card.read_back(fence, over, &mut buf)?;
+        let written = self.write_title_parts(over, &buf, parts);
+        // Newer than anything left on the card there.
+        if let Some(m) = self.on_card.get_mut(&backing) {
+            for &p in parts {
+                m.remove(p);
+            }
+        }
+        let keys: BTreeSet<Key> = parts.iter().flat_map(|&p| keys_of(PhysSpan::new(backing, p))).collect();
+        for key in keys {
+            self.apply_guard(key);
+        }
+        let ns = t.elapsed().as_nanos() as u64;
+        self.ranges.book_mut().note_copy_out_parts(backing, parts, ns);
+        let bytes = parts.iter().map(|p| p.len()).sum();
+        crate::landing::landed(fence, over, bytes, &before, t.elapsed());
+        written
+    }
+
+    /// [`write_title`](Self::write_title) of the runs `parts` of `over` (`buf` holds
+    /// `over`'s bytes), once per physical byte through the views that show it; the runs
+    /// go to the title side together. Every run is tried; the first error is returned.
+    fn write_title_parts(&mut self, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
+        let views = self.space.views_of(over);
+        let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::new();
+        let mut done: RangeMap<()> = RangeMap::new();
+        let aliased = views.len() > 1;
+        for &(va, piece) in &views {
+            // The runs inside this view's piece (`parts` is sorted).
+            let from = parts.partition_point(|p| p.end <= piece.span.start);
+            for &part in parts[from..].iter().take_while(|p| p.start < piece.span.end) {
+                let Some(part) = part.intersect(piece.span) else { continue };
+                let mut put = |g: Span| {
+                    let at = va.start + (g.start - piece.span.start);
+                    let bytes = part_of(buf, (g.start - over.span.start) as usize, g.len());
+                    runs.push((at, PhysSpan::new(over.backing, g), bytes));
+                };
+                if aliased {
+                    // Once per physical byte, through the first view that shows it.
+                    for g in done.gaps(part) {
+                        put(g);
+                    }
+                    done.insert(part, ());
+                } else {
+                    put(part);
+                }
+            }
+        }
+        runs.sort_by_key(|r| r.0);
+        let result = self.title.write_runs(&runs);
+        // What landed, merged where runs touch.
+        let mut landed = 0;
+        let mut merged: Vec<Span> = Vec::new();
+        let mut phys: Vec<Span> = runs.iter().map(|r| r.1.span).collect();
+        phys.sort_by_key(|s| s.start);
+        for s in phys {
+            landed += s.len();
+            match merged.last_mut() {
+                Some(m) if m.end == s.start => m.end = s.end,
+                _ => merged.push(s),
+            }
+        }
+        for s in merged {
+            self.make_fresh(PhysSpan::new(over.backing, s));
+        }
+        let asked: u64 = parts.iter().map(|p| p.len()).sum();
+        self.stats.bytes_out += landed;
+        self.stats.unlandable += asked.saturating_sub(landed);
+        result
     }
 
     /// Whether S bytes a named card write left in `phys` stay on the card.

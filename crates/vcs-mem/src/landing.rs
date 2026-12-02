@@ -76,11 +76,12 @@ pub fn totals() -> Totals {
     }
 }
 
-/// One landing of `phys` for `fence` is done: `before` are the totals taken as it began.
-pub fn landed(fence: Fence, phys: PhysSpan, before: &Totals, took: Duration) {
+/// One landing of `bytes` within `phys` for `fence` is done: `before` are the totals
+/// taken as it began.
+pub fn landed(fence: Fence, phys: PhysSpan, bytes: u64, before: &Totals, took: Duration) {
     let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
     LANDS.fetch_add(1, Ordering::Relaxed);
-    BYTES.fetch_add(phys.span.len(), Ordering::Relaxed);
+    BYTES.fetch_add(bytes, Ordering::Relaxed);
     NS.fetch_add(ns, Ordering::Relaxed);
     if took >= SLOW {
         let d = totals().since(before);
@@ -88,7 +89,7 @@ pub fn landed(fence: Fence, phys: PhysSpan, before: &Totals, took: Duration) {
             fence = fence.0,
             backing = ?phys.backing,
             range = format_args!("{:#x}..{:#x}", phys.span.start, phys.span.end),
-            bytes = phys.span.len(),
+            bytes,
             pages = phys.span.len().div_ceil(crate::guard::OS_PAGE),
             page_by_page = d.slow_pages,
             os_questions = d.slow_queries,
@@ -100,6 +101,44 @@ pub fn landed(fence: Fence, phys: PhysSpan, before: &Totals, took: Duration) {
     }
 }
 
+/// What one target of a retired submission changed: its range, how many changed runs and
+/// bytes the card left there, how many of them landed, stayed on the card, and in which
+/// class, and whether the encoder named the write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetNote {
+    pub fence: u64,
+    pub phys: PhysSpan,
+    pub named: bool,
+    pub runs: u64,
+    pub bytes: u64,
+    /// Runs landed, by class (`C`, `G`, `S`, ...: [`crate::Class`]'s `Debug`), and runs
+    /// left on the card.
+    pub landed: Vec<(String, u64)>,
+    pub left: u64,
+}
+
+static NOTES: std::sync::Mutex<Vec<TargetNote>> = std::sync::Mutex::new(Vec::new());
+
+/// A retire begins: the notes of the last one are dropped.
+pub fn begin_retire() {
+    NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
+/// A target of the retire being landed changed `note.runs` runs.
+pub fn note_target(note: TargetNote) {
+    NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(note);
+}
+
+/// The retire's targets with the most runs, most first (`most` of them), for the log of a
+/// slow retire.
+#[must_use]
+pub fn top_targets(most: usize) -> Vec<TargetNote> {
+    let mut v = std::mem::take(&mut *NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    v.sort_by_key(|n| std::cmp::Reverse(n.runs));
+    v.truncate(most);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,8 +148,8 @@ mod tests {
     fn landings_are_counted_and_differences_of_totals_say_what_came_between() {
         let before = totals();
         let phys = PhysSpan::new(Backing::Section(9), Span::new(0x1000, 0x3000));
-        landed(Fence(7), phys, &before, Duration::from_millis(3));
-        landed(Fence(8), phys, &before, SLOW);
+        landed(Fence(7), phys, 0x2000, &before, Duration::from_millis(3));
+        landed(Fence(8), phys, 0x2000, &before, SLOW);
         let d = totals().since(&before);
         // Other tests land meanwhile: at least ours.
         assert!(d.lands >= 2 && d.bytes >= 0x4000 && d.ns >= 103_000_000, "{d:?}");

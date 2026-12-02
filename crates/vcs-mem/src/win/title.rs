@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::guards::{Access, allows, protect, protection_of_asked, without_write};
+use super::guards::{Access, allows, protect, protection_now, protection_of_asked, without_write};
 use super::table::{self, Entry};
 use crate::card::TitleMemory;
 use crate::guard::OS_PAGE;
@@ -105,6 +105,31 @@ const fn opened(own: u32) -> u32 {
     if own & 0xf0 != 0 { EXECUTE_READ_WRITE } else { READ_WRITE }
 }
 
+/// Writes `runs`, all inside `page` ([`ProcessTitle::write_runs`]).
+fn write_page(page: u64, runs: &[(Addr, &[u8])]) -> Result<(), MemError> {
+    let guarded = matches!(table::get(page), Entry::ReadOnly { .. } | Entry::Opening(_));
+    let mut left: Vec<(Addr, &[u8])> =
+        if guarded { runs.to_vec() } else { runs.iter().copied().filter(|&(at, b)| !os_write(at, b)).collect() };
+    for ask_os in [false, true] {
+        if left.is_empty() {
+            return Ok(());
+        }
+        SLOW_WRITES.fetch_add(1, Ordering::Relaxed);
+        SLOW_PAGES.fetch_add(1, Ordering::Relaxed);
+        let todo = std::mem::take(&mut left);
+        let mut failed = Vec::new();
+        let opened = writable_asking(page, Access::Write, ask_os, || {
+            for &(at, b) in &todo {
+                if !os_write(at, b) {
+                    failed.push((at, b));
+                }
+            }
+        });
+        left = if opened.is_some() { failed } else { todo };
+    }
+    if left.is_empty() { Ok(()) } else { Err(unmapped(page, OS_PAGE as usize)) }
+}
+
 /// Runs `f` with `page` writable (and readable), then gives it back the protection it had;
 /// `None` if the page is not there or cannot be opened. `also`: the access `f` needs
 /// besides writing (a read for an update).
@@ -115,6 +140,12 @@ const fn opened(own: u32) -> u32 {
 /// opening and leave the OS read-only under an entry that says open. Other pages are not
 /// opened by anyone else while `mem` (the caller) holds them.
 fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
+    writable_asking(page, also, false, f)
+}
+
+/// [`writable`]; with `ask_os`, a page with no guard of ours has its protection asked of
+/// the OS, not taken from the table (a retry after a write the table said would go).
+fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() -> R) -> Option<R> {
     let usable = |p: u32| allows(p, Access::Write) && allows(p, also);
     loop {
         match table::get(page) {
@@ -140,7 +171,7 @@ fn writable<R>(page: u64, also: Access, f: impl FnOnce() -> R) -> Option<R> {
             _ => {
                 // From the table where it knows (no question to the OS, whose cost grows
                 // with the allocation).
-                let (was, asked) = protection_of_asked(page);
+                let (was, asked) = if ask_os { (protection_now(page), true) } else { protection_of_asked(page) };
                 SLOW_QUERIES.fetch_add(u64::from(asked), Ordering::Relaxed);
                 let was = was?;
                 if usable(was) {
@@ -213,6 +244,49 @@ impl TitleMemory for ProcessTitle {
             page += OS_PAGE;
         }
         Ok(())
+    }
+
+    /// The runs page by page, each page opened at most once for all its runs (never two
+    /// pages at a time): a page under a read-only guard of ours is claimed and opened once;
+    /// another takes each run with the copy alone, and the runs that fail go through one
+    /// opening of the page. A page whose runs fail even then has its protection asked of
+    /// the OS (the title may have changed or freed it meanwhile: the claim does not pin a
+    /// page in the OS) and is tried once more; then it is reported (the first error), and
+    /// the other pages are written. The guard and the table entry are put back on every
+    /// path. Each run is written with the OS's copy, never a plain store.
+    fn write_runs(&mut self, runs: &[(Addr, PhysSpan, &[u8])]) -> Result<(), MemError> {
+        let mut first = Ok(());
+        let mut page_runs: Vec<(Addr, &[u8])> = Vec::new();
+        let mut page = None;
+        let flush = |page: u64, runs: &mut Vec<(Addr, &[u8])>, first: &mut Result<(), MemError>| {
+            if let Err(e) = write_page(page, runs)
+                && first.is_ok()
+            {
+                *first = Err(e);
+            }
+            runs.clear();
+        };
+        for &(at, _, bytes) in runs {
+            // A run that straddles pages is cut at each page's end.
+            let mut done = 0usize;
+            while done < bytes.len() {
+                let from = at + done as u64;
+                let this = from & !(OS_PAGE - 1);
+                let n = ((this + OS_PAGE - from) as usize).min(bytes.len() - done);
+                if page != Some(this) {
+                    if let Some(p) = page {
+                        flush(p, &mut page_runs, &mut first);
+                    }
+                    page = Some(this);
+                }
+                page_runs.push((from, &bytes[done..done + n]));
+                done += n;
+            }
+        }
+        if let Some(p) = page {
+            flush(p, &mut page_runs, &mut first);
+        }
+        first
     }
 
     /// One atomic read-modify-write in place: the title's own atomics on the label see it
@@ -318,7 +392,14 @@ mod tests {
                 protect(page, OS_PAGE, without_write(PAGE_READWRITE));
             }
             // ...and lands bytes into it.
-            if let Err(e) = t.write(page + 0x10, phys, &i.to_le_bytes()) {
+            // Every other landing as a batch of runs (one opening of the page for both).
+            let bytes = i.to_le_bytes();
+            let landed = if i % 2 == 0 {
+                t.write(page + 0x10, phys, &bytes)
+            } else {
+                t.write_runs(&[(page + 0x10, phys, &bytes[..2]), (page + 0x12, phys, &bytes[2..])])
+            };
+            if let Err(e) = landed {
                 panic!("write {i}: {e:?}, entry {:?}, os {:?}", table::get(page), protection_now(page));
             }
             // Only the title's thread runs now, and it only ever opens: an open entry over
@@ -382,6 +463,109 @@ mod tests {
         let phys = PhysSpan::new(Backing::Section(1), Span::new(0, n as u64));
         ProcessTitle.read(at, phys, &mut out).unwrap();
         out
+    }
+
+    /// Guards `[base, base + n pages)` read-only as `mem` does: the table first, then the OS.
+    fn guard(base: u64, n: u64) {
+        for k in 0..n {
+            table::set(base + k * OS_PAGE, Entry::ReadOnly { own: PAGE_READWRITE, head: k == 0 });
+        }
+        assert!(protect(base, n * OS_PAGE, without_write(PAGE_READWRITE)));
+    }
+
+    fn unguard(base: u64, n: u64) {
+        assert!(protect(base, n * OS_PAGE, PAGE_READWRITE));
+        for k in 0..n {
+            table::set(base + k * OS_PAGE, Entry::Free);
+        }
+    }
+
+    /// The ring's records of `page` made after order number `after`, of one kind.
+    fn since(page: u64, after: u64, kind: super::super::ring::Kind) -> usize {
+        super::super::ring::of_page(page).iter().filter(|r| r.seq > after && r.kind == kind).count()
+    }
+
+    fn last_seq(pages: &[u64]) -> u64 {
+        pages.iter().flat_map(|&p| super::super::ring::of_page(p)).map(|r| r.seq).max().unwrap_or(0)
+    }
+
+    /// Ten thousand changed runs over four guarded pages land with one claim and two
+    /// protection changes a page, exactly, and a store the title made to a byte no run
+    /// covers stays. One write each, before, took a claim and two protection changes per
+    /// run: a million runs of two bytes held `mem`'s lock for eight seconds.
+    #[test]
+    fn many_runs_over_guarded_pages_open_each_page_once() {
+        use super::super::ring::Kind;
+        let base = pages(4);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 4 * OS_PAGE));
+        let offsets: Vec<u64> = (0..10_000u64).map(|i| i * 4 * OS_PAGE / 10_000).collect();
+        // The title's store before the landing, to a byte no run covers.
+        let free_byte = (0..4 * OS_PAGE).find(|o| !offsets.contains(o)).expect("a byte no run covers");
+        // SAFETY: our own committed page, writable before the guard goes on.
+        unsafe { std::ptr::write_volatile((base + free_byte) as *mut u8, 0xEE) };
+        guard(base, 4);
+        let value = [0xABu8];
+        let runs: Vec<(Addr, PhysSpan, &[u8])> = offsets.iter().map(|&o| (base + o, phys, &value[..])).collect();
+        let pages_of: Vec<u64> = (0..4).map(|k| base + k * OS_PAGE).collect();
+        let after = last_seq(&pages_of);
+        ProcessTitle.write_runs(&runs).unwrap();
+        for &p in &pages_of {
+            assert_eq!(since(p, after, Kind::Replaced), 1, "claimed once: {p:#x}");
+            assert_eq!(since(p, after, Kind::Protect), 2, "opened once, closed once: {p:#x}");
+            assert_eq!(protection_now(p), Some(without_write(PAGE_READWRITE)), "the guard is back");
+            assert_eq!(table::get(p), Entry::ReadOnly { own: PAGE_READWRITE, head: p == base });
+        }
+        let all = read_back(base, (4 * OS_PAGE) as usize);
+        for &o in &offsets {
+            assert_eq!(all[o as usize], 0xAB, "run at {o}");
+        }
+        assert_eq!(all[free_byte as usize], 0xEE, "the title's store to an unchanged byte stays");
+        unguard(base, 4);
+        free(base);
+    }
+
+    /// A run across a page boundary, the first page guarded, the second not: both parts
+    /// land, the guard goes back on the first page only.
+    #[test]
+    fn a_run_straddling_two_pages_lands_whole() {
+        let base = pages(2);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 2 * OS_PAGE));
+        guard(base, 1);
+        let bytes: Vec<u8> = (0..64).collect();
+        ProcessTitle.write_runs(&[(base + OS_PAGE - 32, phys, &bytes)]).unwrap();
+        assert_eq!(read_back(base + OS_PAGE - 32, 64), bytes);
+        assert_eq!(protection_now(base), Some(without_write(PAGE_READWRITE)));
+        assert_eq!(protection_now(base + OS_PAGE), Some(PAGE_READWRITE));
+        unguard(base, 1);
+        free(base);
+    }
+
+    /// A page decommitted while a landing is under way (the title freed it through the
+    /// HLE, which acts on the OS whatever `mem` holds): its runs are refused, no fault, and
+    /// the other page's runs land; a page the title made read-only (the table not told)
+    /// takes its runs and gets its protection back.
+    #[test]
+    fn a_page_gone_or_made_read_only_under_a_landing() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_READONLY};
+        let base = pages(3);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 3 * OS_PAGE));
+        // The table says open, as it was before the title's calls.
+        for k in 0..3 {
+            table::set(base + k * OS_PAGE, Entry::Open(PAGE_READWRITE));
+        }
+        // SAFETY: our own page, decommitted on purpose.
+        assert_ne!(unsafe { VirtualFree((base + OS_PAGE) as *mut c_void, OS_PAGE as usize, MEM_DECOMMIT) }, 0);
+        assert!(protect(base + 2 * OS_PAGE, OS_PAGE, PAGE_READONLY));
+        let one = [7u8; 4];
+        let r = ProcessTitle.write_runs(&[(base + 8, phys, &one), (base + OS_PAGE + 8, phys, &one), (base + 2 * OS_PAGE + 8, phys, &one)]);
+        assert!(matches!(r, Err(MemError::Unmapped(s)) if s.start == base + OS_PAGE), "{r:?}");
+        assert_eq!(read_back(base + 8, 4), one, "the page before landed");
+        assert_eq!(read_back(base + 2 * OS_PAGE + 8, 4), one, "the read-only page took its runs");
+        assert_eq!(protection_now(base + 2 * OS_PAGE), Some(PAGE_READONLY), "and has its protection back");
+        for k in 0..3 {
+            table::set(base + k * OS_PAGE, Entry::Free);
+        }
+        free(base);
     }
 
     /// Pages the title itself made read-only or execute-read (no guard of ours): the

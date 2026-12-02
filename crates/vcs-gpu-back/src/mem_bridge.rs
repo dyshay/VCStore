@@ -432,6 +432,7 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         let before = vcs_mem::landing::totals();
+        vcs_mem::landing::begin_retire();
         let start = std::time::Instant::now();
         self.passed_inner(seq, labels, clock);
         self.note_landing(seq, &before, start.elapsed());
@@ -458,6 +459,21 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 opening_ms = d.opening_ns / 1_000_000,
                 "a slow retire (mem's lock held throughout)"
             );
+            // Which targets left the most changed runs, and in which class they landed.
+            for n in vcs_mem::landing::top_targets(6) {
+                tracing::warn!(
+                    seq,
+                    fence = n.fence,
+                    backing = ?n.phys.backing,
+                    range = format_args!("{:#x}..{:#x}", n.phys.span.start, n.phys.span.end),
+                    named = n.named,
+                    runs = n.runs,
+                    bytes = n.bytes,
+                    landed = ?n.landed,
+                    left_on_card = n.left,
+                    "a slow retire's target (changed runs the card left)"
+                );
+            }
         }
         let mut second = lock(&self.second);
         if second.0.elapsed() < std::time::Duration::from_secs(1) {

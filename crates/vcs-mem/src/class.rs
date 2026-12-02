@@ -348,6 +348,28 @@ impl ClassBook {
         self.note_copy(phys, nanos, false);
     }
 
+    /// One landing of several runs of `backing` (sorted, disjoint): their bytes under
+    /// each class, one copy out for each class they touch, `nanos` shared by bytes.
+    pub fn note_copy_out_parts(&mut self, backing: crate::span::Backing, parts: &[crate::span::Span], nanos: u64) {
+        let total: u64 = parts.iter().map(|p| p.len()).sum::<u64>().max(1);
+        let mut by: Vec<(Class, u64)> = Vec::new();
+        for &p in parts {
+            for (class, bytes) in self.split(PhysSpan::new(backing, p)) {
+                match by.iter_mut().find(|(c, _)| *c == class) {
+                    Some((_, b)) => *b += bytes,
+                    None => by.push((class, bytes)),
+                }
+            }
+        }
+        for (class, bytes) in by {
+            let c = self.counters.get_mut(class);
+            c.copies_out += 1;
+            c.bytes_out += bytes;
+            c.copied_bytes += bytes;
+            c.nanos += (u128::from(nanos) * u128::from(bytes) / u128::from(total)) as u64;
+        }
+    }
+
     /// A fault was taken on `phys` (for the guarded classes, later).
     pub fn note_fault(&mut self, phys: PhysSpan) {
         let class = self

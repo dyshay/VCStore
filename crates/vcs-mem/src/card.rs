@@ -186,6 +186,21 @@ pub trait TitleMemory {
     fn read(&mut self, at: Addr, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
     /// Writes `bytes` at `at`.
     fn write(&mut self, at: Addr, phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError>;
+    /// Writes each run (`at`, its physical span, its bytes), sorted by `at`: one landing's
+    /// changed runs. Every run is tried; the first error is returned. By default one
+    /// [`write`](Self::write) each; the process's own pages open each page once
+    /// (`crate::win::ProcessTitle`).
+    fn write_runs(&mut self, runs: &[(Addr, PhysSpan, &[u8])]) -> Result<(), MemError> {
+        let mut first = Ok(());
+        for &(at, phys, bytes) in runs {
+            if let Err(e) = self.write(at, phys, bytes)
+                && first.is_ok()
+            {
+                first = Err(e);
+            }
+        }
+        first
+    }
     /// Whether the two sides move bytes. Sides that keep versions instead
     /// ([`crate::versions`], for replaying a recorded run whose copies add up to terabytes)
     /// say no: `mem` then hands them empty buffers, and they move what they keep between
