@@ -23,6 +23,8 @@ mod cli;
 #[cfg(windows)]
 mod core;
 #[cfg(windows)]
+mod desc_gate;
+#[cfg(windows)]
 mod desc_time;
 #[cfg(windows)]
 mod descs;

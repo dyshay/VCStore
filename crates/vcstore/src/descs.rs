@@ -10,10 +10,10 @@
 //!   the window buffer, a texture is a view of the host's copy of it (found by address in
 //!   the device layer's registry, then in the back end's resources; a texture the card
 //!   only reads gets its copy when a view first names it, filled from title memory).
-//! - **At each submission** (on the submitting thread, before `mem` is told of it): the
-//!   slots the title wrote since the last check are read (write-watch over the heap's
-//!   pages; a heap the system does not watch, below), decoded, and the direct ones placed
-//!   ([`DescBridge`]).
+//! - **At each submission with work** (on the submitting thread, before `mem` is told of
+//!   it; a label alone is not checked, `crate::desc_gate`): the slots the title wrote
+//!   since the last check are read (write-watch over the heap's pages; a heap the system
+//!   does not watch, below), decoded, and the direct ones placed ([`DescBridge`]).
 //! - **A heap the system does not watch** (one placed in memory of physical pages, as
 //!   the title's 32-bit window is: such views cannot be write-watched): `mem` says which
 //!   of its parts were written since the last check (`Mem::interpreted_written`). `mem`'s
@@ -73,6 +73,7 @@ use vcs_graph::{TimeSource, WriteLabel};
 use vcs_mem::{Backing, Guards, PhysSpan, SharedMem, Span, Staging, TitleMemory};
 use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device};
 
+use crate::desc_gate::{CheckGate, label_only};
 use crate::desc_time::{CheckTimes, Split, TimedHost, TimedMem};
 
 /// Staging views (made once per content, copied into the visible heap).
@@ -273,6 +274,8 @@ pub struct DescRun {
     host: Arc<D3d12Host>,
     /// Direct slots of textures found written through by a shader ([`Self::writable`]).
     written_slots: std::sync::atomic::AtomicU64,
+    /// Which submissions are checked ([`crate::desc_gate`]).
+    gate: CheckGate,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -404,6 +407,7 @@ impl DescRun {
             sampler_visible,
             host: kept,
             written_slots: std::sync::atomic::AtomicU64::new(0),
+            gate: CheckGate::default(),
         }))
     }
 
@@ -815,7 +819,8 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            self.gate.take_line(),
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -895,7 +900,8 @@ impl vcs_device::heap::ViewHeaps for DescRun {
     }
 }
 
-/// The back end's bridge to `mem`, with `desc`'s check before each submission.
+/// The back end's bridge to `mem`, with `desc`'s check before each submission that has
+/// work (a label alone is not checked: [`crate::desc_gate`]).
 pub struct DescBridge<B> {
     pub inner: B,
     pub desc: Option<Arc<DescRun>>,
@@ -904,7 +910,9 @@ pub struct DescBridge<B> {
 impl<B: MemBridge> MemBridge for DescBridge<B> {
     fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
         if let Some(d) = &self.desc {
-            d.check();
+            if d.gate.should_check(label_only(memory, labels)) {
+                d.check();
+            }
             d.submitted(seq, &memory.tables);
         }
         self.inner.submit(seq, memory, labels)
