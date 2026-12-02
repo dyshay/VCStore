@@ -248,6 +248,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
                     now = ?protection_now(at as u64).map(|p| format!("{p:#x}")),
                     "an access violation passed on (not a guard of ours, as the table says)"
                 );
+                super::ring::dump(page);
             }
             CONTINUE_SEARCH
         }

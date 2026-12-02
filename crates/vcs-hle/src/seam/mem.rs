@@ -215,6 +215,8 @@ pub fn section_gone(section: SectionId) {
 /// The title's `[at, at + len)` shows the section's bytes from `offset`.
 pub fn view_mapped(at: usize, len: usize, section: SectionId, offset: u64, prot: Protection) {
     if let Some(s) = span(at, len) {
+        #[cfg(windows)]
+        vcs_mem::win::ring::note(vcs_mem::win::ring::Kind::Mapped, s.start, s.len(), section as u32);
         tell(Told::MapView(s, section, offset, prot));
     }
 }
@@ -222,6 +224,8 @@ pub fn view_mapped(at: usize, len: usize, section: SectionId, offset: u64, prot:
 /// The title's `[at, at + len)` shows nothing any more (its reservation stays).
 pub fn unmapped(at: usize, len: usize) {
     if let Some(s) = span(at, len) {
+        #[cfg(windows)]
+        vcs_mem::win::ring::note(vcs_mem::win::ring::Kind::Unmapped, s.start, s.len(), 0);
         tell(Told::Unmap(s));
     }
 }
@@ -229,6 +233,8 @@ pub fn unmapped(at: usize, len: usize) {
 /// The title changed the CPU protection of `[at, at + len)`.
 pub fn protected(at: usize, len: usize, prot: Protection) {
     if let Some(s) = span(at, len) {
+        #[cfg(windows)]
+        vcs_mem::win::ring::note(vcs_mem::win::ring::Kind::TitleProtect, s.start, s.len(), u32::from(prot.bits()));
         tell(Told::Protect(s, prot));
         // The host's protection replaced any guard of `mem`'s there: it goes back on top.
         #[cfg(windows)]

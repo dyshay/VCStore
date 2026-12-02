@@ -10,10 +10,13 @@
 //!   pages, with copies that fail instead of faulting.
 //! - [`table`]: the guard of each page, and its own protection while it is open, read by
 //!   the handler with no lock.
+//! - [`ring`]: the last protection and table changes of ours, dumped for a page when the
+//!   handler passes a fault there on.
 
 pub mod gap;
 pub mod guards;
 pub mod handler;
+pub mod ring;
 pub mod table;
 pub mod title;
 

@@ -193,11 +193,15 @@ pub fn own_protection(at: u64) -> Option<u32> {
 }
 
 /// Gives `[at, at + len)` the protection `protect`; whether the OS did.
+#[track_caller]
 pub(super) fn protect(at: u64, len: u64, protect: u32) -> bool {
     let mut old = 0;
     // SAFETY: changes only the protection of pages of this process that `mem` was told
     // are the title's.
-    unsafe { VirtualProtect(at as *const c_void, len as usize, protect, &raw mut old) != 0 }
+    let done = unsafe { VirtualProtect(at as *const c_void, len as usize, protect, &raw mut old) != 0 };
+    let kind = if done { super::ring::Kind::Protect } else { super::ring::Kind::Refused };
+    super::ring::record(kind, at, len, protect, std::panic::Location::caller());
+    done
 }
 
 /// Pages of `va`, rounded out to whole pages.

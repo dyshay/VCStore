@@ -129,8 +129,10 @@ pub fn get(at: u64) -> Entry {
 }
 
 /// Sets the entry of the page holding `at`.
+#[track_caller]
 pub fn set(at: u64, entry: Entry) {
     let Some((t, i)) = index(at) else { return };
+    super::ring::record(super::ring::Kind::Table, at, 1, entry.encode(), std::panic::Location::caller());
     if entry == Entry::Free {
         if let Some(l) = leaf(t) {
             l[i].store(0, Ordering::Release);
@@ -142,24 +144,31 @@ pub fn set(at: u64, entry: Entry) {
 
 /// Replaces the entry of the page holding `at` if it is still `from`: whether it was.
 #[must_use]
+#[track_caller]
 pub fn replace(at: u64, from: Entry, to: Entry) -> bool {
     let Some((t, i)) = index(at) else { return false };
     let Some(l) = leaf(t) else {
         return from == Entry::Free && to == Entry::Free;
     };
-    l[i].compare_exchange(from.encode(), to.encode(), Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    let done = l[i].compare_exchange(from.encode(), to.encode(), Ordering::AcqRel, Ordering::Acquire).is_ok();
+    if done {
+        super::ring::record(super::ring::Kind::Replaced, at, 1, to.encode(), std::panic::Location::caller());
+    }
+    done
 }
 
 /// Forgets the page holding `at` if no guard of ours is over it (its own protection may
 /// not be its own any more: the page shows other memory, or none).
+#[track_caller]
 pub fn forget_open(at: u64) {
     let Some((t, i)) = index(at) else { return };
     let Some(l) = leaf(t) else { return };
     let v = l[i].load(Ordering::Acquire);
     if matches!(Entry::decode(v), Entry::Open(_)) {
         // Lost only to a guard put on meanwhile, which then keeps its entry.
-        let _ = l[i].compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire);
+        if l[i].compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            super::ring::record(super::ring::Kind::Forgot, at, 1, v, std::panic::Location::caller());
+        }
     }
 }
 

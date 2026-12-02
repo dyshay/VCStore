@@ -36,9 +36,13 @@ impl Gap {
     /// Opens a gap over `ranges` (`(at, len)` each) and makes sure the fault handler is
     /// there.
     #[must_use = "the gap closes when this is dropped"]
+    #[track_caller]
     pub fn open(ranges: Vec<(usize, usize)>) -> Self {
         super::handler::install();
         let id = NEXT.fetch_add(1, Ordering::Relaxed) as u64;
+        for &(at, len) in &ranges {
+            super::ring::record(super::ring::Kind::GapBegin, at as u64, len as u64, id as u32, std::panic::Location::caller());
+        }
         RANGES.lock().unwrap_or_else(PoisonError::into_inner).push((id, ranges));
         OPEN.fetch_add(1, Ordering::SeqCst);
         MINE.set(MINE.get() + 1);
@@ -49,6 +53,11 @@ impl Gap {
 impl Drop for Gap {
     fn drop(&mut self) {
         let mut ranges = RANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, r) in ranges.iter().filter(|(id, _)| *id == self.0) {
+            for &(at, len) in r {
+                super::ring::record(super::ring::Kind::GapEnd, at as u64, len as u64, self.0 as u32, std::panic::Location::caller());
+            }
+        }
         ranges.retain(|(id, _)| *id != self.0);
         OPEN.fetch_sub(1, Ordering::SeqCst);
         MINE.set(MINE.get() - 1);
