@@ -318,7 +318,7 @@ Memory, resources, mesh:
 - `VCSTORE_MESH_OUTPUT_STRICT` — off. Refuse mesh outputs that do not fit (`emit/lower.rs`).
 - `VCSTORE_STRICT_JOINS` — off. Refuse programs with approximate joins (`emit/lower.rs`).
 - `VCSTORE_SHADER_OPT` — every pass but `WIDE`. Bit set of optimisation passes; `0` none (`emit/mod.rs`).
-- `VCSTORE_SHADER_LOOP_LIMIT` — built-in (diagnostics builds). Loop iteration limit (`emit/mod.rs`).
+- `VCSTORE_SHADER_LOOP_LIMIT` — built-in. A diagnostic: one iteration limit for every translated loop, to see whether loops make a frame slow or hang the card; translates every program again (`emit/mod.rs`).
 
 Ray tracing:
 
