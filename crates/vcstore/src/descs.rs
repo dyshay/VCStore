@@ -227,6 +227,8 @@ pub struct DescRun {
     visible: ID3D12DescriptorHeap,
     /// The back end's host: its fills of the read-only textures' copies, for the line.
     host: Arc<D3d12Host>,
+    /// Direct slots of textures found written through by a shader ([`Self::writable`]).
+    written_slots: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -334,6 +336,7 @@ impl DescRun {
             layout,
             visible,
             host: kept,
+            written_slots: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -614,7 +617,10 @@ impl DescRun {
             Some(Ok(vcs_desc::View::Image(v))) => {
                 if let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address) {
                     self.host.written_on_card(r);
-                    tracing::info!(slot = i, resource = r.0, width = v.width, height = v.height, format = v.format, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
+                    // Counted in the line; one event each at debug (thousands while a world
+                    // loads, each a synchronous log write on the submitting thread).
+                    self.written_slots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!(slot = i, resource = r.0, width = v.width, height = v.height, format = v.format, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
                 }
             }
             Some(Ok(vcs_desc::View::Buffer(b))) => {
@@ -648,7 +654,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -660,6 +666,8 @@ impl DescRun {
             c.no_view,
             c.beyond_direct,
             c.gone,
+            self.written_slots.load(std::sync::atomic::Ordering::Relaxed),
+            self.host.unknown_barriers(),
             vcs_desc::d3d12::refusals(),
             vcs_desc::d3d12::unmade(),
             t.ring,

@@ -236,6 +236,8 @@ pub struct D3d12Host {
     view_census: Mutex<ViewCensus>,
     /// Debug-layer message kinds reported so far ([`Self::debug_report`]).
     debug_seen: Mutex<std::collections::HashSet<i32>>,
+    /// Barriers dropped: the host knows no resource of that number.
+    unknown_barriers: std::sync::atomic::AtomicU64,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
@@ -365,6 +367,7 @@ impl D3d12Host {
             view_releases: Mutex::new(views::Releases::default()),
             view_census: Mutex::new(ViewCensus::default()),
             debug_seen: Mutex::new(std::collections::HashSet::new()),
+            unknown_barriers: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -601,6 +604,23 @@ impl D3d12Host {
         )
     }
 
+    /// A barrier names a resource the host does not know: dropped, counted (the first 16
+    /// said as warnings, the rest at debug).
+    fn unknown_barrier(&self, resource: ResourceId) {
+        let n = self.unknown_barriers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            tracing::warn!(?resource, "a barrier on a resource the host does not know (the first 16 said; counted in the desc line)");
+        } else {
+            tracing::debug!(?resource, "a barrier on a resource the host does not know");
+        }
+    }
+
+    /// Barriers dropped since the start: the host knew no resource of their number.
+    #[must_use]
+    pub fn unknown_barriers(&self) -> u64 {
+        self.unknown_barriers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Where each queue stands now (the value each last signalled).
     fn marks(&self) -> Marks {
         read(&self.queues).iter().map(|q| (q.fence_id, *lock(&q.value))).collect()
@@ -734,7 +754,7 @@ impl D3d12Host {
                     after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     out.push(D3D12_RESOURCE_BARRIER {
@@ -789,7 +809,7 @@ impl D3d12Host {
                     layout_after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     let (first, mips) = match sub {
@@ -822,7 +842,7 @@ impl D3d12Host {
                     access_after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     buffers.push(D3D12_BUFFER_BARRIER {
