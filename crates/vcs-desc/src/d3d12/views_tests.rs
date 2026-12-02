@@ -702,3 +702,168 @@ fn an_r8_view_of_an_a8_texture_is_made_as_a8() {
     assert_eq!(heap.counters().no_view, 0, "{:?}", heap.counters());
     assert_eq!(heap.counters().direct_views, 1, "{:?}", heap.counters());
 }
+
+const TABLE: &str = r#"
+ByteAddressBuffer b : register(t0);
+Texture2D<float4> t : register(t1);
+RWByteAddressBuffer o : register(u0);
+[RootSignature("DescriptorTable(SRV(t0, numDescriptors = 2)), UAV(u0)")]
+[numthreads(16, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    o.Store(i * 4, b.Load(i * 4));
+    o.Store4(64 + i * 16, asuint(t.Load(int3(i % 4, i / 4, 0))));
+}
+"#;
+
+/// A buffer of 4096 bytes whose word k holds k * 7, at `BUFFER_AT`.
+fn words_buffer(rig: &Rig) -> ID3D12Resource {
+    let words: Vec<u8> = (0..1024u32).flat_map(|k| (k * 7).to_le_bytes()).collect();
+    let data = buffer(&rig.device, 4096, D3D12_HEAP_TYPE_DEFAULT);
+    let src = upload(&rig.device, &words);
+    // SAFETY: an open list; live buffers.
+    rig.run(|l| unsafe { l.CopyBufferRegion(&data, 0, &src, 0, 4096) });
+    data
+}
+
+fn buffer_resource() -> Resource {
+    Resource {
+        address: BUFFER_AT,
+        dim: ResDim::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        format: 0,
+        samples: 1,
+        tiling: 0,
+        stencil_offset: None,
+    }
+}
+
+/// A table past the direct region of the title's heap (a raw buffer view and a texture
+/// view at slots 40 and 41, the direct region holding 8): made in the ring from the
+/// words the title wrote, held for a list recorded before its submission, and read
+/// through by a dispatch.
+#[test]
+fn a_table_outside_the_direct_region_is_read_through_the_ring() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let rig = Rig::new(&device);
+    let (tex, texels) = texture(&rig);
+    let data = words_buffer(&rig);
+    let out = buffer(&device, 64 + 256, D3D12_HEAP_TYPE_DEFAULT);
+    let resources = Resources(vec![
+        (
+            tex.clone(),
+            HostResource { address: TEXTURE_AT, bytes: 0, texture: Some(dxgi::R8G8B8A8_UNORM) },
+            1 << 16,
+        ),
+        (data.clone(), HostResource { address: BUFFER_AT, bytes: 4096, texture: None }, 4096),
+    ]);
+    let mut host = D3d12Host::new(&device, PORTABLE_VIEWS, 64, ViewMaker { resolve: resources }).expect("heaps");
+    let layout = Layout::new(PORTABLE_VIEWS, 8).expect("layout");
+    let mut heap = DescHeap::new(layout, &mut host);
+    let mut title = FakeTitle::new();
+    title.map(VIEW_HEAP_AT..VIEW_HEAP_AT + 64 * 32);
+    let b = buffer_resource();
+    let raw = ViewDesc {
+        format: dxgi::R32_TYPELESS,
+        shape: Shape::Buffer(BufferRange { first: 64, count: 16, stride: 0, flags: BUFFER_RAW }),
+        ..ViewDesc::whole(&b)
+    };
+    let r = texture_resource();
+    title.write_words(VIEW_HEAP_AT + 40 * 32, &encode::view_words(&b, &raw).expect("words"));
+    title.write_words(VIEW_HEAP_AT + 41 * 32, &encode::view_words(&r, &ViewDesc::whole(&r)).expect("words"));
+    let id = heap.register(TitleHeap { base: VIEW_HEAP_AT, slots: 64 });
+    heap.set_direct(Some(id));
+    heap.check_at_submission(&mut title, &mut host);
+    // The words as the encoder reads them from title memory when it records the work.
+    let mut bytes = [0u8; 64];
+    assert!(crate::interp::Interpreted::read(&mut title, VIEW_HEAP_AT + 40 * 32, &mut bytes));
+    let words: Vec<[u32; 8]> = bytes.as_chunks::<32>().0.iter().map(crate::decode::view_words).collect();
+    let (run, slot, _) = heap.table_held(&words, &[], &mut host).expect("table");
+    assert!(layout.ring().contains(&slot), "in the ring: {slot}");
+    assert_eq!(heap.counters().no_view, 0, "{:?}", heap.counters());
+    let (root, pipeline) = rig.pipeline(TABLE);
+    rig.run(|l| {
+        // SAFETY: an open list; live objects.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(host.heap().clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pipeline);
+            l.SetComputeRootDescriptorTable(0, host.gpu(slot));
+            l.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+        }
+    });
+    heap.submitted(&[run], Fence(1));
+    heap.retire(Fence(1));
+    assert_eq!(heap.ring_used(), 0, "freed once its submission passed");
+    let got = rig.read(&out, 64 + 256);
+    for i in 0..16u32 {
+        let at = 4 * i as usize;
+        let v = u32::from_le_bytes([got[at], got[at + 1], got[at + 2], got[at + 3]]);
+        assert_eq!(v, (64 + i) * 7, "word {i} through the buffer entry");
+    }
+    let colours = floats(&got[64..]);
+    for (i, t) in texels.iter().enumerate() {
+        let c = &colours[4 * i..4 * i + 4];
+        assert_eq!([unorm(c[0]), unorm(c[1]), unorm(c[2]), unorm(c[3])], *t, "texel {i} through the texture entry");
+    }
+}
+
+const ONE_VIEW: &str = r#"
+RWByteAddressBuffer o : register(u0);
+[RootSignature("DescriptorTable(UAV(u0))")]
+[numthreads(32, 1, 1)]
+void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, i * 5 + 1); }
+"#;
+
+/// A one-view table of 64 bytes of a buffer from byte 256, read-write: a dispatch of 32
+/// threads writes its 16 words, and the writes past its end are dropped.
+#[test]
+fn a_one_view_table_bounds_what_a_shader_writes() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let rig = Rig::new(&device);
+    let data = words_buffer(&rig);
+    let resources = Resources(vec![(data.clone(), HostResource { address: BUFFER_AT, bytes: 4096, texture: None }, 4096)]);
+    let mut host = D3d12Host::new(&device, PORTABLE_VIEWS, 64, ViewMaker { resolve: resources }).expect("heaps");
+    let layout = Layout::new(PORTABLE_VIEWS, 8).expect("layout");
+    let mut heap = DescHeap::new(layout, &mut host);
+    let view = View::Buffer(crate::decode::BufferView {
+        address: BUFFER_AT + 256,
+        stride: 0,
+        records: 64,
+        swizzle: crate::decode::Sel::XYZW,
+        format: 0,
+        index_stride: 0,
+        add_tid: false,
+        swizzle_enable: 0,
+        oob_select: 3,
+    });
+    let (run, slot, _) = heap.one_view(view, Usage::UavRaw, &mut host).expect("one view");
+    assert!(layout.ring().contains(&slot));
+    let (root, pipeline) = rig.pipeline(ONE_VIEW);
+    rig.run(|l| {
+        // SAFETY: an open list; live objects.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(host.heap().clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pipeline);
+            l.SetComputeRootDescriptorTable(0, host.gpu(slot));
+            l.Dispatch(1, 1, 1);
+        }
+    });
+    heap.submitted(&[run], Fence(1));
+    let got = rig.read(&data, 4096);
+    let word = |k: usize| u32::from_le_bytes([got[4 * k], got[4 * k + 1], got[4 * k + 2], got[4 * k + 3]]);
+    for i in 0..16 {
+        assert_eq!(word(64 + i), i as u32 * 5 + 1, "word {i} of the view");
+    }
+    for k in (63..64).chain(80..96) {
+        assert_eq!(word(k), k as u32 * 7, "word {k} outside the view is untouched");
+    }
+}
