@@ -290,7 +290,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::tables::TablePlan::new(&used, &host.root_indexed_views);
+    let mut tables = crate::tables::TablePlan::new(&used, &host.root_indexed_views);
+    tables.declare(container);
     crate::seam::ray_tracing().note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && vcs_shader::emit::mesh_link_enabled()
@@ -699,6 +700,11 @@ pub struct LayoutStage {
     /// The descriptor-table entries the stage writes through (unordered access): the
     /// title's root parameter of the table and the entry's index in it.
     pub table_uavs: Vec<(u8, u32)>,
+    /// How many entries of each view table the stage reads (`crate::tables`).
+    pub tables: Vec<crate::tables::TableSpan>,
+    /// Entries of a table the stage picks with a root constant: the table's slot, the
+    /// constant's slot and dword, and the entry's byte `(constant << shift) + offset`.
+    pub picks: Vec<vcs_shader::resource::RootIndexedView>,
 }
 
 /// A host pipeline and where its root signature takes the title's root arguments.
@@ -782,6 +788,8 @@ pub fn host_binding_of(serial: u32) -> HostAsk {
                                 .filter(|u| u.kind == vcs_shader::ResourceType::Uav && u.root == vcs_shader::RootType::Table)
                                 .map(|u| (u.slot, u.table_offset_dwords / 8))
                                 .collect(),
+                            tables: s.translated().tables.spans().to_vec(),
+                            picks: s.translated().host.root_indexed_views.clone(),
                         })
                         .collect(),
                 })
