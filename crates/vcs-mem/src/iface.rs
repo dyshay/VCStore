@@ -463,4 +463,23 @@ pub trait Mem {
         let _ = (at, write);
         Ok(false)
     }
+
+    // --- What `desc` asks -----------------------------------------------------------------
+
+    /// For `desc`: the parts of `within` the title may have written since the last call
+    /// that covered them (by the CPU, the kernel or the card, or whose mapping changed),
+    /// in address order, each given once; the first call gives all of `within`. Learnt
+    /// from the same bookkeeping as the copies to the card, so the same faults (one fault
+    /// handler) and write-watch questions serve both.
+    ///
+    /// `None`: this `mem` does not learn writes there (no such bookkeeping, or a part of
+    /// `within` it does not map), and the caller reads all of `within` itself. The default
+    /// answers `None`.
+    ///
+    /// Ordering: a part is given after the guard that will catch its next write is on, so
+    /// a write racing the caller's read of it is given again at the next call, never lost.
+    fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
+        let _ = within;
+        None
+    }
 }

@@ -1088,6 +1088,11 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         self.inner.fault(at, write)
     }
+
+    /// Not traced: a question of `desc`'s, which changes no byte.
+    fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
+        self.inner.interpreted_written(within)
+    }
 }
 
 #[cfg(test)]

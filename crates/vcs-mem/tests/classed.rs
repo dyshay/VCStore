@@ -6,6 +6,8 @@
 // Views are a, b, c, d; the two `mem`s are m (under test) and o (the oracle).
 #![allow(clippy::many_single_char_names)]
 
+use std::collections::BTreeSet;
+
 use vcs_mem::classed::{Config, FakeClassMem, Phase};
 use vcs_mem::trace::{Event, Record, TraceReader, TraceWriter};
 use vcs_mem::{
@@ -1240,4 +1242,102 @@ fn landing_keeps_the_titles_stores_to_bytes_the_card_did_not_write() {
         assert_eq!(st.unchanged, 0x800, "{attrs:?}");
         assert_eq!(st.bytes_out + st.left_on_card, 0x800 + st.landed_on_fault);
     }
+}
+
+/// A small generator for the randomised tests (no dependency).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A view heap on pool pages the OS does not watch (as the title's 32-bit window), shown
+/// at two addresses, written in scattered slots between checks, through either view, and
+/// read by the card now and then: `desc`'s question to `mem` gives exactly the 64 KiB
+/// blocks written since the last check, and what `desc` keeps from reading only those
+/// equals a full read of the heap after every check.
+#[test]
+fn desc_reads_only_the_blocks_written_and_sees_what_a_full_read_sees() {
+    use vcs_mem::{Harness, Mem};
+    const BLOCKS: u64 = 16;
+    const SLOT: u64 = 32;
+    for seed in [1u64, 0x9e37_79b9_7f4a_7c15, 0xdead_beef] {
+        let mut rng = Rng(seed);
+        let mut m = FakeClassMem::fake(QUIET);
+        m.os_mut().can_watch = false;
+        let heap = s(0x100 * P, (0x100 + BLOCKS) * P);
+        let alias = s(0x200 * P, (0x200 + BLOCKS) * P);
+        let pages: Vec<u64> = (500..500 + BLOCKS).collect();
+        for view in [heap, alias] {
+            m.reserve(view).unwrap();
+            m.map_pages(view.start, &pages, Protection::READ_WRITE).unwrap();
+            m.set_attrs(view, descriptors()).unwrap();
+        }
+        let len = heap.len() as usize;
+        let mut kept = vec![0u8; len];
+        let mut full = vec![0u8; len];
+        let mut fence = 0;
+        for round in 0..300 {
+            // Scattered writes (none in some rounds), a slot each, through either view.
+            let mut written = BTreeSet::new();
+            for _ in 0..rng.below(6) {
+                let off = rng.below(heap.len() / SLOT) * SLOT;
+                let base = if rng.below(2) == 0 { heap.start } else { alias.start };
+                m.cpu_write(s(base + off, base + off + SLOT), rng.next()).unwrap();
+                written.insert(off / P);
+            }
+            if rng.below(4) == 0 {
+                fence += 1;
+                m.submit(&Submission {
+                    fence: Fence(fence),
+                    reads: vec![heap],
+                    ..Submission::default()
+                })
+                .unwrap();
+                m.retire(Fence(fence)).unwrap();
+            }
+            let given = Mem::interpreted_written(&mut m, heap).expect("mem keeps the bookkeeping");
+            if round == 0 {
+                assert_eq!(given, vec![heap], "all of it, the first time");
+            } else {
+                let blocks: BTreeSet<u64> = given
+                    .iter()
+                    .flat_map(|g| (g.start - heap.start) / P..(g.end - heap.start).div_ceil(P))
+                    .collect();
+                assert_eq!(blocks, written, "seed {seed:#x} round {round}: only the blocks written");
+            }
+            for g in &given {
+                let at = (g.start - heap.start) as usize;
+                assert!(m.read_unfaulting(g.start, &mut kept[at..at + g.len() as usize]));
+            }
+            assert!(m.read_unfaulting(heap.start, &mut full));
+            assert!(kept == full, "seed {seed:#x} round {round}: what desc keeps differs from a full read");
+        }
+        assert_eq!(m.stats().kernel_refused, 0);
+    }
+}
+
+/// `mem` says it cannot tell (`desc` then reads whole) when it does not map all of the
+/// range, and the oracle, which keeps no bookkeeping, never can.
+#[test]
+fn desc_is_told_none_where_mem_cannot_say() {
+    use vcs_mem::{Harness, Mem};
+    let mut m = FakeClassMem::fake(QUIET);
+    let heap = s(0x100 * P, 0x102 * P);
+    m.allocate(heap, descriptors()).unwrap();
+    assert_eq!(Mem::interpreted_written(&mut m, heap), Some(vec![heap]));
+    assert_eq!(Mem::interpreted_written(&mut m, s(heap.start, heap.end + P)), None);
+    let mut o = FakeAlwaysCopy::fake();
+    o.allocate(heap, descriptors()).unwrap();
+    o.cpu_write(heap, 1).unwrap();
+    assert_eq!(o.interpreted_written(heap), None);
 }

@@ -1510,6 +1510,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         Self::fault(self, at, write)
     }
+
+    fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
+        // A part `mem` does not map: it cannot learn writes there.
+        self.space.resolve(within).ok()?;
+        Some(Self::interpreted_written(self, within))
+    }
 }
 
 impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {

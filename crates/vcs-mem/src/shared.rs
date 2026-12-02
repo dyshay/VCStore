@@ -474,6 +474,9 @@ impl Mem for SharedHandle {
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         self.0.with(|m| m.fault(at, write))
     }
+    fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
+        self.0.with(|m| m.interpreted_written(within))
+    }
 }
 
 #[cfg(test)]
