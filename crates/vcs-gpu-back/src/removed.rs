@@ -12,10 +12,10 @@
 //!   last errors of the debug layer when it runs. Later failures say nothing more: every
 //!   host call fails from then on, and the first is the one that tells.
 //! - **Notes of recorded works** ([`note`], given by `vcs-gpu-front`'s draw markers,
-//!   `VCSTORE_DRAW_MARKERS`): the last lines recorded, by list name. Under each unfinished
-//!   list the report prints the notes kept for its name, in the order they were
-//!   recorded, so the operation a list stopped at can be matched to its work even when
-//!   the runtime keeps no breadcrumb context strings.
+//!   `VCSTORE_DRAW_MARKERS`): the last lines recorded, by list name. The runtime keeps no
+//!   context string for those markers, so the report prints each marker of an unfinished
+//!   list with its note (the k-th marker of the list is its k-th note), and the work the
+//!   list stopped in.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -48,8 +48,6 @@ unsafe impl Sync for Watched {}
 
 /// Notes kept, at most (the oldest go first).
 const MAX_NOTES: usize = 4096;
-/// Notes printed under one list, at most (its last ones).
-const NOTES_PER_LIST: usize = 64;
 
 /// [`note`]'s lines: the list's name, the text.
 static NOTES: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
@@ -93,12 +91,13 @@ pub fn note(list: &str, text: &str) {
     notes.push_back((list.to_owned(), text.to_owned()));
 }
 
-/// The last notes kept for list `list`, oldest first.
+/// The notes kept for list `list`, oldest first. The name the runtime gives back may
+/// carry more after the one set (the debug layer adds ` (debug layer indirect)`): its
+/// first word is matched.
 fn notes_of(list: &str) -> Vec<String> {
+    let list = list.split(' ').next().unwrap_or_default();
     let notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
-    let mine: Vec<&String> = notes.iter().filter(|(l, _)| l == list).map(|(_, t)| t).collect();
-    let skip = mine.len().saturating_sub(NOTES_PER_LIST);
-    mine[skip..].iter().map(|t| (*t).clone()).collect()
+    notes.iter().filter(|(l, _)| l == list).map(|(_, t)| t.clone()).collect()
 }
 
 /// The device [`check`] reports on (the first one given is kept).
@@ -176,25 +175,43 @@ unsafe fn breadcrumbs(dred: &ID3D12DeviceRemovedExtendedData1, out: &mut String)
         // SAFETY: the node's names, null or terminated.
         let (queue, list) = unsafe { (name(n.pCommandQueueDebugNameW, n.pCommandQueueDebugNameA), name(n.pCommandListDebugNameW, n.pCommandListDebugNameA)) };
         let _ = writeln!(out, "unfinished list {list} on queue {queue}: {last} of {} operations done", n.BreadcrumbCount);
-        let from = last.saturating_sub(BEFORE);
-        let to = (last + AFTER + 1).min(n.BreadcrumbCount);
-        for i in from..to {
-            // SAFETY: `i` < BreadcrumbCount, the history's length.
-            let op = unsafe { *n.pCommandHistory.add(i as usize) };
-            let mark = if i == last { "  <- stopped here" } else { "" };
-            // SAFETY: the node's contexts, `BreadcrumbContextsCount` of them.
-            let ctx = unsafe { context(n, i) };
-            let _ = writeln!(out, "  [{i}] {}{ctx}{mark}", op_name(op));
-        }
-        let notes = notes_of(&list);
-        if !notes.is_empty() {
-            let _ = writeln!(out, "  works recorded in {list} (draw markers), in order:");
-            for n in notes {
-                let _ = writeln!(out, "    {n}");
-            }
-        }
+        // SAFETY: the history holds `BreadcrumbCount` operations, alive with the device.
+        let history = unsafe { std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize) };
+        // SAFETY: the node's contexts, `BreadcrumbContextsCount` of them.
+        let contexts: Vec<String> = (0..n.BreadcrumbCount).map(|i| unsafe { context(n, i) }).collect();
+        list_lines(out, history, last, &contexts, &notes_of(&list));
     }
     let _ = writeln!(out, "breadcrumbs: {lists} lists, {finished} finished, {shown} shown");
+}
+
+/// The operations of an unfinished list around `last`, the one it stopped at: each with
+/// its breadcrumb context string (`contexts`, by operation), and each marker with the
+/// note recorded for it. The draw markers (`vcs-gpu-front`'s `marker`) are the list's
+/// only markers, one per work in recording order, so the k-th marker of the history is
+/// the list's k-th note. Pure, for testing.
+fn list_lines(out: &mut String, history: &[D3D12_AUTO_BREADCRUMB_OP], last: u32, contexts: &[String], notes: &[String]) {
+    let is_marker = |o: &D3D12_AUTO_BREADCRUMB_OP| *o == D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    // The note of the marker at `at`.
+    let note_at = |at: usize| notes.get(history[..at].iter().filter(|o| is_marker(o)).count());
+    let count = history.len() as u32;
+    let from = last.saturating_sub(BEFORE);
+    let to = (last + AFTER + 1).min(count);
+    for i in from..to {
+        let op = history[i as usize];
+        let stop = if i == last { "  <- stopped here" } else { "" };
+        let ctx = contexts.get(i as usize).map_or("", String::as_str);
+        let note = if is_marker(&op) {
+            note_at(i as usize).map_or_else(String::new, |t| format!(": {t}"))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "  [{i}] {}{ctx}{note}{stop}", op_name(op));
+    }
+    // The work the list stopped in: the last marker at or before the stop.
+    let end = (last as usize + 1).min(history.len());
+    if let Some(t) = history[..end].iter().rposition(is_marker).and_then(note_at) {
+        let _ = writeln!(out, "  stopped in the work: {t}");
+    }
 }
 
 /// # Safety
@@ -385,15 +402,47 @@ mod tests {
         note("s2.0.0", "other");
         note("s1.0.0", "second");
         assert_eq!(notes_of("s1.0.0"), ["first", "second"]);
+        // The name as the debug layer gives it back.
+        assert_eq!(notes_of("s1.0.0 (debug layer indirect)"), ["first", "second"]);
         assert!(notes_of("s9.0.0").is_empty());
         for k in 0..MAX_NOTES {
             note("s3.0.0", &k.to_string());
         }
-        // The oldest went first; a list prints its last ones.
+        // The oldest went first.
         assert!(notes_of("s1.0.0").is_empty());
-        let last = notes_of("s3.0.0");
-        assert_eq!(last.len(), NOTES_PER_LIST);
-        assert_eq!(last.last().map(String::as_str), Some(&*(MAX_NOTES - 1).to_string()));
+        let all = notes_of("s3.0.0");
+        assert_eq!(all.len(), MAX_NOTES);
+        assert_eq!(all.last().map(String::as_str), Some(&*(MAX_NOTES - 1).to_string()));
+    }
+
+    /// The report of a list stopped at a draw prints each marker's note and names the
+    /// work it stopped in, with no context strings from the runtime.
+    #[test]
+    fn the_report_prints_each_markers_note_and_the_work_stopped_in() {
+        use D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST as BEGIN;
+        use D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW as CLEAR;
+        use D3D12_AUTO_BREADCRUMB_OP_DISPATCH as DISPATCH;
+        use D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED as INDEXED;
+        use D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED as DRAW;
+        use D3D12_AUTO_BREADCRUMB_OP_SETMARKER as MARK;
+        let history = [BEGIN, MARK, DISPATCH, CLEAR, MARK, DRAW, MARK, DRAW, MARK, INDEXED, MARK, INDEXED, MARK, INDEXED];
+        let notes: Vec<String> = ["dispatch p1", "draw p2", "draw p3", "indexed p4", "indexed p5 table ring", "indexed p6"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut out = String::new();
+        list_lines(&mut out, &history, 11, &[], &notes);
+        assert!(out.contains("  [4] SetMarker: draw p2\n"), "{out}");
+        assert!(out.contains("  [10] SetMarker: indexed p5 table ring\n"), "{out}");
+        assert!(out.contains("  [11] DrawIndexedInstanced  <- stopped here\n"), "{out}");
+        assert!(out.contains("  [12] SetMarker: indexed p6\n"), "{out}");
+        assert!(out.contains("  stopped in the work: indexed p5 table ring\n"), "{out}");
+        // Context strings, when the runtime keeps them, still show; no notes, no work.
+        let contexts: Vec<String> = (0..history.len()).map(|i| if i == 10 { " \"ctx\"".into() } else { String::new() }).collect();
+        let mut out = String::new();
+        list_lines(&mut out, &history, 11, &contexts, &[]);
+        assert!(out.contains("  [10] SetMarker \"ctx\"\n"), "{out}");
+        assert!(!out.contains("stopped in the work"), "{out}");
     }
 
     #[test]
