@@ -1510,7 +1510,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 _ => merged.push(s),
             }
         }
-        let same = if merged.len() > 1 && self.cfg.fresh_by_compare {
+        // The compare reads `buf` between the runs: only a whole read-back has those bytes.
+        let same = if merged.len() > 1 && self.cfg.fresh_by_compare && self.card.read_back_is_whole() {
             self.same_as_card(over, buf, landed, merged.len())
         } else {
             None
@@ -2859,6 +2860,57 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// As above, on a card that reads back only the bytes it changed (the device's card
+    /// finding the changes itself): the bytes between the runs are not the card's, so
+    /// they are not compared. A title store in flight that wrote zeros there (the value
+    /// such a read-back has between the runs) is not taken for the card's.
+    #[test]
+    fn a_landing_read_back_in_part_is_not_compared_between_its_runs() {
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        m.card_mut().touch_stride = 2;
+        m.card_mut().changed_only = true;
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.set_attrs(
+            block,
+            Attrs {
+                gpu: GpuAccess::ReadWrite,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        m.submit_with_unnamed(
+            &Submission {
+                fence: Fence(1),
+                writes: vec![buf],
+                ..Submission::default()
+            },
+            &[buf],
+        )
+        .unwrap();
+        // Bytes 2..4, a run the card does not touch: the title stores zeros.
+        let phys = |a, b| PhysSpan::new(Backing::Section(1), s(a, b));
+        m.cpu_write(s(buf.start + 2, buf.start + 4), 200).unwrap();
+        m.title_mut().pages.write(phys(2, 4), &[0, 0]);
+        let before = m.stats();
+        m.retire(Fence(1)).unwrap();
+        let st = m.stats();
+        assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
+        assert_eq!(st.fresh_by_compare, before.fresh_by_compare, "no compare");
+        assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
+        assert!(m.is_fresh(phys(0, 2)) && m.is_fresh(phys(4, 6)));
+        let mut got = [9u8; 2];
+        m.title_mut().pages.read(phys(2, 4), &mut got);
+        assert_eq!(got, [0, 0], "the title's store stays");
     }
 
     /// A card write into a section the title sees through `views` (each `(address,

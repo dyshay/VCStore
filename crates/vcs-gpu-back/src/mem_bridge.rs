@@ -164,6 +164,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         self.inner.changed(fence, from)
     }
 
+    fn read_back_is_whole(&self) -> bool {
+        self.inner.read_back_is_whole()
+    }
+
     fn release(&mut self, fence: Fence) {
         self.inner.release(fence);
     }

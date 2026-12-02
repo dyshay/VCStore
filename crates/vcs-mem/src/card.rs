@@ -256,6 +256,13 @@ pub trait CardMemory {
     /// card rewrote with the value they had are not told apart (a CPU store there raced
     /// the card; the console does not define which one wins).
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError>;
+    /// Whether [`read_back`](Self::read_back) of a write gives every byte as the
+    /// submission left it (the default), or only those [`changed`](Self::changed) names
+    /// (the card found the changes itself and brought back only those): then `mem` reads
+    /// nothing else of the buffer it is given.
+    fn read_back_is_whole(&self) -> bool {
+        true
+    }
     /// `mem` has landed what submission `fence` wrote; its readback space may be reused.
     fn release(&mut self, fence: Fence);
     /// The card's current bytes at `from`; every submission that wrote them has passed.
@@ -289,6 +296,9 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     }
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
         (**self).changed(fence, from)
+    }
+    fn read_back_is_whole(&self) -> bool {
+        (**self).read_back_is_whole()
     }
     fn release(&mut self, fence: Fence) {
         (**self).release(fence);
@@ -604,6 +614,9 @@ pub struct FakeCard {
     /// write (those whose number, counted by physical offset, is even), as a shader
     /// writing part of a buffer bound whole does.
     pub touch_stride: u64,
+    /// `read_back` gives only the bytes `changed` names (zeros elsewhere), as a card that
+    /// finds the changes itself does ([`CardMemory::read_back_is_whole`]).
+    pub changed_only: bool,
     /// Per submission: each target, the parts of it the submission wrote, and its bytes
     /// after the submission.
     snapshots: HashMap<Fence, Vec<Snapshot>>,
@@ -719,14 +732,26 @@ impl CardMemory for FakeCard {
             .snapshots
             .get(&fence)
             .ok_or(MemError::Card("no readback for this fence"))?;
-        let (target, _, bytes) = snap
+        let (target, parts, bytes) = snap
             .iter()
             .rev()
             .find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
             .ok_or(MemError::Card("not written by this submission"))?;
         let at = (from.span.start - target.span.start) as usize;
         out.copy_from_slice(&bytes[at..at + out.len()]);
+        if self.changed_only {
+            let mut kept = vec![0; out.len()];
+            for p in parts.iter().filter_map(|p| p.intersect(from.span)) {
+                let r = (p.start - from.span.start) as usize..(p.end - from.span.start) as usize;
+                kept[r.clone()].copy_from_slice(&out[r]);
+            }
+            out.copy_from_slice(&kept);
+        }
         Ok(())
+    }
+
+    fn read_back_is_whole(&self) -> bool {
+        !self.changed_only
     }
 
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
