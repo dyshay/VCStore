@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::core::PCSTR;
 
-use crate::binding::{self, Binding, RootView, ViewKind, ViewUse};
+use crate::binding::{self, Binding, RootView, TableAsk, ViewKind, ViewUse};
 use crate::encode::{HostCommands, Skip};
 use crate::stream::{Bind, Call, DepthView, PipelineId, RootSigId, RootValue, SignatureId, TargetView};
 use crate::work::{State, Work};
@@ -74,11 +74,21 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The host handle of the title's descriptor table `handle`, bound at root `slot`
     /// (pipelines with no [`Binding`]).
     fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE>;
-    /// The byte offset of descriptor table `handle` in its heap, that heap being the view
-    /// heap the host's lists are opened with, in the title's order (translated shaders
-    /// index it directly). Default: no such heap.
-    fn table_offset(&self, _handle: u64) -> Result<u32, Skip> {
+    /// The byte offset, in the view heap the host's lists are opened with, of descriptor
+    /// table `handle` read and written as `ask` says (translated shaders index that heap
+    /// directly): in the title's order where the host mirrors the title's heap in place,
+    /// else a table of the host's own, whose hold on the host's slots is pushed to `held`
+    /// (given its fence when the list is submitted). Default: no such heap.
+    fn table_offset(&self, _handle: u64, _ask: &TableAsk, _held: &mut Vec<u64>) -> Result<u32, Skip> {
         Err(Skip::Missing("the title's view heap on the host"))
+    }
+    /// A one-view table in the view heap the lists are opened with, of the title's buffer
+    /// at `address` (to the end of the title resource that holds it) as a root view of
+    /// `kind` takes it: bound from the 16-byte boundary below `address` if `biased` (the
+    /// shader adds the rest). Its hold on the host's slot is pushed to `held`. Default:
+    /// none.
+    fn root_table(&self, _kind: ViewKind, _address: u64, _biased: bool, _held: &mut Vec<u64>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, Skip> {
+        Err(Skip::Missing("a one-view table for a root view (the title's view heap on the host)"))
     }
     /// The descriptor at title address `at` (a slot of the title's view heap) is written
     /// through by a shader: its host view must take writes. Default: nothing.
@@ -100,16 +110,24 @@ pub trait HostObjects: Send + Sync + 'static {
 /// The reason a work is skipped when title memory is not on the card.
 pub const NO_CARD_COPY: Skip = Skip::Missing("title memory on the card");
 
-/// [`binding::Values`] through the host objects.
-struct ValuesOf<'a, O>(&'a O);
+/// [`binding::Values`] through the host objects, keeping the holds of the tables made.
+struct ValuesOf<'a, O>(&'a O, std::cell::RefCell<&'a mut Vec<u64>>);
 
 impl<O: HostObjects> binding::Values for ValuesOf<'_, O> {
-    fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
-        self.0.table_offset(handle)
+    fn table_offset(&self, handle: u64, ask: &TableAsk) -> Result<u32, Skip> {
+        self.0.table_offset(handle, ask, &mut self.1.borrow_mut())
     }
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
         self.0.gpu_address(addr).ok_or(NO_CARD_COPY)
     }
+}
+
+/// Where a root view of a translated pipeline is bound.
+enum RootAt {
+    /// A root descriptor at this host address.
+    Address(u64),
+    /// A one-view table.
+    Table(D3D12_GPU_DESCRIPTOR_HANDLE),
 }
 
 /// Render-target views in a heap of this module.
@@ -417,8 +435,9 @@ impl<O: HostObjects> D3d12Commands<O> {
     }
 
     /// Sets the pipeline, its root signature and the root arguments of `bind`; returns
-    /// the pipeline's binding (`None`: the title's slots are the host's parameters).
-    fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind) -> Result<Option<Arc<Binding>>, Skip> {
+    /// the pipeline's binding (`None`: the title's slots are the host's parameters). The
+    /// holds of the host tables made for it go to `held`.
+    fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, held: &mut Vec<u64>) -> Result<Option<Arc<Binding>>, Skip> {
         let o = &self.objects;
         let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
         let pipeline = o.pipeline(pipeline)?;
@@ -448,7 +467,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             list.SetPipelineState(&pipeline.pso);
         }
         match &binding {
-            Some(b) => self.translated(list, state, bind, b)?,
+            Some(b) => self.translated(list, state, bind, b, held)?,
             None => self.plain(list, state, bind)?,
         }
         Ok(binding)
@@ -496,19 +515,20 @@ impl<O: HostObjects> D3d12Commands<O> {
 
     /// The title's root arguments where the translated shaders read them: each stage's
     /// user data, and its root views ([`binding`]).
-    fn translated(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, b: &Binding) -> Result<(), Skip> {
+    fn translated(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, b: &Binding, held: &mut Vec<u64>) -> Result<(), Skip> {
         let o = &self.objects;
         let compute = bind == Bind::Compute;
         let args = state.root_args(bind);
         // Everything is found before anything is set: a work skipped records nothing
-        // but its pipeline.
+        // but its pipeline (the host tables made before the skip are still held, and
+        // given their fence with the list's).
         let mut stages = Vec::with_capacity(b.stages.len());
         for stage in &b.stages {
-            let values = binding::user_values(stage, args, &ValuesOf(o))?;
+            let values = binding::user_values(stage, args, &ValuesOf(o, std::cell::RefCell::new(&mut *held)))?;
             let views = stage
                 .views
                 .iter()
-                .map(|v| Ok((v, self.root_view(args, v)?)))
+                .map(|v| Ok((v, self.root_view(args, v, held)?)))
                 .collect::<Result<Vec<_>, Skip>>()?;
             stages.push((stage.user, values, views));
         }
@@ -531,17 +551,27 @@ impl<O: HostObjects> D3d12Commands<O> {
                     }
                 }
             }
-            for (v, gpu) in views {
-                set_view(list, compute, v.kind, v.param, gpu);
+            for (v, at) in views {
+                match at {
+                    RootAt::Address(gpu) => set_view(list, compute, v.kind, v.param, gpu),
+                    // SAFETY: an open list; a handle in the heap the list is opened with.
+                    RootAt::Table(t) => unsafe {
+                        if compute {
+                            list.SetComputeRootDescriptorTable(v.param, t);
+                        } else {
+                            list.SetGraphicsRootDescriptorTable(v.param, t);
+                        }
+                    },
+                }
             }
         }
         Ok(())
     }
 
-    /// The host address a root view of a translated pipeline is bound at.
-    fn root_view(&self, args: &std::collections::BTreeMap<u32, RootValue>, v: &RootView) -> Result<u64, Skip> {
+    /// Where a root view of a translated pipeline is bound.
+    fn root_view(&self, args: &std::collections::BTreeMap<u32, RootValue>, v: &RootView, held: &mut Vec<u64>) -> Result<RootAt, Skip> {
         let address = match v.use_ {
-            ViewUse::Ours(gpu) => return Ok(gpu),
+            ViewUse::Ours(gpu) => return Ok(RootAt::Address(gpu)),
             ViewUse::Unsupported(what) => return Err(Skip::Unsupported(what)),
             ViewUse::Title => match args.get(&v.slot) {
                 Some(RootValue::Cbv(a) | RootValue::Srv(a) | RootValue::Uav(a)) => *a,
@@ -549,14 +579,14 @@ impl<O: HostObjects> D3d12Commands<O> {
             },
         };
         if v.table {
-            // A one-view table needs a slot in the shader-visible heap the lists are
-            // opened with, which `desc` fills.
-            return Err(Skip::Missing("a one-view table for a root view (the title's view heap on the host)"));
+            // A one-view table: a slot in the shader-visible heap the lists are opened
+            // with, which `desc` fills.
+            return self.objects.root_table(v.kind, address, v.biased, held).map(RootAt::Table);
         }
         let gpu = self.objects.gpu_address(address).ok_or(NO_CARD_COPY)?;
         // Raw read-write views, and biased ones, from the 16 bytes below; the shader adds
         // the rest.
-        Ok(if v.biased || v.kind == ViewKind::Uav { gpu & !15 } else { gpu })
+        Ok(RootAt::Address(if v.biased || v.kind == ViewKind::Uav { gpu & !15 } else { gpu }))
     }
 
     /// Graphics state, targets included; `then` records the draw while the target heap
@@ -567,9 +597,10 @@ impl<O: HostObjects> D3d12Commands<O> {
         list: &ID3D12GraphicsCommandList,
         state: &State,
         indexed: bool,
+        held: &mut Vec<u64>,
         then: impl FnOnce(),
     ) -> Result<(), Skip> {
-        let layout = self.roots(list, state, Bind::Graphics)?;
+        let layout = self.roots(list, state, Bind::Graphics, held)?;
         let (topology, exact) = binding::host_topology(state.topology);
         if !exact {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -810,8 +841,8 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         self.objects.table_spans(&args)
     }
 
-    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
-        self.record_work(host, rec, work)
+    fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access], held: &mut Vec<u64>) -> Result<(), Skip> {
+        self.record_work(host, rec, work, held)
     }
 
     fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
@@ -821,7 +852,7 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
 
 impl<O: HostObjects> D3d12Commands<O> {
     #[allow(clippy::too_many_lines)]
-    fn record_work(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work) -> Result<(), Skip> {
+    fn record_work(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, held: &mut Vec<u64>) -> Result<(), Skip> {
         if matches!(
             work.op,
             Call::Dispatch { .. } | Call::DispatchX { .. } | Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }
@@ -838,7 +869,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 if [x, y, z].iter().any(|&n| n > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
                     return Err(Skip::Unsupported("more groups in one dimension than the host runs"));
                 }
-                self.roots(list, state, Bind::Compute)?;
+                self.roots(list, state, Bind::Compute, held)?;
                 // SAFETY: an open list with its compute state set just now.
                 unsafe { list.Dispatch(x, y, z) };
             }
@@ -849,7 +880,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 first_instance,
             } => {
                 // SAFETY: as above, with the graphics state set by `graphics`.
-                self.graphics(host, list, state, false, || unsafe {
+                self.graphics(host, list, state, false, held, || unsafe {
                     list.DrawInstanced(vertices, instances, first_vertex, first_instance);
                 })?;
             }
@@ -861,7 +892,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 first_instance,
             } => {
                 // SAFETY: as above.
-                self.graphics(host, list, state, true, || unsafe {
+                self.graphics(host, list, state, true, held, || unsafe {
                     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
                 })?;
             }
@@ -892,12 +923,12 @@ impl<O: HostObjects> D3d12Commands<O> {
                 };
                 match work.bind {
                     Some(Bind::Compute) => {
-                        self.roots(list, state, Bind::Compute)?;
+                        self.roots(list, state, Bind::Compute, held)?;
                         run();
                     }
                     Some(Bind::Graphics) => {
                         let indexed = state.index.is_some();
-                        self.graphics(host, list, state, indexed, run)?;
+                        self.graphics(host, list, state, indexed, held, run)?;
                     }
                     None => return Err(Skip::Unsupported("an indirect signature with no draw or dispatch")),
                 }

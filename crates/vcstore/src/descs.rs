@@ -25,6 +25,22 @@
 //!   bookkeeping ("always copy", `--mem-oracle`), or while `mem` does not map all of the
 //!   heap, the heap is read whole at every check.
 //!
+//! - **Tables outside the direct region** (the title's heap has more slots than the host's
+//!   heap mirrors in place): when the encoder records a work that binds one, its entries
+//!   are read from title memory (as they are at recording, which is after the title's
+//!   own submission of the work), checked and made into host views as the direct ones
+//!   are, in a run of the host heap's ring (`vcs_desc::DescHeap::table_held`); the work
+//!   binds the table at the run's offset. As many entries as the programs' ranges say
+//!   (`vcs_gpu_front::binding::TableAsk`), else [`TABLE_CAP`] (counted: "capped"). The
+//!   run is held until the list's submission is known: the segment carries the hold
+//!   (`MemUse::tables`), [`DescBridge`] gives it the submission's fence, and the lander's
+//!   landed prefix frees it ([`DescRun::retire`]). A table with the same entries made
+//!   recently is bound again instead.
+//! - **One-view tables for root views** (a root read-only or read-write view the host
+//!   binds as a table, whose size bounds the shader's accesses): a raw view of the title
+//!   resource holding the address, from it (or from the 16 bytes below, for a biased
+//!   one) to the resource's end, in a run of the same ring ([`DescRun::root_table`]).
+//!
 //! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own), and
 //! descriptor tables bound by pipelines with no translation's binding (every title
 //! pipeline is translated).
@@ -38,13 +54,18 @@ use vcs_desc::{DescHeap, HeapId, Layout, TitleHeap};
 use vcs_gpu_back::card::{CardResolve, CardShared, Images, Textures};
 use vcs_gpu_back::d3d12::D3d12Host;
 use vcs_gpu_back::{MemBridge, MemUse, ResKind};
+use vcs_gpu_front::binding::TableAsk;
 use vcs_gpu_front::{Objects, Skip};
 use vcs_graph::{TimeSource, WriteLabel};
 use vcs_mem::{Backing, Guards, PhysSpan, SharedMem, Span, Staging, TitleMemory};
-use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device};
+use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device};
 
 /// Staging views (made once per content, copied into the visible heap).
 const STAGING: u32 = 1 << 18;
+
+/// Entries a table outside the direct region is made with when its programs' ranges do
+/// not say how many they read (a range not declared, or unbounded).
+pub const TABLE_CAP: u32 = 64;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -126,6 +147,23 @@ struct Inner {
     direct: Option<u64>,
     checks: u64,
     busy: Duration,
+    tables: TableCounters,
+}
+
+/// The encoder's tables outside the direct region and one-view tables, for the line.
+#[derive(Default)]
+struct TableCounters {
+    /// Tables bound from the ring.
+    ring: u64,
+    /// Of them, made with [`TABLE_CAP`] entries (their programs' ranges did not say).
+    capped: u64,
+    /// Entries asked for past the title heap's end (left out).
+    past_end: u64,
+    /// One-view tables bound.
+    one_view: u64,
+    /// Asks refused: the ring was full; the table lies in no view heap of the title's.
+    full: u64,
+    outside: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the state is used under its mutex only.
@@ -135,8 +173,9 @@ unsafe impl Send for Inner {}
 pub struct DescRun {
     inner: Mutex<Inner>,
     told: Mutex<Vec<Told>>,
-    /// The direct heap: its base and the slots that lie in the direct region.
-    direct: RwLock<Option<(u64, u32)>>,
+    /// The direct heap: its base, the slots that lie in the direct region, and all its
+    /// slots.
+    direct: RwLock<Option<(u64, u32, u32)>>,
     layout: Layout,
     visible: ID3D12DescriptorHeap,
     /// The back end's host: its fills of the read-only textures' copies, for the line.
@@ -211,6 +250,7 @@ impl DescRun {
                 direct: None,
                 checks: 0,
                 busy: Duration::ZERO,
+                tables: TableCounters::default(),
             }),
             told: Mutex::new(Vec::new()),
             direct: RwLock::new(None),
@@ -226,21 +266,119 @@ impl DescRun {
         self.visible.clone()
     }
 
-    /// The byte offset of descriptor table `handle` in the direct heap, in the title's
-    /// order (its slots are at their own index on the host).
+    /// The byte offset, in the host's view heap, of descriptor table `handle` read and
+    /// written as `ask` says: in the title's order when it lies in the direct region
+    /// (and, if its length is known, ends there), else a table made in the ring, whose
+    /// hold is pushed to `held` (module documentation).
     ///
     /// # Errors
-    /// If the table is not in the direct heap's part that lies in the direct region.
-    pub fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
-        let Some((base, slots)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
+    /// If there is no direct heap yet, the table lies in no view heap of the title's, or
+    /// the ring has no room.
+    pub fn table_offset(&self, handle: u64, ask: &TableAsk, held: &mut Vec<u64>) -> Result<u32, Skip> {
+        const SLOT: u64 = vcs_desc::heap::VIEW_SLOT_BYTES;
+        let Some((base, direct, all)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else {
             return Err(Skip::Missing("the title's view heap on the host (none made yet)"));
         };
-        let end = base + u64::from(slots) * vcs_desc::heap::VIEW_SLOT_BYTES;
-        if (base..end).contains(&handle) {
-            u32::try_from(handle - base).map_err(|_| Skip::Unsupported("a descriptor table past 4 GiB of its heap"))
-        } else {
-            Err(Skip::Missing("a descriptor table outside the direct region of the title's view heap"))
+        let Some(first) = handle.checked_sub(base).map(|b| b / SLOT).filter(|&i| i < u64::from(all)) else {
+            lock(&self.inner).tables.outside += 1;
+            return Err(Skip::Missing("a descriptor table in no shader-visible view heap of the title's"));
+        };
+        if !(handle - base).is_multiple_of(SLOT) {
+            return Err(Skip::Unsupported("a descriptor table not at a slot's start"));
         }
+        let first = first as u32;
+        if first < direct && (!ask.exact || first + ask.entries <= direct) {
+            // In place (a table whose length is not known is taken to end in the
+            // direct region, as the title's heap is laid out).
+            return Ok(first * SLOT as u32);
+        }
+        let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(TABLE_CAP) };
+        let n = wanted.min(all - first);
+        let mut raw = vec![0u8; n as usize * SLOT as usize];
+        let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+        if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_err() {
+            return Err(Skip::Missing("a descriptor table outside the direct region that title memory does not hold"));
+        }
+        let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
+        // Textures written through an entry: written on the card from now on, as the
+        // direct region's (`writable`).
+        for &k in &ask.written {
+            if let Some(Ok(vcs_desc::View::Image(v))) = words.get(k as usize).map(|w| vcs_desc::decode_view(*w))
+                && let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address)
+            {
+                self.host.written_on_card(r);
+            }
+        }
+        let mut guard = lock(&self.inner);
+        let inner = &mut *guard;
+        inner.tables.past_end += u64::from(wanted - n);
+        match inner.heap.table_held(&words, &ask.written, &mut inner.host) {
+            Ok((run, slot, _)) => {
+                held.push(run.0);
+                inner.tables.ring += 1;
+                inner.tables.capped += u64::from(!ask.exact && ask.entries < TABLE_CAP);
+                Ok(slot * SLOT as u32)
+            }
+            Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
+        }
+    }
+
+    fn ring_error(counters: &mut TableCounters, e: vcs_desc::DescError) -> Skip {
+        if let vcs_desc::DescError::TableTooLarge(_) = e {
+            return Skip::Unsupported("a descriptor table longer than the host heap's ring");
+        }
+        counters.full += 1;
+        Skip::Missing("room in the host heap's ring for a table (the oldest still in use)")
+    }
+
+    /// A one-view table of the title's buffer at `address` (module documentation), as a
+    /// read-write view if `uav`, from the 16 bytes below `address` if `biased`; its hold
+    /// is pushed to `held`.
+    ///
+    /// # Errors
+    /// If no title resource holds `address`, an unbiased view does not start on 16 bytes
+    /// (a raw view's rule), or the ring has no room.
+    pub fn root_table(&self, uav: bool, address: u64, biased: bool, held: &mut Vec<u64>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, Skip> {
+        let at = if biased { address & !15 } else { address };
+        if !at.is_multiple_of(16) {
+            return Err(Skip::Unsupported("a one-view table for a root view not on 16 bytes"));
+        }
+        let Some((_, info)) = vcs_device::layer().registry.resource_at(address) else {
+            return Err(Skip::Missing("a title resource holding a root view's address"));
+        };
+        let bytes = info.span.end.saturating_sub(at).min(u64::from(u32::MAX) & !15) as u32;
+        let view = vcs_desc::View::Buffer(vcs_desc::BufferView {
+            address: at,
+            stride: 0,
+            records: bytes,
+            swizzle: vcs_desc::Sel::XYZW,
+            format: 0,
+            index_stride: 0,
+            add_tid: false,
+            swizzle_enable: 0,
+            oob_select: 3,
+        });
+        let usage = if uav { vcs_desc::Usage::UavRaw } else { vcs_desc::Usage::SrvRaw };
+        let mut guard = lock(&self.inner);
+        let inner = &mut *guard;
+        match inner.heap.one_view(view, usage, &mut inner.host) {
+            Ok((run, slot, _)) => {
+                held.push(run.0);
+                inner.tables.one_view += 1;
+                Ok(inner.host.gpu(slot))
+            }
+            Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
+        }
+    }
+
+    /// The submission of `seq` goes to the card, carrying the tables its works hold
+    /// (`MemUse::tables`): they live until it has passed.
+    pub fn submitted(&self, seq: u64, tables: &[u64]) {
+        if tables.is_empty() {
+            return;
+        }
+        let runs: Vec<vcs_desc::RunId> = tables.iter().map(|&r| vcs_desc::RunId(r)).collect();
+        lock(&self.inner).heap.submitted(&runs, vcs_desc::Fence(seq));
     }
 
     /// A submission goes to the card: the title's heaps are checked.
@@ -275,7 +413,7 @@ impl DescRun {
                 tracing::info!(base = ?direct.map(|d| format_args!("{:#x}", d.0).to_string()), slots = ?direct.map(|d| d.2), "desc: the title's view heap the shaders index");
             }
             *self.direct.write().unwrap_or_else(PoisonError::into_inner) =
-                direct.map(|(b, _, n)| (b, n.min(self.layout.direct())));
+                direct.map(|(b, _, n)| (b, n.min(self.layout.direct()), n));
         }
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
@@ -297,7 +435,7 @@ impl DescRun {
     /// host fills a copy of it from title memory, is written on the card from now on (no
     /// longer filled again from title memory, which does not see the writes).
     pub fn writable(&self, at: u64) {
-        let Some((base, slots)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else { return };
+        let Some((base, slots, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else { return };
         let Some(i) = at.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else { return };
         if i >= u64::from(slots) {
             return;
@@ -338,8 +476,9 @@ impl DescRun {
     pub fn line(&self) -> String {
         let inner = lock(&self.inner);
         let c = inner.heap.counters();
+        let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; read-only textures {:?}, not filled {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -352,6 +491,20 @@ impl DescRun {
             c.beyond_direct,
             vcs_desc::d3d12::refusals(),
             vcs_desc::d3d12::unmade(),
+            t.ring,
+            c.held_made,
+            c.held_reused,
+            t.capped,
+            t.past_end,
+            t.one_view,
+            c.one_view_made,
+            c.one_view_reused,
+            inner.heap.ring_used(),
+            inner.heap.ring_capacity(),
+            inner.heap.ring_wraps(),
+            t.full,
+            c.ring_held,
+            t.outside,
             self.host.fill_counters(),
             self.host.fill_reasons()
         )
@@ -377,6 +530,7 @@ impl<B: MemBridge> MemBridge for DescBridge<B> {
     fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
         if let Some(d) = &self.desc {
             d.check();
+            d.submitted(seq, &memory.tables);
         }
         self.inner.submit(seq, memory, labels)
     }

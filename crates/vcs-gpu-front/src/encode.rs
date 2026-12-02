@@ -39,12 +39,15 @@ impl std::fmt::Display for Skip {
 /// Records works on a host.
 pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// Records `work`, whose sub-resources are already in the states `accesses` name.
+    /// The host tables made for it (held until the list's submission is known) are
+    /// pushed to `held`, whether it is recorded or skipped.
     fn record(
         &self,
         host: &H,
         rec: &mut H::Recording,
         work: &Work,
         accesses: &[Access],
+        held: &mut Vec<u64>,
     ) -> Result<(), Skip>;
 
     /// Title memory `work` reads that its words do not name: the buffers its descriptor
@@ -224,7 +227,11 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         let traced = vcs_mem::traced::on()
             && (vcs_mem::traced::hits_any(&w.memory.writes)
                 || vcs_mem::traced::hits_any(&w.memory.unnamed));
-        match self.commands.record(host, rec, &w, work.accesses) {
+        let mut held = Vec::new();
+        let recorded = self.commands.record(host, rec, &w, work.accesses, &mut held);
+        // The host tables made for it are given their fence with the segment's.
+        memory.tables.extend(held);
+        match recorded {
             Ok(()) => {
                 self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
@@ -273,6 +280,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             reads: w.memory.reads,
             writes: w.memory.writes,
             unnamed: w.memory.unnamed,
+            tables: Vec::new(),
         })
     }
 
@@ -297,6 +305,45 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Holds a host table for every work, and records only draws.
+    struct Holding;
+
+    impl HostCommands<vcs_gpu_back::fake::FakeHost> for Holding {
+        fn record(
+            &self,
+            _: &vcs_gpu_back::fake::FakeHost,
+            _: &mut vcs_gpu_back::fake::FakeRec,
+            work: &Work,
+            _: &[Access],
+            held: &mut Vec<u64>,
+        ) -> Result<(), Skip> {
+            held.push(held.len() as u64 + 40);
+            match work.op {
+                Call::Draw { .. } => Ok(()),
+                _ => Err(Skip::Missing("test")),
+            }
+        }
+    }
+
+    #[test]
+    fn the_tables_a_work_holds_reach_the_segment_recorded_or_skipped() {
+        use vcs_gpu_back::Host;
+        let host = vcs_gpu_back::fake::FakeHost::new(vcs_gpu_back::BarrierModel::Enhanced);
+        let mut rec = host.open(vcs_gpu_back::HostKind::Direct).expect("open");
+        let e = FrontEncoder::new(Holding);
+        let mut memory = MemUse::default();
+        for op in [
+            Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 },
+            Call::Dispatch { x: 1, y: 1, z: 1 },
+        ] {
+            let words = Work::words(&crate::work::State::default(), None, &op, &crate::work::Footprint::default());
+            let w = EncodeWork { segment: vcs_graph::SegmentId { submission: 1, position: 0, part: 0 }, queue: Queue::GRAPHICS, index: 0, words: &words, accesses: &[] };
+            e.encode(&host, &mut rec, &w, &mut memory);
+        }
+        assert_eq!(memory.tables, [40, 40]);
+        assert_eq!((e.counters().recorded, e.counters().skipped), (1, 1));
+    }
 
     #[test]
     fn works_are_counted_by_kind_and_skips_by_reason() {

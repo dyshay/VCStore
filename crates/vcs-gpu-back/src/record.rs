@@ -213,7 +213,14 @@ impl<H: Host, E: Encoder<H>> Translator for Recorder<H, E> {
                 unsupported,
                 error: None,
             },
-            Err(e) => Self::failed(kind, Some(work.id), e),
+            Err(e) => Recorded {
+                // The tables its works hold are still given their fence at submission.
+                memory: MemUse {
+                    tables: memory.tables,
+                    ..MemUse::default()
+                },
+                ..Self::failed(kind, Some(work.id), e)
+            },
         }
     }
 

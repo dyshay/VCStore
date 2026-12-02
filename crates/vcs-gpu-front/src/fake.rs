@@ -38,7 +38,7 @@ impl FakeCommands {
 }
 
 impl HostCommands<FakeHost> for FakeCommands {
-    fn record(&self, _: &FakeHost, rec: &mut FakeRec, work: &Work, accesses: &[Access]) -> Result<(), Skip> {
+    fn record(&self, _: &FakeHost, rec: &mut FakeRec, work: &Work, accesses: &[Access], _: &mut Vec<u64>) -> Result<(), Skip> {
         if self.refuse.is_some_and(|f| f(&work.op)) {
             return Err(Skip::Unsupported("refused by the test"));
         }

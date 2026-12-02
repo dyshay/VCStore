@@ -25,11 +25,16 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `writes` are bytes the commands name; `unnamed` are ranges a shader may write at
 /// addresses it computes (a read-write view from a root argument or a descriptor table),
 /// which `mem`'s safety rule makes class S and lands in full.
+///
+/// `tables` is not title memory: the host descriptor tables made for the segment's works
+/// while it was recorded (`vcs-desc`'s ring runs, held until the submission is known),
+/// given their fence when it goes to the card. `is_empty` does not look at it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemUse {
     pub reads: Vec<Span>,
     pub writes: Vec<Span>,
     pub unnamed: Vec<Span>,
+    pub tables: Vec<u64>,
 }
 
 impl MemUse {
@@ -314,6 +319,7 @@ mod tests {
             reads: vec![Span::new(0x10_0000, 0x10_0100)],
             writes: Vec::new(),
             unnamed: Vec::new(),
+            tables: Vec::new(),
         };
         let label = WriteLabel::set(0x10_8000, Width::W32, 0xABCD);
         let st = bridge.submit(1, &use_, &[]);
@@ -330,6 +336,7 @@ mod tests {
             reads: Vec::new(),
             writes: Vec::new(),
             unnamed: vec![Span::new(0x10_2000, 0x10_3000)],
+            tables: Vec::new(),
         };
         let _ = bridge.submit(3, &unnamed, &[]);
         bridge.passed(3, &[], &|_| 0);
@@ -702,6 +709,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                tables: Vec::new(),
             };
             let labels: Vec<WriteLabel> = if rng.below(3) == 0 {
                 vec![WriteLabel::set(A + 5 * PG + 8 * rng.below(16), Width::W64, seq)]

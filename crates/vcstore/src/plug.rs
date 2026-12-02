@@ -18,8 +18,9 @@
 //! over the title's window, so root views, vertex, index and constant buffers are bound
 //! at a fixed offset from their title address; an address outside the window skips its
 //! work); descriptor tables at their byte offset in the title's view heap, whose slots
-//! `vcs-desc` places on the host's heap at their own index ([`crate::descs`]). **Not
-//! yet:** host command signatures. Each work that needs something missing
+//! `vcs-desc` places on the host's heap at their own index, and tables outside the part
+//! the host mirrors so, and one-view tables for root views, made in the host heap's ring
+//! ([`crate::descs`]). **Not yet:** host command signatures. Each work that needs something missing
 //! is skipped and counted by reason (`vcs_gpu_front::EncodeStats`, in the run's 5-second
 //! line).
 
@@ -33,7 +34,9 @@ use vcs_gpu_back::d3d12::{D3d12Host, D3d12List, D3d12Rec};
 use vcs_gpu_back::pacing::Pacing;
 use vcs_gpu_back::record::EncodeWork;
 use vcs_gpu_back::{Encoder, MemUse};
-use vcs_gpu_front::binding::{Binding, RootView, StageBinding, UserWord, ViewKind, ViewUse, Word};
+use vcs_gpu_front::binding::{
+    Binding, RootView, StageBinding, TableAsk, TablePick, TableSpan, UserWord, ViewKind, ViewUse, Word,
+};
 use vcs_gpu_front::d3d12::{D3d12Commands, HostObjects, HostPipeline};
 use vcs_gpu_front::stream::{Bind, PipelineId, RootSigId, SignatureId};
 use vcs_gpu_front::{EncodeStats, FrontEncoder, Skip};
@@ -164,6 +167,22 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
                     .chain(s.uavs.iter().map(|v| view(v, ViewKind::Uav)))
                     .collect(),
                 table_uavs: s.table_uavs.iter().map(|&(slot, entry)| (u32::from(slot), entry)).collect(),
+                tables: s
+                    .tables
+                    .iter()
+                    .map(|t| TableSpan { slot: u32::from(t.slot), entries: t.entries, exact: t.exact })
+                    .collect(),
+                picks: s
+                    .picks
+                    .iter()
+                    .map(|p| TablePick {
+                        slot: u32::from(p.table_slot),
+                        constant_slot: u32::from(p.constant_slot),
+                        constant_dword: p.constant_dword,
+                        byte_offset: p.byte_offset,
+                        shift: p.shift,
+                    })
+                    .collect(),
             })
             .collect(),
         rects: l.rects,
@@ -271,11 +290,21 @@ impl HostObjects for TitleObjects {
     fn table(&self, _: Bind, _: u32, _: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         None
     }
-    fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
+    fn table_offset(&self, handle: u64, ask: &TableAsk, held: &mut Vec<u64>) -> Result<u32, Skip> {
         self.desc
             .as_ref()
             .ok_or(Skip::Missing("the title's view heap on the host"))?
-            .table_offset(handle)
+            .table_offset(handle, ask, held)
+    }
+    fn root_table(&self, kind: ViewKind, address: u64, biased: bool, held: &mut Vec<u64>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, Skip> {
+        let desc = self
+            .desc
+            .as_ref()
+            .ok_or(Skip::Missing("a one-view table for a root view (the title's view heap on the host)"))?;
+        match kind {
+            ViewKind::Srv | ViewKind::Uav => desc.root_table(kind == ViewKind::Uav, address, biased, held),
+            ViewKind::Cbv => Err(Skip::Unsupported("a constant buffer as a one-view table")),
+        }
     }
 }
 

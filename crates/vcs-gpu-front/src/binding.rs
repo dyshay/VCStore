@@ -14,6 +14,14 @@
 //!
 //! A pipeline with no [`Binding`] (made by the host for itself, or a test's) takes the
 //! title's root arguments at the same parameter indices.
+//!
+//! **How long a table is.** The console binds a table by its first descriptor; the
+//! program reads as far as its descriptor ranges go. The host needs the length when it
+//! makes a table of its own for one (a table outside the part of the title's heap it
+//! mirrors in place): [`StageBinding::tables`] says how many entries each table's
+//! programs read, and whether that is all of it ([`TableSpan::exact`]: every range's
+//! count is known), and [`StageBinding::picks`] the entries picked by a root constant,
+//! known at the draw ([`TableAsk`]).
 
 use std::collections::BTreeMap;
 
@@ -97,6 +105,75 @@ pub struct StageBinding {
     /// The descriptor-table entries the stage writes through: the title's root parameter
     /// of the table and the entry's index in it.
     pub table_uavs: Vec<(u32, u32)>,
+    /// How many entries of each table the stage's programs read (module notes).
+    pub tables: Vec<TableSpan>,
+    /// Entries of a table the programs pick with a root constant.
+    pub picks: Vec<TablePick>,
+}
+
+/// The entries of the descriptor table at `slot` a stage's programs read: the first
+/// `entries`, all of them if `exact` (else more may be read, through a range of unknown
+/// or unbounded count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSpan {
+    pub slot: u32,
+    pub entries: u32,
+    pub exact: bool,
+}
+
+/// An entry of the table at `slot` a program picks at byte
+/// `(constant << shift) + byte_offset` from the table's start, `constant` being dword
+/// `constant_dword` of the root constants at `constant_slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TablePick {
+    pub slot: u32,
+    pub constant_slot: u32,
+    pub constant_dword: u32,
+    pub byte_offset: u32,
+    pub shift: u8,
+}
+
+/// What the host is told of a table it is asked to bind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableAsk {
+    /// Entries the programs read at least.
+    pub entries: u32,
+    /// Whether that is all they read.
+    pub exact: bool,
+    /// The entries they write through, by index.
+    pub written: Vec<u32>,
+}
+
+impl StageBinding {
+    /// What the stage's programs read and write of the table at `slot`, with the root
+    /// arguments `args` (for the entries picked by a root constant). A table the
+    /// translation says nothing of: one entry at least, not exact.
+    #[must_use]
+    pub fn table_ask(&self, slot: u32, args: &BTreeMap<u32, RootValue>) -> TableAsk {
+        let span = self.tables.iter().find(|t| t.slot == slot);
+        let mut ask = TableAsk {
+            entries: span.map_or(1, |t| t.entries.max(1)),
+            exact: span.is_some_and(|t| t.exact),
+            written: self.table_uavs.iter().filter(|u| u.0 == slot).map(|u| u.1).collect(),
+        };
+        for p in self.picks.iter().filter(|p| p.slot == slot) {
+            let constant = match args.get(&p.constant_slot) {
+                Some(RootValue::Constants { offset, values }) => {
+                    p.constant_dword.checked_sub(*offset).and_then(|i| values.get(i as usize)).copied()
+                }
+                _ => None,
+            };
+            let byte = constant.and_then(|c| c.checked_shl(u32::from(p.shift))).and_then(|b| b.checked_add(p.byte_offset));
+            match byte {
+                Some(b) => ask.entries = ask.entries.max(b / 32 + 1),
+                None => ask.exact = false,
+            }
+        }
+        for &w in &ask.written {
+            ask.entries = ask.entries.max(w + 1);
+        }
+        ask
+    }
 }
 
 /// Where a host pipeline takes the title's root arguments.
@@ -112,9 +189,10 @@ pub struct Binding {
 
 /// What the user data needs that only the host knows.
 pub trait Values {
-    /// The byte offset of descriptor table `handle` in its heap, the heap being on the
-    /// host in the title's order.
-    fn table_offset(&self, handle: u64) -> Result<u32, Skip>;
+    /// The byte offset of descriptor table `handle` in the host's view heap, for programs
+    /// that read and write it as `ask` says: in the title's order where the host mirrors
+    /// the title's heap in place, else a table of the host's own.
+    fn table_offset(&self, handle: u64, ask: &TableAsk) -> Result<u32, Skip>;
     /// The host address of the card's copy of title address `addr`.
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip>;
 }
@@ -143,7 +221,7 @@ pub fn user_values(stage: &StageBinding, args: &BTreeMap<u32, RootValue>, host: 
                 _ => 0,
             },
             Word::Table => match args.get(&w.slot) {
-                Some(RootValue::Table(handle)) => host.table_offset(*handle)?,
+                Some(RootValue::Table(handle)) => host.table_offset(*handle, &stage.table_ask(w.slot, args))?,
                 _ => 0,
             },
             Word::Fixed(v) => v,
@@ -190,7 +268,7 @@ mod tests {
     struct Host;
 
     impl Values for Host {
-        fn table_offset(&self, handle: u64) -> Result<u32, Skip> {
+        fn table_offset(&self, handle: u64, _: &TableAsk) -> Result<u32, Skip> {
             (handle >= 0x1000).then(|| (handle - 0x1000) as u32).ok_or(Skip::Missing("heap"))
         }
         fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
@@ -218,6 +296,8 @@ mod tests {
             ],
             views: Vec::new(),
             table_uavs: Vec::new(),
+            tables: Vec::new(),
+            picks: Vec::new(),
         };
         let mut args = BTreeMap::new();
         // Constants set from dword 1 on: dword 0 unset reads 0, dword 2 is the second.
@@ -235,6 +315,8 @@ mod tests {
             words: vec![word(0, 0, 0, Word::Unsupported("title memory by address"))],
             views: Vec::new(),
             table_uavs: Vec::new(),
+            tables: Vec::new(),
+            picks: Vec::new(),
         };
         assert_eq!(
             user_values(&stage, &BTreeMap::new(), &Host),
@@ -245,10 +327,37 @@ mod tests {
             words: vec![word(0, 0, 0, Word::Table)],
             views: Vec::new(),
             table_uavs: Vec::new(),
+            tables: Vec::new(),
+            picks: Vec::new(),
         };
         let mut args = BTreeMap::new();
         args.insert(0, RootValue::Table(0x10));
         assert_eq!(user_values(&table, &args, &Host), Err(Skip::Missing("heap")));
+    }
+
+    #[test]
+    fn a_table_ask_takes_its_spans_picks_and_writes() {
+        let stage = StageBinding {
+            table_uavs: vec![(1, 6), (2, 0)],
+            tables: vec![TableSpan { slot: 1, entries: 4, exact: true }, TableSpan { slot: 3, entries: 2, exact: false }],
+            picks: vec![TablePick { slot: 3, constant_slot: 0, constant_dword: 1, byte_offset: 64, shift: 5 }],
+            ..StageBinding::default()
+        };
+        let mut args = BTreeMap::new();
+        // Written entry 6 lengthens table 1; still all its programs read.
+        assert_eq!(stage.table_ask(1, &args), TableAsk { entries: 7, exact: true, written: vec![6] });
+        // Nothing known of table 2 but its written entry.
+        assert_eq!(stage.table_ask(2, &args), TableAsk { entries: 1, exact: false, written: vec![0] });
+        // A pick whose constant is not set: not exact.
+        assert_eq!(stage.table_ask(3, &args).entries, 2);
+        // Constant 9: byte (9 << 5) + 64 = 352, entry 11.
+        args.insert(0, RootValue::Constants { offset: 0, values: vec![0, 9] });
+        assert_eq!(stage.table_ask(3, &args), TableAsk { entries: 12, exact: false, written: Vec::new() });
+        let exact_pick = StageBinding {
+            tables: vec![TableSpan { slot: 3, entries: 2, exact: true }],
+            ..stage
+        };
+        assert!(exact_pick.table_ask(3, &args).exact);
     }
 
     #[test]

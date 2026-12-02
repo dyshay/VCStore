@@ -165,7 +165,7 @@ fn copies_fills_and_clears_reach_the_card() {
         binding: None,
     });
     let rec = |w: Work| {
-        rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+        rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
     };
     // Fill title memory, copy it into a resource, that resource into another, and back
     // into title memory further on.
@@ -284,7 +284,7 @@ fn a_dispatch_writes_title_memory_through_its_root_view() {
         state.apply(&c);
     }
     let w = work(Some(Bind::Compute), state, Call::Dispatch { x: 2, y: 1, z: 1 });
-    rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
     let bytes = rig.read_buffer(&memory, 0x200, 128 * 4);
     for i in 0..128u32 {
         let v = u32::from_le_bytes(bytes[4 * i as usize..4 * i as usize + 4].try_into().unwrap());
@@ -356,7 +356,7 @@ fn a_draw_fills_its_render_target() {
         state.apply(&c);
     }
     let w = work(Some(Bind::Graphics), state, Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 });
-    rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
     let pixels = read_texture(&rig, &rt, 16, 16);
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255]);
@@ -541,7 +541,7 @@ fn clears_of_title_targets_are_recorded() {
             // The graph's barrier from the common state the title's resources start in.
             // SAFETY: an open list of ours; the resource is live.
             unsafe { r.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
-            commands.record(&rig.host, r, &w, &[]).expect("recorded");
+            commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded");
         });
     }
 }
@@ -669,6 +669,8 @@ fn test_host_binding(stages: &[&vcs_shader::emit::HostShader]) -> crate::binding
                     })
                     .collect(),
                 table_uavs: Vec::new(),
+                tables: Vec::new(),
+                picks: Vec::new(),
             })
             .collect(),
         rects: false,
@@ -706,7 +708,7 @@ fn a_translated_dispatch_writes_title_memory_through_a_root_uav() {
         Bind::Compute,
         &Call::Dispatch { x: 1, y: 1, z: 1 },
     );
-    rig.run(|r| commands.record(&rig.host, r, &w, &[]).expect("recorded"));
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
     let bytes = rig.read_buffer(&memory, 0x300, 8);
     assert_eq!(&bytes[..4], &0xA0A0_0001u32.to_le_bytes());
     assert_eq!(&bytes[4..], &0xB0B0_0002u32.to_le_bytes());
@@ -821,7 +823,7 @@ fn a_draw_with_user_data_fills_a_title_render_target() {
         // The graph's barrier from the common state the title's resources start in.
         // SAFETY: an open list of ours; the resource is live.
         unsafe { r.list.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
-        commands.record(&rig.host, r, &w, &[]).expect("recorded");
+        commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded");
     });
     let pixels = read_texture(&rig, &rt, 16, 16);
     assert_eq!(&pixels[..4], &[0, 255, 255, 255]);
@@ -855,6 +857,8 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
             words: Vec::new(),
             views: vec![RootView { slot: 3, param: 1, kind: ViewKind::Uav, table: false, biased: false, use_: ViewUse::Title }],
             table_uavs: Vec::new(),
+            tables: Vec::new(),
+            picks: Vec::new(),
         }],
         rects: false,
         mesh: false,
@@ -867,14 +871,14 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
     });
     let mut rec = rig.host.open(HostKind::Direct).expect("open");
     let pipeline_only = [Call::SetPipeline(PipelineId(1))];
-    assert_eq!(none.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[]), Err(Skip::Missing("pipeline")));
+    assert_eq!(none.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[], &mut Vec::new()), Err(Skip::Missing("pipeline")));
     let outside = [
         Call::SetPipeline(PipelineId(1)),
         Call::SetRoot { bind: Bind::Compute, slot: 3, value: RootValue::Uav(BASE + LEN + 64) },
     ];
-    assert_eq!(some.record(&rig.host, &mut rec, &dispatch(&outside), &[]), Err(NO_CARD_COPY));
+    assert_eq!(some.record(&rig.host, &mut rec, &dispatch(&outside), &[], &mut Vec::new()), Err(NO_CARD_COPY));
     assert_eq!(
-        some.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[]),
+        some.record(&rig.host, &mut rec, &dispatch(&pipeline_only), &[], &mut Vec::new()),
         Err(Skip::Missing("a root view the shader reads (not set)"))
     );
     drop(rig.host.close(rec).expect("close"));
