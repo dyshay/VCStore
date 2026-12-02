@@ -14,17 +14,32 @@
 //! being emulated) into an upload buffer laid out as the host texture's subresources, and
 //! copied in. The upload buffer is kept until the queue passes the copy.
 //!
-//! **Changes.** A copy is filled again when the title's bytes change: each submission
-//! reads and hashes, in turn, up to [`REFRESH_BYTES`] of the filled textures and fills
-//! again those whose bytes differ from the last fill's, so a texture the title loads or
-//! rewrites after its first use is seen within a few frames.
+//! **Changes.** A copy is filled again when the title's bytes change. A worker thread
+//! (`vcs-fill-check`) reads and hashes the filled textures in turn, a pass at most every
+//! [`PASS_EVERY`], off the submitting thread, and hands over those whose bytes differ
+//! from the last fill's (with the fill they were compared with). Before each submission,
+//! the submitting thread reads each one handed over again and fills it again if its
+//! bytes still differ (a fill made since the worker's read makes its result stale, and
+//! it is dropped). Copies found changed are then checked by the submitting thread itself
+//! at every submission until [`HOT`] checks find them unchanged (a texture the title
+//! writes every frame, as a video's). So a texture the title loads or rewrites after its
+//! first use is seen within one pass of the worker (a fraction of a second), as it was
+//! within a few submissions when the submitting thread hashed [`REFRESH_BYTES`] of them
+//! per submission: in both, a change is seen eventually, not before a given submission.
+//!
+//! **Hash** ([`digest`]): eight independent multiply-rotate lanes over 64-byte blocks,
+//! folded at the end. Each step is a bijection of its lane for a given word, and the fold
+//! is a bijection of each lane for the others, so bytes that differ in a single 8-byte
+//! word always give another hash (as the one-lane hash it replaces), and the lanes run in
+//! parallel instead of waiting on each other.
 //!
 //! **Not filled** (counted by reason): formats the host stands in for with another
 //! (other bytes per element), depth and stencil, multisampled textures, layouts the
 //! detiling does not address, and bytes the title has not mapped.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use vcs_formats::texture::{Dimension, Texture, TextureDesc, layout_swizzle};
 use vcs_graph::ResourceId;
@@ -41,8 +56,11 @@ use crate::BarrierModel;
 
 use super::{D3d12Host, buffer};
 
-/// Bytes of filled textures read and hashed per submission, to find changes.
+/// Bytes of filled textures the submitting thread read and hashed per submission, to
+/// find changes, before the worker ([`PASS_EVERY`]) took it over.
 pub const REFRESH_BYTES: u64 = 64 << 20;
+/// The worker starts a pass over the filled textures at most this often.
+pub const PASS_EVERY: Duration = Duration::from_millis(200);
 /// Bytes of first fills per submission (the rest go with the next ones).
 pub const FILL_BYTES: u64 = 512 << 20;
 
@@ -61,10 +79,19 @@ pub struct FillCounters {
     pub unsupported: u64,
     /// Fills put off: the title's bytes could not be read.
     pub unread: u64,
-    /// Filled copies checked for changes (hashed), their bytes, and those found changed.
+    /// Filled copies checked for changes (hashed) on the submitting thread, their bytes,
+    /// and those found changed.
     pub checked: u64,
     pub checked_bytes: u64,
     pub changed: u64,
+    /// The worker: passes, copies and bytes it hashed, its busy time, copies it found
+    /// changed, and of those, the ones a fill since its read made stale.
+    pub passes: u64,
+    pub worker_checked: u64,
+    pub worker_bytes: u64,
+    pub worker_ns: u64,
+    pub worker_changed: u64,
+    pub worker_stale: u64,
 }
 
 struct Entry {
@@ -74,6 +101,10 @@ struct Entry {
     skip: bool,
     /// The hash of the bytes last filled.
     digest: Option<u64>,
+    /// Its title bytes (known once filled).
+    bytes: u64,
+    /// Fills of it so far (a worker's result names the one it compared with).
+    fill_no: u64,
     /// Written on the card through a view: filled once (its first contents), never again.
     on_card: bool,
 }
@@ -83,7 +114,6 @@ struct State {
     entries: HashMap<ResourceId, Entry>,
     /// Copies made, in the order they are checked for changes.
     order: Vec<ResourceId>,
-    next: usize,
     /// Upload buffers until their copies have run: the buffer, the queue's fence, the
     /// value.
     uploads: Vec<(ID3D12Resource, ID3D12Fence, u64)>,
@@ -94,6 +124,21 @@ struct State {
     /// until [`HOT`] checks find them unchanged (a texture the title writes every frame,
     /// as a video's).
     hot: HashMap<ResourceId, u8>,
+    /// What the worker found changed: copy, the fill it compared with.
+    found: Vec<(ResourceId, u64)>,
+    /// The worker is running.
+    worker: bool,
+}
+
+/// A copy for the worker to hash: its address and bytes, the hash of its last fill and
+/// that fill's number.
+#[derive(Clone, Copy)]
+struct Job {
+    id: ResourceId,
+    address: u64,
+    bytes: u64,
+    digest: u64,
+    fill_no: u64,
 }
 
 /// Submissions a changed texture is checked at, unchanged, before it leaves the hot set.
@@ -111,23 +156,47 @@ impl State {
 
 /// The textures the card only reads, and their host copies (module documentation).
 #[derive(Default)]
-pub struct ReadOnly(Mutex<State>);
+pub struct ReadOnly(Arc<Mutex<State>>);
 
 // SAFETY: D3D12 objects are free-threaded; the state is used under its mutex.
 unsafe impl Send for ReadOnly {}
 // SAFETY: as above.
 unsafe impl std::marker::Sync for ReadOnly {}
 
-/// 64-bit hash of `bytes` (FNV-1a over 8-byte words; enough to see a change).
+/// Odd: multiplying by it is a bijection of the 64-bit words.
+const K: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// One step of a lane: a bijection of the lane for a given word (xor, multiply by an odd
+/// number, rotate), and of the word for a given lane.
+#[inline]
+const fn step(lane: u64, word: u64) -> u64 {
+    (lane ^ word).wrapping_mul(K).rotate_left(29)
+}
+
+/// 64-bit hash of `bytes`, to see a change (module documentation): eight lanes over
+/// 64-byte blocks, then the rest word by word into the first lane and byte by byte, then
+/// the lanes folded, each by a step. Bytes that differ in one 8-byte word always hash
+/// differently.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let (words, rest) = bytes.as_chunks::<8>();
-    for w in words {
-        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x0100_0000_01b3);
+    let mut lanes: [u64; 8] = std::array::from_fn(|i| 0xcbf2_9ce4_8422_2325 ^ (i as u64).wrapping_mul(K));
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for b in blocks {
+        let (words, _) = b.as_chunks::<8>();
+        for (lane, w) in lanes.iter_mut().zip(words) {
+            *lane = step(*lane, u64::from_le_bytes(*w));
+        }
     }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    let (words, tail) = rest.as_chunks::<8>();
+    for w in words {
+        lanes[0] = step(lanes[0], u64::from_le_bytes(*w));
+    }
+    for &b in tail {
+        lanes[1] = step(lanes[1], u64::from(b));
+    }
+    let mut h = bytes.len() as u64;
+    for lane in lanes {
+        h = step(h, lane);
     }
     h
 }
@@ -204,7 +273,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, on_card: false });
+        lock(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false });
     }
 
     /// The title released `id`.
@@ -225,16 +294,19 @@ impl ReadOnly {
     }
 
     /// What the fills did.
+    #[must_use]
     pub fn counters(&self) -> FillCounters {
         lock(&self.0).counters
     }
 
     /// Copies not filled, by reason: how many, and the first's description.
+    #[must_use]
     pub fn reasons(&self) -> Vec<(&'static str, u64, String)> {
         lock(&self.0).reasons.clone()
     }
 
     /// The description of a texture the card only reads, whose copy is not made yet.
+    #[must_use]
     pub fn to_make(&self, id: ResourceId) -> Option<TitleResourceDesc> {
         lock(&self.0).entries.get(&id).filter(|e| !e.made).map(|e| e.desc)
     }
@@ -248,6 +320,13 @@ impl ReadOnly {
             e.made = true;
             st.order.push(id);
             st.counters.made += 1;
+        }
+        if !st.worker {
+            st.worker = true;
+            let weak = Arc::downgrade(&self.0);
+            if std::thread::Builder::new().name("vcs-fill-check".into()).spawn(move || check_loop(&weak)).is_err() {
+                st.worker = false;
+            }
         }
     }
 
@@ -302,21 +381,18 @@ impl ReadOnly {
                 }
             }
         }
-        let mut checked = 0u64;
-        let n = st.order.len();
-        for _ in 0..n {
-            if checked >= REFRESH_BYTES {
-                break;
-            }
-            let i = st.next % n.max(1);
-            st.next = i + 1;
-            let id = st.order[i];
-            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else { continue };
+        // What the worker found changed: read again now, filled again if still changed
+        // (dropped if a fill since made its comparison stale).
+        let found = std::mem::take(&mut st.found);
+        for (id, fill_no) in found {
+            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card && e.fill_no == fill_no).and_then(|e| e.digest) else {
+                st.counters.worker_stale += 1;
+                continue;
+            };
             if todo.iter().any(|t| t.0 == id) {
                 continue;
             }
             if let Some((t, bytes, d)) = read(&mut st, id) {
-                checked += bytes.len() as u64;
                 st.counters.checked += 1;
                 st.counters.checked_bytes += bytes.len() as u64;
                 st.counters.changed += u64::from(d != old);
@@ -345,6 +421,8 @@ impl ReadOnly {
                     st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
                     if let Some(e) = st.entries.get_mut(&id) {
                         e.digest = Some(d);
+                        e.bytes = bytes.len() as u64;
+                        e.fill_no += 1;
                     }
                     st.counters.fills += 1;
                     st.counters.bytes += bytes.len() as u64;
@@ -377,6 +455,66 @@ impl ReadOnly {
             }
         }
     }
+}
+
+/// The worker (module documentation): a pass over the filled copies at most every
+/// [`PASS_EVERY`], until the copies are gone.
+fn check_loop(state: &Weak<Mutex<State>>) {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let start = Instant::now();
+        let Some(st) = state.upgrade() else { return };
+        let jobs: Vec<Job> = {
+            let g = lock(&st);
+            g.order
+                .iter()
+                .filter(|id| !g.hot.contains_key(id))
+                .filter_map(|id| {
+                    let e = g.entries.get(id)?;
+                    let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
+                    Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
+                })
+                .collect()
+        };
+        let (found, checked, bytes) = check(&jobs, &mut buf, &|at, out| {
+            let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+            vcs_mem::win::ProcessTitle.read(at, none, out).is_ok()
+        });
+        {
+            let mut g = lock(&st);
+            g.counters.passes += 1;
+            g.counters.worker_checked += checked;
+            g.counters.worker_bytes += bytes;
+            g.counters.worker_ns += start.elapsed().as_nanos() as u64;
+            g.counters.worker_changed += found.len() as u64;
+            g.found.extend(found);
+        }
+        drop(st);
+        std::thread::sleep(PASS_EVERY.saturating_sub(start.elapsed()).max(Duration::from_millis(1)));
+    }
+}
+
+/// One pass of the worker over `jobs`, reading with `read` into `buf`: the copies whose
+/// bytes hash otherwise than their last fill (with that fill's number), and the copies and
+/// bytes hashed. A copy whose bytes cannot be read now is skipped.
+fn check(jobs: &[Job], buf: &mut Vec<u8>, read: &dyn Fn(u64, &mut [u8]) -> bool) -> (Vec<(ResourceId, u64)>, u64, u64) {
+    let (mut found, mut checked, mut bytes) = (Vec::new(), 0, 0);
+    for j in jobs {
+        let Ok(n) = usize::try_from(j.bytes) else { continue };
+        if buf.len() < n {
+            buf.resize(n, 0);
+        }
+        let out = &mut buf[..n];
+        if !read(j.address, out) {
+            continue;
+        }
+        checked += 1;
+        bytes += j.bytes;
+        if digest(out) != j.digest {
+            found.push((j.id, j.fill_no));
+        }
+    }
+    (found, checked, bytes)
 }
 
 /// Texture `id`'s layout, its title bytes and their hash; `None` (counted) if it cannot
@@ -483,4 +621,131 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
     }
     host.barriers(rec, &[barrier(false)]);
     Ok(upload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hash this one replaced (FNV-1a over 8-byte words), for the timing.
+    fn fnv(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in rest {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn bytes(rng: &mut Rng, n: usize) -> Vec<u8> {
+        (0..n).map(|_| rng.next() as u8).collect()
+    }
+
+    /// Identical bytes hash the same; a change of any one byte, at any place (in the
+    /// 64-byte blocks, the words after them, the last bytes) and of any value, always
+    /// hashes otherwise; so does a change of one whole 8-byte word.
+    #[test]
+    fn any_one_byte_or_word_changed_is_seen_and_equal_bytes_hash_equal() {
+        let mut rng = Rng(0x5eed);
+        for n in [0usize, 1, 7, 8, 63, 64, 65, 200, 4096 + 13] {
+            let a = bytes(&mut rng, n);
+            assert_eq!(digest(&a), digest(&a.clone()), "{n} bytes");
+            let d = digest(&a);
+            for at in 0..n {
+                for flip in [1u8, 0x80, 0xff, (rng.next() as u8) | 1] {
+                    let mut b = a.clone();
+                    b[at] ^= flip;
+                    assert_ne!(digest(&b), d, "{n} bytes, byte {at} ^ {flip:#x}");
+                }
+            }
+            for w in 0..n / 8 {
+                let mut b = a.clone();
+                let x = rng.next() | 1;
+                for (k, byte) in b[w * 8..w * 8 + 8].iter_mut().enumerate() {
+                    *byte ^= (x >> (k * 8)) as u8;
+                }
+                if b != a {
+                    assert_ne!(digest(&b), d, "{n} bytes, word {w}");
+                }
+            }
+        }
+    }
+
+    /// Changes in several places at once, at random: none hashes as the original (the
+    /// hash does not promise it, but 100,000 tries see no collision).
+    #[test]
+    fn random_changes_are_seen() {
+        let mut rng = Rng(0xfeed);
+        let a = bytes(&mut rng, 1 << 12);
+        let d = digest(&a);
+        for _ in 0..100_000 {
+            let mut b = a.clone();
+            for _ in 0..=(rng.next() % 4) {
+                let at = (rng.next() % b.len() as u64) as usize;
+                b[at] = b[at].wrapping_add(1 + (rng.next() % 255) as u8);
+            }
+            assert_ne!(digest(&b), d);
+        }
+    }
+
+    /// The worker's pass: the copies whose bytes no longer hash as their last fill, with
+    /// that fill's number; unreadable ones skipped; a buffer reused.
+    #[test]
+    fn a_pass_hands_over_the_changed_copies() {
+        let mut rng = Rng(3);
+        let mem: Vec<Vec<u8>> = (0..6).map(|i| bytes(&mut rng, 1000 + i * 333)).collect();
+        let mut jobs: Vec<Job> = mem
+            .iter()
+            .enumerate()
+            .map(|(i, m)| Job { id: ResourceId(i as u32), address: i as u64, bytes: m.len() as u64, digest: digest(m), fill_no: 7 + i as u64 })
+            .collect();
+        jobs[2].digest ^= 1;
+        jobs[4].digest = 0;
+        let read = |at: u64, out: &mut [u8]| {
+            if at == 5 {
+                return false;
+            }
+            out.copy_from_slice(&mem[at as usize]);
+            true
+        };
+        let mut buf = Vec::new();
+        let (found, checked, n) = check(&jobs, &mut buf, &read);
+        assert_eq!(found, vec![(ResourceId(2), 9), (ResourceId(4), 11)]);
+        assert_eq!(checked, 5);
+        assert_eq!(n, mem[..5].iter().map(|m| m.len() as u64).sum::<u64>());
+    }
+
+    /// GB/s of the hash and of the one it replaced. Not a check: run it with
+    /// `cargo test --release -p vcs-gpu-back --lib -- --ignored --nocapture hash_speed`.
+    #[test]
+    #[ignore = "a timing, printed"]
+    fn hash_speed() {
+        let mut rng = Rng(9);
+        for (size, times) in [(64usize << 20, 10u32), (1 << 20, 640)] {
+            let a = bytes(&mut rng, size);
+            for (name, f) in [("fnv, one lane (before)", fnv as fn(&[u8]) -> u64), ("eight lanes (now)", digest)] {
+                let start = Instant::now();
+                let mut x = 0u64;
+                for _ in 0..times {
+                    x = x.wrapping_add(f(std::hint::black_box(&a)));
+                }
+                let s = start.elapsed().as_secs_f64();
+                println!("{name}, {} MiB: {:.1} GB/s ({x:#x})", size >> 20, f64::from(times) * a.len() as f64 / s / 1e9);
+            }
+        }
+    }
 }

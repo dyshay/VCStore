@@ -682,7 +682,12 @@ fn device_fills_the_copy_of_a_texture_the_card_only_reads() {
     assert_eq!(host.fill_counters().fills, 1, "unchanged: not filled again");
     let (tiled2, linear2) = tile(99);
     title.copy_from_slice(&tiled2);
-    host.before_segment(q);
+    // The worker finds the change within a pass; the next submission fills it again.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while host.fill_counters().refills == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(super::fill::PASS_EVERY / 4);
+        host.before_segment(q);
+    }
     assert_eq!(read(), linear2, "filled again after the title's bytes changed");
     assert_eq!(host.fill_counters().refills, 1);
     host.released(ResourceId(9));
