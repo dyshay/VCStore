@@ -45,7 +45,47 @@ const UNORDERED_ACCESS: u32 = 0x4;
 const DENY_SHADER_RESOURCE: u32 = 0x8;
 const BUFFER: u32 = 1;
 
+/// The host's largest mip chain (D3D12: 15 levels, a 16384-texel side).
+pub const HOST_MAX_MIPS: u32 = 15;
+
 impl TitleResourceDesc {
+    /// Whether the host can make a texture of this description, checked as D3D12 checks
+    /// it, before any creation call: a side within its dimension's limit (16384 for one-
+    /// and two-dimensional textures, 2048 for three-dimensional ones; 2048 layers), no
+    /// more mips than the largest side has (`floor(log2(side)) + 1`, at most
+    /// [`HOST_MAX_MIPS`]; 0 is the whole chain), one mip when multisampled. The reason
+    /// when it cannot.
+    ///
+    /// Descriptions made from an image view's own words (no texture resource behind it)
+    /// can be anything the words say. D3D12 refuses most such descriptions, but an NVIDIA
+    /// driver given a 1x1 texture of 16 mips through `CreateCommittedResource3` (castable
+    /// formats) overran its stack and ended the process (fail-fast, no report): the host
+    /// never asks for a texture these limits refuse.
+    pub fn host_limits(&self) -> Result<(), &'static str> {
+        let (w, h, d) = (self.width, u64::from(self.height.max(1)), u64::from(self.depth_or_array_size.max(1)));
+        let (side, deep, layers) = match self.dimension {
+            2 | 3 => (16384, 1, 2048),
+            4 => (2048, 2048, 1),
+            _ => return Err("not a texture"),
+        };
+        if w == 0 || w > side || (self.dimension != 2 && h > side) || (self.dimension == 2 && h > 1) {
+            return Err("a side past the host's limit");
+        }
+        if self.dimension == 4 && d > deep || self.dimension != 4 && d > layers {
+            return Err("more layers or depth than the host's limit");
+        }
+        let largest = if self.dimension == 4 { w.max(h).max(d) } else { w.max(h) };
+        let chain = 64 - largest.leading_zeros();
+        let mips = u32::from(self.mip_levels);
+        if mips > chain.min(HOST_MAX_MIPS) {
+            return Err("more mips than the texture's size has");
+        }
+        if self.sample_count > 1 && mips > 1 {
+            return Err("mips on a multisampled texture");
+        }
+        Ok(())
+    }
+
     /// Whether the host makes its own copy: a texture the card writes (a render target,
     /// a depth buffer, an unordered-access texture).
     #[must_use]
@@ -176,5 +216,51 @@ mod tests {
         assert_eq!(host_format(116), 10);
         assert_eq!(host_format(118), 45);
         assert_eq!(host_format(190), 49);
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::*;
+
+    fn tex(dimension: u32, width: u64, height: u32, depth: u16, mips: u16) -> TitleResourceDesc {
+        TitleResourceDesc {
+            dimension,
+            width,
+            height,
+            depth_or_array_size: depth,
+            mip_levels: mips,
+            format: 56,
+            sample_count: 1,
+            flags: 0,
+            layout: 0,
+            address: 0,
+        }
+    }
+
+    /// The description that ended the process on an NVIDIA driver, and its neighbours.
+    #[test]
+    fn textures_past_the_hosts_limits_are_refused_before_any_call() {
+        assert_eq!(tex(3, 1, 1, 1, 16).host_limits(), Err("more mips than the texture's size has"));
+        assert_eq!(tex(3, 1, 1, 1, 5).host_limits(), Err("more mips than the texture's size has"));
+        assert_eq!(tex(3, 1, 1, 1, 1).host_limits(), Ok(()));
+        assert_eq!(tex(3, 1024, 1024, 1, 11).host_limits(), Ok(()));
+        assert_eq!(tex(3, 1024, 1024, 1, 12).host_limits(), Err("more mips than the texture's size has"));
+        assert_eq!(tex(3, 16384, 16384, 1, 15).host_limits(), Ok(()));
+        assert_eq!(tex(3, 16384, 16384, 1, 16).host_limits(), Err("more mips than the texture's size has"));
+        assert_eq!(tex(3, 1024, 1024, 1, 0).host_limits(), Ok(()), "0 is the whole chain");
+        // A 3D texture's depth counts towards its chain; an array's layers do not.
+        assert_eq!(tex(4, 4, 4, 256, 9).host_limits(), Ok(()));
+        assert_eq!(tex(3, 4, 4, 256, 9).host_limits(), Err("more mips than the texture's size has"));
+        // Sides, layers and depth.
+        assert_eq!(tex(3, 1970, 9924, 1, 1).host_limits(), Ok(()));
+        assert_eq!(tex(3, 16385, 1, 1, 1).host_limits(), Err("a side past the host's limit"));
+        assert_eq!(tex(2, 64, 64, 1, 1).host_limits(), Err("a side past the host's limit"));
+        assert_eq!(tex(4, 4096, 4, 4, 1).host_limits(), Err("a side past the host's limit"));
+        assert_eq!(tex(4, 4, 4, 4096, 1).host_limits(), Err("more layers or depth than the host's limit"));
+        assert_eq!(tex(3, 4, 4, 4096, 1).host_limits(), Err("more layers or depth than the host's limit"));
+        assert_eq!(tex(3, 0, 4, 1, 1).host_limits(), Err("a side past the host's limit"));
+        let msaa = TitleResourceDesc { sample_count: 4, ..tex(3, 256, 256, 1, 2) };
+        assert_eq!(msaa.host_limits(), Err("mips on a multisampled texture"));
     }
 }

@@ -1564,6 +1564,8 @@ pub fn title_texture(
         4 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         _ => return Err(HostError::Unsupported("a title resource that is not a texture")),
     };
+    // Checked here, never left to the driver (`TitleResourceDesc::host_limits`).
+    d.host_limits().map_err(HostError::Unsupported)?;
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
