@@ -55,7 +55,7 @@ use crate::card::{
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
 use crate::iface::{
-    Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission,
+    Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission, Watcher,
 };
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
@@ -363,9 +363,9 @@ pub struct ClassMem<T, C, O> {
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
-    /// Addresses `desc` was given by [`interpreted_written`](Self::interpreted_written)
-    /// and that no write (CPU, kernel, card) nor a change of mapping touched since.
-    desc_seen: RangeMap<()>,
+    /// Addresses each [`Watcher`] was given by [`written_for`](Self::written_for) and that
+    /// no write (CPU, kernel, card) nor a change of mapping touched since.
+    seen: [RangeMap<()>; Watcher::COUNT],
     stats: MechStats,
     /// A check of the card's copy is due ([`Config::check_every`]).
     check_due: bool,
@@ -414,7 +414,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             on_card: HashMap::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
-            desc_seen: RangeMap::new(),
+            seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
             check_due: false,
             check_cursor: 0,
@@ -520,17 +520,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(m) = self.fresh.get_mut(&phys.backing) {
             m.remove(phys.span);
         }
-        // What `desc` was given there is out of date too, through every view.
-        if !self.desc_seen.is_empty() {
+        // What the watchers were given there is out of date too, through every view.
+        if self.seen.iter().any(|s| !s.is_empty()) {
             for (va, _) in self.space.views_of(phys) {
-                self.desc_seen.remove(va);
+                for s in &mut self.seen {
+                    s.remove(va);
+                }
             }
         }
     }
 
     /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
     fn remapped(&mut self, span: Span) {
-        self.desc_seen.remove(span);
+        for s in &mut self.seen {
+            s.remove(span);
+        }
     }
 
     fn make_fresh(&mut self, phys: PhysSpan) {
@@ -688,6 +692,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// with neither is given whole. Granularity: the OS page with write-watch, the 64 KiB
     /// block without.
     pub fn interpreted_written(&mut self, within: Span) -> Vec<Span> {
+        self.written_for(Watcher::Desc, within)
+    }
+
+    /// [`interpreted_written`](Self::interpreted_written) for any [`Watcher`]: each is
+    /// given the writes since its own last call, apart from the others.
+    pub fn written_for(&mut self, who: Watcher, within: Span) -> Vec<Span> {
         if within.is_empty() {
             return Vec::new();
         }
@@ -702,8 +712,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for key in keys {
             self.learn_writes(key);
         }
-        let out = self.desc_seen.gaps(within);
-        self.desc_seen.insert(within, ());
+        let seen = &mut self.seen[who as usize];
+        let out = seen.gaps(within);
+        seen.insert(within, ());
         out
     }
 
@@ -1845,6 +1856,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         // A part `mem` does not map: it cannot learn writes there.
         self.space.resolve(within).ok()?;
         Some(Self::interpreted_written(self, within))
+    }
+
+    fn written_for(&mut self, who: Watcher, within: Span) -> Option<Vec<Span>> {
+        self.space.resolve(within).ok()?;
+        Some(Self::written_for(self, who, within))
     }
 }
 

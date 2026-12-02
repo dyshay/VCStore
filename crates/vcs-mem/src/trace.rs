@@ -1093,6 +1093,10 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         self.inner.interpreted_written(within)
     }
+    /// Not traced: a question that changes no byte.
+    fn written_for(&mut self, who: crate::Watcher, within: Span) -> Option<Vec<Span>> {
+        self.inner.written_for(who, within)
+    }
     /// Not traced either: a question that changes nothing.
     fn maps(&self, span: Span) -> Option<bool> {
         self.inner.maps(span)

@@ -514,6 +514,9 @@ impl Mem for SharedHandle {
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         self.0.with(|m| m.interpreted_written(within))
     }
+    fn written_for(&mut self, who: crate::Watcher, within: Span) -> Option<Vec<Span>> {
+        self.0.with(|m| m.written_for(who, within))
+    }
     fn maps(&self, span: Span) -> Option<bool> {
         self.0.with(|m| m.maps(span))
     }

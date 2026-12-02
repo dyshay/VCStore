@@ -512,10 +512,20 @@ impl D3d12Host {
         if addresses.is_empty() {
             return;
         }
-        let woke = lock(&self.views).named(addresses, Instant::now());
+        let (woke, named) = {
+            let mut v = lock(&self.views);
+            (v.named(addresses, Instant::now()), v.ids_at(addresses))
+        };
         for id in woke {
             self.read_only.set_idle(id, false);
         }
+        self.read_only.named(&named);
+    }
+
+    /// `mem`'s record of the title spans written, for the fills' worker
+    /// (`VCSTORE_FILL_WRITTEN`, [`fill::Written`]).
+    pub fn set_fill_written(&self, written: Arc<fill::Written>) {
+        self.read_only.set_written(written);
     }
 
     /// The card's local memory budget and use: the view copies' cap

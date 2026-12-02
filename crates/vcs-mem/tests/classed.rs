@@ -1341,3 +1341,24 @@ fn desc_is_told_none_where_mem_cannot_say() {
     o.cpu_write(heap, 1).unwrap();
     assert_eq!(o.interpreted_written(heap), None);
 }
+
+/// Each watcher is given the writes since its own last question: `desc` asking does not
+/// hide a write from the fills, and the other way round.
+#[test]
+fn each_watcher_is_given_the_writes_since_its_own_last_question() {
+    use vcs_mem::{Harness, Watcher};
+    let mut m = FakeClassMem::fake(QUIET);
+    m.os_mut().can_watch = true;
+    let heap = s(0x100 * P, 0x102 * P);
+    m.allocate(heap, descriptors()).unwrap();
+    assert_eq!(m.written_for(Watcher::Fill, heap), vec![heap], "all of it, the first time");
+    assert_eq!(m.written_for(Watcher::Desc, heap), vec![heap]);
+    assert!(m.written_for(Watcher::Fill, heap).is_empty());
+    let page = s(heap.start + P, heap.start + P + 0x1000);
+    m.cpu_write(page, 7).unwrap();
+    let fill = m.written_for(Watcher::Fill, heap);
+    assert!(fill.iter().any(|w| w.start <= page.start && page.end <= w.end), "the write is given to the fills: {fill:?}");
+    assert!(m.written_for(Watcher::Fill, heap).is_empty(), "given once");
+    let desc = m.written_for(Watcher::Desc, heap);
+    assert!(desc.iter().any(|w| w.start <= page.start && page.end <= w.end), "and still to desc: {desc:?}");
+}

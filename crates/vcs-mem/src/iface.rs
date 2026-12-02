@@ -316,6 +316,21 @@ impl fmt::Display for MemError {
 
 impl std::error::Error for MemError {}
 
+/// Who asks `mem` which addresses were written since it last asked
+/// ([`Mem::written_for`]): each keeps its own record of what it was given.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Watcher {
+    /// `desc`, of the title's view heaps.
+    Desc = 0,
+    /// The back end's fills of the textures the card only reads.
+    Fill = 1,
+}
+
+impl Watcher {
+    /// How many there are.
+    pub const COUNT: usize = 2;
+}
+
 /// The title's memory, as `hle` and the work graph see it.
 ///
 /// Methods are grouped as in the crate documentation. Calls are made in the order things
@@ -480,6 +495,13 @@ pub trait Mem {
     /// a write racing the caller's read of it is given again at the next call, never lost.
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         let _ = within;
+        None
+    }
+
+    /// [`interpreted_written`](Self::interpreted_written) for another [`Watcher`], which
+    /// keeps its own record of what it was given. The default answers `None`.
+    fn written_for(&mut self, who: Watcher, within: Span) -> Option<Vec<Span>> {
+        let _ = (who, within);
         None
     }
 

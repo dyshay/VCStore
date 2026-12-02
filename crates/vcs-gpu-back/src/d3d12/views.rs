@@ -289,6 +289,12 @@ impl ViewCopies {
         woke
     }
 
+    /// The live copies whose views start at `addresses`.
+    #[must_use]
+    pub fn ids_at(&self, addresses: &[u64]) -> Vec<ResourceId> {
+        addresses.iter().filter_map(|a| self.by_start.get(a)).flatten().copied().collect()
+    }
+
     /// The title created or released textures over `spans`: copies overlapping one where
     /// `texture_at` now finds a title texture at their address are released.
     pub fn title_textures(&mut self, spans: &[(u64, u64)], texture_at: &dyn Fn(u64) -> bool) {

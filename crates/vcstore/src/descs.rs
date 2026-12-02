@@ -306,6 +306,19 @@ impl DescRun {
         // generation of the host's copies released at that address (0 where none was:
         // `vcs_gpu_back::d3d12::views`), for the same reason.
         let released = Arc::clone(&kept);
+        // What `mem` saw written, for the fills' worker (`VCSTORE_FILL_WRITTEN`): each span
+        // may have been written since the worker last asked, or `mem` cannot say.
+        if vcs_gpu_back::d3d12::fill::written_on() {
+            let m = Arc::clone(&mem);
+            kept.set_fill_written(Arc::new(move |spans: &[(u64, u64)]| {
+                m.with(|m| {
+                    spans
+                        .iter()
+                        .map(|&(s, e)| m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty()))
+                        .collect()
+                })
+            }));
+        }
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
             vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
         });
@@ -404,7 +417,7 @@ impl DescRun {
         }
         // The image views a draw's table names: their host copies are in use
         // (`vcs_gpu_back::d3d12::views`, idle copies only).
-        let named: Vec<u64> = if vcs_gpu_back::d3d12::views::idle_on() {
+        let named: Vec<u64> = if vcs_gpu_back::d3d12::views::idle_on() || vcs_gpu_back::d3d12::fill::hash_cap().is_some() {
             words
                 .iter()
                 .filter_map(|w| match vcs_desc::decode_view(*w) {
