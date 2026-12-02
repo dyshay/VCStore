@@ -23,6 +23,10 @@ use windows_sys::Win32::System::Threading::{
 use crate::crash::locate;
 use crate::stacks::{frames_of, name_of, other_threads, start_of};
 
+/// How often the file is written while sampling: a run killed before the end (the
+/// title's own hang watchdog) keeps what was sampled up to the last write.
+const WRITE_EVERY: Duration = Duration::from_secs(10);
+
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
 /// How often they are chosen anew.
@@ -83,6 +87,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     let mut phases: HashMap<u32, u64> = HashMap::new();
     let mut choose_at = Instant::now();
     let mut rounds = 0u64;
+    let mut written = Instant::now();
     while start.elapsed() < to {
         let round = Instant::now();
         if round >= choose_at {
@@ -101,6 +106,12 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
             }
         }
         rounds += 1;
+        if written.elapsed() >= WRITE_EVERY {
+            written = Instant::now();
+            if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+                eprintln!("VCStore: the profile was not written: {e}");
+            }
+        }
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
@@ -108,6 +119,10 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         eprintln!("VCStore: the profile was not written: {e}");
     } else {
         eprintln!("VCStore: the profile is in {file}");
+    }
+    for t in threads.values().filter(|t| !t.handle.is_null()) {
+        // SAFETY: opened by `choose`, closed once here.
+        unsafe { CloseHandle(t.handle) };
     }
 }
 
@@ -156,10 +171,6 @@ fn write(
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
-        if !t.handle.is_null() {
-            // SAFETY: opened by `choose`.
-            unsafe { CloseHandle(t.handle) };
-        }
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;

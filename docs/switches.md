@@ -51,7 +51,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_WATCH_WAITED` — off. A hardware watchpoint on the place the first emulated spin-wait waits on; logs which CPU thread writes it (`vcs-loader/src/write_watch.rs`).
 - `VCSTORE_STACKS` — off. `<seconds>,<seconds>,...`: every thread's stack, as `module+rva`, to stderr at each time (seconds from the run's start) (`vcs-loader/src/stacks.rs`, started in `vcstore/src/core.rs`).
 - `VCSTORE_STACKS_AT_KILL` — off. Every thread's stack on the first write to address 0 (`vcs-loader/src/crash.rs`).
-- `VCSTORE_PROFILE` — off. `<from>,<to>,<ms>,<file>`: sample the 28 busiest threads every `<ms>` between two times (seconds from the run's start) and write their counted stacks, as `module+rva`, to `<file>` (`vcs-loader/src/profile.rs`, started in `vcstore/src/core.rs`).
+- `VCSTORE_PROFILE` — off. `<from>,<to>,<ms>,<file>`: sample the 28 busiest threads every `<ms>` between two times (seconds from the run's start) and write their counted stacks, as `module+rva`, to `<file>`, written every 10 s and at the end (`vcs-loader/src/profile.rs`, started in `vcstore/src/core.rs`).
 - `VCSTORE_WRITE_SITES` — off. `<file>`: log the instructions that write watched places (`vcs-loader/src/write_sites.rs`).
 - `VCSTORE_TRAP_LOG` — none. Where the trap test's child writes its crash log (`vcs-loader/src/thunks.rs`).
 
