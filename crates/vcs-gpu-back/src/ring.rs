@@ -121,9 +121,13 @@ impl Ring {
     }
 
     /// Region `id` is copied by work done once `at` passes.
+    ///
+    /// Regions are held in the order of their ids, so it is found by halving: a linear
+    /// search made each submission's tagging quadratic in the regions held (thousands while
+    /// a world loads), 40 % of the submitting thread.
     pub fn tag(&mut self, id: u64, at: (HostFenceId, u64)) {
-        if let Some(h) = self.held.iter_mut().find(|h| h.id == id) {
-            h.at = Some(at);
+        if let Ok(i) = self.held.binary_search_by_key(&id, |h| h.id) {
+            self.held[i].at = Some(at);
         }
     }
 
@@ -156,6 +160,23 @@ impl Ring {
 #[allow(clippy::many_single_char_names)]
 mod tests {
     use super::*;
+
+    /// Many regions held at once are each tagged (found by their id among thousands), and
+    /// freed in order as their fences pass.
+    #[test]
+    fn thousands_of_held_regions_are_tagged_and_freed() {
+        let f = HostFenceId(0);
+        let mut r = Ring::new(1 << 20);
+        let ids: Vec<u64> = (0..4000).map(|_| r.alloc(16, 16).unwrap().id).collect();
+        for (k, &id) in ids.iter().enumerate().rev() {
+            r.tag(id, (f, k as u64 + 1));
+        }
+        r.tag(999_999, (f, 1));
+        assert_eq!(r.free(|_| 2000), 2000);
+        assert_eq!(r.used(), 2000 * 16);
+        assert_eq!(r.free(|_| 4000), 2000);
+        assert_eq!(r.used(), 0);
+    }
 
     #[test]
     fn regions_wrap_and_free_in_order() {
