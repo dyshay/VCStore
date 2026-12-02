@@ -43,6 +43,8 @@ mod stacks;
 #[cfg(windows)]
 mod monitor_wait;
 #[cfg(windows)]
+mod site_patch;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;
@@ -52,6 +54,8 @@ mod tls;
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod write_watch;
 
 #[cfg(windows)]
 pub use crash::{

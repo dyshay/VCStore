@@ -544,6 +544,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let bytes = if rip & 0xfff <= 0xffc { (rip as *const u32).read_unaligned() } else { 0 };
         seen::note(record.ExceptionCode as u32, rip, bytes, context.Rax);
     }
+    // a write to the place a spin-wait waits on (`VCSTORE_WATCH_WAITED`)
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { crate::write_watch::on_single_step(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {

@@ -47,7 +47,7 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::monitor_wait;
+use crate::{monitor_wait, site_patch, write_watch};
 
 /// What a vectored exception handler returns when it does not handle the exception
 /// (`EXCEPTION_CONTINUE_SEARCH`).
@@ -85,8 +85,24 @@ const TRAP_FLAG: u32 = 1 << 8;
 pub fn emulate(context: &mut CONTEXT) -> i32 {
     let code = HostCode::at(context.Rip);
     let Some(decoded) = decode(|i| code.byte(i)) else {
+        // A wait site patched by another thread while this one had fetched the old bytes:
+        // the place runs again, now as the patch.
+        if site_patch::enabled() && site_patch::was_patched(context.Rip) {
+            return EMULATED;
+        }
         return NOT_EMULATED;
     };
+    if site_patch::enabled() && decoded.len == 3 {
+        match decoded.insn {
+            Insn::Monitorx { .. } => {
+                site_patch::patch_once(context.Rip, false);
+            }
+            Insn::Mwaitx => {
+                site_patch::patch_once(context.Rip, true);
+            }
+            _ => {}
+        }
+    }
     if decoded.insn == (Insn::Clzero { addr32: false })
         && context.EFlags & TRAP_FLAG == 0
         && let Some(pass) = clzero_loop(|i| code.byte(i), decoded.len)
@@ -272,6 +288,7 @@ fn execute(insn: Insn, context: &mut CONTEXT) -> bool {
                 monitor_wait::monitor(addr, |_| false);
             } else {
                 monitor_wait::monitor(addr, readable);
+                write_watch::on_monitor(addr, context);
             }
             true
         }
