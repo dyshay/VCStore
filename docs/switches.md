@@ -43,6 +43,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_TRACE_ADDR` — off. `<address>:<bytes>`: follow every GPU-side write of those bytes from its list call to what a CPU load sees (`vcs-mem/src/traced.rs`, `vcs-gpu-front/src/build.rs`, `vcs-gpu-back/src/lander.rs`).
 - `VCSTORE_TRACE` — none. A recorded memory trace for `bench replay-trace` and the ignored replay test (`bench/src/replay_trace.rs`, `vcs-mem/tests/versions.rs`).
 - `VCSTORE_LABEL_FENCE` — off. The graph follows label waits it can evaluate instead of the CPU path (`vcs-graph/src/runner.rs`).
+- `VCSTORE_VIEW_IDLE` — off, being measured. Host copies of image views made from memory that no direct slot and no draw's table named for 2 s are not hashed for changes nor filled again until named (`vcs-gpu-back/src/d3d12/views.rs`, `vcs-gpu-back/src/d3d12/fill.rs`, `vcstore/src/descs.rs`).
 - `VCSTORE_ECL_BATCH` — off, being measured. One `ExecuteCommandLists` per fence for a queue's lists (`vcs-gpu-back/src/backend.rs`).
 - `VCSTORE_DRAW_MARKERS` — off. A diagnostic: each recorded draw, dispatch and indirect execution is described (segment, counts, pipeline and shaders, where its tables were bound, each table entry decoded with the title resource behind it and that resource's host copy and fills) in a marker before the call and in the device-removed report, under the unfinished list it was recorded in, with the work the list stopped in (`vcs-gpu-front/src/marker.rs`, `vcs-gpu-back/src/removed.rs`, `vcstore/src/descs.rs`).
 

@@ -877,6 +877,7 @@ fn a_released_view_copy_leaves_no_direct_slot_naming_it() {
     w.put(2, kept);
     w.put(3, image(0xA000));
     w.check();
+    assert!(w.heap.names_address(0x9000));
     assert_eq!(w.host.at(1).flatten().map(|m| m.generation), Some(0));
     // The copy of slot 1's description is released; slot 2's (same address, another
     // description) is not.

@@ -476,6 +476,9 @@ impl D3d12Host {
             asked
         };
         let id = asked.id();
+        if let views::Asked::Made { woke: true, .. } = asked {
+            self.read_only.set_idle(id, false);
+        }
         let mut census = lock(&self.view_census);
         if matches!(asked, views::Asked::New(_)) {
             census.made(id, key, at, bytes);
@@ -500,10 +503,22 @@ impl D3d12Host {
         lock(&self.views).generation(address)
     }
 
+    /// Tables for draws named the image views at `addresses`: their copies are in use
+    /// (idle ones are checked again before the next submission).
+    pub fn views_named(&self, addresses: &[u64]) {
+        if addresses.is_empty() {
+            return;
+        }
+        let woke = lock(&self.views).named(addresses, Instant::now());
+        for id in woke {
+            self.read_only.set_idle(id, false);
+        }
+    }
+
     /// The view copies' turn, on the submitting thread between two submissions
     /// ([`views`]): copies under textures the title made over `moved` (`texture_at`: a
-    /// title texture holds the address now) and unmapped (`unmapped`, asked of a few
-    /// copies at a time). The released ones' addresses get another generation, their copies stop
+    /// title texture holds the address now), unmapped (`unmapped`, asked of a few copies
+    /// at a time) and idle (no direct slot names them: `referenced`). The released ones' addresses get another generation, their copies stop
     /// being filled, and their host textures wait for the open lists and the queues.
     /// Returns the released copies' addresses: the caller makes the direct slots naming
     /// them null (`vcs_desc::DescHeap::views_gone`) before the next submission.
@@ -511,21 +526,30 @@ impl D3d12Host {
         &self,
         moved: &[(u64, u64)],
         texture_at: &dyn Fn(u64) -> bool,
+        referenced: &dyn Fn(u64) -> bool,
         unmapped: &mut views::Unmapped<'_>,
     ) -> Vec<u64> {
         let now = Instant::now();
         // Lists opened from here on make their tables with the new generations.
         let opened = self.lists.now();
-        let gone = {
+        let (slept, woke, gone) = {
             let mut v = lock(&self.views);
             if !moved.is_empty() {
                 v.title_textures(moved, texture_at);
             }
-            if v.sweep_due(now) {
-                v.sweep(unmapped);
-            }
-            v.take_doomed(now)
+            let (slept, woke) = if v.sweep_due(now) {
+                v.sweep(now, referenced, unmapped)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (slept, woke, v.take_doomed(now))
         };
+        for id in slept {
+            self.read_only.set_idle(id, true);
+        }
+        for id in woke {
+            self.read_only.set_idle(id, false);
+        }
         let mut starts = Vec::with_capacity(gone.len());
         if !gone.is_empty() {
             let mut census = lock(&self.view_census);
@@ -550,14 +574,20 @@ impl D3d12Host {
     pub fn views_line(&self) -> String {
         let c = lock(&self.views).counters();
         let (lists, fences) = lock(&self.view_releases).held();
+        let f = self.read_only.counters();
         format!(
-            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture] {:?}, revived {}, released waiting for lists {} for fences {}",
+            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture] {:?}, revived {}, idle {}, woken {}, released waiting for lists {} for fences {}; idle-skipped hashes {} ({} MiB), checks {}",
             c.live,
             c.live_bytes >> 20,
             c.released,
             c.revived,
+            c.idle,
+            c.woken,
             lists,
-            fences
+            fences,
+            f.idle_skipped,
+            f.idle_skipped_bytes >> 20,
+            f.idle_skipped_checks
         )
     }
 

@@ -29,9 +29,14 @@
 //! until every list opened before the release has been executed ([`Lists`]: a list
 //! recorded but not submitted may hold a table naming it), then until every queue has
 //! passed what it had executed then ([`Releases`]).
+//!
+//! **Idle** (`VCSTORE_VIEW_IDLE`): a copy no direct slot names and no table made for a
+//! draw named in [`IDLE_AFTER`] is idle: its title bytes are no longer read and hashed for
+//! changes, nor filled again; once a slot or a table names it again, it is checked at the
+//! next submission.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use vcs_graph::ResourceId;
@@ -51,10 +56,21 @@ const NUMBERS: u32 = 0x4000_0000;
 
 /// A copy released for another texture and asked for again within this is kept with it.
 pub const TOMBSTONE_FOR: Duration = Duration::from_secs(60);
-/// Copies looked at per sweep (unmapped), and a sweep at most this often (at a
+/// A copy named by no direct slot and no table for this long is idle (`VCSTORE_VIEW_IDLE`).
+pub const IDLE_AFTER: Duration = Duration::from_secs(2);
+/// Copies looked at per sweep (unmapped, idle), and a sweep at most this often (at a
 /// submission): 36,000 copies are gone round in about a second.
 pub const SWEEP: usize = 2048;
 pub const SWEEP_EVERY: Duration = Duration::from_millis(50);
+
+/// `VCSTORE_VIEW_IDLE=1` (off by default; a performance path being measured): copies of
+/// image views no slot or table named lately are not checked for changes nor filled again
+/// (module documentation).
+#[must_use]
+pub fn idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_VIEW_IDLE").is_some_and(|v| v == "1"))
+}
 
 /// Why a copy was released.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,12 +90,18 @@ pub struct ViewCounters {
     pub released: [u64; 3],
     /// Copies released for another texture and asked for again soon: kept together since.
     pub revived: u64,
+    /// Idle now, and copies woken (named again while idle).
+    pub idle: u64,
+    pub woken: u64,
 }
 
 struct Copy {
     key: Key,
     end: u64,
     bytes: u64,
+    /// When a view, a slot or a table last named it.
+    named: Instant,
+    idle: bool,
     doomed: Option<Why>,
 }
 
@@ -106,11 +128,13 @@ pub struct ViewCopies {
     cursor: u64,
     swept: Option<Instant>,
     counters: ViewCounters,
+    /// Whether copies go idle, and after how long.
+    pub idle_after: Option<Duration>,
 }
 
 impl Default for ViewCopies {
     fn default() -> Self {
-        Self::new()
+        Self::new(idle_on().then_some(IDLE_AFTER))
     }
 }
 
@@ -119,15 +143,15 @@ impl Default for ViewCopies {
 pub enum Asked {
     /// A new copy, to make.
     New(ResourceId),
-    /// The copy made before.
-    Made(ResourceId),
+    /// The copy made before; `woke`: it was idle.
+    Made { id: ResourceId, woke: bool },
 }
 
 impl Asked {
     #[must_use]
     pub const fn id(self) -> ResourceId {
         match self {
-            Self::New(id) | Self::Made(id) => id,
+            Self::New(id) | Self::Made { id, .. } => id,
         }
     }
 }
@@ -144,7 +168,7 @@ const fn same_texture(a: &Key, b: &Key) -> bool {
 
 impl ViewCopies {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(idle_after: Option<Duration>) -> Self {
         Self {
             by_key: HashMap::new(),
             copies: HashMap::new(),
@@ -159,6 +183,7 @@ impl ViewCopies {
             cursor: 0,
             swept: None,
             counters: ViewCounters::default(),
+            idle_after,
         }
     }
 
@@ -168,9 +193,15 @@ impl ViewCopies {
     /// documentation).
     pub fn ask(&mut self, key: Key, bytes: u64, now: Instant) -> Asked {
         if let Some(&id) = self.by_key.get(&key)
-            && self.copies.contains_key(&id)
+            && let Some(c) = self.copies.get_mut(&id)
         {
-            return Asked::Made(id);
+            c.named = now;
+            let woke = std::mem::replace(&mut c.idle, false);
+            if woke {
+                self.counters.idle -= 1;
+                self.counters.woken += 1;
+            }
+            return Asked::Made { id, woke };
         }
         let id = ResourceId(VIEW_TEXTURES + self.next % NUMBERS);
         self.next = self.next.wrapping_add(1);
@@ -191,7 +222,7 @@ impl ViewCopies {
             self.doom(o, Why::Overlap);
         }
         self.by_key.insert(key, id);
-        self.copies.insert(id, Copy { key, end, bytes, doomed: None });
+        self.copies.insert(id, Copy { key, end, bytes, named: now, idle: false, doomed: None });
         self.by_start.entry(start).or_default().push(id);
         self.longest = self.longest.max(end - start);
         self.counters.live += 1;
@@ -217,6 +248,26 @@ impl ViewCopies {
         }
     }
 
+    /// Slots or tables named the views at `addresses`: their copies are in use. The copies
+    /// that were idle (to check at the next submission).
+    pub fn named(&mut self, addresses: &[u64], now: Instant) -> Vec<ResourceId> {
+        let mut woke = Vec::new();
+        for a in addresses {
+            let Some(ids) = self.by_start.get(a) else { continue };
+            for id in ids {
+                if let Some(c) = self.copies.get_mut(id) {
+                    c.named = now;
+                    if std::mem::replace(&mut c.idle, false) {
+                        woke.push(*id);
+                    }
+                }
+            }
+        }
+        self.counters.idle -= woke.len() as u64;
+        self.counters.woken += woke.len() as u64;
+        woke
+    }
+
     /// The title created or released textures over `spans`: copies overlapping one where
     /// `texture_at` now finds a title texture at their address are released.
     pub fn title_textures(&mut self, spans: &[(u64, u64)], texture_at: &dyn Fn(u64) -> bool) {
@@ -230,8 +281,15 @@ impl ViewCopies {
     }
 
     /// Looks at the next [`SWEEP`] copies (from where the last sweep stopped, by address):
-    /// those `unmapped` says `mem` no longer maps all of are released.
-    pub fn sweep(&mut self, unmapped: &mut Unmapped<'_>) {
+    /// those `unmapped` says `mem` no longer maps all of are released; with idle copies on, a
+    /// copy is idle when `referenced` finds no direct slot naming its address and it was
+    /// not named for [`Self::idle_after`]. The copies that went idle and those that woke.
+    pub fn sweep(
+        &mut self,
+        now: Instant,
+        referenced: &dyn Fn(u64) -> bool,
+        unmapped: &mut Unmapped<'_>,
+    ) -> (Vec<ResourceId>, Vec<ResourceId>) {
         let mut picked: Vec<(ResourceId, u64)> = Vec::with_capacity(SWEEP);
         let from = self.cursor;
         let mut next = None;
@@ -251,11 +309,31 @@ impl ViewCopies {
         self.cursor = next.unwrap_or(0);
         let spans: Vec<(u64, u64)> = picked.iter().map(|&(id, start)| (start, self.copies.get(&id).map_or(start + 1, |c| c.end))).collect();
         let gone = if spans.is_empty() { Vec::new() } else { unmapped(&spans) };
-        for (k, &(id, _)) in picked.iter().enumerate() {
+        let (mut slept, mut woke) = (Vec::new(), Vec::new());
+        for (k, &(id, start)) in picked.iter().enumerate() {
             if gone.get(k).copied().unwrap_or(false) {
                 self.doom(id, Why::Unmapped);
+                continue;
+            }
+            let Some(after) = self.idle_after else { continue };
+            let Some(c) = self.copies.get_mut(&id) else { continue };
+            if c.doomed.is_some() {
+                continue;
+            }
+            let idle = !referenced(start) && now.saturating_duration_since(c.named) >= after;
+            if idle != c.idle {
+                c.idle = idle;
+                if idle {
+                    slept.push(id);
+                } else {
+                    c.named = now;
+                    woke.push(id);
+                }
             }
         }
+        self.counters.idle = self.counters.idle + slept.len() as u64 - woke.len() as u64;
+        self.counters.woken += woke.len() as u64;
+        (slept, woke)
     }
 
     /// Whether a sweep is due at `now` ([`SWEEP_EVERY`]); if so, it is counted as run.
@@ -291,6 +369,7 @@ impl ViewCopies {
             }
             self.counters.live -= 1;
             self.counters.live_bytes -= c.bytes;
+            self.counters.idle -= u64::from(c.idle);
             self.counters.released[why as usize] += 1;
             out.push((id, why, start));
         }

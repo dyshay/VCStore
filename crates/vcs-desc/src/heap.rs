@@ -500,6 +500,13 @@ impl DescHeap {
         self.moved.len() - before
     }
 
+    /// Whether a direct slot's view names `address` now (a host copy at that address is
+    /// in use by any shader that indexes the direct region).
+    #[must_use]
+    pub fn names_address(&self, address: u64) -> bool {
+        self.by_address.contains_key(&address)
+    }
+
     /// The host released the resources views at `starts` named (copies it made for
     /// views with no resource behind them, released once the card is done with them):
     /// the direct slots whose view starts at one of them are, at once,

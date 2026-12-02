@@ -399,10 +399,23 @@ impl DescRun {
                 self.host.written_on_card(r);
             }
         }
+        // The image views a draw's table names: their host copies are in use
+        // (`vcs_gpu_back::d3d12::views`, idle copies only).
+        let named: Vec<u64> = if vcs_gpu_back::d3d12::views::idle_on() {
+            words
+                .iter()
+                .filter_map(|w| match vcs_desc::decode_view(*w) {
+                    Ok(vcs_desc::View::Image(v)) => Some(v.address),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut guard = lock(&self.inner);
         let inner = &mut *guard;
         inner.tables.past_end += u64::from(wanted - n);
-        match inner.heap.table_held(&words, &ask.written, &mut inner.host) {
+        let bound = match inner.heap.table_held(&words, &ask.written, &mut inner.host) {
             Ok((run, slot, _)) => {
                 held.push(run.0);
                 inner.tables.ring += 1;
@@ -410,7 +423,12 @@ impl DescRun {
                 Ok(slot * SLOT as u32)
             }
             Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
+        };
+        drop(guard);
+        if bound.is_ok() {
+            self.host.views_named(&named);
         }
+        bound
     }
 
     /// Each of `words`, a table's entries, in the work's draw marker
@@ -537,7 +555,10 @@ impl DescRun {
                 |m| m.with(|m| spans.iter().map(|&(s, e)| m.maps(Span::new(s, e)) == Some(false)).collect()),
             )
         };
-        let gone = self.host.views_tick(&moved, &texture_at, &mut unmapped);
+        let gone = {
+            let heap = &inner.heap;
+            self.host.views_tick(&moved, &texture_at, &|a| heap.names_address(a), &mut unmapped)
+        };
         if !gone.is_empty() {
             let host = &self.host;
             let mut live = |v: &vcs_desc::View| match v {

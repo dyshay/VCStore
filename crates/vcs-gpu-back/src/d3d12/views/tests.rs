@@ -10,19 +10,23 @@ fn never(_: u64) -> bool {
     false
 }
 
+fn mapped(spans: &[(u64, u64)]) -> Vec<bool> {
+    vec![false; spans.len()]
+}
+
 /// A new description over another texture's bytes releases the old copy at the next
 /// take, with another generation for its address and a tombstone; the same texture seen
 /// another way (fewer mips, another format) keeps both.
 #[test]
 fn an_overlapping_description_retires_the_old_copy() {
     let now = Instant::now();
-    let mut v = ViewCopies::new();
+    let mut v = ViewCopies::new(None);
     let a = v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now).id();
     let fewer = v.ask(key(0x10_0000, 256, 1, 28), 0x4_0000, now);
     let other_format = v.ask(key(0x10_0000, 256, 9, 29), 0x5_0000, now);
     assert!(matches!(fewer, Asked::New(_)) && matches!(other_format, Asked::New(_)));
     assert!(v.take_doomed(now).is_empty(), "the same texture seen another way");
-    assert_eq!(v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now), Asked::Made(a));
+    assert_eq!(v.ask(key(0x10_0000, 256, 9, 28), 0x5_0000, now), Asked::Made { id: a, woke: false });
     // Another texture, starting inside the first one's bytes.
     assert_eq!(v.generation(0x10_0000), 0);
     let b = v.ask(key(0x12_0000, 128, 1, 28), 0x1_0000, now).id();
@@ -47,7 +51,7 @@ fn an_overlapping_description_retires_the_old_copy() {
 #[test]
 fn two_textures_used_together_are_kept_together() {
     let now = Instant::now();
-    let mut v = ViewCopies::new();
+    let mut v = ViewCopies::new(None);
     let (large, small) = (key(0x20_0000, 256, 1, 28), key(0x20_0000, 64, 1, 28));
     v.ask(large, 0x4_0000, now);
     v.ask(small, 0x4000, now);
@@ -76,7 +80,7 @@ fn two_textures_used_together_are_kept_together() {
 #[test]
 fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
     let now = Instant::now();
-    let mut v = ViewCopies::new();
+    let mut v = ViewCopies::new(None);
     let n = SWEEP as u64 * 2 + 7;
     for k in 0..n {
         v.ask(key(0x100_0000 + k * 0x1_0000, 64, 1, 28), 0x4000, now);
@@ -87,7 +91,7 @@ fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
         spans.iter().map(|s| s.0 == 0x100_0000 + 5 * 0x1_0000).collect()
     };
     for _ in 0..3 {
-        v.sweep(&mut unmapped);
+        v.sweep(now, &never, &mut unmapped);
     }
     // Two sweeps and the 7 left, then round from the first again.
     assert_eq!(asked, 3 * SWEEP, "a sweep at a time");
@@ -97,6 +101,34 @@ fn unmapped_copies_and_copies_under_a_title_texture_are_released() {
     let gone = v.take_doomed(now);
     assert_eq!(gone.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>(), vec![(Why::Unmapped, 0x100_0000 + 5 * 0x1_0000), (Why::TitleResource, 0x100_0000 + 9 * 0x1_0000)]);
     assert_eq!(v.counters().released, [0, 1, 1]);
+}
+
+/// With idle copies on: a copy no direct slot names and no table named lately goes idle;
+/// naming it again wakes it; one a direct slot names never goes idle.
+#[test]
+fn copies_named_by_nothing_go_idle_and_wake_when_named() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new(Some(IDLE_AFTER));
+    let a = v.ask(key(0x40_0000, 64, 1, 28), 0x4000, now).id();
+    let b = v.ask(key(0x50_0000, 64, 1, 28), 0x4000, now).id();
+    let referenced = |addr: u64| addr == 0x50_0000;
+    let (slept, woke) = v.sweep(now + Duration::from_millis(100), &referenced, &mut mapped);
+    assert!(slept.is_empty() && woke.is_empty(), "named lately");
+    let later = now + IDLE_AFTER + Duration::from_millis(1);
+    let (slept, _) = v.sweep(later, &referenced, &mut mapped);
+    assert_eq!(slept, vec![a], "b: a direct slot names it");
+    assert_eq!(v.counters().idle, 1);
+    assert_eq!(v.named(&[0x40_0000], later), vec![a]);
+    assert_eq!(v.counters().idle, 0);
+    let (slept, _) = v.sweep(later + IDLE_AFTER * 2, &referenced, &mut mapped);
+    assert_eq!(slept, vec![a]);
+    assert_eq!(v.ask(key(0x40_0000, 64, 1, 28), 0x4000, later), Asked::Made { id: a, woke: true });
+    assert_eq!(v.counters().woken, 2);
+    // Off: nothing goes idle.
+    let mut off = ViewCopies::new(None);
+    off.ask(key(0x40_0000, 64, 1, 28), 0x4000, now);
+    assert_eq!(off.sweep(later + IDLE_AFTER * 9, &never, &mut mapped), (vec![], vec![]));
+    let _ = b;
 }
 
 /// A released host texture is kept while a list opened before the release is not
