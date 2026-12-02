@@ -82,13 +82,17 @@ struct DescriptorHeap {
     owned: Option<(u64, u64, MemType)>,
 }
 
-/// Told of each shader-visible view heap the title makes and releases: `vcs-desc` places
-/// their slots on the host's view heap.
+/// Told of each shader-visible view and sampler heap the title makes and releases:
+/// `vcs-desc` places their slots on the host's view and sampler heaps.
 pub trait ViewHeaps: Send + Sync {
     /// A shader-visible view heap of `slots` slots at `base`.
     fn made(&self, base: u64, slots: u32);
     /// The heap at `base` was released.
     fn gone(&self, base: u64);
+    /// A shader-visible sampler heap (bounded or unbounded) of `slots` slots at `base`.
+    fn samplers_made(&self, _base: u64, _slots: u32) {}
+    /// The sampler heap at `base` was released.
+    fn samplers_gone(&self, _base: u64) {}
 }
 
 static VIEW_HEAPS: RwLock<Option<Arc<dyn ViewHeaps>>> = RwLock::new(None);
@@ -108,12 +112,20 @@ const fn visible_views(desc: &HeapDesc) -> bool {
     desc.kind == 0 && desc.flags & SHADER_VISIBLE != 0
 }
 
+/// A shader-visible sampler heap: the bounded kind (1) or the console's unbounded one (4),
+/// whose slots are the same 16-byte sampler words.
+const fn visible_samplers(desc: &HeapDesc) -> bool {
+    (desc.kind == 1 || desc.kind == 4) && desc.flags & SHADER_VISIBLE != 0
+}
+
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
-        if visible_views(&self.desc)
-            && let Some(v) = view_heaps()
-        {
-            v.gone(self.start);
+        if let Some(v) = view_heaps() {
+            if visible_views(&self.desc) {
+                v.gone(self.start);
+            } else if visible_samplers(&self.desc) {
+                v.samplers_gone(self.start);
+            }
         }
         if let Some((at, size, kind)) = self.owned {
             memory::free(at, kind, 16, true, size);
@@ -154,10 +166,12 @@ pub extern "system" fn create_heap(_: This, desc_ptr: *const HeapDesc, iid: *con
     if let (Ok(at), Ok(len)) = (usize::try_from(start), usize::try_from(size)) {
         vcs_hle::seam::mem::hinted(at, len, UseHint::Descriptors);
     }
-    if visible_views(&desc)
-        && let Some(v) = view_heaps()
-    {
-        v.made(start, desc.count);
+    if let Some(v) = view_heaps() {
+        if visible_views(&desc) {
+            v.made(start, desc.count);
+        } else if visible_samplers(&desc) {
+            v.samplers_made(start, desc.count);
+        }
     }
     let h = Box::new(DescriptorHeap {
         object: Object::new(&FUNCTIONS),
@@ -780,34 +794,52 @@ mod tests {
         assert_eq!(start(h), mine.as_ptr() as u64);
     }
 
-    /// `vcs-desc` is told of each shader-visible view heap the title makes and releases,
-    /// and of no other heap.
+    /// `vcs-desc` is told of each shader-visible view and sampler heap (bounded or
+    /// unbounded) the title makes and releases, and of no other heap.
     #[test]
-    fn shader_visible_view_heaps_are_told() {
+    fn shader_visible_view_and_sampler_heaps_are_told() {
         #[derive(Default)]
-        struct Told(Mutex<Vec<(bool, u64, u32)>>);
+        struct Told(Mutex<Vec<(&'static str, u64, u32)>>);
         impl ViewHeaps for Told {
             fn made(&self, base: u64, slots: u32) {
-                self.0.lock().unwrap().push((true, base, slots));
+                self.0.lock().unwrap().push(("views", base, slots));
             }
             fn gone(&self, base: u64) {
-                self.0.lock().unwrap().push((false, base, 0));
+                self.0.lock().unwrap().push(("views gone", base, 0));
+            }
+            fn samplers_made(&self, base: u64, slots: u32) {
+                self.0.lock().unwrap().push(("samplers", base, slots));
+            }
+            fn samplers_gone(&self, base: u64) {
+                self.0.lock().unwrap().push(("samplers gone", base, 0));
             }
         }
         let told = Arc::new(Told::default());
         set_view_heaps(Some(Arc::clone(&told) as Arc<dyn ViewHeaps>));
-        let mut views = std::ptr::null();
-        let d = [HeapDesc { kind: 0, count: 8, flags: 1, nodes: 0 }];
-        assert_eq!(create_heap(std::ptr::null(), d.as_ptr(), &HEAP_IIDS[0], &mut views), S_OK);
-        let mut samplers = std::ptr::null();
-        let d = [HeapDesc { kind: 1, count: 8, flags: 1, nodes: 0 }];
-        assert_eq!(create_heap(std::ptr::null(), d.as_ptr(), &HEAP_IIDS[0], &mut samplers), S_OK);
-        let (v, s) = (start(views), start(samplers));
-        release(views);
-        release(samplers);
+        let make = |kind: u32, count: u32, flags: u32| {
+            let mut h = std::ptr::null();
+            let d = [HeapDesc { kind, count, flags, nodes: 0 }];
+            assert_eq!(create_heap(std::ptr::null(), d.as_ptr(), &HEAP_IIDS[0], &mut h), S_OK);
+            h
+        };
+        let heaps = [make(0, 8, 1), make(1, 6, 1), make(4, 5000, 1), make(1, 4, 0), make(2, 4, 0)];
+        let bases: Vec<u64> = heaps.iter().map(|&h| start(h)).collect();
+        for h in heaps {
+            release(h);
+        }
         set_view_heaps(None);
-        let seen: Vec<_> = told.0.lock().unwrap().iter().copied().filter(|&(_, b, _)| b == v || b == s).collect();
-        assert_eq!(seen, [(true, v, 8), (false, v, 0)]);
+        let seen: Vec<_> = told.0.lock().unwrap().iter().copied().filter(|&(_, b, _)| bases.contains(&b)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("views", bases[0], 8),
+                ("samplers", bases[1], 6),
+                ("samplers", bases[2], 5000),
+                ("views gone", bases[0], 0),
+                ("samplers gone", bases[1], 0),
+                ("samplers gone", bases[2], 0),
+            ]
+        );
     }
 
     use vcs_desc::{Dim, Sel, View, decode_view};

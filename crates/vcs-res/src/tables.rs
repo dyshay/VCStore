@@ -13,12 +13,13 @@ pub struct TablePlan {
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
     direct: Vec<(usize, usize)>,
-    /// How many entries of each view table the program reads ([`TablePlan::declare`]).
+    /// How many entries of each table the program reads ([`TablePlan::declare`]).
     spans: Vec<TableSpan>,
 }
 
-/// The entries of the view table at root `slot` a program reads: the first `entries`,
-/// all it reads if `exact` (else a range's count is unknown or unbounded).
+/// The entries of the table at root `slot` (of views, or of samplers) a program reads: the
+/// first `entries`, all it reads if `exact` (else a range's count is unknown or
+/// unbounded).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableSpan {
     pub slot: u8,
@@ -142,16 +143,17 @@ impl TablePlan {
         }
     }
 
-    /// Works out how many entries of each view table the program reads, from the ranges
-    /// its container declares ([`declared`]): for each range it reads, its first entry
-    /// in the table plus the declared registers from the one it starts at. A range the
+    /// Works out how many entries of each table the program reads, from the ranges its
+    /// container declares ([`declared`]): for each range it reads, its first entry in
+    /// the table plus the declared registers from the one it starts at. A range the
     /// container does not declare, or declares unbounded, counts one entry and makes
-    /// the table's span not exact. Sampler tables (in the sampler heap) have none.
+    /// the table's span not exact. A view entry is 8 dwords, a sampler (in a table of
+    /// the sampler heap) 4.
     pub fn declare(&mut self, container: &[u8]) {
         self.spans = spans(&self.groups, &declared(container));
     }
 
-    /// [`declare`](Self::declare)'s spans, one per view table, in slot order.
+    /// [`declare`](Self::declare)'s spans, one per table, in slot order.
     #[must_use]
     pub fn spans(&self) -> &[TableSpan] {
         &self.spans
@@ -166,8 +168,8 @@ fn spans(groups: &[TableGroup], declared: &[Declared]) -> Vec<TableSpan> {
             entries: 0,
             exact: true,
         };
-        for u in g.entries.iter().filter(|u| u.kind != ResourceType::Sampler) {
-            let first = u.table_offset_dwords / 8;
+        for u in &g.entries {
+            let first = u.table_offset_dwords / if u.kind == ResourceType::Sampler { 4 } else { 8 };
             // Of the declared ranges holding its register (in any space), the longest
             // (`u32::MAX`: unbounded).
             let count = declared
@@ -289,7 +291,14 @@ mod tests {
             Declared { kind: ResourceType::Srv, lower: 2, upper: 5 },
             Declared { kind: ResourceType::Uav, lower: 0, upper: u32::MAX },
             Declared { kind: ResourceType::Cbv, lower: 0, upper: 0 },
+            Declared { kind: ResourceType::Sampler, lower: 0, upper: 3 },
         ];
+        // A sampler entry is 4 dwords.
+        let sampler = |slot: u8, entry: u32, register: u32| UsedResource {
+            table_offset_dwords: entry * 4,
+            dwords: 4,
+            ..used(ResourceType::Sampler, slot, 0, register)
+        };
         let mut plan = TablePlan::new(
             &[
                 // Table 1: t3..t5 from entry 2 (3 entries), b0 at entry 0: 5, exact.
@@ -299,8 +308,10 @@ mod tests {
                 used(ResourceType::Uav, 2, 1, 0),
                 // Table 3: an undeclared SRV at entry 4: 5, not exact.
                 used(ResourceType::Srv, 3, 4, 9),
-                // Table 4: samplers only: none.
-                used(ResourceType::Sampler, 4, 0, 0),
+                // Table 4: samplers s1..s3 from entry 2: 5, exact.
+                sampler(4, 2, 1),
+                // Table 5: an undeclared sampler at entry 6: 7, not exact.
+                sampler(5, 6, 9),
             ],
             &[],
         );
@@ -311,6 +322,8 @@ mod tests {
                 TableSpan { slot: 1, entries: 5, exact: true },
                 TableSpan { slot: 2, entries: 2, exact: false },
                 TableSpan { slot: 3, entries: 5, exact: false },
+                TableSpan { slot: 4, entries: 5, exact: true },
+                TableSpan { slot: 5, entries: 7, exact: false },
             ]
         );
     }
