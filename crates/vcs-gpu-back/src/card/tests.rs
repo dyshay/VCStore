@@ -136,8 +136,20 @@ impl Rig {
     /// As [`new`](Self::new), over `window`, the section shown at `views` (the first is
     /// the one [`title_write`](Self::title_write) writes through).
     pub fn over(device: ID3D12Device, window: Span, views: &[u64]) -> Self {
-        let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
         let card = CardShared::new(&device, window).expect("card");
+        Self::with_card(device, card, views)
+    }
+
+    /// As [`new`](Self::new), comparing writes on the card (`diff`) or copying them out,
+    /// whatever `VCSTORE_CARD_DIFF` says.
+    pub fn diffing(device: ID3D12Device, diff: bool) -> Self {
+        let card = CardShared::with_diff(&device, WINDOW, diff).expect("card");
+        assert_eq!(card.pass.is_some(), diff, "the compare pass is made");
+        Self::with_card(device, card, &[AT, ALIAS])
+    }
+
+    fn with_card(device: ID3D12Device, card: Arc<CardShared>, views: &[u64]) -> Self {
+        let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
         host.set_card_space(Box::new(Arc::clone(&card)));
         let (tap, taken) = Tap::new(D3d12Card(Arc::clone(&card)), false);
         let mut mem = AlwaysCopy::new(FakeTitle::default(), tap);
@@ -171,30 +183,41 @@ impl Rig {
     /// before, the work, copies out after; then, once it passed, `between` (the title's
     /// stores while it was in flight) and the landing.
     pub fn segment(&self, seq: u64, used: &MemUse, labels: &[WriteLabel], work: impl FnOnce(&D3d12Rec), between: impl FnOnce()) {
+        self.segment_on((HostKind::Direct, self.q), seq, used, labels, work, between);
+    }
+
+    /// [`segment`](Self::segment) with the uploads, the copies out and the work in lists
+    /// of `on`'s kind, run on its queue.
+    pub fn segment_on(&self, on: (HostKind, HostQueueId), seq: u64, used: &MemUse, labels: &[WriteLabel], work: impl FnOnce(&D3d12Rec), between: impl FnOnce()) {
+        let (kind, q) = on;
+        let run = |rec: D3d12Rec| {
+            let list = self.host.close(rec).expect("close");
+            self.host.execute(q, vec![list]).expect("execute")
+        };
         let stagings = self.bridge.submit(seq, used, labels);
-        self.host.card_map(self.q);
+        self.host.card_map(q);
         if !stagings.is_empty() {
-            let mut rec = self.host.open(HostKind::Direct).expect("open");
+            let mut rec = self.host.open(kind).expect("open");
             for st in &stagings {
                 assert_eq!(self.host.upload(&mut rec, st, 0).expect("upload"), None);
             }
-            self.run(rec);
+            run(rec);
         }
         let back = self.host.card_reads_back(seq);
         if back {
-            let mut rec = self.host.open(HostKind::Direct).expect("open");
+            let mut rec = self.host.open(kind).expect("open");
             self.host.card_before(&mut rec, seq);
-            self.run(rec);
+            run(rec);
         }
-        let rec = self.host.open(HostKind::Direct).expect("open");
+        let rec = self.host.open(kind).expect("open");
         work(&rec);
-        let mut v = self.run(rec);
+        let mut v = run(rec);
         if back {
-            let mut rec = self.host.open(HostKind::Direct).expect("open");
+            let mut rec = self.host.open(kind).expect("open");
             self.host.card_after(&mut rec, seq);
-            v = self.run(rec);
+            v = run(rec);
         }
-        assert!(self.host.wait_cpu(&[(self.host.queue_fence(self.q), v)], Duration::from_secs(10)).unwrap());
+        assert!(self.host.wait_cpu(&[(self.host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
         between();
         self.bridge.passed(seq, labels, &|_| 0);
         assert_eq!(self.bridge.errors(), 0, "mem refused nothing");
@@ -273,6 +296,26 @@ fn device_upload_then_a_dispatch_reads_it_through_a_root_view() {
 fn device_landing_brings_back_only_what_the_card_changed() {
     let Some(device) = device() else { return };
     let rig = Rig::new(device);
+    landing_brings_back_only_what_the_card_changed(&rig);
+    if rig.card.pass.is_none() {
+        assert!(rig.card.counters().read_back >= 2 * 1024);
+    }
+}
+
+/// As above, the writes compared on the card (`VCSTORE_CARD_DIFF`): the same bytes land,
+/// and what comes back is the 16 changed chunks of 64 bytes (every other dword changed),
+/// not the 1 KiB written twice.
+#[test]
+fn device_landing_compared_on_the_card_brings_back_only_what_changed() {
+    let Some(device) = device() else { return };
+    let rig = Rig::diffing(device, true);
+    landing_brings_back_only_what_the_card_changed(&rig);
+    let n = rig.card.counters();
+    assert_eq!(n.compared, 1024);
+    assert_eq!(n.read_back, diff::HEADER + 16 * diff::RECORD);
+}
+
+fn landing_brings_back_only_what_the_card_changed(rig: &Rig) {
     let k = kernel(&rig.device, KERNEL);
     let src = words(0xabc, 256);
     let dst0 = words(0x111, 256);
@@ -304,7 +347,126 @@ fn device_landing_brings_back_only_what_the_card_changed() {
     }
     assert_eq!(rig.title_read(0x1_8000, 8), 0x1122_3344_5566_7788u64.to_le_bytes());
     assert_eq!(rig.card.mapped_bytes(), 2 * TILE);
-    assert!(rig.card.counters().read_back >= 2 * 1024);
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
+
+/// Flips byte 2 of every `stride`-th of `words` dwords at a root view, as a shader
+/// writing a few bytes of a buffer bound whole.
+const SPARSE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer K : register(b0) { uint stride; uint words; };
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 t : SV_DispatchThreadID) {
+    uint i = t.x;
+    if (i >= words || (i % stride) != 0) return;
+    dst.Store(i * 4, dst.Load(i * 4) ^ 0x00ff0000);
+}
+"#;
+
+/// The section's bytes after a write declared over an odd range across its two pages
+/// (two pieces, neither aligned), which the card changes in a few bytes, some just
+/// outside it; the title stores next to them while it runs. Writes compared on the card
+/// (`diff`) or copied out.
+fn sparse_landing(device: ID3D12Device, diff: bool) -> (Vec<u8>, Vec<u8>, CardCounters) {
+    const STRIDE: u32 = 401;
+    let rig = Rig::diffing(device, diff);
+    let k = kernel(&rig.device, SPARSE);
+    let start = words(0x5151, (SEC_BYTES / 4) as usize);
+    rig.title_write(0, &start);
+    let (lo, hi) = (0xfff3u64, 0x1_8001u64);
+    let used = MemUse { writes: vec![Span::new(AT + lo, AT + hi)], ..MemUse::default() };
+    // Dwords from the one holding `lo`; dword 0's byte 2 lies before `lo`.
+    let first = lo & !3;
+    let n = ((hi + 3 - first) / 4) as u32;
+    let at = rig.card.gpu_address(AT + first).unwrap();
+    let stores = [(first + 4 * u64::from(STRIDE) * 2, 0xaau8), (0x1_2345, 0x55), (hi - 1, 0x77)];
+    rig.segment(
+        1,
+        &used,
+        &[],
+        |rec| {
+            // SAFETY: an open list; the dwords lie in mapped tiles.
+            unsafe {
+                rec.list.SetComputeRootSignature(&k.root);
+                rec.list.SetPipelineState(&k.pso);
+                rec.list.SetComputeRoot32BitConstants(0, 2, [STRIDE, n].as_ptr().cast(), 0);
+                rec.list.SetComputeRootUnorderedAccessView(1, at);
+                rec.list.Dispatch(n.div_ceil(64), 1, 1);
+            }
+        },
+        || {
+            for (off, v) in stores {
+                rig.title_write(off, &[v]);
+            }
+        },
+    );
+    let mut want = start;
+    for (off, v) in stores {
+        want[off as usize] = v;
+    }
+    for i in (0..n).step_by(STRIDE as usize) {
+        let b = first + 4 * u64::from(i) + 2;
+        if (lo..hi).contains(&b) {
+            want[b as usize] ^= 0xff;
+        }
+    }
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+    (rig.title_read(0, SEC_BYTES as usize), want, rig.card.counters())
+}
+
+/// Compared on the card or copied out, the same bytes land: the card's few changes inside
+/// the declared range, none outside it, and the title's stores made while it ran stay.
+/// Compared on the card, what comes back is a few chunks, not the range twice.
+#[test]
+fn device_landing_compared_on_the_card_matches_the_copies_out() {
+    let Some(device) = device() else { return };
+    let (copied, want, _) = sparse_landing(device.clone(), false);
+    assert!(copied == want, "copied out: the bytes that landed");
+    let (diffed, want, n) = sparse_landing(device, true);
+    assert!(diffed == want, "compared on the card: the bytes that landed");
+    let declared = 0x1_8001 - 0xfff3;
+    assert_eq!(n.compared, declared);
+    assert!(n.read_back < declared / 8, "brought back {} of {declared}", n.read_back);
+}
+
+/// A submission whose copies out are recorded on a copy queue (no compute there) is
+/// copied out even with the compare on, and lands as it would.
+#[test]
+fn device_a_copy_queue_submission_is_copied_out_with_the_compare_on() {
+    let Some(device) = device() else { return };
+    let rig = Rig::diffing(device, true);
+    let copy = rig.host.create_queue(HostKind::Copy, HostPriority::Normal).expect("copy queue");
+    let before = words(0x600d, 256);
+    rig.title_write(0x100, &before);
+    let src = buffer(&rig.device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD).expect("upload");
+    let bytes = words(0xc0de, 64);
+    // SAFETY: an upload buffer of ours, mapped to write `bytes` once.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        src.Map(0, None, Some(&raw mut p)).expect("map");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+        src.Unmap(0, None);
+    }
+    let used = MemUse { writes: vec![Span::new(AT + 0x100, AT + 0x500)], ..MemUse::default() };
+    let (window, off) = rig.card.locate_title(AT + 0x200, 256).expect("in the window");
+    rig.segment_on(
+        (HostKind::Copy, copy),
+        1,
+        &used,
+        &[],
+        // SAFETY: an open copy list; both ranges lie in their buffers.
+        |rec| unsafe { rec.list.CopyBufferRegion(&window, off, &src, 0, 256) },
+        || rig.title_write(0x480, &[0x99]),
+    );
+    let mut want = before;
+    want[0x100..0x200].copy_from_slice(&bytes);
+    want[0x380] = 0x99;
+    assert_eq!(rig.title_read(0x100, 0x400), want);
+    let n = rig.card.counters();
+    assert_eq!(n.compared, 0);
+    assert!(n.read_back >= 2 * 0x400);
     assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
 }
 

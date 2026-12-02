@@ -26,7 +26,7 @@ pub(crate) enum Compiler {
 /// Compiles compute shader `source` (entry `main`), named `name` in
 /// messages: the system's compiler first, then DXC. The code holds the
 /// root signature the source declares.
-pub(crate) fn compile_compute(name: &str, source: &str) -> windows::core::Result<Vec<u8>> {
+pub fn compile_compute(name: &str, source: &str) -> windows::core::Result<Vec<u8>> {
     compile_compute_by(name, source).map(|(code, _)| code)
 }
 

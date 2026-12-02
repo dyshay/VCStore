@@ -481,6 +481,7 @@ impl FrameThread {
                             tracing::info!(
                                 mapped_mib = n.mapped >> 20,
                                 read_back_mib = n.read_back >> 20,
+                                compared_mib = n.compared >> 20,
                                 outside = n.outside,
                                 misaligned = n.misaligned,
                                 remapped = n.remapped,

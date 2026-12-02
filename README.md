@@ -49,6 +49,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
 - Indirect execution on the host (command signatures are made; every record is bounded on the card before it runs): a boot that shows the 3D scene with no device hang, the clamp counts by reason, and the signatures refused by reason. Mesh dispatches (indirect ones made safe by a pass on the card, direct ones): a census boot, then one with `VCSTORE_MESH_INDIRECT=1`.
+- Measure `VCSTORE_CARD_DIFF` (writes compared on the card) in the opening sequence.
 
 ## Build and run
 

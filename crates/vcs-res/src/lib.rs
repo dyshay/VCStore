@@ -40,6 +40,9 @@ pub mod format;
 mod gpudetile;
 #[cfg(windows)]
 mod hlsl;
+/// Our own compute shaders compiled at run time, for the crates that run them.
+#[cfg(windows)]
+pub use hlsl::compile_compute;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
