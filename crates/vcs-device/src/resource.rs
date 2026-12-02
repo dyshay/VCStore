@@ -5,11 +5,13 @@
 //! placed one lies in a heap or at an address the title owns. Each is registered with
 //! the front ([`crate::registry::Registry`]) and declared to the work graph.
 //!
-//! Sizes: buffers take their width. **Textures take an estimate** (each mip's texels at
-//! the format's size, rounded to the alignment the console's placement rules give them,
-//! [`placement`]), not the console's tiled layout: a title that
-//! places textures by the sizes it is told is given room, not the console's exact
-//! numbers. The console's layouts come with the detiling work in `vcs-res`.
+//! Sizes: buffers take their width. Textures take the console's tiled layout (the
+//! texture layout library's, `vcs_formats::texture`: whole swizzle blocks, mip tails,
+//! stencil planes), rounded to the alignment the console's placement rules give them
+//! ([`placement`]). A title that carves a block of its own by these sizes expects them
+//! exact: a 1080-line target, for one, takes 9 rows of 128-line blocks, not 1080 lines.
+//! Formats the layout library does not know take an estimate (each mip's texels at the
+//! format's size).
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -147,8 +149,33 @@ fn mip_count(d: &ResourceDesc) -> u32 {
     64 - largest.leading_zeros()
 }
 
-/// The bytes of a texture's texels (module documentation: an estimate, not the
-/// console's tiled layout), before any rounding; `None` on overflow. Formats with no
+/// A texture's bytes and alignment in the console's tiled layout, by the swizzle mode
+/// its layout field names (or the one the console picks for it); `None` for a
+/// description the layout library does not lay out (unknown format, bad mode).
+fn tiled(d: &ResourceDesc) -> Option<(u64, u64)> {
+    use vcs_formats::texture::{Dimension, Texture, TextureDesc, layout_swizzle};
+    let dimension = match d.dimension {
+        2 => Dimension::Tex1d,
+        3 => Dimension::Tex2d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => return None,
+    };
+    let t = Texture::new(&TextureDesc {
+        dimension,
+        width: u32::try_from(d.width).ok()?,
+        height: d.height,
+        depth_or_array: u32::from(d.depth_or_array_size.max(1)),
+        mips: u32::from(d.mip_levels),
+        format: d.format,
+        samples: d.sample_count.max(1),
+        swizzle: layout_swizzle(dimension, d.layout, d.flags)?,
+    })
+    .ok()?;
+    Some((t.size, t.alignment))
+}
+
+/// The bytes of a texture's texels when the layout library has no layout for it
+/// ([`tiled`]): an estimate, before any rounding; `None` on overflow. Formats with no
 /// element count 4 bytes a texel.
 fn texture_bytes(d: &ResourceDesc) -> Option<u64> {
     let (bytes, bw, bh) = element(d.format).unwrap_or((4, 1, 1));
@@ -178,7 +205,9 @@ fn texture_bytes(d: &ResourceDesc) -> Option<u64> {
 ///   neither a render target nor a depth buffer; otherwise it gets the default.
 /// - A larger power of two asked for is kept; an alignment that is not a power of
 ///   two is refused.
-/// - The size is rounded up to the alignment.
+/// - The tiled layout's own alignment (its swizzle block) is a floor: a texture in
+///   64 KiB blocks never takes the small placement.
+/// - The size, the tiled layout's ([`tiled`]), is rounded up to the alignment.
 #[must_use]
 pub fn placement(d: &ResourceDesc) -> Option<AllocationInfo> {
     if d.alignment != 0 && !d.alignment.is_power_of_two() {
@@ -192,7 +221,10 @@ pub fn placement(d: &ResourceDesc) -> Option<AllocationInfo> {
     if !(2..=TEXTURE_3D).contains(&d.dimension) || d.width == 0 || d.height == 0 {
         return None;
     }
-    let bytes = texture_bytes(d)?;
+    let (bytes, block) = match tiled(d) {
+        Some(t) => t,
+        None => (texture_bytes(d)?, 1),
+    };
     let multi = d.sample_count > 1;
     let (small, default) = if multi { (PAGE, MSAA) } else { (SMALL, PAGE) };
     let fits = bytes <= default && (multi || d.flags & (RENDER_TARGET | DEPTH_STENCIL) == 0);
@@ -206,7 +238,8 @@ pub fn placement(d: &ResourceDesc) -> Option<AllocationInfo> {
             }
         }
         a => a,
-    };
+    }
+    .max(block);
     Some(AllocationInfo { size: bytes.max(1).checked_next_multiple_of(alignment)?, alignment })
 }
 
@@ -1257,6 +1290,27 @@ mod tests {
         assert_eq!(info(&[texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "not a power of two: refused");
         assert_eq!(info(&[texture(0, 16, 1, 0, 0)]).size, u64::MAX, "no texels: refused");
         assert_eq!(info(&[]), AllocationInfo { size: 0, alignment: 1 }, "none: nothing to align");
+    }
+
+    /// Textures take their tiled layout's size, as the console answers. A 1920x1080
+    /// 4-byte render target lies in 64 KiB blocks of 128x128 texels, 15 by 9 of them:
+    /// half a MiB more than its texels. A title that carves a block of its own by these
+    /// sizes and checks what is left over stopped on its check when told the texels.
+    /// Without a mode named, a plain texture takes 4 KiB blocks of 32x32 texels (34 rows
+    /// of them); a texture in 64 KiB blocks never takes the small placement. No size
+    /// depends on the console's pipes, so both Series consoles get these answers.
+    #[test]
+    fn textures_take_their_tiled_layout() {
+        let target = ResourceDesc { layout: 0, ..texture(1920, 1080, 1, 0, RENDER_TARGET) };
+        assert_eq!(info(&[target]), AllocationInfo { size: 15 * 9 * PAGE, alignment: PAGE }, "64 KiB blocks");
+        let depth = ResourceDesc { format: 40, ..texture(1920, 1080, 1, 0, DEPTH_STENCIL) };
+        assert_eq!(info(&[ResourceDesc { layout: 0, ..depth }]).size, 15 * 9 * PAGE, "depth: the same blocks");
+        let plain = ResourceDesc { layout: 0, ..texture(1920, 1080, 1, 0, 0) };
+        let blocks = 60 * 34 * SMALL;
+        assert_eq!(info(&[plain]), AllocationInfo { size: blocks.next_multiple_of(PAGE), alignment: PAGE }, "4 KiB blocks");
+        assert_eq!(size_of_resource(&target), 15 * 9 * PAGE, "a committed target gets its blocks too");
+        let in_pages = ResourceDesc { layout: 0x100 | 9, ..texture(16, 16, 1, SMALL, 0) };
+        assert_eq!(info(&[in_pages]), AllocationInfo { size: PAGE, alignment: PAGE }, "a 64 KiB mode keeps 64 KiB");
     }
 
     /// Several descriptions are laid out as the fields of a C structure: two small
