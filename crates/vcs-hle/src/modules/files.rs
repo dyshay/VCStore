@@ -179,9 +179,62 @@ fn clean_path(tail: &[u16]) -> Option<(Vec<&[u16]>, bool)> {
     dotted.then_some((parts, tail.last().is_some_and(|c| SEPARATORS.contains(c))))
 }
 
+/// What a title path naming a network location becomes for the host: a
+/// name the host refuses at once (`ERROR_INVALID_NAME`) without asking a
+/// network redirector.
+const NETWORK_PATH_REFUSED: &str = r"\\?\<network path refused>";
+
+/// The server (or redirector) `path` names if it is a network location: a
+/// share (`\\server\share`, either separator), the same through the device
+/// namespaces (`\\?\UNC\`, `\\.\UNC\`, `\??\UNC\`), the network redirector
+/// itself (`MUP`), or the NT namespace (`GLOBALROOT`, which reaches it too).
+fn network_path(path: &[u16]) -> Option<String> {
+    let text = String::from_utf16_lossy(path);
+    let sep = |c: char| c == '\\' || c == '/';
+    let start: Vec<char> = text.chars().take(4).collect();
+    let device = match start[..] {
+        ['\\', '?', '?', '\\'] => Some(&text[4..]),
+        [a, b, '?' | '.', d] if sep(a) && sep(b) && sep(d) => Some(&text[4..]),
+        _ => None,
+    };
+    let component = |s: &str, n: usize| s.split(sep).nth(n).unwrap_or_default().to_owned();
+    match (device, &start[..]) {
+        (Some(rest), _) => {
+            let first = component(rest, 0).to_ascii_uppercase();
+            match first.as_str() {
+                "UNC" => Some(component(rest, 1)),
+                "MUP" | "GLOBALROOT" => Some(first),
+                _ => None,
+            }
+        }
+        (None, [a, b, ..]) if sep(*a) && sep(*b) => Some(component(&text[2..], 0)),
+        _ => None,
+    }
+}
+
+/// Whether host drive `letter` (upper case) is a network drive.
+fn remote_drive(letter: u16) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let root = [letter, u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: a NUL-terminated root path.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+/// [`NETWORK_PATH_REFUSED`] for the host, NUL-terminated; logged once.
+fn refused_network_path(server: &str) -> Vec<u16> {
+    super::network_blocked("file path", server);
+    NETWORK_PATH_REFUSED.encode_utf16().chain([0]).collect()
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
+/// a virtual drive. A path to a network location (a share, a network drive
+/// of the host) becomes one the host refuses without asking the network:
+/// the title runs offline.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    if let Some(server) = network_path(path) {
+        return Some(refused_network_path(&server));
+    }
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -195,7 +248,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let Some((_, root)) = drives.iter().find(|(l, _)| *l == letter) else {
+        return remote_drive(letter).then(|| {
+            refused_network_path(&String::from_utf16_lossy(&[letter, u16::from(b':')]))
+        });
+    };
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -292,9 +349,14 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; decode only candidates.
+    // The drive part is ASCII in every code page; decode only candidates,
+    // network locations among them ([`network_path`]).
+    let separator = |c: &u8| *c == b'\\' || *c == b'/';
+    let network = matches!(bytes, [a, b, ..] if separator(a) && separator(b))
+        || bytes.starts_with(br"\??\");
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        _ if network => {}
         _ => {
             tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             return None;
@@ -460,6 +522,63 @@ pub extern "system" fn CreateFileW(
         flags,
         template,
     )
+}
+
+/// A pipe on this machine (`\\.\pipe\..`) is the host's; one on another
+/// (`\\server\pipe\..`) is a network path, refused as [`translate`] says.
+pub extern "system" fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32 {
+    let p = wide(name);
+    host!("kernel32.dll", "WaitNamedPipeW": extern "system" fn(*const u16, u32) -> i32)(p.ptr(), timeout)
+}
+
+/// See [`WaitNamedPipeW`].
+pub extern "system" fn WaitNamedPipeA(name: *const c_char, timeout: u32) -> i32 {
+    match narrow(name) {
+        Some(p) => host!("kernel32.dll", "WaitNamedPipeW": extern "system" fn(*const u16, u32) -> i32)(p.as_ptr(), timeout),
+        None => host!("kernel32.dll", "WaitNamedPipeA": extern "system" fn(*const c_char, u32) -> i32)(name, timeout),
+    }
+}
+
+/// See [`WaitNamedPipeW`]: a call opens the pipe by name.
+pub extern "system" fn CallNamedPipeW(
+    name: *const u16,
+    input: *const c_void,
+    input_len: u32,
+    output: *mut c_void,
+    output_len: u32,
+    read: *mut u32,
+    timeout: u32,
+) -> i32 {
+    let p = wide(name);
+    host!("kernel32.dll", "CallNamedPipeW": extern "system" fn(*const u16, *const c_void, u32, *mut c_void, u32, *mut u32, u32) -> i32)(
+        p.ptr(),
+        input,
+        input_len,
+        output,
+        output_len,
+        read,
+        timeout,
+    )
+}
+
+/// See [`CallNamedPipeW`].
+pub extern "system" fn CallNamedPipeA(
+    name: *const c_char,
+    input: *const c_void,
+    input_len: u32,
+    output: *mut c_void,
+    output_len: u32,
+    read: *mut u32,
+    timeout: u32,
+) -> i32 {
+    match narrow(name) {
+        Some(p) => host!("kernel32.dll", "CallNamedPipeW": extern "system" fn(*const u16, *const c_void, u32, *mut c_void, u32, *mut u32, u32) -> i32)(
+            p.as_ptr(), input, input_len, output, output_len, read, timeout,
+        ),
+        None => host!("kernel32.dll", "CallNamedPipeA": extern "system" fn(*const c_char, *const c_void, u32, *mut c_void, u32, *mut u32, u32) -> i32)(
+            name, input, input_len, output, output_len, read, timeout,
+        ),
+    }
 }
 
 pub extern "system" fn CreateFileA(
@@ -1520,6 +1639,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processenvironment-*",
             "api-ms-win-core-kernel32-legacy-*",
             "api-ms-win-core-windowserrorreporting-*",
+            "api-ms-win-core-namedpipe-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
             "api-ms-win-crt-filesystem-*",
@@ -1531,6 +1651,10 @@ pub(crate) fn module() -> HleModule {
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
+            hle_export!(WaitNamedPipeW),
+            hle_export!(WaitNamedPipeA),
+            hle_export!(CallNamedPipeW),
+            hle_export!(CallNamedPipeA),
             hle_export!(CreateFile2),
             hle_export!(DeleteFileA),
             hle_export!(DeleteFileW),
@@ -1941,6 +2065,46 @@ mod tests {
     /// `INVALID_HANDLE_VALUE` and `ERROR_PATH_NOT_FOUND`: Windows refuses a
     /// null path. Noting the open's flags read it.
     const REFUSED: (isize, u32) = (-1, 3);
+
+    /// Shares, by any spelling, are refused before the host's network
+    /// redirector sees them; local device paths are not shares.
+    #[test]
+    fn network_paths_never_reach_the_network() {
+        let unit = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for (path, server) in [
+            (r"\\server\share\f", "server"),
+            ("//server/share/f", "server"),
+            (r"\/server\f", "server"),
+            (r"\\?\UNC\server\share\f", "server"),
+            (r"\\.\UNC\server\share", "server"),
+            (r"\??\UNC\server\share", "server"),
+            (r"\\?\unc\server\share", "server"),
+            (r"\\?\GLOBALROOT\Device\Mup\server\share", "GLOBALROOT"),
+            (r"\\.\MUP\server", "MUP"),
+        ] {
+            assert_eq!(network_path(&unit(path)).as_deref(), Some(server), "{path}");
+            let host = translate(&unit(path)).unwrap();
+            assert_eq!(text(&host), NETWORK_PATH_REFUSED, "{path}");
+        }
+        for path in [r"C:\x", r"\\.\pipe\x", r"\\?\C:\x", r"\\.\C:", r"\??\C:\x", "relative", r"\rooted"] {
+            assert_eq!(network_path(&unit(path)), None, "{path}");
+        }
+        // The host refuses the stand-in at once (a name it cannot have: not
+        // found, or invalid), wide and narrow.
+        let null = std::ptr::null_mut();
+        let share = w(r"\\vcstore-test.invalid\share\f");
+        assert_eq!(wide(share.as_ptr()).shown(), NETWORK_PATH_REFUSED);
+        let refused = |(handle, error): (isize, u32)| handle == -1 && [2, 3, 123].contains(&error);
+        let open = |_| CreateFileW(share.as_ptr(), GENERIC_READ, 0, null, OPEN_EXISTING, 0, null);
+        assert!(refused(null_path(open)));
+        let narrow_share = c"//vcstore-test.invalid/share/f";
+        let open = |_| CreateFileA(narrow_share.as_ptr(), GENERIC_READ, 0, null, OPEN_EXISTING, 0, null);
+        assert!(refused(null_path(open)));
+        // A pipe on another machine too.
+        let pipe = w(r"\\vcstore-test.invalid\pipe\p");
+        assert_eq!(WaitNamedPipeW(pipe.as_ptr(), 0), 0);
+        assert_eq!(WaitNamedPipeA(c"//vcstore-test.invalid/pipe/p".as_ptr(), 0), 0);
+    }
 
     #[test]
     fn create_file_w_gives_the_hosts_error_for_a_null_path() {
