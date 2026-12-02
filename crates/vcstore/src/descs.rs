@@ -41,7 +41,9 @@
 //!   resource holding the address, from it (or from the 16 bytes below, for a biased
 //!   one) to the resource's end, in a run of the same ring ([`DescRun::root_table`]).
 //!
-//! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own), and
+//! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own, every
+//! slot the default sampler, as large as the host's so any index a shader computes finds
+//! one: `vcs_gpu_front::d3d12::OWN_SAMPLERS`), and
 //! descriptor tables bound by pipelines with no translation's binding (every title
 //! pipeline is translated).
 

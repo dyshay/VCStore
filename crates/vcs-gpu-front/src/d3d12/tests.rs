@@ -14,6 +14,22 @@ use super::*;
 use crate::stream::{Scissor, Viewport};
 use crate::work::Footprint;
 
+/// The sampler heap every list binds holds a sampler at every index a translated shader
+/// can compute: its clamp goes to the direct bound (1024 by default), so a heap of one
+/// sampler was read past its end (an NVIDIA card hung on it).
+#[test]
+fn the_sampler_heap_holds_every_index_a_translated_shader_reads() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let own = own_heaps(&device).expect("our heaps");
+    // SAFETY: a live heap of ours.
+    let desc = unsafe { own.samplers.GetDesc() };
+    assert_eq!(desc.Type, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    assert_eq!(desc.NumDescriptors, OWN_SAMPLERS);
+    assert!(desc.NumDescriptors > 1024, "the translator's default sampler bound must be a slot");
+}
+
 #[test]
 fn sub_resources_name_their_mip_and_slice() {
     assert_eq!(mip_slice(0, 1), (0, 0));

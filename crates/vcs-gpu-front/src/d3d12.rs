@@ -282,30 +282,44 @@ fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
     }
 }
 
-/// Shader-visible heaps of this module's own, for lists the host opened without the
-/// title's: a view heap and a sampler heap of one null slot each. A root signature
-/// whose shaders index the heaps directly (every translated pipeline's) may only be set
-/// once a view heap and a sampler heap are bound; until `desc` fills the host's view
-/// heap with the title's descriptors, these stand in (a shader that reads them reads
-/// nulls).
+/// Shader-visible heaps of this module's own: a view heap of one null slot, for lists
+/// the host opened without the title's, and the sampler heap every list binds. A root
+/// signature whose shaders index the heaps directly (every translated pipeline's) may
+/// only be set once a view heap and a sampler heap are bound; until `desc` fills the
+/// host's view heap with the title's descriptors, the view heap stands in (a shader
+/// that reads it reads nulls).
+///
+/// **The sampler heap holds [`OWN_SAMPLERS`] samplers, every one the default** (point
+/// filtering, clamped, every level). Translated shaders pick a sampler by an index they
+/// compute from the title's data and clamp it only to the sampler heap's direct bound
+/// (`vcs_shader::emit::direct_bounds`: 1024 by default), as if the title's samplers were
+/// laid out on a host heap of every host's size (`vcs_desc::HOST_SAMPLERS`). The title's
+/// samplers are not placed there yet, so each index must still find a sampler: with a
+/// heap of one, every index from 1 read past the heap's end, which is undefined, and an
+/// NVIDIA card hung on the first frame that drew with such an index (a device removed by
+/// a timeout, at a 30-index draw with no loop).
 struct OwnHeaps {
     views: ID3D12DescriptorHeap,
     samplers: ID3D12DescriptorHeap,
 }
 
+/// Samplers in [`OwnHeaps`]'s sampler heap: every host's shader-visible sampler heap size
+/// (`vcs_desc::HOST_SAMPLERS`), past any bound translated shaders clamp a sampler index to.
+pub const OWN_SAMPLERS: u32 = 2048;
+
 fn own_heaps(device: &ID3D12Device) -> Result<OwnHeaps, String> {
-    let heap = |kind| {
+    let heap = |kind, n| {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: kind,
-            NumDescriptors: 1,
+            NumDescriptors: n,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
         // SAFETY: plain object creation.
         unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const desc) }.map_err(|e| e.to_string())
     };
-    let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
-    let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?;
+    let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1)?;
+    let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, OWN_SAMPLERS)?;
     let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -325,10 +339,15 @@ fn own_heaps(device: &ID3D12Device) -> Result<OwnHeaps, String> {
         MaxLOD: f32::MAX,
         ..Default::default()
     };
-    // SAFETY: the first slot of each heap of ours; a null view needs no resource.
+    // SAFETY: the slots of our heaps (`OWN_SAMPLERS` samplers, one stride apart); a null
+    // view needs no resource.
     unsafe {
         device.CreateShaderResourceView(None, Some(&raw const null), views.GetCPUDescriptorHandleForHeapStart());
-        device.CreateSampler(&raw const sampler, samplers.GetCPUDescriptorHandleForHeapStart());
+        let start = samplers.GetCPUDescriptorHandleForHeapStart();
+        let stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+        for k in 0..OWN_SAMPLERS as usize {
+            device.CreateSampler(&raw const sampler, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + k * stride });
+        }
     }
     Ok(OwnHeaps { views, samplers })
 }
