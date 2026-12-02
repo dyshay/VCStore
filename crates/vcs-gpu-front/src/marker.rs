@@ -63,7 +63,7 @@ fn begin(segment: SegmentId, index: usize) {
 }
 
 /// Adds to the note of the work being recorded, if there is one.
-pub(crate) fn add(f: impl FnOnce(&mut String)) {
+pub fn add(f: impl FnOnce(&mut String)) {
     NOTE.with(|n| {
         if let Some(n) = n.borrow_mut().as_mut() {
             f(&mut n.text);

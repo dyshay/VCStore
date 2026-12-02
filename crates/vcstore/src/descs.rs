@@ -67,6 +67,43 @@ const STAGING: u32 = 1 << 18;
 /// not say how many they read (a range not declared, or unbounded).
 pub const TABLE_CAP: u32 = 64;
 
+/// A table entry in a draw marker (`VCSTORE_DRAW_MARKERS`): what its words decode to,
+/// and the title resource that holds its address (`none`: no resource does).
+fn describe_entry(w: &[u32; 8]) -> String {
+    let held = |address: u64| {
+        vcs_device::layer()
+            .registry
+            .resource_at(address)
+            .map_or_else(|| "none".to_owned(), |(r, info)| format!("{r:?} {:#x}+{:#x}", info.span.start, info.span.end - info.span.start))
+    };
+    match vcs_desc::decode_view(*w) {
+        Ok(vcs_desc::View::Null) => "null".to_owned(),
+        Ok(vcs_desc::View::Buffer(b)) => format!(
+            "buffer {:#x} {} bytes stride {} format {} oob {} in {}",
+            b.address,
+            b.bytes(),
+            b.stride,
+            b.format,
+            b.oob_select,
+            held(b.address)
+        ),
+        Ok(vcs_desc::View::Image(i)) => format!(
+            "image {:#x} {:?} {}x{}x{} format {} mips {}-{} tiling {} in {}",
+            i.address,
+            i.dim,
+            i.width,
+            i.height,
+            i.depth,
+            i.format,
+            i.base_level,
+            i.last_level,
+            i.tiling,
+            held(i.address)
+        ),
+        Err(e) => format!("invalid {e:?}"),
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -300,6 +337,13 @@ impl DescRun {
             return Err(Skip::Missing("a descriptor table outside the direct region that title memory does not hold"));
         }
         let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
+        // The entries as read, in the work's draw marker (`VCSTORE_DRAW_MARKERS`).
+        vcs_gpu_front::marker::add(|t| {
+            use std::fmt::Write as _;
+            for (k, w) in words.iter().enumerate() {
+                let _ = write!(t, " [{k}: {}]", describe_entry(w));
+            }
+        });
         // Textures written through an entry: written on the card from now on, as the
         // direct region's (`writable`).
         for &k in &ask.written {
