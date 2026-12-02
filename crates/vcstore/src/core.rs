@@ -531,6 +531,11 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     vcs_hle::modules::lifecycle::wait_for_previous();
     vcs_loader::report_crashes();
     vcs_loader::log_crashes_to(folder.crashes());
+    // `VCSTORE_STACKS` (every thread's stack to stderr at the times listed) and
+    // `VCSTORE_PROFILE` (the busiest threads' stacks sampled, counted into a file):
+    // nothing without them. Their times count from here.
+    vcs_loader::dump_stacks_on_schedule();
+    vcs_loader::profile_on_schedule(|| 0);
     let cfg = vcs_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         vcs_hle::modules::xmem::use_page_files(dir);
