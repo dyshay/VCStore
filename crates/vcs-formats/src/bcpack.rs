@@ -368,8 +368,9 @@ impl Tables {
     /// The format's tables as shipped: none yet. VIctory's `bcpack-tables.bin` is not taken
     /// (binary, not derivable from public material).
     ///
-    /// TODO: derive the tables from a public description of the format, or read them from a
-    /// file the user supplies, outside the repository.
+    /// Until the tables can be derived from a public description of the format, the
+    /// DirectStorage module reads them with [`Tables::parse`] from a file the user supplies,
+    /// outside the repository (`VCSTORE_BCPACK_TABLES`, docs/switches.md).
     pub fn builtin() -> Result<Tables, Error> {
         Err(Error("the format's tables are not shipped with VCStore"))
     }

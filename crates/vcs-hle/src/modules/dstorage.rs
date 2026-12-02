@@ -2495,10 +2495,18 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
+    tables_or_fail(TABLES.get_or_init(load_bcpack_tables), &WARNED)
+}
+
+/// The tables, or `E_NOTIMPL` with why: a warning the first time, debug after.
+fn tables_or_fail<'a>(tables: &'a Result<Tables, String>, warned: &AtomicBool) -> Result<&'a Tables, HRESULT> {
+    match tables {
         Ok(tables) => Ok(tables),
-        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
+        Err(why) if !warned.swap(true, Ordering::Relaxed) => {
+            tracing::warn!(
+                "dstorage: no BCPack tables ({why}). Every BCPack-compressed load will fail, and the \
+                 title's loading will stall (more at debug)"
+            );
             Err(E_NOTIMPL)
         }
         Err(_) => {
@@ -2508,10 +2516,52 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The built-in tables: VCStore has none (`Tables::builtin` fails, docs/import-map.md).
+/// The switch that names the user's own BCPack table file.
+const BCPACK_TABLES_SWITCH: &str = "VCSTORE_BCPACK_TABLES";
+
+/// VCStore ships no BCPack tables (`Tables::builtin` fails, docs/import-map.md): they are
+/// read from a file of the user's own. `VCSTORE_BCPACK_TABLES=<file>` names it; else
+/// `<home>\local\bcpack-tables.bin` is used if it exists (home: `VCSTORE_HOME`, else
+/// `%LOCALAPPDATA%\vcstore`). The file stays on the user's machine: it is never committed
+/// or distributed (docs/switches.md). `var` reads the environment.
+fn bcpack_tables_file(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<std::path::PathBuf, String> {
+    let set = |key: &str| var(key).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if let Some(path) = set(BCPACK_TABLES_SWITCH) {
+        return Ok(path);
+    }
+    let home = set("VCSTORE_HOME").or_else(|| set("LOCALAPPDATA").map(|base| base.join("vcstore")));
+    let Some(home) = home else {
+        return Err(format!(
+            "no table file: {BCPACK_TABLES_SWITCH} is not set, and neither VCSTORE_HOME nor LOCALAPPDATA is"
+        ));
+    };
+    let path = home.join("local").join("bcpack-tables.bin");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("no table file: {BCPACK_TABLES_SWITCH} is not set, and {} does not exist", path.display()))
+    }
+}
+
+/// Reads and checks a table file; logs which one (path and size, never its content).
+fn read_bcpack_tables(path: &std::path::Path) -> Result<Tables, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("the table file {}: {e}", path.display()))?;
+    let tables = Tables::parse(&bytes).map_err(|e| format!("the table file {}: {e}", path.display()))?;
+    tracing::info!("dstorage: BCPack tables from {} ({} bytes)", path.display(), bytes.len());
+    Ok(tables)
+}
+
+/// The built-in tables if VCStore ever has some, else the user's table file.
+fn load_bcpack_tables_with(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Tables, String> {
+    if let Ok(tables) = Tables::builtin() {
+        return Ok(tables);
+    }
+    read_bcpack_tables(&bcpack_tables_file(var)?)
+}
+
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    load_bcpack_tables_with(|key| std::env::var_os(key))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -2526,8 +2576,7 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 #[cfg(test)]
 fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
-    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
+    read_bcpack_tables(&dir.join("tables.bin"))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -3643,7 +3692,7 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("VCSTORE_BENCH_CHUNKS").expect("VCSTORE_BENCH_CHUNKS"));
         let blob = std::fs::read(dir.join("chunks.bin")).unwrap();
         let index = std::fs::read_to_string(dir.join("chunks.tsv")).unwrap();
-        let tables = Tables::builtin().unwrap();
+        let tables = load_bcpack_tables_with(|key| std::env::var_os(key)).unwrap();
         let mut kinds: BTreeMap<u32, Vec<(usize, usize, usize)>> = BTreeMap::new();
         for line in index.lines() {
             let v: Vec<usize> = line.split('\t').map(|f| f.parse().unwrap()).collect();
@@ -4207,25 +4256,100 @@ mod tests {
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
-    /// next 3 bits), in a folder kept for the test process.
+    /// next 3 bits): the file's shape, none of the format's own values.
+    fn test_tables_bytes() -> Vec<u8> {
+        let mut t = Vec::new();
+        for m in 0..128 {
+            let g = m / 16;
+            for b in 0..9 {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                t.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        t.extend([0; 256 + 64 + 256]);
+        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
+        t.resize(bcpack::TABLES_SIZE, 0);
+        t
+    }
+
+    /// The tables above, in a folder kept for the test process.
     fn with_test_tables() {
         static DIR: OnceLock<()> = OnceLock::new();
         DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
             let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
+            std::fs::write(dir.join("tables.bin"), test_tables_bytes()).unwrap();
             use_bcpack_tables(dir);
         });
+    }
+
+    /// An environment of these variables only.
+    fn env_of(vars: Vec<(&'static str, std::path::PathBuf)>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |key| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone().into_os_string())
+    }
+
+    #[test]
+    fn bcpack_without_a_table_file_fails_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let env = env_of(vec![("LOCALAPPDATA", home.path().to_path_buf())]);
+        let loaded = load_bcpack_tables_with(env);
+        let why = loaded.as_ref().err().unwrap();
+        assert!(why.contains(BCPACK_TABLES_SWITCH), "{why}");
+        assert!(why.contains("bcpack-tables.bin"), "{why}");
+        let warned = AtomicBool::new(false);
+        assert_eq!(tables_or_fail(&loaded, &warned).err(), Some(E_NOTIMPL));
+        assert!(warned.load(Ordering::Relaxed));
+        assert_eq!(tables_or_fail(&loaded, &warned).err(), Some(E_NOTIMPL));
+        // No environment at all: still a reason, no panic.
+        assert!(load_bcpack_tables_with(|_| None).is_err());
+    }
+
+    #[test]
+    fn bcpack_with_a_malformed_table_file_fails_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bcpack-tables.bin");
+        std::fs::write(&file, [1u8; 10]).unwrap();
+        let loaded = load_bcpack_tables_with(env_of(vec![(BCPACK_TABLES_SWITCH, file.clone())]));
+        let why = loaded.as_ref().err().unwrap();
+        assert!(why.contains("wrong size") && why.contains(&file.display().to_string()), "{why}");
+        assert_eq!(tables_or_fail(&loaded, &AtomicBool::new(false)).err(), Some(E_NOTIMPL));
+        // The right size with a model that does not tile.
+        std::fs::write(&file, vec![0u8; bcpack::TABLES_SIZE]).unwrap();
+        let loaded = load_bcpack_tables_with(env_of(vec![(BCPACK_TABLES_SWITCH, file.clone())]));
+        assert!(loaded.as_ref().err().unwrap().contains("empty bucket"));
+        // A switch naming a file that is not there.
+        let missing = dir.path().join("none.bin");
+        assert!(load_bcpack_tables_with(env_of(vec![(BCPACK_TABLES_SWITCH, missing)])).is_err());
+    }
+
+    #[test]
+    fn bcpack_table_file_from_the_switch_over_the_default() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join("vcstore").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        let default = local.join("bcpack-tables.bin");
+        std::fs::write(&default, test_tables_bytes()).unwrap();
+        let base = ("LOCALAPPDATA", home.path().to_path_buf());
+
+        // The default when the switch is unset or empty.
+        assert_eq!(bcpack_tables_file(env_of(vec![base.clone()])).unwrap(), default);
+        let empty = (BCPACK_TABLES_SWITCH, std::path::PathBuf::new());
+        assert_eq!(bcpack_tables_file(env_of(vec![base.clone(), empty])).unwrap(), default);
+        assert!(load_bcpack_tables_with(env_of(vec![base.clone()])).is_ok());
+
+        // The switch wins, even over a good default.
+        let other = home.path().join("other.bin");
+        std::fs::write(&other, [0u8; 4]).unwrap();
+        let env = vec![base.clone(), (BCPACK_TABLES_SWITCH, other.clone())];
+        assert_eq!(bcpack_tables_file(env_of(env.clone())).unwrap(), other);
+        assert!(load_bcpack_tables_with(env_of(env)).is_err());
+        std::fs::write(&other, test_tables_bytes()).unwrap();
+        assert!(load_bcpack_tables_with(env_of(vec![(BCPACK_TABLES_SWITCH, other)])).is_ok());
+
+        // VCSTORE_HOME moves the default.
+        let moved = tempfile::tempdir().unwrap();
+        let env = env_of(vec![base, ("VCSTORE_HOME", moved.path().to_path_buf())]);
+        let why = bcpack_tables_file(env).err().unwrap();
+        assert!(why.contains(&moved.path().display().to_string()), "{why}");
     }
 
     /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with

@@ -23,3 +23,7 @@
 
 # Local configuration (vcs-core reads ./vcstore.toml; see vcstore.example.toml).
 /vcstore.toml
+
+# The user's own BCPack table file is read from outside the repository and never
+# committed or distributed, wherever it lands (docs/switches.md, VCSTORE_BCPACK_TABLES).
+bcpack-tables.bin

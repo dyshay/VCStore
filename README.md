@@ -59,6 +59,11 @@ Paths go in `vcstore.toml` (see `vcstore.example.toml`); each run logs to
 `%LOCALAPPDATA%\vcstore\runs\<date-time>`. Switches and diagnostics:
 [docs/switches.md](docs/switches.md).
 
+Titles that compress textures with BCPack need the format's tables, which
+VCStore does not ship. It reads them from
+`%LOCALAPPDATA%\vcstore\local\bcpack-tables.bin`, or from the file
+`VCSTORE_BCPACK_TABLES` names; without them, world loading stops.
+
 ## How it works
 
 ```mermaid

@@ -105,6 +105,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_DSTORAGE_LOG` — off. `<file>`: a line for every request and status write (`dstorage.rs`).
 - `VCSTORE_DSTORAGE_TRACE` — 0. `1`: batches and suspicious requests; `2`: every request (`dstorage.rs`).
 - `VCSTORE_WALLS_TRACE` — 0. `1`: failed reads with their file; `2`: every read (`dstorage.rs`).
+- `VCSTORE_BCPACK_TABLES` — `<home>\local\bcpack-tables.bin` if it exists (home: `VCSTORE_HOME`, else `%LOCALAPPDATA%\vcstore`). The BCPack table file to read: VCStore ships none. Without one, a warning names the paths looked at: every BCPack-compressed load will fail, and the title's loading will stall. The file is the user's own, kept outside the repository: never commit or distribute it. The log names the file used and its size, never its content (`dstorage.rs`).
 - `VCSTORE_BENCH_FILE`, `VCSTORE_BENCH_CHUNKS` — none (ignored benches). A file and a folder of packed chunks to time reads and unpacking (`dstorage.rs`).
 - `VCSTORE_DS_EXPECT_LIMITS` — off (test). Check the limits a test run was given (`dstorage.rs`).
 
@@ -168,7 +169,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## Formats (`vcs-formats`, `vcs-res`)
 
 - `VCSTORE_GPU_DETILE` — off. `1`: detile textures on the card; `alt`: 20 s with, 20 s without (`vcs-res/src/gpudetile.rs`).
-- `VCSTORE_BCPACK_TABLES`, `VCSTORE_BCPACK_CASES` — none (ignored test). A table file and packed cases (`vcs-formats/src/bcpack.rs`).
+- `VCSTORE_BCPACK_CASES` — none (ignored test). Packed cases, unpacked with the table file `VCSTORE_BCPACK_TABLES` names (above, under files and streaming) (`vcs-formats/src/bcpack.rs`).
 - `VCSTORE_XMA_STREAMS`, `VCSTORE_XMA_REFERENCE` — none (ignored tests). Saved audio streams and reference decodes (`vcs-formats/src/xma.rs`).
 
 ## Resources and host objects (`vcs-res/src/`)
