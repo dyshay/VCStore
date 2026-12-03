@@ -16,8 +16,10 @@ use std::sync::PoisonError;
 
 /// Title addresses are counted by this many bytes.
 pub const BUCKET: u64 = 16 << 20;
-/// Buckets printed of each kind (the most used first).
-const SHOWN: usize = 12;
+/// Buckets printed of each kind (the most used first): enough for every range a run
+/// showed so far, so that a range used rarely is not left out of the comparison with
+/// the check's findings.
+const SHOWN: usize = 64;
 
 /// What was noted since the counts were last taken.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
