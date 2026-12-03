@@ -85,17 +85,6 @@ pub fn hash_cap() -> Option<u64> {
     *CAP.get_or_init(|| std::env::var("VCSTORE_FILL_HASH_MBPS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0))
 }
 
-/// `VCSTORE_FILL_PROBE_PER_FRAME=1` (off by default; a path being measured): the copies
-/// last filled all zero are probed ([`probe`]) at the first submission after each present
-/// only, instead of before every submission. A title's write into one (a decoder's first
-/// frame) is then filled at the next frame's first submission at the latest: a frame that
-/// samples it after the write and before that may still show the zeros.
-#[must_use]
-pub fn probe_per_frame() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_PROBE_PER_FRAME").is_some_and(|v| v == "1"))
-}
-
 /// A copy named by a draw's table within this is hashed first under the cap.
 pub const NAMED_LATELY: Duration = Duration::from_secs(2);
 
@@ -154,7 +143,7 @@ pub struct FillCounters {
     pub bytes: u64,
     /// Fills again after the title's bytes changed.
     pub refills: u64,
-    /// First fills of bytes that were all zero (then checked at every submission).
+    /// First fills of bytes that were all zero (then probed once a frame).
     pub zero_fills: u64,
     /// Probes of copies last filled all zero ([`probe`]), and the copies they found
     /// written.
@@ -164,7 +153,7 @@ pub struct FillCounters {
     /// to probe).
     pub probe_ns: u64,
     /// Presents seen (per frame: `probes / frames`, `probe_ns / frames`), and the
-    /// submissions whose probes were left to the next frame (`VCSTORE_FILL_PROBE_PER_FRAME`).
+    /// submissions whose probes were left to the next frame (they run once a frame).
     pub frames: u64,
     pub probe_rounds_skipped: u64,
     /// Copies not filled: a format the host stands in for, depth or stencil, multisampled,
@@ -260,7 +249,7 @@ struct Entry {
     layout: Option<Texture>,
     /// When a draw's table last named it (view copies).
     named: Option<Instant>,
-    /// Its last fill was all zero: probed at every submission ([`probe`]).
+    /// Its last fill was all zero: probed once a frame ([`probe`]).
     zero: bool,
     /// Its place among the copies made (`State::order`), for [`State::zeros`].
     seq: u64,
@@ -274,7 +263,7 @@ struct State {
     zeros: std::collections::BTreeSet<(u64, ResourceId)>,
     /// Copies made so far (the next `Entry::seq`).
     made_seq: u64,
-    /// The present after which the probes last ran (`VCSTORE_FILL_PROBE_PER_FRAME`).
+    /// The present after which the probes last ran (once a frame).
     probed_frame: Option<u64>,
     /// Copies made, in the order they are checked for changes.
     order: Vec<ResourceId>,
@@ -412,7 +401,7 @@ fn all_zero(bytes: &[u8]) -> bool {
     words.iter().all(|&w| u64::from_ne_bytes(w) == 0) && rest.iter().all(|&b| b == 0)
 }
 
-/// Words read from a copy whose last fill was all zero, at every submission.
+/// Words read from a copy whose last fill was all zero, once a frame.
 pub const PROBES: u64 = 8;
 
 /// Whether any of [`PROBES`] 8-byte words spread evenly over `bytes` bytes at `address`
@@ -446,10 +435,10 @@ impl State {
         }
     }
 
-    /// Whether the probes run at this submission: always, or with `per_frame` once after
-    /// each present (the others counted).
-    fn probe_round(&mut self, per_frame: bool) -> bool {
-        let round = !per_frame || self.probed_frame != Some(self.counters.frames);
+    /// Whether the probes run at this submission: the first after each present (the
+    /// others counted).
+    fn probe_round(&mut self) -> bool {
+        let round = self.probed_frame != Some(self.counters.frames);
         if round {
             self.probed_frame = Some(self.counters.frames);
         } else {
@@ -673,8 +662,7 @@ impl ReadOnly {
         ))
     }
 
-    /// A present was made (counted; with `VCSTORE_FILL_PROBE_PER_FRAME`, the probes run
-    /// again at the next submission).
+    /// A present was made (counted; the probes run again at the next submission).
     pub fn presented(&self) {
         presented(&mut lock(&self.0));
     }
@@ -838,11 +826,12 @@ impl ReadOnly {
         // Copies last filled all zero: a few words each; one written is read whole and
         // filled again, and is hot from then on. Probed whatever `mem` says was written
         // (`VCSTORE_FILL_WRITTEN` steers the worker only): a write `mem` does not see (a
-        // decoder's) is still found at the next submission. Hot copies are read whole
+        // decoder's) is still found, at the first submission after the next present.
+        // Probed before every submission, they took a sixth of the submitting thread; once
+        // a frame, a movie's frames showed no zeros (measured). Hot copies are read whole
         // above already.
-        // With `VCSTORE_FILL_PROBE_PER_FRAME`, once per present.
         let probing = Instant::now();
-        let round = st.probe_round(probe_per_frame());
+        let round = st.probe_round();
         let zeros = if round && !st.zeros.is_empty() {
             let filling: std::collections::HashSet<ResourceId> = todo.iter().map(|t| t.0).collect();
             to_probe(&st, &filling)
@@ -896,9 +885,9 @@ impl ReadOnly {
             let len = bytes.len() as u64;
             // A fill of bytes that are all zero: most likely memory the title has not
             // written yet (a video's frame buffers, filled at a menu long before the first
-            // frame is decoded into them). Probed at every submission, so the title's first
-            // write is filled at the next submission, not at the worker's next pass (until
-            // then the card sampled zeros: a video's first frames were green).
+            // frame is decoded into them). Probed once a frame, so the title's first write
+            // is filled by the next frame, not at the worker's next pass (until then the
+            // card sampled zeros: a video's first frames were green).
             let zero = all_zero(&bytes);
             give_buffer(&mut st.pool, bytes);
             match recorded {
@@ -978,7 +967,7 @@ fn to_probe(st: &State, filling: &std::collections::HashSet<ResourceId>) -> Vec<
         .collect()
 }
 
-/// A present was made: the probes may run again (`VCSTORE_FILL_PROBE_PER_FRAME`).
+/// A present was made: the probes run again at the next submission.
 fn presented(st: &mut State) {
     st.counters.frames += 1;
 }
@@ -1664,17 +1653,15 @@ mod probe_cost_tests {
         }
     }
 
-    /// Unset, the probes run at every submission; per frame, once after each present.
+    /// The probes run once after each present.
     #[test]
-    fn per_frame_the_probes_run_once_after_each_present() {
+    fn the_probes_run_once_after_each_present() {
         let mut st = State::default();
-        assert!(st.probe_round(false) && st.probe_round(false));
-        let mut st = State::default();
-        assert!(st.probe_round(true), "the first submission");
-        assert!(!st.probe_round(true) && !st.probe_round(true));
+        assert!(st.probe_round(), "the first submission");
+        assert!(!st.probe_round() && !st.probe_round());
         presented(&mut st);
-        assert!(st.probe_round(true), "the first after a present");
-        assert!(!st.probe_round(true));
+        assert!(st.probe_round(), "the first after a present");
+        assert!(!st.probe_round());
         assert_eq!((st.counters.frames, st.counters.probe_rounds_skipped), (1, 3));
     }
 }

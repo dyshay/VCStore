@@ -837,13 +837,13 @@ fn device_fills_the_copy_of_a_texture_the_card_only_reads() {
 }
 
 /// A texture filled while its bytes are all zero (a video's frame buffer, filled at a menu
-/// long before the first frame is decoded into it) is probed at every submission, however
-/// many went by: the title's first write is on the card at the next submission, not at the
-/// worker's next pass (until then the card sampled zeros: the movie's first frames were
-/// green).
+/// long before the first frame is decoded into it) is probed once a frame, however many
+/// submissions went by: the title's first write is on the card at the first submission
+/// after the next present, not at the worker's next pass (until then the card sampled
+/// zeros: the movie's first frames were green).
 #[test]
 #[allow(clippy::many_single_char_names)]
-fn device_sees_the_first_write_to_a_texture_filled_while_zero_at_the_next_submission() {
+fn device_sees_the_first_write_to_a_texture_filled_while_zero_by_the_next_frame() {
     use crate::resources::{TitleResourceDesc, TitleResources};
     use vcs_formats::texture::{Dimension, Texture, TextureDesc, layout_swizzle};
     let Some(device) = device() else { return };
@@ -865,11 +865,13 @@ fn device_sees_the_first_write_to_a_texture_filled_while_zero_at_the_next_submis
         host.before_segment(q);
     }
     assert_eq!(host.fill_counters().refills, 0, "unchanged, not filled again");
-    // The title writes it (a decoded frame), and submits at once.
+    // The title writes it (a decoded frame), presents and submits: probed once this
+    // frame already, it is probed again after the present.
     let linear: Vec<u8> = (0..w * h * 4).map(|i| (i as u8).wrapping_mul(5).wrapping_add(3)).collect();
     t.planes[0].layout.tile(&mut title, 0, 0, &linear, w as usize * 4, (w * h * 4) as usize).expect("tiles");
+    host.presented();
     host.before_segment(q);
-    assert_eq!(host.fill_counters().refills, 1, "filled again at the next submission, not a pass later");
+    assert_eq!(host.fill_counters().refills, 1, "filled again at the next frame's first submission, not a pass later");
     host.released(ResourceId(11));
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }

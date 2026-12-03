@@ -71,6 +71,12 @@ p90).
   a second. The hash runs at 19.0 GB/s against 10.5 for the one it replaces
   from RAM (64 MiB), 46.2 against 11.4 GB/s in cache (1 MiB). Before, the
   check read about 6.8 GB every 5 s on the submitting thread.
+- The probes of copies last filled all zero run once a frame instead of
+  before every submission (2026-12-03, RTX 4090, presents counted from 100
+  to 230 s): 0.83 presents a second against 0.64 before every submission
+  (0.68 on the main branch before #107). A
+  60 s boot through the 4K intro and the next movie, a capture every
+  0.15 s (200): no green frame.
 
 ## Boot history
 
