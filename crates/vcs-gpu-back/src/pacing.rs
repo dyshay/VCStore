@@ -22,7 +22,10 @@
 //!   descriptor ring frees by frame, `vcs_desc::Fence`).
 //! - Present intervals and outcomes per window ([`Window`], taken from `VIctory`).
 //! - Every present-to-present time of the run, for its frame rate ([`FrameTimes`]).
+//! - When origins are signalled and presents may return, from the title's frame
+//!   interval ([`Cadence`]): the title runs at the interval it asked for.
 
+mod cadence;
 mod frametimes;
 mod window;
 
@@ -31,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use cadence::{Cadence, DEFAULT_INTERVAL};
 pub use frametimes::{FrameTimes, Fps};
 use vcs_graph::{MAX_PLANES, PresentFlags, Subresource};
 pub use window::Window;

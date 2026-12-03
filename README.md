@@ -9,7 +9,8 @@ legally obtained copy of the title.
 
 Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md)):
 
-- A title boots: its menu runs at about 420 presents a second, and its
+- A title boots: its menu ran at about 420 presents a second unpaced (now held
+  to the interval the title asks for, as on the console), and its
   intro movie plays (120 s with no crash as Series X; past startup as
   Series S).
 - The memory model is checked byte for byte: 43 GB of a run's reads
@@ -37,6 +38,8 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 
 **Next:**
 
+- A boot with frame pacing: presents a second on the loading screen and menu (the
+  title asks for 30), and the boot stall before the intro movie (#116) over repeated boots.
 - Measure the read-only textures' check on its worker in a longer boot.
 - A boot with the title's own samplers (filters, addressing, anisotropy, LOD, border) in place of the default one: presents/s, and the `samplers:` counts.
 - Verify stencil-plane clears in a debug-layer loading run.

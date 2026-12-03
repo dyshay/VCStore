@@ -449,6 +449,9 @@ extern "system" fn present(this: This, count: u32, planes: *const PlaneParams, p
     }
     // SAFETY: the title passes its parameters or null.
     let flags = PresentFlags(unsafe { params.as_ref() }.map_or(0, |p| p.flags));
+    // The console's cadence: a frame begun early waits for its origin, and presents
+    // without a token flip at most once an interval.
+    crate::frame::pace_present(&out, flags);
     if let Err(refusal) = crate::frame::admit_present(&out, flags) {
         // "Still drawing" is an answer a "do not wait" present expects; any other refusal
         // means the title's frame is not shown: said once, then at debug.
