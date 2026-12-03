@@ -143,8 +143,15 @@ impl Rig {
     /// As [`new`](Self::new), comparing writes on the card (`diff`) or copying them out,
     /// whatever `VCSTORE_CARD_DIFF` says.
     pub fn diffing(device: ID3D12Device, diff: bool) -> Self {
-        let card = CardShared::with_diff(&device, WINDOW, diff).expect("card");
-        assert_eq!(card.pass.is_some(), diff, "the compare pass is made");
+        Self::finding(device, if diff { Compare::Diff } else { Compare::Copy })
+    }
+
+    /// As [`new`](Self::new), finding what submissions wrote as `mode` says, whatever the
+    /// environment says.
+    pub fn finding(device: ID3D12Device, mode: Compare) -> Self {
+        let card = CardShared::with_mode(&device, WINDOW, mode).expect("card");
+        assert_eq!(card.pass.is_some(), mode == Compare::Diff, "the compare pass is made");
+        assert_eq!(card.pieces.is_some(), mode == Compare::Pieces, "the pieces pass is made");
         Self::with_card(device, card, &[AT, ALIAS])
     }
 
@@ -369,10 +376,10 @@ void main(uint3 t : SV_DispatchThreadID) {
 /// The section's bytes after a write declared over an odd range across its two pages
 /// (two pieces, neither aligned), which the card changes in a few bytes, some just
 /// outside it; the title stores next to them while it runs. Writes compared on the card
-/// (`diff`) or copied out.
-fn sparse_landing(device: ID3D12Device, diff: bool) -> (Vec<u8>, Vec<u8>, CardCounters) {
+/// (`diff`), hashed by pieces or copied out.
+fn sparse_landing(device: ID3D12Device, mode: Compare) -> (Vec<u8>, Vec<u8>, CardCounters) {
     const STRIDE: u32 = 401;
-    let rig = Rig::diffing(device, diff);
+    let rig = Rig::finding(device, mode);
     let k = kernel(&rig.device, SPARSE);
     let start = words(0x5151, (SEC_BYTES / 4) as usize);
     rig.title_write(0, &start);
@@ -423,9 +430,9 @@ fn sparse_landing(device: ID3D12Device, diff: bool) -> (Vec<u8>, Vec<u8>, CardCo
 #[test]
 fn device_landing_compared_on_the_card_matches_the_copies_out() {
     let Some(device) = device() else { return };
-    let (copied, want, _) = sparse_landing(device.clone(), false);
+    let (copied, want, _) = sparse_landing(device.clone(), Compare::Copy);
     assert!(copied == want, "copied out: the bytes that landed");
-    let (diffed, want, n) = sparse_landing(device, true);
+    let (diffed, want, n) = sparse_landing(device, Compare::Diff);
     assert!(diffed == want, "compared on the card: the bytes that landed");
     let declared = 0x1_8001 - 0xfff3;
     assert_eq!(n.compared, declared);
@@ -433,12 +440,95 @@ fn device_landing_compared_on_the_card_matches_the_copies_out() {
     assert!(n.read_back < declared / 4, "brought back {} of {declared}", n.read_back);
 }
 
+/// Hashed by pieces or copied out, the same bytes land (the sparse case above: a range
+/// over the section's two tiles, a few bytes changed in each).
+#[test]
+fn device_landing_hashed_by_pieces_matches_the_copies_out() {
+    let Some(device) = device() else { return };
+    let (copied, want, _) = sparse_landing(device.clone(), Compare::Copy);
+    assert!(copied == want, "copied out: the bytes that landed");
+    let (pieced, want, n) = sparse_landing(device, Compare::Pieces);
+    assert!(pieced == want, "hashed by pieces: the bytes that landed");
+    assert_eq!((n.pieces_hashed, n.pieces_changed), (2, 2));
+    // Both changed, neither held before: each comes back with its baseline.
+    assert_eq!(n.pieces_read, 2 * pieces::META + 4 * TILE);
+    assert_eq!(n.compared, 0);
+}
+
+/// The landing case with a label, hashed by pieces: the same bytes land; the write lies
+/// in one tile, which alone comes back.
+#[test]
+fn device_landing_hashed_by_pieces_brings_back_only_what_changed() {
+    let Some(device) = device() else { return };
+    let rig = Rig::finding(device, Compare::Pieces);
+    landing_brings_back_only_what_the_card_changed(&rig);
+    let n = rig.card.counters();
+    assert_eq!((n.pieces_hashed, n.pieces_changed), (1, 1));
+    assert_eq!(n.read_back, pieces::META + 2 * TILE);
+}
+
+/// A write declared over the section's two tiles that the card changes in one: only that
+/// tile comes back (with its baseline, the first time; alone the next, the CPU holding
+/// its bytes from the first, which the card's hash confirms), the title's store made in
+/// the other tile while the card ran stays, and the card's hash is the one the CPU
+/// computes.
+#[test]
+fn device_a_write_in_one_piece_brings_back_only_that_piece() {
+    const STRIDE: u32 = 401;
+    let Some(device) = device() else { return };
+    let rig = Rig::finding(device, Compare::Pieces);
+    let k = kernel(&rig.device, SPARSE);
+    let start = words(0x9a9a, (SEC_BYTES / 4) as usize);
+    rig.title_write(0, &start);
+    let used = MemUse { writes: vec![Span::new(AT, AT + SEC_BYTES)], ..MemUse::default() };
+    let n = (TILE / 4) as u32;
+    let at = rig.card.gpu_address(AT).unwrap();
+    let flip = |rec: &D3d12Rec| {
+        // SAFETY: an open list; the dwords lie in the section's first (mapped) tile.
+        unsafe {
+            rec.list.SetComputeRootSignature(&k.root);
+            rec.list.SetPipelineState(&k.pso);
+            rec.list.SetComputeRoot32BitConstants(0, 2, [STRIDE, n].as_ptr().cast(), 0);
+            rec.list.SetComputeRootUnorderedAccessView(1, at);
+            rec.list.Dispatch(n.div_ceil(64), 1, 1);
+        }
+    };
+    let store = (0x1_0100u64, 0x3cu8);
+    rig.segment(1, &used, &[], flip, || rig.title_write(store.0, &[store.1]));
+    let mut want = start.clone();
+    want[store.0 as usize] = store.1;
+    for i in (0..n).step_by(STRIDE as usize) {
+        want[4 * i as usize + 2] ^= 0xff;
+    }
+    assert!(rig.title_read(0, SEC_BYTES as usize) == want, "the first landing");
+    let c = rig.card.counters();
+    assert_eq!((c.pieces_hashed, c.pieces_changed), (2, 1));
+    assert_eq!(c.pieces_read, 2 * pieces::META + 2 * TILE, "the changed tile and its baseline");
+    // The card's hash of the tile it holds is the CPU's.
+    let off = AT - WINDOW.start;
+    let held = lock(&rig.card.state).known.get(&off).map(|k| k.hash).expect("the changed tile is held");
+    assert_eq!(held, pieces::hash(&rig.copy_out(rig.card.buffer(), off, TILE)));
+    // Again: the flips undone; the tile's bytes before are the ones held.
+    rig.segment(2, &used, &[], flip, || {});
+    want = start;
+    want[store.0 as usize] = store.1;
+    assert!(rig.title_read(0, SEC_BYTES as usize) == want, "the second landing");
+    let d = rig.card.counters();
+    assert_eq!((d.pieces_hashed, d.pieces_changed), (4, 2));
+    assert_eq!(d.pieces_read - c.pieces_read, 2 * pieces::META + TILE, "the changed tile alone");
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
+
 /// A submission whose copies out are recorded on a copy queue (no compute there) is
 /// copied out even with the compare on, and lands as it would.
 #[test]
 fn device_a_copy_queue_submission_is_copied_out_with_the_compare_on() {
     let Some(device) = device() else { return };
-    let rig = Rig::diffing(device, true);
+    copy_queue_submission_is_copied_out(&Rig::diffing(device.clone(), true));
+    copy_queue_submission_is_copied_out(&Rig::finding(device, Compare::Pieces));
+}
+
+fn copy_queue_submission_is_copied_out(rig: &Rig) {
     let copy = rig.host.create_queue(HostKind::Copy, HostPriority::Normal).expect("copy queue");
     let before = words(0x600d, 256);
     rig.title_write(0x100, &before);
