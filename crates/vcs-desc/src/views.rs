@@ -187,14 +187,7 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 return Err(MakeError("constant buffer not 256-byte aligned"));
             }
         }
-        Usage::SrvRaw | Usage::UavRaw => {
-            if !offset.is_multiple_of(4) {
-                return Err(MakeError("raw buffer not 4-byte aligned"));
-            }
-            v.format = dxgi::R32_TYPELESS;
-            v.first_element = offset / 4;
-            v.elements = (bytes / 4) as u32;
-        }
+        Usage::SrvRaw | Usage::UavRaw => raw(&mut v, b.address, offset, bytes, r)?,
         Usage::Srv | Usage::Uav => {
             let typed = host_format(u16::from(b.format), None).filter(|_| {
                 !b.raw_range() && u32::from(b.stride) == element_bytes(u16::from(b.format))
@@ -205,9 +198,8 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 v.stride = 0;
             } else if b.stride != 0 && !b.raw_range() && offset.is_multiple_of(u64::from(b.stride)) {
                 v.stride = u32::from(b.stride);
-            } else if offset.is_multiple_of(4) {
+            } else {
                 // Raw words a typed usage reads: the host sees bytes.
-                v.format = dxgi::R32_TYPELESS;
                 v.usage = if usage == Usage::Uav {
                     Usage::UavRaw
                 } else {
@@ -217,11 +209,8 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 // the host resource (the host counts a structured view's start in
                 // records) is viewed raw too: translated shaders read structured buffers
                 // as bytes.
-                v.first_element = offset / 4;
-                v.elements = (bytes / 4) as u32;
+                raw(&mut v, b.address, offset, bytes, r)?;
                 return Ok(v);
-            } else {
-                return Err(MakeError("raw buffer not 4-byte aligned"));
             }
             let element = u64::from(if v.stride != 0 {
                 v.stride
@@ -236,6 +225,33 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
         }
     }
     Ok(v)
+}
+
+/// Makes `v` the raw view of the `bytes` at `offset` in `r` that the title names at
+/// `address`.
+///
+/// A raw view starts on 16 bytes of its buffer; the console's buffers start on any byte.
+/// The view starts at the 16-byte line holding `address`, and the shader adds the
+/// difference, [`crate::strides::bias`] of the address, to every byte offset through
+/// the view (the table of strides gives it per slot): title memory stays where it is in
+/// the host buffer and no view is refused for where it starts. The host's buffers start
+/// on 16 bytes of title memory (the window's view buffers, on its 64 KiB steps), so the
+/// view's start is on 16 bytes of its buffer too; in one that does not, the host's check
+/// refuses the view, as before.
+fn raw(v: &mut HostView, address: u64, offset: u64, bytes: u64, r: &HostResource) -> Result<(), MakeError> {
+    let bias = u64::from(crate::strides::bias(address));
+    let start = offset
+        .checked_sub(bias)
+        .ok_or(MakeError("a raw buffer view's 16-byte line before its resource"))?;
+    if !start.is_multiple_of(4) {
+        return Err(MakeError("raw buffer not 4-byte aligned"));
+    }
+    let room = if r.bytes == 0 { u64::MAX } else { r.bytes - start };
+    let words = if bytes == 0 { 0 } else { (bias + bytes).div_ceil(4).min(room / 4) };
+    v.format = dxgi::R32_TYPELESS;
+    v.first_element = start / 4;
+    v.elements = u32::try_from(words).unwrap_or(u32::MAX);
+    Ok(())
 }
 
 fn image(i: &ImageView, usage: Usage, r: &HostResource) -> Result<HostView, MakeError> {
@@ -648,6 +664,47 @@ mod tests {
         assert!(host_view(&view, Usage::UavRaw, &past).is_err(), "a view starting past the end");
     }
 
+    /// A raw view of a buffer that does not start on 16 bytes (#188) starts at the 16-byte
+    /// line holding it, its words covering the bias and the range, cut at the resource's
+    /// end; the bias is what the table of strides gives the shader.
+    #[test]
+    fn a_raw_view_starts_at_the_16_byte_line_of_its_buffer() {
+        use crate::decode::{BufferView, Sel};
+        let host = HostResource { address: 0x10_0000, bytes: 4096, texture: None };
+        let buffer = |at: u64, stride: u16, records: u32| {
+            View::Buffer(BufferView {
+                address: host.address + at,
+                stride,
+                records,
+                swizzle: Sel::XYZW,
+                format: 0,
+                index_stride: 0,
+                add_tid: false,
+                swizzle_enable: 0,
+                oob_select: if stride == 0 { 3 } else { 0 },
+            })
+        };
+        let made = |view: &View, usage| {
+            let h = host_view(view, usage, &host).expect("made");
+            (h.usage, h.format, h.first_element, h.elements)
+        };
+        let raw = dxgi::R32_TYPELESS;
+        // 4 bytes past a line (a 12-byte structure there, read as raw bytes).
+        assert_eq!(made(&buffer(0x104, 12, 2), Usage::SrvRaw), (Usage::SrvRaw, raw, 0x40, 7));
+        assert_eq!(crate::strides::bias(host.address + 0x104), 4);
+        // 12 bytes past, read-write.
+        assert_eq!(made(&buffer(0x10c, 0, 16), Usage::UavRaw), (Usage::UavRaw, raw, 0x40, 7));
+        // An odd byte (bytes read one by one): the words around it.
+        assert_eq!(made(&buffer(0x10d, 0, 3), Usage::SrvRaw), (Usage::SrvRaw, raw, 0x40, 4));
+        assert_eq!(crate::strides::bias(host.address + 0x10d), 13);
+        // A typed usage of a structure it cannot view structured is raw the same way.
+        assert_eq!(made(&buffer(0x106, 6, 4), Usage::Srv), (Usage::SrvRaw, raw, 0x40, 8));
+        // Cut at the resource's end: 3 bytes before it, 8 asked.
+        assert_eq!(made(&buffer(4093, 0, 8), Usage::SrvRaw), (Usage::SrvRaw, raw, 4080 / 4, 4));
+        // On a line: as before.
+        assert_eq!(made(&buffer(0x100, 0, 16), Usage::SrvRaw), (Usage::SrvRaw, raw, 0x40, 4));
+    }
+
     #[test]
     fn depth_stencil_planes_take_the_hosts_plane_formats() {
         let r = texture(dxgi::D24_UNORM_S8_UINT);
@@ -740,13 +797,14 @@ mod tests {
             (0, 24, 3, 10)
         );
         // In a host resource that starts 4 bytes before the title's, its records do not
-        // start a whole number of records in: it is viewed raw, from its first byte.
+        // start a whole number of records in: it is viewed raw, from the 16-byte line
+        // holding its first byte (8 bytes before it: 3 * 24 is 72).
         let view = decode_view(encode::view_words(&r, &structured).unwrap()).unwrap();
         let shifted = HostResource { address: r.address - 4, bytes: 0, texture: None };
         let h = host_view(&view, Usage::Srv, &shifted).unwrap();
         assert_eq!(
             (h.usage, h.format, h.stride, h.first_element, h.elements),
-            (Usage::SrvRaw, dxgi::R32_TYPELESS, 0, (3 * 24 + 4) / 4, 10 * 24 / 4)
+            (Usage::SrvRaw, dxgi::R32_TYPELESS, 0, (3 * 24 + 4 - 8) / 4, (8 + 10 * 24) / 4)
         );
 
         let typed = ViewDesc {

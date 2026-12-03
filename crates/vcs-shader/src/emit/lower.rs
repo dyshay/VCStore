@@ -8052,6 +8052,13 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        // A buffer taken from the heap or a table and read as raw bytes (all
+        // of them but a constant buffer read as one): the bias of its raw
+        // view, before the two low bits go (`slot_bias`).
+        let raw = kind.is_none_or(|u| u.kind == ResourceType::Srv) || super::shader::constants_raw();
+        if raw && let Some(bias) = self.slot_bias(src)? {
+            addr = self.s.m.bin(c, Bin::Add, addr, bias);
+        }
         // The console drops the two low bits of the final address.
         addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
@@ -9317,6 +9324,90 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    /// The bytes to add to every byte offset through the buffer view `src`
+    /// names when the program reads or writes it as raw bytes: the host made
+    /// the slot's raw view from the 16-byte line holding the title's address
+    /// (`vcs_desc::strides::bias`), which the host's table of strides keeps
+    /// next to the stride ([`super::shader::VIEW_BIAS_SHIFT`]). For views the
+    /// program takes from the heap or a table, whatever the way it picks them
+    /// (per lane, by control flow); none for others (a root view has its own,
+    /// [`Self::root_bias`]). One dword read per block and descriptor; 0 for a
+    /// buffer on 16 bytes, which then reads what it read before.
+    fn slot_bias(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let word = match src {
+            Source::Loaded { .. } => self.slot_word(src, true)?,
+            Source::Built { .. } | Source::Constant(_) => None,
+            _ => self.picked_word(src),
+        };
+        Ok(word.map(|word| {
+            let c = self.cur;
+            let (shift, bits) = (self.s.m.i32(super::shader::VIEW_BIAS_SHIFT), self.s.m.i32(15));
+            let x = self.s.m.bin(c, Bin::LShr, word, shift);
+            self.s.m.bin(c, Bin::And, x, bits)
+        }))
+    }
+
+    /// The host's word for a buffer view picked per lane or by control flow
+    /// from the heap or a table ([`Self::slot_word`] for one loaded once):
+    /// at the heap index [`Self::handle`] reads the view at. `None` where
+    /// some choice is from elsewhere, or the index is not known here.
+    fn picked_word(&mut self, src: &Source) -> Option<V> {
+        let mut whole_heap = false;
+        for leaf in src.leaves() {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return None;
+            };
+            match self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)).map(|p| p.root) {
+                Some(RootType::ResourceHeap) => whole_heap = true,
+                Some(RootType::Table) => {}
+                _ => return None,
+            }
+        }
+        let index = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8).ok()?,
+            Source::Select { scc, args } => {
+                let [Source::Loaded { load: a, first: fa }, Source::Loaded { load: b, first: fb }] = args[..] else {
+                    return None;
+                };
+                let Ok(Val::Bit(cond)) = self.get(*scc) else { return None };
+                let set = self.heap_index(a, fa, false).ok()?;
+                let clear = self.heap_index(b, fb, false).ok()?;
+                self.s.m.select(self.cur, cond, set, clear)
+            }
+            _ => self.lane_heap_index(src, false).ok()?,
+        };
+        let srv_slot = if whole_heap { super::shader::SLOT_STRIDES } else { super::shader::SLOT_TABLE_STRIDES };
+        Some(self.strides_word_at(srv_slot, index))
+    }
+
+    /// Dword `slot` of the host's table of strides, bound at root SRV
+    /// `srv_slot`, read in the current block (the slot clamped to the table).
+    fn strides_word_at(&mut self, srv_slot: u8, slot: V) -> V {
+        let c = self.cur;
+        // Inside the table whatever the index (lanes that do not run
+        // compute one too): a root view has no bounds of its own.
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(srv_slot);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one (`ResourceHeap` or `Table`).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
@@ -9354,30 +9445,8 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
         }
-        let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        self.s.m.tag(slot, Tag::Clamp);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(srv_slot);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        let v = self.strides_word_at(srv_slot, slot);
         self.strides.insert(key, v);
         Ok(Some(v))
     }
@@ -13908,6 +13977,15 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
+        // A buffer taken from the heap or a table and read or written as raw
+        // bytes (all accesses but typed ones by index; a typed format names
+        // its bytes): the bias of its raw view (`slot_bias`). An atomic
+        // operation then drops the two low bits as a dword access does below.
+        let mut biased = false;
+        if (!typed || format.is_some()) && let Some(bias) = self.slot_bias(src)? {
+            off = self.s.m.bin(c, Bin::Add, off, bias);
+            biased = true;
+        }
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the
@@ -14095,6 +14173,7 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
+                    let byte = if biased { self.align4(byte) } else { byte };
                     (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
                 }
                 Some(index) => {
@@ -14105,7 +14184,10 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => {
+                    let off = if biased { self.align4(off) } else { off };
+                    (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu])
+                }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
