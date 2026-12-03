@@ -5,7 +5,11 @@
 //! asks for writes (`written`, with `mem`'s lock where the system does not watch the
 //! heap) and reads (`read`), and the host's view calls (`make`, `generation`, which looks
 //! the resource up, `copy`, `null`). The rest is the check's own work (decoding, the view
-//! cache). Two clock reads per call: always on.
+//! cache). With `VCSTORE_DESC_BATCH=1` (`crate::descs`), `ask` is the time of the
+//! check's batched questions to `mem` (its lock included): the written parts of the heaps
+//! it does not watch and the view copies' sweep asked together before the check, and
+//! whether `mem` maps the image views about to be placed. Two clock reads per call:
+//! always on.
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -15,13 +19,14 @@ use std::time::{Duration, Instant};
 use vcs_desc::{Host, HostSlot, Interpreted, MakeError, Sampler, Staged, Usage, View};
 
 /// The parts a check's time is split into.
-pub const PARTS: [&str; 6] = ["written", "read", "make", "generation", "copy", "null"];
+pub const PARTS: [&str; 7] = ["written", "read", "make", "generation", "copy", "null", "ask"];
 const WRITTEN: usize = 0;
 const READ: usize = 1;
 const MAKE: usize = 2;
 const GENERATION: usize = 3;
 const COPY: usize = 4;
 const NULL: usize = 5;
+pub const ASK: usize = 6;
 
 /// One check's time by part, and calls.
 #[derive(Default)]
@@ -31,7 +36,8 @@ pub struct Split {
 }
 
 impl Split {
-    fn time<R>(&self, part: usize, f: impl FnOnce() -> R) -> R {
+    /// Runs `f`, its time and call counted under part `part`.
+    pub fn time<R>(&self, part: usize, f: impl FnOnce() -> R) -> R {
         let start = Instant::now();
         let r = f();
         let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -91,10 +97,15 @@ impl CheckTimes {
     }
 }
 
-/// A [`Host`] whose calls are timed into a [`Split`].
+/// Told of the views a check is about to place (`vcs_desc::Host::will_place`).
+pub type Prepare = dyn Fn(&[View]) + Send + Sync;
+
+/// A [`Host`] whose calls are timed into a [`Split`]; `prepare`, if any, is told of the
+/// views about to be placed (`Host::will_place`), timed as `ask`.
 pub struct TimedHost<'a, H: Host + ?Sized> {
     pub host: &'a mut H,
     pub split: &'a Split,
+    pub prepare: Option<&'a Prepare>,
 }
 
 impl<H: Host + ?Sized> Host for TimedHost<'_, H> {
@@ -121,6 +132,12 @@ impl<H: Host + ?Sized> Host for TimedHost<'_, H> {
     }
     fn make(&mut self, view: &View, usage: Usage, into: Staged) -> Result<(), MakeError> {
         self.split.time(MAKE, || self.host.make(view, usage, into))
+    }
+    fn will_place(&mut self, views: &[View]) {
+        self.host.will_place(views);
+        if let Some(p) = self.prepare {
+            self.split.time(ASK, || p(views));
+        }
     }
     fn samplers(&self) -> u32 {
         self.host.samplers()
@@ -162,7 +179,7 @@ mod tests {
         let mut times = CheckTimes::default();
         let split = Split::default();
         let start = Instant::now();
-        heap.check_at_submission(&mut TimedMem { mem: &mut title, split: &split }, &mut TimedHost { host: &mut host, split: &split });
+        heap.check_at_submission(&mut TimedMem { mem: &mut title, split: &split }, &mut TimedHost { host: &mut host, split: &split, prepare: None });
         times.add(&split, Duration::ZERO, start.elapsed());
         // The heap was asked for writes once, read, and its direct slots placed (null).
         assert_eq!(times.calls[WRITTEN], 1);

@@ -55,6 +55,18 @@
 //!   submission has passed ([`DescRun::table_offset`]). Every slot holds the default
 //!   sampler until the title's words take it.
 //!
+//! - **Batched questions to `mem`** (`VCSTORE_DESC_BATCH=1`, off by default; being
+//!   measured): `mem`'s lock is the one the title's frames wait on, and a check asked it
+//!   once per heap the system does not watch, once per image view made (whether `mem`
+//!   maps its bytes) and once per sweep of the view copies. With the switch, a check
+//!   takes the lock once before its work for the written parts of every such heap and
+//!   the sweep's spans ([`WatchedHeaps::prefetch`]), and once more for every image view
+//!   about to be placed in a direct slot (`vcs_desc::Host::will_place`); their answers
+//!   are kept for the rest of the check ([`MapsMemo`]), so no view is made under the
+//!   lock. A question the batch did not foresee is asked as before. The same slots are
+//!   read and the same host views made; only when `mem` is asked changes (a mapping
+//!   that changes during a check is seen at the next one).
+//!
 //! **Not yet:** descriptor tables bound by pipelines with no translation's binding (every
 //! title pipeline is translated).
 
@@ -75,7 +87,7 @@ use vcs_mem::{Backing, Guards, PhysSpan, SharedMem, Span, Staging, TitleMemory};
 use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device};
 
 use crate::desc_gate::{CheckGate, label_only};
-use crate::desc_time::{CheckTimes, Split, TimedHost, TimedMem};
+use crate::desc_time::{CheckTimes, Prepare, Split, TimedHost, TimedMem};
 
 /// Staging views (made once per content, copied into the visible heap).
 const STAGING: u32 = 1 << 18;
@@ -137,6 +149,123 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `VCSTORE_DESC_BATCH=1`: a check's questions to `mem` batched (module documentation).
+/// Off by default; being measured.
+fn batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_DESC_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// Spans asked of `mem` under one hold of its lock, at most (a hold is kept short).
+const BATCH_SPANS: usize = 1024;
+
+/// What the batched questions did (`VCSTORE_DESC_BATCH`), for the line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BatchCounters {
+    /// Holds of `mem`'s lock taken for a batch.
+    locks: u64,
+    /// Heaps whose written parts were asked before the check, and of them given later
+    /// with another span than asked (asked again, the answers joined).
+    heaps: u64,
+    heaps_again: u64,
+    /// Sweeps of the view copies answered from the batch, and asked again.
+    sweeps: u64,
+    sweeps_again: u64,
+    /// Image views whose mapping was asked in a batch; answers found in the memo, and
+    /// asked alone (not foreseen).
+    maps: u64,
+    hits: u64,
+    misses: u64,
+}
+
+/// Whether `mem` maps each span, asked once for a check (`VCSTORE_DESC_BATCH`): filled
+/// before the check's views are made, kept while the check runs, emptied after it.
+/// Outside a check (tables made while a list is recorded) it answers nothing.
+#[derive(Default)]
+struct MapsMemo {
+    state: Mutex<MemoState>,
+}
+
+#[derive(Default)]
+struct MemoState {
+    active: bool,
+    maps: HashMap<Span, Option<bool>>,
+    counters: BatchCounters,
+}
+
+impl MapsMemo {
+    /// A check begins (`on`) or ends: the answers kept are dropped.
+    fn set_active(&self, on: bool) {
+        let mut st = lock(&self.state);
+        st.active = on;
+        st.maps.clear();
+    }
+
+    /// Whether `mem` maps `span`: the memo's answer during a check, else `ask()`'s
+    /// (kept during a check).
+    fn maps(&self, span: Span, ask: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        {
+            let mut st = lock(&self.state);
+            if !st.active {
+                drop(st);
+                return ask();
+            }
+            if let Some(&a) = st.maps.get(&span) {
+                st.counters.hits += 1;
+                return a;
+            }
+            st.counters.misses += 1;
+        }
+        // Asked with the memo's lock free: `mem`'s lock is never taken under it.
+        let a = ask();
+        let mut st = lock(&self.state);
+        if st.active {
+            st.maps.insert(span, a);
+        }
+        a
+    }
+
+    /// During a check: asks `ask` (one hold of `mem`'s lock per [`BATCH_SPANS`]) of the
+    /// spans of `spans` the memo has no answer for, and keeps the answers.
+    fn fill(&self, spans: &[Span], ask: impl Fn(&[Span]) -> Vec<Option<bool>>) {
+        let missing: Vec<Span> = {
+            let st = lock(&self.state);
+            if !st.active {
+                return;
+            }
+            let mut m: Vec<Span> = spans.iter().copied().filter(|s| !st.maps.contains_key(s)).collect();
+            m.sort_unstable_by_key(|s| (s.start, s.end));
+            m.dedup();
+            m
+        };
+        for chunk in missing.chunks(BATCH_SPANS) {
+            let answers = ask(chunk);
+            let mut st = lock(&self.state);
+            st.counters.locks += 1;
+            st.counters.maps += chunk.len() as u64;
+            if st.active {
+                st.maps.extend(chunk.iter().copied().zip(answers.into_iter().chain(std::iter::repeat(None))));
+            }
+        }
+    }
+
+    fn counters(&self) -> BatchCounters {
+        lock(&self.state).counters
+    }
+
+    fn count(&self, f: impl FnOnce(&mut BatchCounters)) {
+        f(&mut lock(&self.state).counters);
+    }
+}
+
+/// The title bytes image view `view` reads, as the copy made for it would (`None`: the
+/// host makes no copy of such a view).
+fn image_span(view: &vcs_desc::ImageView) -> Option<Span> {
+    let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
+    let bytes = vcs_gpu_back::d3d12::fill::title_bytes(&desc).unwrap_or(1).max(1);
+    Span::at(desc.address, bytes)
+}
+
 /// What the title told of its heaps since the last check.
 enum Told {
     Made(u64, u32),
@@ -157,6 +286,11 @@ struct WatchedHeaps {
     by_os: HashSet<u64>,
     /// Heaps it does not, with whether `mem` last said their writes (false: read whole).
     unwatched: HashMap<u64, Option<bool>>,
+    /// Written parts of unwatched heaps asked before the check (`VCSTORE_DESC_BATCH`), by
+    /// base: the span asked and the parts to read; given at the next ask of that heap.
+    prefetched: HashMap<u64, (Span, Vec<Span>)>,
+    /// What the batches did, for the line.
+    batch: BatchCounters,
 }
 
 impl WatchedHeaps {
@@ -164,12 +298,76 @@ impl WatchedHeaps {
     fn forget(&mut self, base: u64) {
         self.by_os.remove(&base);
         self.unwatched.remove(&base);
+        self.prefetched.remove(&base);
+    }
+
+    /// Whether the system watches heap `span`, found out the first time it is asked.
+    fn watched_by_os(&mut self, span: Span) -> bool {
+        if !self.by_os.contains(&span.start) && !self.unwatched.contains_key(&span.start) {
+            if self.guards.start_watch(span) {
+                self.by_os.insert(span.start);
+            } else {
+                self.unwatched.insert(span.start, None);
+            }
+        }
+        !self.unwatched.contains_key(&span.start)
+    }
+
+    /// Asks `mem`, under one hold of its lock, the written parts of each of `heaps` the
+    /// system does not watch (given at their next [`written`](vcs_desc::Interpreted::written))
+    /// and, if `sweep` holds spans, whether it no longer maps all of each (returned).
+    /// Nothing is asked, and `None` returned, when there is nothing to ask.
+    fn prefetch(&mut self, heaps: &[Span], sweep: Option<&[(u64, u64)]>) -> Option<Vec<bool>> {
+        let unwatched: Vec<Span> = heaps.iter().copied().filter(|&h| !h.is_empty() && !self.watched_by_os(h)).collect();
+        let sweep = sweep.filter(|s| !s.is_empty());
+        let mem = self.mem.clone()?;
+        if unwatched.is_empty() && sweep.is_none() {
+            return None;
+        }
+        let (told, gone) = mem.with(|m| {
+            let told: Vec<Option<Vec<Span>>> = unwatched.iter().map(|&h| m.interpreted_written(h)).collect();
+            let gone = sweep.map(|s| s.iter().map(|&(a, b)| m.maps(Span::new(a, b)) == Some(false)).collect::<Vec<bool>>());
+            (told, gone)
+        });
+        self.batch.locks += 1;
+        self.batch.heaps += unwatched.len() as u64;
+        for (span, told) in unwatched.into_iter().zip(told) {
+            let parts = self.said(span, told);
+            match self.prefetched.get_mut(&span.start) {
+                // Not given since the last batch (the heap was not checked): joined.
+                Some((asked, kept)) => {
+                    *asked = Span::new(asked.start.min(span.start), asked.end.max(span.end));
+                    kept.extend(parts);
+                }
+                None => {
+                    self.prefetched.insert(span.start, (span, parts));
+                }
+            }
+        }
+        gone
     }
 
     /// The parts of the unwatched heap `span` to read: those `mem` says were written, or
     /// all of it when it cannot say.
     fn unwatched_written(&mut self, span: Span) -> Vec<Span> {
+        if let Some((asked, parts)) = self.prefetched.remove(&span.start) {
+            if asked == span {
+                return parts;
+            }
+            // Asked of another span than the batch's: asked again, both given.
+            self.batch.heaps_again += 1;
+            let mut all = parts;
+            all.extend(self.unwatched_written(span));
+            all.sort_unstable_by_key(|s| s.start);
+            return all;
+        }
         let told = self.mem.as_ref().and_then(|m| m.with(|m| m.interpreted_written(span)));
+        self.said(span, told)
+    }
+
+    /// `mem`'s answer `told` for unwatched heap `span` as the parts to read (all of it
+    /// when it cannot say), the first change of whether it can logged.
+    fn said(&mut self, span: Span, told: Option<Vec<Span>>) -> Vec<Span> {
         let said = told.is_some();
         let last = self.unwatched.insert(span.start, Some(said)).flatten();
         if last != Some(said) {
@@ -187,14 +385,7 @@ impl WatchedHeaps {
 impl vcs_desc::Interpreted for WatchedHeaps {
     fn written(&mut self, within: std::ops::Range<u64>) -> Vec<std::ops::Range<u64>> {
         let span = Span::new(within.start, within.end);
-        if !self.by_os.contains(&within.start) && !self.unwatched.contains_key(&within.start) {
-            if self.guards.start_watch(span) {
-                self.by_os.insert(within.start);
-            } else {
-                self.unwatched.insert(within.start, None);
-            }
-        }
-        if self.unwatched.contains_key(&within.start) {
+        if !self.watched_by_os(span) {
             return self.unwatched_written(span).into_iter().map(|s| s.start..s.end).collect();
         }
         self.guards.take_written(span).into_iter().map(|s| s.start..s.end).collect()
@@ -277,7 +468,13 @@ pub struct DescRun {
     written_slots: std::sync::atomic::AtomicU64,
     /// Which submissions are checked ([`crate::desc_gate`]).
     gate: CheckGate,
+    /// `mem`'s answers kept for a check, and what asks them at once
+    /// (`VCSTORE_DESC_BATCH`; `prepare` is `None` without it).
+    memo: Arc<MapsMemo>,
+    prepare: Option<Arc<Prepare>>,
 }
+
+
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for DescRun {}
@@ -322,14 +519,16 @@ impl DescRun {
         // texture of the view's own description, filled as the read-only ones are.
         let made = Arc::clone(&kept);
         let maps = Arc::clone(&mem);
+        let memo = Arc::new(MapsMemo::default());
+        let answers = Arc::clone(&memo);
         let images: Arc<Images> = Arc::new(move |view: &vcs_desc::ImageView| {
             let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
             // A view of bytes `mem` does not map (a stale or unused slot's words) gets no
             // copy, counted: its slot reads null. Its bytes could never be read, and each
-            // such copy was tried again and again.
-            let bytes = vcs_gpu_back::d3d12::fill::title_bytes(&desc).unwrap_or(1).max(1);
-            if let Some(span) = Span::at(desc.address, bytes)
-                && maps.with(|m| m.maps(span)) == Some(false)
+            // such copy was tried again and again. During a check with
+            // `VCSTORE_DESC_BATCH=1`, answered from the check's batch.
+            if let Some(span) = image_span(view)
+                && answers.maps(span, || maps.with(|m| m.maps(span))) == Some(false)
             {
                 made.view_unmapped();
                 return None;
@@ -385,6 +584,33 @@ impl DescRun {
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
             vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
         });
+        // The image views a check is about to place: whether `mem` maps each, asked at
+        // once (`VCSTORE_DESC_BATCH`). Views of a title texture are made from its copy, so
+        // their bytes are not asked of.
+        let prepare: Option<Arc<Prepare>> = batch_on().then(|| {
+            let (memo, mem) = (Arc::clone(&memo), Arc::clone(&mem));
+            let prepare: Arc<Prepare> = Arc::new(move |views: &[vcs_desc::View]| {
+                let registry = &vcs_device::layer().registry;
+                let spans: Vec<Span> = views
+                    .iter()
+                    .filter_map(|v| match v {
+                        vcs_desc::View::Image(i)
+                            if !registry.resource_at(i.address).is_some_and(|(_, info)| info.kind == ResKind::Texture) =>
+                        {
+                            image_span(i)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !spans.is_empty() {
+                    memo.fill(&spans, |chunk| mem.with(|m| chunk.iter().map(|&s| m.maps(s)).collect()));
+                }
+            });
+            prepare
+        });
+        if batch_on() {
+            tracing::info!("desc: a check's questions to mem batched (VCSTORE_DESC_BATCH=1)");
+        }
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
         let layout = heaps.views;
         let mut dhost =
@@ -424,6 +650,8 @@ impl DescRun {
             host: kept,
             written_slots: std::sync::atomic::AtomicU64::new(0),
             gate: CheckGate::default(),
+            memo,
+            prepare,
         }))
     }
 
@@ -734,6 +962,25 @@ impl DescRun {
             *self.direct.write().unwrap_or_else(PoisonError::into_inner) =
                 direct.map(|(b, _, n)| (b, n.min(self.layout.direct()), n));
         }
+        // `VCSTORE_DESC_BATCH`: the written parts of the heaps the system does not watch
+        // and the view copies' sweep, asked of `mem` under one hold of its lock; the
+        // answers about mappings are kept for the check.
+        let batch = self.prepare.is_some();
+        let split = Split::default();
+        let mut sweep_answer = None;
+        if batch {
+            self.memo.set_active(true);
+            let heaps: Vec<Span> = inner
+                .heaps
+                .iter()
+                .map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * vcs_desc::heap::VIEW_SLOT_BYTES))
+                .chain(inner.sampler_heaps.iter().map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * SAMPLER_SLOT_BYTES)))
+                .collect();
+            let sweep = self.host.views_sweep_spans();
+            let title = &mut inner.title;
+            let gone = split.time(crate::desc_time::ASK, || title.prefetch(&heaps, sweep.as_deref()));
+            sweep_answer = sweep.zip(gone);
+        }
         // Textures added or removed since the last check: direct slots naming their bytes
         // are made again, with the new generation (`DescHeap::resource_moved`).
         let marking = Instant::now();
@@ -748,7 +995,16 @@ impl DescRun {
         // (`vcs_gpu_back::d3d12::views`).
         let texture_at = |a: u64| registry.resource_at(a).is_some_and(|(_, info)| info.kind == ResKind::Texture);
         let mem = inner.title.mem.clone();
+        let memo = &self.memo;
         let mut unmapped = |spans: &[(u64, u64)]| -> Vec<bool> {
+            // The batch's answer, if the sweep asks what the batch foresaw.
+            if let Some((asked, gone)) = sweep_answer.take() {
+                if asked == spans {
+                    memo.count(|c| c.sweeps += 1);
+                    return gone;
+                }
+                memo.count(|c| c.sweeps_again += 1);
+            }
             mem.as_ref().map_or_else(
                 || vec![false; spans.len()],
                 |m| m.with(|m| spans.iter().map(|&(s, e)| m.maps(Span::new(s, e)) == Some(false)).collect()),
@@ -771,12 +1027,14 @@ impl DescRun {
         let moved = marking.elapsed();
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
-        let split = Split::default();
         inner.heap.check_at_submission(
             &mut TimedMem { mem: &mut inner.title, split: &split },
-            &mut TimedHost { host: &mut inner.host, split: &split },
+            &mut TimedHost { host: &mut inner.host, split: &split, prepare: self.prepare.as_deref() },
         );
         inner.samplers.check_at_submission(&mut inner.title, &mut inner.host);
+        if batch {
+            self.memo.set_active(false);
+        }
         let took = start.elapsed();
         inner.busy += took;
         inner.times.add(&split, moved, took);
@@ -906,6 +1164,28 @@ impl DescRun {
             self.host.view_census(Duration::from_secs(10)),
             self.host.views_line()
         ) + &Self::sampler_line(&inner)
+            + &self.batch_line(&inner)
+    }
+
+    /// The batched questions' part of the line (`VCSTORE_DESC_BATCH`; empty without).
+    fn batch_line(&self, inner: &Inner) -> String {
+        if self.prepare.is_none() {
+            return String::new();
+        }
+        let (h, m) = (inner.title.batch, self.memo.counters());
+        format!(
+            "; batch: mem locks {} (before the check {}, image views {}), heaps answered {} (asked again {}), sweeps answered {} (asked again {}), image views asked {}, answers kept {}, asked alone {}",
+            h.locks + m.locks,
+            h.locks,
+            m.locks,
+            h.heaps,
+            h.heaps_again,
+            m.sweeps,
+            m.sweeps_again,
+            m.maps,
+            m.hits,
+            m.misses
+        )
     }
 
     /// The samplers' part of the line.
@@ -1018,6 +1298,83 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(heaps.written(base..base + BYTES), vec![base..base + BYTES]);
         }
+    }
+
+    /// The batch (`VCSTORE_DESC_BATCH`) gives `desc` the same parts to read as asking
+    /// heap by heap: two `mem`s told the same random writes into a view heap and a
+    /// sampler heap the system does not watch, one asked in batches (some asked again
+    /// with another span, some not asked between two batches), the other heap by heap.
+    /// What each read covers the writes, and the batched one asks `mem` once per check.
+    #[test]
+    fn batched_questions_give_the_parts_asked_one_by_one() {
+        use vcs_mem::{FakeClassMem, Mem};
+        const P: u64 = vcs_mem::PAGE_64K;
+        // Addresses the process does not map: the system watches none of them.
+        let views = Span::new(0x7e00_0000_0000, 0x7e00_0000_0000 + 8 * P);
+        let samplers = Span::new(0x7e00_1000_0000, 0x7e00_1000_0000 + 2 * P);
+        let make = || {
+            let mut m = FakeClassMem::fake(Config::quiet(2));
+            for h in [views, samplers] {
+                m.allocate(h, Attrs { gpu: GpuAccess::Read, hint: UseHint::Descriptors, ..Attrs::default() }).unwrap();
+            }
+            let mem = SharedMem::new(Box::new(m));
+            WatchedHeaps { guards: vcs_mem::win::WinGuards::new(), mem: Some(mem), ..WatchedHeaps::default() }
+        };
+        let (mut batched, mut plain) = (make(), make());
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let cover = |given: &[std::ops::Range<u64>], at: u64| given.iter().any(|r| r.contains(&at));
+        // Writes not given yet, to each; whether the last check of both asked the same.
+        let (mut pending_a, mut pending_b) = (Vec::new(), Vec::new());
+        let mut in_step = false;
+        let mut equal = 0;
+        for round in 0..300 {
+            for _ in 0..next(6) {
+                let h = if next(4) == 0 { samplers } else { views };
+                let at = h.start + next(h.len() / 32) * 32;
+                pending_a.push(at);
+                pending_b.push(at);
+                for w in [&batched, &plain] {
+                    w.mem.as_ref().unwrap().with(|m| m.kernel_wrote(Span::new(at, at + 32))).unwrap();
+                }
+            }
+            // Some rounds have no check of the batched heaps after their batch: the next
+            // batch joins its answers to those kept.
+            let skip = round > 0 && next(5) == 0;
+            let before = batched.batch.locks;
+            let gone = batched.prefetch(&[views, samplers], Some(&[(views.start, views.end), (0x10, 0x20)][..]));
+            assert_eq!(batched.batch.locks, before + 1, "one hold of the lock for the check");
+            assert_eq!(gone, Some(vec![false, true]), "the sweep's answers");
+            if skip {
+                in_step = false;
+                continue;
+            }
+            // Sometimes the view heap is asked with another span than the batch's.
+            let whole = round == 0 || next(7) != 0;
+            let asked = if whole { views.start..views.end } else { views.start..views.end - P };
+            let a: Vec<_> = [asked.clone(), samplers.start..samplers.end].into_iter().flat_map(|r| batched.written(r)).collect();
+            let b: Vec<_> = [asked.clone(), samplers.start..samplers.end].into_iter().flat_map(|r| plain.written(r)).collect();
+            if round == 0 {
+                assert_eq!(a, vec![views.start..views.end, samplers.start..samplers.end], "the first check reads both heaps whole");
+            }
+            if in_step && whole {
+                assert_eq!(a, b, "round {round}");
+                equal += 1;
+            }
+            in_step = whole;
+            let asked_here = |at: &u64| asked.contains(at) || (samplers.start..samplers.end).contains(at);
+            pending_a.retain(|at| !cover(&a, *at));
+            pending_b.retain(|at| !cover(&b, *at));
+            assert!(!pending_a.iter().any(asked_here), "batched, every write asked of is given (round {round})");
+            assert!(!pending_b.iter().any(asked_here), "one by one, every write asked of is given (round {round})");
+        }
+        assert!(equal > 100, "{equal} checks compared");
+        assert!(batched.batch.heaps_again > 0, "a heap asked again with another span");
     }
 
     /// The run's `mem` (classes, Windows guards, the one fault handler) over a heap in
