@@ -84,6 +84,8 @@ Taken from VIctory (GPL-3.0); the source of each file is named in its header.
 
 Wave64 on 32-lane cards, DXIL writer. Constant buffers are read as raw bytes (a table's from its own slot where the heap has no room for raw twins, a root one as a root SRV).
 
+A console wave64 first-lane read (`v_readfirstlane_b32`) reads the first active lane of all 64, which on a 32-lane card may be in the other host wave. Where its operand may differ between lanes the program crosses halves (the two host waves exchange it, or a form where they can is taken), and the local form (each host wave on its own) refuses it as not the allocation idiom; a first-lane read of a value every lane holds alike stays a plain host read (#172).
+
 ## Textures, formats, pipelines (`vcs-formats`, `vcs-res`, `vcs-pipeline`)
 
 Taken from VIctory (GPL-3.0); in `vcs-res`, the files that name VIctory on their first line.

@@ -1308,3 +1308,153 @@ fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
         }
     }
 }
+
+/// A do-while loop whose lanes leave at different counts (lane t runs 64 - t times), reading
+/// the first lane of a value in it with `v_readfirstlane_b32`: `t + 1000` (`varying`) or s1.
+/// Lane 0 is in every iteration, so on the console every lane reads 1000 each time round;
+/// each 32-lane host wave on its own (the local form) would read its own half's first lane,
+/// 1032 in the upper half.
+fn first_lane_in_a_divergent_loop(varying: bool) -> NativeProgram {
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 5, int(2), 0);
+    c.vop2("v_add_nc_u32", 3, int(1000), 0); // v3 = t + 1000, a value per lane
+    c.a.vop1("v_mov_b32", 4, sgpr(1)); // v4 = s1, the same in every lane
+    c.vop2("v_sub_nc_u32", 2, int(64), 0); // v2 = 64 - t, the iterations
+    c.a.vop1("v_mov_b32", 1, int(0));
+    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
+    c.label("again");
+    c.a.vop1("v_readfirstlane_b32", 16, vgpr(if varying { 3 } else { 4 }));
+    c.vop2("v_add_nc_u32", 1, sgpr(16), 1);
+    c.vop2("v_subrev_nc_u32", 2, int(1), 2);
+    c.vopc("v_cmpx_ne_u32", int(0), 2);
+    c.branch("s_cbranch_execnz", "again");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
+    c.store(1, 5, 0);
+    native(&c.words(), 64, 0)
+}
+
+/// Issue #172: a console wave64 first-lane read of a value that differs between lanes, where
+/// not every lane runs, is not taken by each host wave on its own as if it were the
+/// allocation idiom (`lower::wave_local`): that read the upper half's own first lane. The
+/// program goes on to an exact form (here folded), and every lane gets lane 0's value as on
+/// the console. A uniform operand keeps the local form, which needs no exchange.
+#[test]
+fn a_first_lane_read_of_a_per_lane_value_reads_lane_0_of_the_whole_wave() {
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let parts = |native: &NativeProgram| {
+        let p = crate::spill::build(native).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        (p, st, io, res)
+    };
+    let strict = |native: &NativeProgram| -> HostShader {
+        let (p, st, io, res) = parts(native);
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::emit_strict(&c, native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        shader.expect("emit_strict")
+    };
+    let local = |native: &NativeProgram| -> HostShader {
+        let (p, st, io, res) = parts(native);
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = lower::with_local_waves(|| super::emit_program(&c, native, &p, &st, &io, &res));
+        lower::TEST_HOST_WAVE.set(was);
+        shader.expect("the local form").0
+    };
+
+    // the value differs between lanes: not the idiom, and not translated in the local form
+    let varying = first_lane_in_a_divergent_loop(true);
+    let (p, st, _, _) = parts(&varying);
+    assert_eq!(lower::wave_local(&p, &st).map_err(|e| e.1), Err(lower::FIRST_LANE_VARYING));
+    let shader = strict(&varying);
+    assert!(shader.dxil != local(&varying).dxil, "a per-lane first-lane read must not take the local form");
+    assert!(shader.dxil == folded_as_translated(&varying).dxil, "the exact form here is the folded one");
+
+    // the value is the same in every lane: the idiom check lets it through, no exchange
+    let uniform = first_lane_in_a_divergent_loop(false);
+    let (p, st, _, _) = parts(&uniform);
+    assert_eq!(lower::wave_local(&p, &st), Ok(()));
+    let uniform_shader = strict(&uniform);
+    assert!(uniform_shader.dxil == local(&uniform).dxil, "a uniform first-lane read keeps the local form");
+
+    let Some(out) = run(&shader, &[0, 0], 64) else { return };
+    check(&out, 64, 1, |t, _| 1000 * (64 - t as u32), &["sum of first-lane reads"]);
+    let Some(out) = run(&uniform_shader, &[0, 7], 64) else { return };
+    check(&out, 64, 1, |t, _| 7 * (64 - t as u32), &["sum of first-lane reads"]);
+}
+
+/// `v2 = t >= s1 ? first lane's (t + s0) : 0` with the first-lane read under a guard in a
+/// block every lane runs (`varying`), or of s0 alone. Lowered as is for a host of 32-lane
+/// waves: the wave size it asks for, and the shader.
+fn guarded_first_lane(varying: bool) -> (Option<u32>, HostShader) {
+    let mut c = Code::default();
+    c.a.vop1("v_mov_b32", 2, int(0));
+    if varying {
+        c.vop2("v_add_nc_u32", 1, sgpr(0), 0); // v1 = t + s0, a value per lane
+    } else {
+        c.a.vop1("v_mov_b32", 1, sgpr(0)); // v1 = s0, the same in every lane
+    }
+    c.vopc("v_cmp_le_u32", sgpr(1), 0); // vcc = s1 <= t
+    c.a.sop1("s_and_saveexec_b64", 12, sgpr(VCC));
+    c.a.vop1("v_readfirstlane_b32", 6, vgpr(1));
+    c.a.vop1("v_mov_b32", 2, sgpr(6));
+    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
+    c.vop2("v_lshlrev_b32", 3, int(2), 0);
+    c.store(2, 3, 0);
+    let native = native(&c.words(), 64, 0);
+    let p = crate::spill::build(&native).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    let lowered = lowered.expect("lower");
+    let shader = HostShader {
+        ray_queries: Default::default(),
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    (lowered.wave_size, shader)
+}
+
+/// Issue #172: a console wave64 program whose only cross-lane code is a first-lane read of a
+/// value that differs between lanes was taken as a program that stays within 32-lane halves
+/// (no wave size asked for, no exchange), so the upper host wave read its own first lane.
+/// It now runs in waves of 32 whose halves exchange: every lane in EXEC reads the first lane
+/// of all 64, in the other half or not. One of a uniform value still asks for nothing.
+#[test]
+fn a_guarded_first_lane_read_of_a_per_lane_value_reads_across_both_halves() {
+    let (wave, shader) = guarded_first_lane(true);
+    assert_eq!(wave, Some(32), "the halves must exchange: the first lane may be in the other");
+    let (uniform_wave, uniform) = guarded_first_lane(false);
+    assert_eq!(uniform_wave, None, "a first-lane read of a uniform value needs no exchange");
+    for (s0, s1) in [(1000u32, 0u32), (1000, 5), (7, 31), (7, 32), (9, 40), (3, 63), (3, 64)] {
+        let Some(out) = run(&shader, &[s0, s1], 64) else { return };
+        check(&out, 64, 1, |t, _| if t as u32 >= s1 { s1 + s0 } else { 0 }, &["first lane of t + s0"]);
+        let Some(out) = run(&uniform, &[s0, s1], 64) else { return };
+        check(&out, 64, 1, |t, _| if t as u32 >= s1 { s0 } else { 0 }, &["first lane of s0"]);
+    }
+}

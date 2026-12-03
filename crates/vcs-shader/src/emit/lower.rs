@@ -737,9 +737,9 @@ pub(super) use analysis::{
     needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
 };
 #[cfg(test)]
-pub(super) use analysis::wave64_why_reasons;
+pub(super) use analysis::{FIRST_LANE_VARYING, wave64_why_reasons};
 use analysis::{
-    UavOrder, all_lane_blocks_of, every_thread_blocks, lane_constant_masks, lane_uniform,
+    UavOrder, all_lane_blocks_of, every_thread_blocks, first_lane_varies, lane_constant_masks, lane_uniform,
     lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need, uav_order,
 };
 
@@ -1444,10 +1444,17 @@ impl<'a> Lower<'a> {
                 });
             s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             s.title_lds_dwords = s.lds_dwords;
+            // A first-lane read of a value that may differ between lanes reads lane 0 of the
+            // console's 64, which on a host of 32-lane waves may be in the other host wave
+            // (issue #172). One of a value every lane holds alike stays in place.
+            let first_lane_crosses = x.native.wave64
+                && host_max_wave() == 32
+                && cs.threads.iter().product::<u32>() > 32
+                && first_lane_varies(p, x.st, &x.res.waterfall.reads, super::group_sync() != 0, &lds_order.unstable);
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
+            console_lanes = first_lane_crosses || insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
@@ -1473,7 +1480,8 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                    || !x.st.wide.is_empty()
+                    || first_lane_crosses;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
