@@ -1064,3 +1064,23 @@ fn placing_after_reading_makes_the_same_calls_as_placing_at_once() {
     assert_eq!(a.counters(), b.counters());
     assert!(ha.host.visible == hb.host.visible, "the same host slots");
 }
+
+/// A check counts the 4 KiB pages it read and those holding a changed slot, each once.
+#[test]
+fn a_check_counts_pages_read_and_pages_changed() {
+    let mut w = world(4096, 32);
+    w.check();
+    // Slots 2100 and 2101 share a 4 KiB page (128 slots a page); 2300 is in another; all
+    // in the second 64 KiB block. Slot 2102 is written with the words it holds.
+    w.put(2100, buffer(0x5000));
+    w.put(2101, buffer(0x6000));
+    w.put(2300, image(0x9000_0000));
+    w.put(2102, [0; 8]);
+    let r = w.check();
+    assert_eq!(r.changed, 3);
+    assert_eq!(r.pages_read, PAGE / 4096, "the block given, in 4 KiB pages");
+    assert_eq!(r.pages_changed, 2);
+    let before = w.heap.counters();
+    assert_eq!(w.check(), CheckReport::default(), "nothing written: nothing read or counted");
+    assert_eq!(w.heap.counters().pages_changed, before.pages_changed);
+}

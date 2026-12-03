@@ -222,6 +222,11 @@ pub struct Counters {
     pub slots_read: u64,
     /// Slots whose words changed.
     pub slots_changed: u64,
+    /// 4 KiB pages of title memory read (each range's pages), and pages holding at
+    /// least one changed slot (each counted once a check): what a check would read if
+    /// it learnt writes page by page instead of by the 64 KiB blocks `mem` gives.
+    pub pages_read: u64,
+    pub pages_changed: u64,
     /// Changed slots holding words that are no descriptor (read as null).
     pub invalid: u64,
     /// Slots that could not be read (read as null).
@@ -270,7 +275,13 @@ pub struct CheckReport {
     pub changed: u64,
     /// Changed slots that are not descriptors.
     pub invalid: u64,
+    /// 4 KiB pages read, and pages holding at least one changed slot.
+    pub pages_read: u64,
+    pub pages_changed: u64,
 }
+
+/// Bytes of a page of title memory, for the counts of pages.
+const PAGE_4K: u64 = 4096;
 
 struct Registered {
     heap: TitleHeap,
@@ -318,6 +329,8 @@ pub struct DescHeap {
     buffers: BTreeMap<u32, (u64, u64)>,
     /// Moves each time `buffers` changes.
     buffers_version: u64,
+    /// The pages holding a changed slot in the check under way (counted once each).
+    changed_pages: std::collections::HashSet<u64>,
     /// Tests: each changed direct slot is placed as soon as it is read, as before the
     /// placing was put after the reading (the order of the host's calls is the same).
     #[cfg(test)]
@@ -369,6 +382,7 @@ impl DescHeap {
             strides: Strides::new(),
             buffers: BTreeMap::new(),
             buffers_version: 0,
+            changed_pages: std::collections::HashSet::new(),
             #[cfg(test)]
             place_at_once: false,
         }
@@ -476,6 +490,7 @@ impl DescHeap {
         self.counters.checks += 1;
         let mut report = CheckReport::default();
         let mut buf = Vec::new();
+        self.changed_pages.clear();
         for h in 0..self.heaps.len() {
             let Some(reg) = self.heaps[h].as_mut() else {
                 continue;
@@ -497,6 +512,7 @@ impl DescHeap {
                 if start >= end {
                     continue;
                 }
+                report.pages_read += end.div_ceil(PAGE_4K) - start / PAGE_4K;
                 let first = ((start - span.start) / VIEW_SLOT_BYTES) as u32;
                 let last = (end - span.start).div_ceil(VIEW_SLOT_BYTES) as u32;
                 let mut at = first;
@@ -516,6 +532,9 @@ impl DescHeap {
             }
             self.place_read(to_place, host);
         }
+        report.pages_changed = self.changed_pages.len() as u64;
+        self.counters.pages_read += report.pages_read;
+        self.counters.pages_changed += report.pages_changed;
         if self.refresh_direct {
             self.refresh_direct = false;
             self.moved.clear();
@@ -704,6 +723,7 @@ impl DescHeap {
             }
             self.counters.slots_changed += 1;
             report.changed += 1;
+            self.changed_pages.insert((base + u64::from(k) * VIEW_SLOT_BYTES) / PAGE_4K);
             let decoded = decode_view(words);
             if decoded.is_err() {
                 self.counters.invalid += 1;

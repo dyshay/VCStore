@@ -398,6 +398,9 @@ struct Inner {
     /// Where the checks' time went ([`crate::desc_time`]).
     times: CheckTimes,
     tables: TableCounters,
+    /// The most slots one check read and the most 4 KiB pages holding a changed slot it
+    /// found, since the last line (what a page-by-page journal of writes would read).
+    most: (u64, u64),
     /// The title's samplers on the host's sampler heap.
     samplers: SamplerHeap,
     /// Registered sampler heaps by base: their id and slots.
@@ -619,6 +622,7 @@ impl DescRun {
                 busy: Duration::ZERO,
                 times: CheckTimes::default(),
                 tables: TableCounters::default(),
+                most: (0, 0),
                 samplers,
                 sampler_heaps: HashMap::new(),
                 sampler_direct: None,
@@ -1007,10 +1011,11 @@ impl DescRun {
         let moved = marking.elapsed();
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
-        inner.heap.check_at_submission(
+        let report = inner.heap.check_at_submission(
             &mut TimedMem { mem: &mut inner.title, split: &split },
             &mut TimedHost { host: &mut inner.host, split: &split, prepare: Some(&*self.prepare) },
         );
+        inner.most = (inner.most.0.max(report.read), inner.most.1.max(report.pages_changed));
         inner.samplers.check_at_submission(&mut inner.title, &mut inner.host);
         self.memo.set_active(false);
         let took = start.elapsed();
@@ -1100,17 +1105,22 @@ impl DescRun {
 
     /// For the 5-second line.
     pub fn line(&self) -> String {
-        let inner = lock(&self.inner);
+        let mut inner = lock(&self.inner);
+        let most = std::mem::take(&mut inner.most);
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, pages read {} (4 KiB), pages with a changed slot {}, most in a check: slots read {} pages changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
             self.gate.take_line(),
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
             c.slots_read,
             c.slots_changed,
+            c.pages_read,
+            c.pages_changed,
+            most.0,
+            most.1,
             c.invalid,
             c.direct_views,
             c.direct_nulls,
