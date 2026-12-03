@@ -598,6 +598,11 @@ pub struct Unanswered {
     pub last_ms: Option<u64>,
     /// Answered with success and nothing done ([`quiet`]), not refused.
     pub quiet: bool,
+    /// For a quiet method that keeps its arguments ([`quiet_with`]): each distinct set
+    /// with its calls, the most frequent first.
+    pub args: Vec<(Vec<u64>, u64)>,
+    /// Its calls whose set was not kept (past [`ARGS_KEPT`] distinct sets).
+    pub args_dropped: u64,
 }
 
 /// The method slots of `calls` that were called, with their times.
@@ -611,6 +616,7 @@ fn called(calls: &Counts, first: &Counts, last: &Counts, quiet: bool, all: &mut 
                     Some(name) => format!("method {:#x} {name}", slot * 8),
                     None => format!("method {:#x}", slot * 8),
                 };
+                let (args, args_dropped) = if quiet { kept_args(kind, slot) } else { (Vec::new(), 0) };
                 all.push(Unanswered {
                     object: KINDS[kind],
                     what,
@@ -618,6 +624,8 @@ fn called(calls: &Counts, first: &Counts, last: &Counts, quiet: bool, all: &mut 
                     first_ms: at(&first[kind][slot]),
                     last_ms: at(&last[kind][slot]),
                     quiet,
+                    args,
+                    args_dropped,
                 });
             }
         }
@@ -636,7 +644,7 @@ pub fn unanswered() -> Vec<Unanswered> {
             Some(name) => format!("interface {} {name}", guid_text(&id)),
             None => format!("interface {}", guid_text(&id)),
         };
-        all.push(Unanswered { object: KINDS[kind], what, calls, first_ms: None, last_ms: None, quiet: false });
+        all.push(Unanswered { object: KINDS[kind], what, calls, first_ms: None, last_ms: None, quiet: false, args: Vec::new(), args_dropped: 0 });
     }
     called(&QUIET_CALLS, &QUIET_FIRST, &QUIET_LAST, true, &mut all);
     all.sort_by(|a, b| {
@@ -672,6 +680,16 @@ pub fn log_unanswered() {
         tracing::info!(kinds = quiet.len(), "graphics objects: calls answered quietly (success, nothing done) during the run");
         for u in quiet {
             tracing::info!(object = u.object, what = %u.what, calls = u.calls, first_s = %seconds(u.first_ms), last_s = %seconds(u.last_ms), "answered quietly");
+            if !u.args.is_empty() {
+                tracing::info!(
+                    object = u.object,
+                    what = %u.what,
+                    distinct = u.args.len(),
+                    not_kept = u.args_dropped,
+                    most_frequent = %args_text(&u.args),
+                    "answered quietly: its arguments"
+                );
+            }
         }
     }
 }
@@ -707,6 +725,58 @@ pub fn caller(up: u32) -> String {
         }
     }
     String::new()
+}
+
+/// Distinct argument sets kept for each quiet method that keeps them ([`quiet_with`]).
+pub const ARGS_KEPT: usize = 64;
+
+/// For each (kind, slot) that keeps its arguments: each distinct set with its calls, and
+/// the calls whose set was past [`ARGS_KEPT`].
+type ArgBook = std::collections::HashMap<(usize, usize), (std::collections::HashMap<Vec<u64>, u64>, u64)>;
+
+static ARGS: std::sync::Mutex<Option<ArgBook>> = std::sync::Mutex::new(None);
+
+/// A call of slot `slot` of a `kind` object answered quietly, as [`quiet`] counts it,
+/// whose arguments are worth knowing before it is answered for real (does the title ever
+/// switch heaps, set a mask other than all ones, register a callback): `args` is kept
+/// among the slot's distinct sets, [`ARGS_KEPT`] at most, with its calls.
+pub fn quiet_with(kind: usize, slot: usize, args: &[u64]) {
+    note(&QUIET_CALLS, &QUIET_FIRST, &QUIET_LAST, kind, slot);
+    let mut book = ARGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (sets, dropped) = book.get_or_insert_with(Default::default).entry((kind, slot)).or_default();
+    if let Some(n) = sets.get_mut(args) {
+        *n += 1;
+    } else if sets.len() < ARGS_KEPT {
+        sets.insert(args.to_vec(), 1);
+    } else {
+        *dropped += 1;
+    }
+}
+
+/// The argument sets kept for `kind`'s slot `slot`, the most frequent first, and the
+/// calls not kept.
+fn kept_args(kind: usize, slot: usize) -> (Vec<(Vec<u64>, u64)>, u64) {
+    let book = ARGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((sets, dropped)) = book.as_ref().and_then(|b| b.get(&(kind, slot))) else {
+        return (Vec::new(), 0);
+    };
+    let mut v: Vec<(Vec<u64>, u64)> = sets.iter().map(|(a, n)| (a.clone(), *n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (v, *dropped)
+}
+
+/// The eight most frequent argument sets, as `[a, b]×calls`, in hex.
+fn args_text(args: &[(Vec<u64>, u64)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (set, n) in args.iter().take(8) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let words: Vec<String> = set.iter().map(|w| format!("{w:#x}")).collect();
+        let _ = write!(out, "[{}]x{n}", words.join(", "));
+    }
+    out
 }
 
 /// Accepts and ignores (markers, hints, debug-only settings): slot `SLOT` of a `KIND`
@@ -1015,6 +1085,29 @@ mod tests {
         assert!(!all[refused].quiet && all[refused].first_ms.is_some());
         assert_eq!(seconds(Some(12_345)), "12.3");
         assert_eq!(seconds(None), "-");
+    }
+
+    /// A quiet method that keeps its arguments lists each distinct set with its calls,
+    /// the most frequent first, keeps [`ARGS_KEPT`] sets at most, counts the calls past
+    /// that, and is counted as a quiet call each time.
+    #[test]
+    fn quiet_arguments_are_kept_by_distinct_set() {
+        const SLOT: usize = 0x60 / 8;
+        for _ in 0..3 {
+            quiet_with(COMMAND_SIGNATURE, SLOT, &[2, 0xA0, 0xB0]);
+        }
+        quiet_with(COMMAND_SIGNATURE, SLOT, &[1, 0xA0]);
+        for i in 0..ARGS_KEPT as u64 {
+            quiet_with(COMMAND_SIGNATURE, SLOT, &[9, i]);
+        }
+        let all = unanswered();
+        let u = all.iter().find(|u| u.object == "command signature" && u.what == "method 0x60").unwrap_or_else(|| panic!("{all:?}"));
+        assert!(u.quiet);
+        assert_eq!(u.calls, 4 + ARGS_KEPT as u64);
+        assert_eq!(u.args.len(), ARGS_KEPT);
+        assert_eq!(u.args[0], (vec![2, 0xA0, 0xB0], 3), "the most frequent first");
+        assert_eq!(u.args_dropped, 2, "the sets past the cap");
+        assert!(args_text(&u.args).starts_with("[0x2, 0xa0, 0xb0]x3 [0x1, 0xa0]x1"), "{}", args_text(&u.args));
     }
 
     #[test]
