@@ -397,19 +397,31 @@ pub(super) mod changes {
     static BEGUN: AtomicU64 = AtomicU64::new(0);
     static ENDED: AtomicU64 = AtomicU64::new(0);
 
-    /// A change of guards under way, until dropped.
-    pub(crate) struct Changing(());
+    thread_local! {
+        /// Changes under way on this thread: its own faults never wait for them.
+        static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A change of guards under way, until dropped (on the thread that began it).
+    pub(crate) struct Changing(std::marker::PhantomData<*const ()>);
 
     impl Drop for Changing {
         fn drop(&mut self) {
             ENDED.fetch_add(1, Ordering::SeqCst);
+            MINE.set(MINE.get() - 1);
         }
     }
 
     /// Begins a change: before the first entry or protection it changes.
     pub(crate) fn begin() -> Changing {
+        MINE.set(MINE.get() + 1);
         BEGUN.fetch_add(1, Ordering::SeqCst);
-        Changing(())
+        Changing(std::marker::PhantomData)
+    }
+
+    /// Whether this thread has a change under way.
+    pub(crate) fn mine() -> bool {
+        MINE.get() != 0
     }
 
     /// The counts now (begun, ended), read before a look.
