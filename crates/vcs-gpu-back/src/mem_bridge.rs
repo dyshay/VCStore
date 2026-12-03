@@ -153,6 +153,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         self.inner.changed(fence, from)
     }
 
+    fn changes_known(&mut self, fence: Fence, from: PhysSpan) -> bool {
+        self.inner.changes_known(fence, from)
+    }
+
     fn read_back_is_whole(&self) -> bool {
         self.inner.read_back_is_whole()
     }

@@ -256,6 +256,15 @@ pub trait CardMemory {
     /// card rewrote with the value they had are not told apart (a CPU store there raced
     /// the card; the console does not define which one wins).
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError>;
+    /// Whether [`changed`](Self::changed) names every byte submission `fence` changed in
+    /// `from` (within one of its writes, the fence passed): the default. A card that could
+    /// not bring a write back (too large, no memory for it) names nothing of it though the
+    /// submission may have changed any byte, and says no here: `mem` then holds none of
+    /// `from` for fresh on the card ([`crate::classed::Config::stage_changed`]).
+    fn changes_known(&mut self, fence: Fence, from: PhysSpan) -> bool {
+        let _ = (fence, from);
+        true
+    }
     /// Whether [`read_back`](Self::read_back) of a write gives every byte as the
     /// submission left it (the default), or only those [`changed`](Self::changed) names
     /// (the card found the changes itself and brought back only those): then `mem` reads
@@ -305,6 +314,9 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     }
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
         (**self).changed(fence, from)
+    }
+    fn changes_known(&mut self, fence: Fence, from: PhysSpan) -> bool {
+        (**self).changes_known(fence, from)
     }
     fn read_back_is_whole(&self) -> bool {
         (**self).read_back_is_whole()

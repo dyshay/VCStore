@@ -245,6 +245,9 @@ struct Plan {
     wants_diff: bool,
     /// To be hashed by pieces on the card: as `wants_diff`.
     wants_pieces: bool,
+    /// Its writes were not brought back ([`CardShared::not_brought_back`]): what it
+    /// changed is not known ([`CardMemory::changes_known`]).
+    unlanded: bool,
 }
 
 #[derive(Default)]
@@ -780,6 +783,7 @@ impl CardShared {
             st.said_unlanded = true;
             tracing::error!(bytes = plan.half, "a submission's writes are not copied out (too large, or no readback memory): they do not land (counted)");
         }
+        plan.unlanded = true;
         for t in &mut plan.targets {
             t.pieces.clear();
         }
@@ -1743,7 +1747,7 @@ impl CardMemory for D3d12Card {
         let wants_pieces = any && fits && c.pieces.is_some();
         let wants_diff = any && fits && !wants_pieces && c.pass.is_some();
         let back = if any && fits && !wants_diff && !wants_pieces { c.readback(&mut st, half * 2) } else { None };
-        let mut plan = Plan { targets, labels: sub.labels.clone(), back: back.map(Back::Copy), half, done: None, wants_diff, wants_pieces };
+        let mut plan = Plan { targets, labels: sub.labels.clone(), back: back.map(Back::Copy), half, done: None, wants_diff, wants_pieces, unlanded: false };
         if any && !wants_diff && !wants_pieces && plan.back.is_none() {
             // Nothing of it lands (its writes stay on the card).
             c.not_brought_back(&mut st, &mut plan);
@@ -1878,6 +1882,12 @@ impl CardMemory for D3d12Card {
             None => {}
         }
         Ok(out)
+    }
+
+    fn changes_known(&mut self, fence: Fence, _from: PhysSpan) -> bool {
+        // Not brought back (too large, or no readback memory), or its copies before never
+        // recorded: `changed` names nothing of it, whatever the submission wrote.
+        lock(&self.0.state).plans.get(&fence.0).is_some_and(|plan| !plan.unlanded && !plan.wants_diff && !plan.wants_pieces)
     }
 
     fn read_back_is_whole(&self) -> bool {
