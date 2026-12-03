@@ -1090,12 +1090,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         self.stats.kept_on_card += in_flight;
+        let flight = if crate::underflight::on() { skip.clone() } else { Vec::new() };
         skip.extend(self.on_card_parts(phys));
         // Fresh is on the card for every queue: the backend runs every staging's copies on
         // one upload queue, in the order they are staged, and a submission's queue waits for
         // its copies there.
         if let Some(m) = self.fresh.get(&phys.backing) {
             skip.extend(m.overlapping(phys.span).into_iter().map(|(s, ())| s));
+        }
+        if !flight.is_empty() {
+            // `VCSTORE_STALE_IN_FLIGHT`: what the title wrote and this copy leaves out.
+            let mut known = skip[flight.len()..].to_vec();
+            let parts = crate::underflight::left_out(phys.span, &flight, &mut known);
+            crate::underflight::note(staging.fence.0, va, phys, &parts);
         }
         for part in crate::span::uncovered(phys.span, &mut skip) {
             let piece = PhysSpan::new(phys.backing, part);

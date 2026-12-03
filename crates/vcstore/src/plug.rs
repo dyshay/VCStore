@@ -234,16 +234,16 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
 const TABLE_SLOTS: u64 = 32;
 /// `VCSTORE_TABLE_WORDS`: the table entry at `at`, which a program being encoded writes
 /// through, compared with the words it had when the title set its table, and logged
-/// (its first few different values, and every one unlike the last set up to a bound)
+/// (its first few different values and every one unlike the last set, 2,000 lines a run at most)
 /// with its words, what they decode to and the title resource holding its address.
 fn written_entry_words(at: u64) {
     use std::sync::atomic::{AtomicU32, Ordering};
     use vcs_device::tablewords::Verdict;
     use vcs_gpu_front::Objects;
     use vcs_mem::TitleMemory;
-    /// Lines for entries unlike their last set, over the run.
-    const UNLIKE_LINES: u32 = 400;
-    static UNLIKE: AtomicU32 = AtomicU32::new(0);
+    /// Lines over the run.
+    const LINES: u32 = 2000;
+    static TOLD: AtomicU32 = AtomicU32::new(0);
     let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
     let mut raw = [0u8; vcs_device::tablewords::SLOT];
     if vcs_mem::win::ProcessTitle.read(at, none, &mut raw).is_err() {
@@ -251,7 +251,7 @@ fn written_entry_words(at: u64) {
     }
     let (verdict, first) = vcs_device::tablewords::compare(at, &raw);
     let differs = matches!(verdict, Verdict::Older | Verdict::Unlike);
-    if !(first || differs && UNLIKE.fetch_add(1, Ordering::Relaxed) < UNLIKE_LINES) {
+    if !(first || differs) || TOLD.fetch_add(1, Ordering::Relaxed) >= LINES {
         return;
     }
     let words = vcs_desc::decode::view_words(&raw);

@@ -446,6 +446,14 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        if vcs_mem::underflight::on() {
+                            let (copies, bytes) = vcs_mem::underflight::totals();
+                            tracing::info!(
+                                copies,
+                                bytes,
+                                "stale in flight: copies that left title-written bytes out under a card write in flight (whole run)"
+                            );
+                        }
                         if vcs_device::tablewords::on() {
                             let [latest, older, unlike, unrecorded] = vcs_device::tablewords::counts();
                             tracing::info!(
