@@ -560,14 +560,16 @@ impl FrameThread {
                         // What mem staged for the card, what `VCSTORE_STAGE_CHANGED` kept
                         // from being staged again, and what goes stale with no look at
                         // what was written (#140).
-                        let [staged, kept_fresh, stale_whole, stale_copied, stale_unwatched] = vcs_mem::classed::take_stage_counts();
+                        let [staged, kept_fresh, stale_whole, stale_copied, stale_unwatched, kept_checked, kept_differing] = vcs_mem::classed::take_stage_counts();
                         tracing::info!(
                             staged_mib = staged >> 20,
                             kept_fresh_mib = kept_fresh >> 20,
                             stale_whole_mib = stale_whole >> 20,
                             stale_copied_mib = stale_copied >> 20,
                             stale_unwatched_mib = stale_unwatched >> 20,
-                            "staging in the last 5 s: bytes staged; bytes of retired card writes kept fresh (the card did not change them); card writes made stale whole (changes not known, or an earlier write still in flight); blocks made stale at a use unasked (copied at every use; neither watched nor guarded)"
+                            kept_checked_mib = kept_checked >> 20,
+                            kept_differing_bytes = kept_differing,
+                            "staging in the last 5 s: bytes staged; bytes of retired card writes kept fresh (the card did not change them); card writes made stale whole (changes not known, or an earlier write still in flight); blocks made stale at a use unasked (copied at every use; neither watched nor guarded); with VCSTORE_MEM_CHECK_EVERY, kept bytes compared with the card at their retire and those that differed"
                         );
                         let g = vcs_mem::win::guard_stats::take();
                         // And mem's write-watch questions, with the 64 KiB blocks they
