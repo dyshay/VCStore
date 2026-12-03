@@ -35,7 +35,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## The run (`vcstore`)
 
 - `VCSTORE_CAPTURE_EVERY_S` — off. Save a frame capture every N seconds into the run's `frames\`, at most 200 (`vcstore/src/capture.rs`).
-- `VCSTORE_MEM_CHECK_EVERY` — off. Every N submissions, read back what the card holds fresh and compare it with title memory, logging the first difference (`vcstore/src/core.rs`).
+- `VCSTORE_MEM_CHECK_EVERY` — off. Every N submissions, read back what the card holds fresh and compare it with title memory, logging the first difference (`vcstore/src/core.rs`). Each of the first findings also names every view that shows the first differing byte with the system's protection of its page and the guard `mem` believes is there, and logs what was done to the page lately.
 
 ## Memory model, graph and back end
 

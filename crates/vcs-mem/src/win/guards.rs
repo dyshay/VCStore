@@ -615,6 +615,22 @@ impl Guards for WinGuards {
         }
     }
 
+    fn explain(&mut self, at: u64) -> String {
+        let page = at & !(OS_PAGE - 1);
+        // SAFETY: plain data, filled by the call below.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: an out pointer of the right size; any address may be asked about.
+        let n = unsafe { VirtualQuery(page as *const c_void, &raw mut info, size_of_val(&info)) };
+        let os = if n == 0 {
+            "the system does not say".to_owned()
+        } else {
+            format!("protect {:#x} state {:#x} type {:#x}", info.Protect, info.State, info.Type)
+        };
+        // What our code did to the page, oldest first (as far as the ring still holds it).
+        super::ring::dump(page);
+        format!("{os}; table {:?}", table::get(page))
+    }
+
     fn start_watch(&mut self, va: Span) -> bool {
         if va.is_empty() {
             return false;

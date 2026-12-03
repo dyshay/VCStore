@@ -2266,6 +2266,16 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 let off = part.start + first as u64;
                 let key = (backing, off / PAGE_64K);
                 let one = PhysSpan::new(backing, Span::new(off, off + 1));
+                // Why no write was seen: every view showing the byte, with what the OS
+                // side holds for its page (a second view with no guard, a page writable
+                // under a guard believed read-only), and what was done to the page lately.
+                let views: Vec<String> = self
+                    .space
+                    .views_of(one)
+                    .into_iter()
+                    .take(8)
+                    .map(|(va, _)| format!("{:#x}: {}", va.start, self.os.explain(va.start)))
+                    .collect();
                 tracing::warn!(
                     fence = fence.0,
                     at = format_args!("{:#x}", at + first as u64),
@@ -2280,6 +2290,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     block = ?self.blocks.get(&key),
                     fresh = self.is_fresh(one),
                     watched = self.watched.contains(&backing),
+                    ?views,
                     "mem check: the card's copy differs from the title's where mem holds it fresh"
                 );
             }

@@ -61,6 +61,12 @@ pub trait Guards {
     /// The pages of `va` written since the last call that covered them, clipped to `va`;
     /// forgets them (the next call only reports newer writes).
     fn take_written(&mut self, va: Span) -> Vec<Span>;
+    /// For a diagnostic: what the OS side holds for the page of `at` now (the system's
+    /// own protection of it, what this side believes it set), in a few words, logging
+    /// what it did to the page lately if it keeps that. Default: nothing known.
+    fn explain(&mut self, _at: u64) -> String {
+        String::new()
+    }
 }
 
 /// The OS in RAM: guards and write-watch kept per address range.
