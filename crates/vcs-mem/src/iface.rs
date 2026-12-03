@@ -457,17 +457,18 @@ pub trait Mem {
 
     // --- Short holds of a shared `mem`'s lock (`crate::short`) ---------------------------
 
-    /// [`submit_unnamed_writes`](Mem::submit_unnamed_writes) in two holds of the lock:
-    /// this decides it and returns the title bytes to copy, which the caller reads with
-    /// the lock released ([`crate::short::CopyOut::run`]) and gives to
-    /// [`submit_end`](Mem::submit_end). `None`: the submission is made whole already (the
-    /// default, and when there is nothing to copy).
+    /// [`submit_on`](Mem::submit_on) in two holds of the lock: this decides it and returns
+    /// the title bytes to copy, which the caller reads with the lock released
+    /// ([`crate::short::CopyOut::run`]) and gives to [`submit_end`](Mem::submit_end).
+    /// `None`: the submission is made whole already (the default, and when there is
+    /// nothing to copy).
     fn submit_begin(
         &mut self,
+        queue: Option<u32>,
         submission: &Submission,
         unnamed: &[Span],
     ) -> Result<Option<crate::short::CopyOut>, MemError> {
-        self.submit_unnamed_writes(submission, unnamed).map(|()| None)
+        self.submit_on(queue, submission, unnamed).map(|()| None)
     }
     /// Ends the submission [`submit_begin`](Mem::submit_begin) began.
     fn submit_end(&mut self, copied: crate::short::CopyOut) -> Result<(), MemError> {

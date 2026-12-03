@@ -121,13 +121,33 @@ fn card_bytes<T: TitleMemory>(m: &ClassMem<T, FakeCard, FakeOs>, phys: PhysSpan)
     b
 }
 
+/// The queue goes through a submission copied outside the lock: bytes fresh by a copy
+/// queue 0 has not run yet are copied again for queue 1, as under the lock.
+#[test]
+fn a_submission_copied_outside_keeps_its_queue() {
+    let (mut m, _title) = classes();
+    let x = Span::new(BASE, BASE + P);
+    let mut out = m.submit_begin(Some(0), &reads(1, x), &[]).unwrap().expect("bytes to copy");
+    out.run();
+    m.submit_end(out).unwrap();
+    let before = m.stats().bytes_in;
+    let mut out = m.submit_begin(Some(1), &reads(2, x), &[]).unwrap().expect("queue 0's copy is in flight");
+    out.run();
+    m.submit_end(out).unwrap();
+    assert_eq!(m.stats().bytes_in - before, P);
+    assert_eq!(m.stats().bytes_in_other_queue, P);
+    // Every copy passed: fresh for every queue, nothing to copy.
+    m.retire(Fence(2)).unwrap();
+    assert!(m.submit_begin(Some(0), &reads(3, x), &[]).unwrap().is_none());
+}
+
 /// A copy that fails outside the lock: the submission is made again under it, and the
 /// card gets the title's bytes.
 #[test]
 fn a_copy_failing_outside_is_made_again() {
     let (mut m, _title, fail) = flaky();
     let x = Span::new(BASE, BASE + P);
-    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &reads(1, x), &[]).unwrap().expect("bytes to copy");
     fail.store(true, Ordering::Relaxed);
     out.run();
     fail.store(false, Ordering::Relaxed);
@@ -156,7 +176,7 @@ fn a_failed_copy_leaves_nothing_fresh() {
 fn a_submission_unmapped_and_mapped_back_is_made_again() {
     let (mut m, _title) = classes();
     let x = Span::new(BASE, BASE + P);
-    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &reads(1, x), &[]).unwrap().expect("bytes to copy");
     m.unmap(x).unwrap();
     m.map_view(x, 1, 0, Protection::READ_WRITE).unwrap();
     out.run();
@@ -171,7 +191,7 @@ fn a_submission_unmapped_and_mapped_back_is_made_again() {
 fn a_lock_taken_in_the_submit_window_refuses_it() {
     let (mut m, _title) = classes();
     let x = Span::new(BASE, BASE + P);
-    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &reads(1, x), &[]).unwrap().expect("bytes to copy");
     let lock = m.lock(x).unwrap();
     out.run();
     assert!(matches!(m.submit_end(out), Err(MemError::Locked(_))));
@@ -188,7 +208,7 @@ fn a_begun_submission_overtaken_is_refused_at_its_end() {
     let (mut m, _title) = classes();
     let x = Span::new(BASE, BASE + P);
     let y = Span::new(BASE + 2 * P, BASE + 3 * P);
-    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &reads(1, x), &[]).unwrap().expect("bytes to copy");
     out.run();
     m.submit(&reads(2, y)).unwrap();
     assert!(m.submit_end(out).is_err());
@@ -352,7 +372,7 @@ fn a_submission_remapped_between_decision_and_end_is_made_again() {
         reads: vec![x],
         ..Submission::default()
     };
-    let mut out = m.submit_begin(&sub, &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &sub, &[]).unwrap().expect("bytes to copy");
     m.map_view(x, 2, 0, Protection::READ_WRITE).unwrap();
     out.run();
     m.submit_end(out).unwrap();
@@ -376,7 +396,7 @@ fn a_submission_copied_outside_is_published_in_order() {
         reads: vec![x],
         ..Submission::default()
     };
-    let mut out = m.submit_begin(&sub, &[]).unwrap().expect("bytes to copy");
+    let mut out = m.submit_begin(None, &sub, &[]).unwrap().expect("bytes to copy");
     out.run();
     m.submit_end(out).unwrap();
     let mut card = vec![0; 2 * P as usize];
@@ -573,7 +593,8 @@ fn run_concurrently(short: bool, round: u64) {
             writes: vec![block(w)],
             labels: Vec::new(),
         };
-        shared.submit(&sub, &[]).unwrap();
+        // Two queues, as the back end has: copies on one are not ordered with the other.
+        shared.submit(Some((f % 2) as u32), &sub, &[]).unwrap();
         last_gpu[w as usize] = f;
         to_lander.send(f).unwrap();
     }
@@ -604,7 +625,7 @@ fn run_concurrently(short: bool, round: u64) {
         reads: all_reads,
         ..Submission::default()
     };
-    shared.submit(&all, &[]).unwrap();
+    shared.submit(None, &all, &[]).unwrap();
     shared.retire_one(Fence(N + 1)).unwrap();
     for i in 0..8 {
         let phys = if i < 4 { sec(1, i * P, (i + 1) * P) } else { cpu_block(i - 4).1 };

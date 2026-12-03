@@ -443,17 +443,18 @@ impl SharedMem {
         self.with(|m| m.land_end(out))
     }
 
-    /// [`Mem::submit_unnamed_writes`], from the submitting thread. With short holds: the
-    /// core taken to decide the submission, released while the title's bytes are copied
-    /// to its staging, taken again to publish it ([`crate::short`]).
+    /// [`Mem::submit_on`], from the submitting thread (`queue`: the card's queue it runs
+    /// on, if said). With short holds: the core taken to decide the submission, released
+    /// while the title's bytes are copied to its staging, taken again to publish it
+    /// ([`crate::short`]).
     ///
     /// # Errors
     /// What `mem` refuses.
-    pub fn submit(&self, submission: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+    pub fn submit(&self, queue: Option<u32>, submission: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
         if !self.short_holds() {
-            return self.with(|m| m.submit_unnamed_writes(submission, unnamed));
+            return self.with(|m| m.submit_on(queue, submission, unnamed));
         }
-        let Some(mut out) = self.with(|m| m.submit_begin(submission, unnamed))? else {
+        let Some(mut out) = self.with(|m| m.submit_begin(queue, submission, unnamed))? else {
             return Ok(());
         };
         out.run();
@@ -660,7 +661,7 @@ impl Mem for SharedHandle {
     }
     fn submit(&mut self, submission: &Submission) -> Result<(), MemError> {
         if self.0.short_holds() {
-            return self.0.submit(submission, &[]);
+            return self.0.submit(None, submission, &[]);
         }
         self.0.with(|m| m.submit(submission))
     }
@@ -671,7 +672,7 @@ impl Mem for SharedHandle {
         submission: &Submission,
         unnamed: &[Span],
     ) -> Result<(), MemError> {
-        self.0.submit(submission, unnamed)
+        self.0.submit(None, submission, unnamed)
     }
     fn submit_on(
         &mut self,
@@ -679,7 +680,7 @@ impl Mem for SharedHandle {
         submission: &Submission,
         unnamed: &[Span],
     ) -> Result<(), MemError> {
-        self.0.with(|m| m.submit_on(queue, submission, unnamed))
+        self.0.submit(queue, submission, unnamed)
     }
     fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
         self.0.with(|m| m.retire(fence))
@@ -689,10 +690,11 @@ impl Mem for SharedHandle {
     }
     fn submit_begin(
         &mut self,
+        queue: Option<u32>,
         submission: &Submission,
         unnamed: &[Span],
     ) -> Result<Option<crate::short::CopyOut>, MemError> {
-        self.0.with(|m| m.submit_begin(submission, unnamed))
+        self.0.with(|m| m.submit_begin(queue, submission, unnamed))
     }
     fn submit_end(&mut self, copied: crate::short::CopyOut) -> Result<(), MemError> {
         self.0.with(|m| m.submit_end(copied))

@@ -288,6 +288,8 @@ struct Prepared {
     map_gen: u64,
     lock_gen: u64,
     synced: Vec<Key>,
+    /// The queue it runs on ([`Mem::submit_on`]).
+    queue: Option<u32>,
     sub: Submission,
     unnamed: Vec<Span>,
     resolved: Resolved,
@@ -2075,12 +2077,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.retire_one_inner(fence)
     }
 
-    fn submit_begin(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<Option<CopyOut>, MemError> {
-        self.submit_begin_inner(sub, unnamed)
+    fn submit_begin(&mut self, queue: Option<u32>, sub: &Submission, unnamed: &[Span]) -> Result<Option<CopyOut>, MemError> {
+        self.queue = queue;
+        let r = self.submit_begin_inner(sub, unnamed);
+        self.queue = None;
+        r
     }
 
     fn submit_end(&mut self, copied: CopyOut) -> Result<(), MemError> {
-        self.submit_end_inner(copied)
+        let queue = self.prepared.as_ref().and_then(|p| p.queue);
+        self.queue = queue;
+        let r = self.submit_end_inner(copied);
+        self.queue = None;
+        r
     }
 
     fn land_begin(&mut self, fence: Fence) -> Result<Option<LandOut>, MemError> {
@@ -2317,6 +2326,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             map_gen: self.map_gen,
             lock_gen: self.lock_gen,
             synced: keys,
+            queue: self.queue,
             sub: sub.clone(),
             unnamed: unnamed.to_vec(),
             resolved,

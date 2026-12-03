@@ -49,7 +49,9 @@
 //! 1. **Begin, locked.** Every check and decision of a submission: its fence after the
 //!    last one, its spans resolved, locks, the blocks' writes learnt, and which pieces to
 //!    copy (neither fresh, nor under a card write in flight, nor left on the card); those
-//!    are marked fresh now, as the copy did before. Nothing is published: no fence, no
+//!    are marked fresh now, as the copy did before (fresh for its queue,
+//!    [`crate::Mem::submit_on`]: the queue is kept to the end, where its staging is
+//!    recorded under it). Nothing is published: no fence, no
 //!    write in flight, no pending landing. One submission is begun at a time.
 //! 2. **Copy, unlocked** ([`CopyOut::run`]): the pieces' title bytes into the
 //!    submission's own staging, through the title side's [`TitleRead`].
