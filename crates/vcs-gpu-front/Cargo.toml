@@ -10,6 +10,7 @@ publish.workspace = true
 # Everything but `d3d12` runs on the CPU with fakes. Only `d3d12` needs `windows`.
 [dependencies]
 tracing.workspace = true
+vcs-desc.workspace = true
 vcs-graph.workspace = true
 vcs-gpu-back.workspace = true
 vcs-mem.workspace = true

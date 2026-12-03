@@ -2036,6 +2036,90 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
     drop(rig.host.close(rec).expect("close"));
 }
 
+/// A program that takes a table entry's buffer address as a pointer, in the translated
+/// shaders' binding scheme: the address in user data (b0, two dwords), title memory by
+/// address through a root view at `BASE` (t0), the word read there stored at u0 with the
+/// high half.
+const VIEW_ADDRESS_CS: &str = r#"
+cbuffer UserData : register(b0) { uint lo; uint hi; };
+ByteAddressBuffer m : register(t0);
+RWByteAddressBuffer o : register(u0);
+[RootSignature("RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() { o.Store2(0, uint2(m.Load(lo - 0x100000), hi)); }
+"#;
+
+/// The address of a buffer view in a descriptor table, which a program reads through
+/// (`vcs_shader::emit::USER_VIEW_ADDRESS`), is filled from the descriptor the title's
+/// heap holds at the entry: its 48-bit address, not the stride above it. Before, every
+/// work under such a program was skipped ("the address of a view in a descriptor
+/// table").
+#[test]
+fn a_program_reads_through_the_address_of_a_table_entry() {
+    use crate::binding::{Binding, RootView, StageBinding, UserWord, ViewKind, ViewUse, Word};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    put_on_card(&rig, &memory, 0x400, &[0xC0DE_1234]);
+    let code = compile(VIEW_ADDRESS_CS, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        (root, device.CreateComputePipelineState::<ID3D12PipelineState>(&raw const desc).expect("pipeline"))
+    };
+    // The address of entry 1 (dword 8) of the table at root parameter 2.
+    let address = |index, high| UserWord { index, slot: 2, dword: 8, word: Word::ViewAddress { high } };
+    let view = |slot, param, kind| RootView { slot, param, kind, table: false, biased: false, use_: ViewUse::Title };
+    let binding = Binding {
+        stages: vec![StageBinding {
+            user: Some((0, 2)),
+            words: vec![address(0, false), address(1, true)],
+            views: vec![view(0, 1, ViewKind::Srv), view(1, 2, ViewKind::Uav)],
+            table_uavs: Vec::new(),
+            tables: Vec::new(),
+            picks: Vec::new(),
+        }],
+        rects: false,
+        mesh: false,
+        whole_heap: false,
+        by_address: false,
+        name: String::new(),
+    };
+    // The title's view heap as the CPU sees it: entry 0 null, entry 1 a raw buffer view
+    // of 64 bytes at `BASE + 0x400`, stride 16 above its address.
+    let heap_at: u64 = 0x8000_0000;
+    let mut heap = vec![0u8; 64];
+    for (k, w) in [(BASE + 0x400) as u32, 16 << 16, 64, 3 << 28].iter().enumerate() {
+        heap[32 + 4 * k..36 + 4 * k].copy_from_slice(&w.to_le_bytes());
+    }
+    let commands = D3d12Commands::new(WithSignatures {
+        objects: Objects { memory: memory.clone(), root: Some(root), pipeline: Some(pipeline), binding: Some(std::sync::Arc::new(binding)) },
+        device: device.clone(),
+        console: std::collections::HashMap::new(),
+        host: crate::indirect::HostSignatures::default(),
+        cpu: Some((heap_at, heap)),
+    });
+    let w = from_stream(
+        &[
+            Call::SetPipeline(PipelineId(1)),
+            Call::SetRoot { bind: Bind::Compute, slot: 0, value: RootValue::Srv(BASE) },
+            Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Uav(BASE + 0x200) },
+            Call::SetRoot { bind: Bind::Compute, slot: 2, value: RootValue::Table(heap_at) },
+        ],
+        Bind::Compute,
+        &Call::Dispatch { x: 1, y: 1, z: 1 },
+    );
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    let bytes = rig.read_buffer(&memory, 0x200, 8);
+    assert_eq!(&bytes[..4], &0xC0DE_1234u32.to_le_bytes(), "the word at the entry's address");
+    assert_eq!(&bytes[4..], &[0; 4], "the address's high half, without the stride");
+}
+
 /// The console program of the dispatch test translates (no device needed): its root
 /// read-write view is a host root view, its constants two dwords of user data.
 #[test]

@@ -71,7 +71,7 @@ pub mod views;
 pub mod d3d12;
 
 pub use cache::{CacheCounters, CacheError, ViewCache, ViewKey};
-pub use decode::{BufferView, Dim, ImageView, Invalid, Sampler, Sel, View, decode_view};
+pub use decode::{BufferView, Dim, ImageView, Invalid, Sampler, Sel, View, buffer_address, decode_view};
 pub use encode::{
     BufferRange, EncodeError, ResDim, Resource, SamplerDesc, SamplerDescX, Shape, ViewDesc,
 };

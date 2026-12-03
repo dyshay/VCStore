@@ -644,6 +644,9 @@ pub enum WordKind {
     Fixed(u32),
     /// The low or high half of the slot's root view address.
     RootAddress { high: bool },
+    /// The low or high half of the title address of the buffer view at the dword of the
+    /// slot's descriptor table (`vcs_shader::emit::USER_VIEW_ADDRESS`).
+    ViewAddress { high: bool },
     /// The bytes the slot's root view starts after the 16-byte boundary below it.
     ViewBias,
     /// Nothing the slot gives: 0.
@@ -686,9 +689,8 @@ fn word_kind(u: &vcs_shader::emit::UserData) -> WordKind {
         RootType::Other(k) if k == USER_VIEW_BIAS => WordKind::ViewBias,
         RootType::Other(k) if k == USER_MEMORY_BASE => WordKind::MemoryBase,
         RootType::Other(k) if k == USER_GROUP_OFFSET => WordKind::GroupOffset { axis: u.dword.min(2) as u8 },
-        RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
-            WordKind::Host("the address of a view in a descriptor table")
-        }
+        RootType::Other(k) if k == USER_VIEW_ADDRESS => WordKind::ViewAddress { high: false },
+        RootType::Other(k) if k == USER_VIEW_ADDRESS + 1 => WordKind::ViewAddress { high: true },
         RootType::Other(_) => WordKind::Host("a host value this build does not know"),
         _ => WordKind::Zero,
     }
@@ -2114,6 +2116,18 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// A table entry's view address is a host value the encoder makes from the entry (the
+    /// two halves apart), not a reason to skip the work.
+    #[cfg(windows)]
+    #[test]
+    fn a_view_address_word_is_read_from_its_table() {
+        use vcs_shader::RootType;
+        use vcs_shader::emit::{USER_VIEW_ADDRESS, UserData};
+        let kind = |k| super::word_kind(&UserData { index: 3, slot: 2, root: RootType::Other(k), dword: 16 });
+        assert_eq!(kind(USER_VIEW_ADDRESS), super::WordKind::ViewAddress { high: false });
+        assert_eq!(kind(USER_VIEW_ADDRESS + 1), super::WordKind::ViewAddress { high: true });
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]

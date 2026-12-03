@@ -40,6 +40,11 @@ pub enum Word {
     Fixed(u32),
     /// The title address of the root view at `slot`: its low or high 32 bits.
     RootAddress { high: bool },
+    /// The title address of the buffer view at dword `dword` of the descriptor table at
+    /// `slot`, as its descriptor holds it when the work is recorded: its low or high 32
+    /// bits (programs that take a descriptor's address as a pointer). 0 when the entry
+    /// is no buffer view ([`null_view_addresses`]).
+    ViewAddress { high: bool },
     /// The bytes the root view at `slot` starts after the 16-byte boundary below it (the
     /// view is bound from that boundary and the shader adds them).
     ViewBias,
@@ -290,6 +295,34 @@ pub trait Values {
     fn table_offset(&self, handle: u64, ask: &TableAsk) -> Result<u32, Skip>;
     /// The host address of the card's copy of title address `addr`.
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip>;
+    /// The title address of the buffer view whose descriptor is at title address `at` (a
+    /// slot of the title's view heap), as the heap holds it now: `None` for a null view,
+    /// an image or invalid words.
+    fn view_address(&self, at: u64) -> Result<Option<u64>, Skip>;
+}
+
+/// Table entries met for [`Word::ViewAddress`] that held no buffer view, for the run's
+/// line ([`null_view_addresses`]).
+static NULL_VIEW_ADDRESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Table entries whose view address a program asked for and that held no buffer view
+/// (it read 0), since the last call.
+#[must_use]
+pub fn null_view_addresses() -> u64 {
+    NULL_VIEW_ADDRESSES.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The title address of the buffer view at dword `dword` of descriptor table `handle`
+/// (a table's entries are 32-byte view slots from its first): 0 when the entry holds
+/// no buffer view, counted once per entry (`count`: its low word).
+fn view_address(host: &dyn Values, handle: u64, dword: u32, count: bool) -> Result<u64, Skip> {
+    let at = handle.wrapping_add(u64::from(dword) * 4);
+    Ok(host.view_address(at)?.unwrap_or_else(|| {
+        if count {
+            NULL_VIEW_ADDRESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        0
+    }))
 }
 
 /// The address of the root view at `slot`.
@@ -321,6 +354,13 @@ pub fn user_values(stage: &StageBinding, args: &BTreeMap<u32, RootValue>, host: 
             },
             Word::Fixed(v) => v,
             Word::RootAddress { high } => root_address(args, w.slot).map_or(0, |a| if high { (a >> 32) as u32 } else { a as u32 }),
+            Word::ViewAddress { high } => match args.get(&w.slot) {
+                Some(RootValue::Table(handle)) => {
+                    let a = view_address(host, *handle, w.dword, !high)?;
+                    if high { (a >> 32) as u32 } else { a as u32 }
+                }
+                _ => 0,
+            },
             Word::ViewBias => match root_address(args, w.slot) {
                 Some(a) => (host.gpu_address(a)? & 15) as u32,
                 None => 0,
@@ -397,6 +437,40 @@ mod tests {
         fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
             Ok(0x8000_0000 + addr)
         }
+        fn view_address(&self, at: u64) -> Result<Option<u64>, Skip> {
+            // A table at 0x2000 of two entries: a buffer view, then a null view.
+            let mut words = [0u32; 8];
+            match at {
+                0x2000 => words[..4].copy_from_slice(&[0x5678_9A00, 0x0030_1234, 100, 3 << 28]),
+                0x2020 => {}
+                _ => return Err(Skip::Missing("heap")),
+            }
+            Ok(vcs_desc::buffer_address(words))
+        }
+    }
+
+    /// The view address of a table entry comes from the descriptor there as the heap
+    /// holds it: its 48-bit address (not the stride above it) split into two words; an
+    /// entry with no buffer view reads 0, counted once; an unset table reads 0.
+    #[test]
+    fn a_view_address_is_read_from_its_table_entry() {
+        let stage = StageBinding {
+            user: Some((0, 4)),
+            words: vec![
+                word(0, 1, 0, Word::ViewAddress { high: false }),
+                word(1, 1, 0, Word::ViewAddress { high: true }),
+                word(2, 1, 8, Word::ViewAddress { high: false }),
+                word(3, 1, 8, Word::ViewAddress { high: true }),
+            ],
+            ..StageBinding::default()
+        };
+        let args = BTreeMap::from([(1, RootValue::Table(0x2000))]);
+        let before = null_view_addresses();
+        assert_eq!(user_values(&stage, &args, &Host), Ok(vec![0x5678_9A00, 0x1234, 0, 0]));
+        assert_eq!(null_view_addresses(), 1, "the null entry, once ({before} before)");
+        assert_eq!(user_values(&stage, &BTreeMap::new(), &Host), Ok(vec![0; 4]), "no table set");
+        let elsewhere = BTreeMap::from([(1, RootValue::Table(0x4000))]);
+        assert_eq!(user_values(&stage, &elsewhere, &Host), Err(Skip::Missing("heap")), "a heap it cannot read");
     }
 
     fn word(index: u32, slot: u32, dword: u32, word: Word) -> UserWord {

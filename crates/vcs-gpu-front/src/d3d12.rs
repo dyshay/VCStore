@@ -133,6 +133,17 @@ pub trait HostObjects: Send + Sync + 'static {
     fn read_title(&self, _addr: u64, _out: &mut [u8]) -> bool {
         false
     }
+    /// The title address of the buffer view whose descriptor is at title address `at` (a
+    /// slot of the title's view heap), read as the CPU sees the heap now
+    /// ([`read_title`](Self::read_title)): `None` for a null view, an image or invalid
+    /// words. Err if the slot cannot be read.
+    fn view_address(&self, at: u64) -> Result<Option<u64>, Skip> {
+        let mut slot = [0u8; 32];
+        if !self.read_title(at, &mut slot) {
+            return Err(Skip::Missing("the title's view heap as the CPU sees it"));
+        }
+        Ok(vcs_desc::buffer_address(vcs_desc::decode::view_words(&slot)))
+    }
     /// The stages of the title's pipeline `id`, for diagnostics. Default: none.
     fn pipeline_stages(&self, _id: PipelineId) -> Option<String> {
         None
@@ -237,6 +248,9 @@ impl<O: HostObjects> binding::Values for ValuesOf<'_, O> {
     }
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
         self.0.gpu_address(addr).ok_or(NO_CARD_COPY)
+    }
+    fn view_address(&self, at: u64) -> Result<Option<u64>, Skip> {
+        self.0.view_address(at)
     }
 }
 
