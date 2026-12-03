@@ -255,3 +255,27 @@ fn a_release_waits_for_the_open_lists_then_for_the_fences() {
     assert_eq!(r.held(), (0, 0));
     drop(after);
 }
+
+/// What `sweep_spans` says the next sweep asks of is what it asks of, round after round;
+/// none while no sweep is due.
+#[test]
+fn sweep_spans_are_what_the_next_sweep_asks() {
+    let now = Instant::now();
+    let mut v = ViewCopies::new(None, false);
+    for k in 0..SWEEP as u64 * 2 + 7 {
+        v.ask(key(0x100_0000 + k * 0x1_0000, 64, 1, 28), 0x4000 + k, now);
+    }
+    let mut at = now;
+    for _ in 0..5 {
+        let said = v.sweep_spans(at).expect("a sweep is due");
+        assert!(v.sweep_due(at));
+        assert_eq!(v.sweep_spans(at), None, "no sweep due right after one");
+        let mut asked = Vec::new();
+        v.sweep(at, &mut |spans: &[(u64, u64)]| {
+            asked.extend_from_slice(spans);
+            vec![false; spans.len()]
+        });
+        assert_eq!(said, asked);
+        at += SWEEP_EVERY;
+    }
+}

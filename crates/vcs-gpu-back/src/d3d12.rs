@@ -615,6 +615,14 @@ impl D3d12Host {
         starts
     }
 
+    /// The spans the view copies' next sweep would ask `unmapped` of, if one is due now
+    /// ([`views::ViewCopies::sweep_spans`]): asked of `mem` with the check's other
+    /// questions, under one hold of its lock.
+    #[must_use]
+    pub fn views_sweep_spans(&self) -> Option<Vec<(u64, u64)>> {
+        lock(&self.views).sweep_spans(Instant::now())
+    }
+
     /// The view copies in one line, for the run's 5-second line.
     #[must_use]
     pub fn views_line(&self) -> String {

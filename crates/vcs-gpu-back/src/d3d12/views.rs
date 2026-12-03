@@ -352,24 +352,9 @@ impl ViewCopies {
     /// copy is idle when no table or view named it for [`Self::idle_after`]. The copies that
     /// went idle and those that woke.
     pub fn sweep(&mut self, now: Instant, unmapped: &mut Unmapped<'_>) -> (Vec<ResourceId>, Vec<ResourceId>) {
-        let mut picked: Vec<(ResourceId, u64)> = Vec::with_capacity(SWEEP);
-        let from = self.cursor;
-        let mut next = None;
-        // From the cursor to the last, then from the first back to the cursor.
-        for range in [(from, u64::MAX), (0, from)] {
-            if next.is_some() {
-                break;
-            }
-            for (&start, ids) in self.by_start.range(range.0..range.1) {
-                if picked.len() >= SWEEP {
-                    next = Some(start);
-                    break;
-                }
-                picked.extend(ids.iter().map(|&id| (id, start)));
-            }
-        }
+        let (picked, next) = self.sweep_pick();
         self.cursor = next.unwrap_or(0);
-        let spans: Vec<(u64, u64)> = picked.iter().map(|&(id, start)| (start, self.copies.get(&id).map_or(start + 1, |c| c.end))).collect();
+        let spans = self.spans_of(&picked);
         let gone = if spans.is_empty() { Vec::new() } else { unmapped(&spans) };
         let (mut slept, mut woke) = (Vec::new(), Vec::new());
         for (k, &(id, _)) in picked.iter().enumerate() {
@@ -396,6 +381,43 @@ impl ViewCopies {
         self.counters.idle = self.counters.idle + slept.len() as u64 - woke.len() as u64;
         self.counters.woken += woke.len() as u64;
         (slept, woke)
+    }
+
+    /// The copies the next sweep looks at (from the cursor, at most [`SWEEP`] starts'
+    /// worth), with their first byte, and where the sweep after it starts.
+    fn sweep_pick(&self) -> (Vec<(ResourceId, u64)>, Option<u64>) {
+        let mut picked: Vec<(ResourceId, u64)> = Vec::with_capacity(SWEEP);
+        let from = self.cursor;
+        let mut next = None;
+        // From the cursor to the last, then from the first back to the cursor.
+        for range in [(from, u64::MAX), (0, from)] {
+            if next.is_some() {
+                break;
+            }
+            for (&start, ids) in self.by_start.range(range.0..range.1) {
+                if picked.len() >= SWEEP {
+                    next = Some(start);
+                    break;
+                }
+                picked.extend(ids.iter().map(|&id| (id, start)));
+            }
+        }
+        (picked, next)
+    }
+
+    fn spans_of(&self, picked: &[(ResourceId, u64)]) -> Vec<(u64, u64)> {
+        picked.iter().map(|&(id, start)| (start, self.copies.get(&id).map_or(start + 1, |c| c.end))).collect()
+    }
+
+    /// The spans the sweep would ask `unmapped` of if one ran at `now` with nothing
+    /// changed before it (`None`: no sweep is due then), so a caller can ask `mem` of
+    /// them beforehand with its other questions. Changes nothing.
+    #[must_use]
+    pub fn sweep_spans(&self, now: Instant) -> Option<Vec<(u64, u64)>> {
+        if self.swept.is_some_and(|t| now.saturating_duration_since(t) < SWEEP_EVERY) {
+            return None;
+        }
+        Some(self.spans_of(&self.sweep_pick().0))
     }
 
     /// Whether a sweep is due at `now` ([`SWEEP_EVERY`]); if so, it is counted as run.
