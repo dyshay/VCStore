@@ -20,7 +20,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 
 | Part | Crate | What it does |
 |---|---|---|
-| Loader | `vcs-loader`, `vcs-pe`, `vcs-core` | Loads the executable; emulates AMD-only instructions |
+| Loader | `vcs-loader`, `vcs-pe`, `vcs-core` | Loads the executable; emulates AMD-only instructions, rewrites their hot places so they stop trapping |
 | Console APIs | `vcs-hle` | The system libraries; every write to title memory goes through `vcs-mem` |
 | Device layer | `vcs-device` | The title's device, queues, lists, fences, heaps and resources |
 | Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes; Direct3D 12 encoder |

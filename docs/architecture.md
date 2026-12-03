@@ -66,7 +66,7 @@ flowchart LR
 
 Taken from VIctory (GPL-3.0); the source of each file is named in its header.
 
-AMD-only instructions emulated (clean room): a `CLZERO` clearing loop in one exception, with no region walk per line; `MWAITX` waits for its monitored line to change (or its timer); `MONITORX`/`MWAITX` places are rewritten as no-ops at their first fault, so a spin-wait runs without exceptions. `VCSTORE_WATCH_WAITED=1` (a diagnostic, off by default) logs who writes the place a spin-wait waits on.
+AMD-only instructions emulated (clean room): a `CLZERO` clearing loop in one exception, with no region walk per line; `MWAITX` waits for its monitored line to change (or its timer); `MONITORX`/`MWAITX` places are rewritten as no-ops at their first fault, so a spin-wait runs without exceptions; a `CLZERO` clearing loop is rewritten at its first fault as a jump to a copy of the loop that clears the line with plain stores, so unrolled clearing code stops trapping on hosts without `CLZERO` (#116). Places that cannot be rewritten (a lone `CLZERO`, SSE4a, a loop whose jump would cross a quadword) stay emulated; the run's 5-second exceptions line counts the places patched and skipped by reason (`sites=`). `VCSTORE_WATCH_WAITED=1` (a diagnostic, off by default) logs who writes the place a spin-wait waits on.
 
 ## Console APIs (HLE) (`vcs-hle`)
 

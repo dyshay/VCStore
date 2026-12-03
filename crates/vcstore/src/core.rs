@@ -512,7 +512,9 @@ impl FrameThread {
                                 .take(8)
                                 .map(|(code, _, at, bytes, rax, n)| format!("{n} x {code:#x} at {at} (bytes {bytes:08x}, rax {rax:#x})"))
                                 .collect();
-                            tracing::info!(places = exceptions.len(), table_full = full, "exceptions in the last 5 s: {}", line.join("; "));
+                            // Places rewritten so they stop trapping, and the ones left trapping, by reason.
+                            let sites = vcs_loader::patched_sites();
+                            tracing::info!(places = exceptions.len(), table_full = full, sites = %sites, "exceptions in the last 5 s: {}", line.join("; "));
                         }
                         // Where the title's main thread is (`VCSTORE_SAMPLE=1`), and the
                         // access violations the fault handler saw.

@@ -93,23 +93,33 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
         }
         return NOT_EMULATED;
     };
-    if decoded.len == 3 {
-        match decoded.insn {
-            Insn::Monitorx { .. } => {
-                site_patch::patch_once(context.Rip, false);
-            }
-            Insn::Mwaitx => {
-                site_patch::patch_once(context.Rip, true);
-            }
-            _ => {}
+    match decoded.insn {
+        Insn::Monitorx { .. } if decoded.len == 3 => {
+            site_patch::patch_once(context.Rip, false);
         }
+        Insn::Mwaitx if decoded.len == 3 => {
+            site_patch::patch_once(context.Rip, true);
+        }
+        Insn::Clzero { addr32: false } => {}
+        _ => site_patch::no_short_form(context.Rip),
     }
-    if decoded.insn == (Insn::Clzero { addr32: false })
-        && context.EFlags & TRAP_FLAG == 0
-        && let Some(pass) = clzero_loop(|i| code.byte(i), decoded.len)
-        && run_clzero_loop(&pass, context)
-    {
-        return EMULATED;
+    if decoded.insn == (Insn::Clzero { addr32: false }) && context.EFlags & TRAP_FLAG == 0 {
+        if let Some(pass) = clzero_loop(|i| code.byte(i), decoded.len) {
+            // The loop becomes a jump to a copy of it that stores instead of `clzero`: the
+            // thread runs the place again, now as the patch (see `site_patch`).
+            let mut bytes = [0u8; WINDOW];
+            for (i, b) in bytes.iter_mut().enumerate().take(pass.len) {
+                *b = code.byte(i).unwrap_or(0);
+            }
+            if site_patch::patch_clzero_loop_once(context.Rip, &bytes[..pass.len], decoded.len) {
+                return EMULATED;
+            }
+            if run_clzero_loop(&pass, context) {
+                return EMULATED;
+            }
+        } else {
+            site_patch::no_short_form(context.Rip);
+        }
     }
     // Not a loop, or not even one pass of it done: the instruction alone, which declines a
     // line it may not write.
@@ -1799,5 +1809,228 @@ mod tests {
             assert_eq!(c.Rip, at as u64);
             assert_eq!(VirtualFree(p.cast(), 0, MEM_RELEASE), 1);
         }
+    }
+
+    /// Code of a test's on a fresh execute-read page, never freed: the places it holds stay
+    /// known to `site_patch`, so the address is never handed out again in this process.
+    fn code_page(code: &[(usize, &[u8])]) -> u64 {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualProtect,
+        };
+        // SAFETY: a fresh page of ours, filled, then made execute-read like a title's code.
+        unsafe {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            assert!(!p.is_null());
+            p.write_bytes(0xcc, 4096);
+            for (at, bytes) in code {
+                p.add(*at).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
+            let mut old = 0;
+            assert_eq!(VirtualProtect(p.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 1);
+            p as u64
+        }
+    }
+
+    /// Whether this CPU has `CLZERO` (APM vol. 3, CPUID `Fn8000_0008_EBX[0]`).
+    fn host_has_clzero() -> bool {
+        use std::arch::x86_64::__cpuid;
+        // The leaf is asked about first.
+        __cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 != 0
+    }
+
+    /// Illegal instructions raised in the code page under test, and that page.
+    static TRAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static TRAP_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    unsafe extern "system" fn count_and_emulate(
+        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: the system passes valid exception pointers.
+        unsafe {
+            let context = &mut *(*info).ContextRecord;
+            if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION
+                || context.Rip & !(PAGE - 1) != TRAP_PAGE.load(Ordering::Relaxed)
+            {
+                return NOT_EMULATED;
+            }
+            TRAPS.fetch_add(1, Ordering::Relaxed);
+            emulate(context)
+        }
+    }
+
+    /// Unrolled clearing loops of the kind compilers make: five loops 0x20 bytes apart, each
+    /// clearing four lines of a region and leaving the region's first line, from a start inside
+    /// a line. `extern "C" fn(buffer) -> rax`.
+    ///
+    /// ```text
+    ///      mov r11, rcx
+    /// k:   lea rax, [r11+0x48] ; add r11, 0x140 ; nops to 0x20(k+1)
+    ///      clzero ; add rax, 0x40 ; cmp rax, r11 ; jb (k) ; ...
+    ///      ret
+    /// ```
+    fn unrolled() -> (Vec<u8>, Vec<usize>) {
+        let mut code = vec![0x49, 0x89, 0xcb];
+        let mut sites = Vec::new();
+        for k in 0..5 {
+            code.extend([0x49, 0x8d, 0x43, 0x48]);
+            code.extend([0x49, 0x81, 0xc3, 0x40, 0x01, 0, 0]);
+            code.resize(0x20 * (k + 1), 0x90);
+            sites.push(code.len());
+            code.extend(LOOP_R11);
+        }
+        code.push(0xc3);
+        (code, sites)
+    }
+
+    /// What [`unrolled`] leaves in a buffer of 0xaa bytes, and its rax.
+    fn unrolled_expected(base: u64, len: usize) -> (Vec<u8>, u64) {
+        let mut mem = vec![0xaa_u8; len];
+        let mut r11 = base;
+        let mut rax = 0;
+        for _ in 0..5 {
+            let start = r11 + 0x48;
+            r11 += 0x140;
+            rax = reference_loop(&mut mem, base, start, r11, 0x40).0;
+        }
+        (mem, rax)
+    }
+
+    /// Issue #116: five clearing loops 0x20 apart trapped on every call on a host without
+    /// `CLZERO`. Each is rewritten at its first trap; then the code runs without one, and
+    /// clears exactly what the CPU's own loops clear.
+    #[test]
+    fn unrolled_clearing_loops_stop_trapping_after_their_first_hits() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        let (code, sites) = unrolled();
+        let page = code_page(&[(0, &code)]);
+        let mem = Pages::new(1);
+        let base = mem.addr(0);
+        let (expected, rax_end) = unrolled_expected(base, 0x700);
+        // SAFETY: the code above, a function of the C calling convention on our page.
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(page as *const ()) };
+        let fill = || {
+            // SAFETY: our pages.
+            unsafe { (base as *mut u8).write_bytes(0xaa, 0x700) };
+        };
+        let check = |what: &str| assert!(mem.bytes()[..0x700] == expected[..], "{what}");
+        TRAP_PAGE.store(page, Ordering::Relaxed);
+        // SAFETY: our handler, removed below.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(count_and_emulate)) };
+        assert!(!handler.is_null());
+        if host_has_clzero() {
+            // This CPU never traps: each loop's first hit, as the handler gets it elsewhere.
+            for (k, &site) in sites.iter().enumerate() {
+                let mut c = context();
+                c.Rip = page + site as u64;
+                c.R11 = base + 0x140 * (k as u64 + 1);
+                c.Rax = c.R11 - 0x140 + 0x48;
+                fill();
+                assert_eq!(emulate(&mut c), EMULATED);
+                assert_eq!(c.Rip, page + site as u64, "runs the place again, as the patch");
+                assert!(mem.bytes()[..0x700].iter().all(|&b| b == 0xaa), "nothing done here");
+            }
+        } else {
+            fill();
+            TRAPS.store(0, Ordering::Relaxed);
+            assert_eq!(f(base), rax_end);
+            assert_eq!(TRAPS.load(Ordering::Relaxed), 5, "one first hit per loop");
+            check("first call");
+        }
+        for &site in &sites {
+            let at = page + site as u64;
+            assert_eq!(
+                site_patch::outcome(at),
+                Some(site_patch::Outcome::ClzeroLoop)
+            );
+            // SAFETY: our page.
+            assert_eq!(unsafe { *(at as *const u8) }, 0xe9, "a jump at {site:#x}");
+        }
+        for call in 0..3 {
+            fill();
+            TRAPS.store(0, Ordering::Relaxed);
+            assert_eq!(f(base), rax_end);
+            assert_eq!(TRAPS.load(Ordering::Relaxed), 0, "call {call}: no trap");
+            check("patched");
+        }
+        // SAFETY: ours, added above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
+        assert!(site_patch::summary().contains("clzero_loop"));
+    }
+
+    /// The rewritten loop against the CPU's, pass by pass: rax, the limit, the flags and the
+    /// memory, for random starts, lengths and steps.
+    #[test]
+    fn a_rewritten_clearing_loop_does_what_the_loop_did() {
+        let mut rng = Rng(0x116);
+        for round in 0..64 {
+            let step = [0x40, 0x40, 0x20, 0x7f][round % 4];
+            let mut lp = LOOP_R11;
+            lp[6] = step as u8;
+            // mov rax, rcx ; mov r11, rdx ; (loop at 8) ; pushfq ; pop rcx ; mov [r8], rcx ; ret
+            let head = [0x48, 0x89, 0xc8, 0x49, 0x89, 0xd3, 0x90, 0x90];
+            let tail = [0x9c, 0x59, 0x49, 0x89, 0x08, 0xc3];
+            let page = code_page(&[(0, &head), (8, &lp), (20, &tail)]);
+            let mem = Pages::new(5);
+            let start = mem.addr((rng.next() % 4096) as usize);
+            let lines = 1 + rng.next() % 100;
+            let limit = start + lines * step - rng.next() % step;
+            // The first hit: rewritten, nothing done.
+            let mut c = context();
+            c.Rip = page + 8;
+            c.Rax = start;
+            c.R11 = limit;
+            assert_eq!(emulate(&mut c), EMULATED);
+            assert_eq!(c.Rip, page + 8);
+            let mut expected = vec![0xff_u8; mem.len];
+            let (rax, flags) = reference_loop(&mut expected, mem.addr(0), start, limit, step);
+            // SAFETY: the code above, of the C calling convention.
+            let f: extern "C" fn(u64, u64, *mut u64) -> u64 =
+                unsafe { std::mem::transmute(page as *const ()) };
+            let mut got_flags = 0u64;
+            assert_eq!(f(start, limit, &mut got_flags), rax, "round {round}");
+            assert_eq!(got_flags as u32 & CMP_FLAGS, flags, "round {round}");
+            assert!(mem.bytes() == expected.as_slice(), "round {round}");
+        }
+    }
+
+    /// Where the jump cannot be written in one store, or the instruction has no loop around
+    /// it, the place stays emulated, and the reason is counted.
+    #[test]
+    fn what_cannot_be_rewritten_stays_emulated() {
+        // The loop at an offset whose five bytes cross a quadword.
+        let page = code_page(&[(0x45, &LOOP_R11)]);
+        let mem = Pages::new(1);
+        let mut c = context();
+        c.Rip = page + 0x45;
+        c.Rax = mem.addr(0);
+        c.R11 = mem.addr(0x100);
+        assert_eq!(emulate(&mut c), EMULATED);
+        assert_eq!(c.Rip, page + 0x45 + 12, "the whole loop emulated");
+        assert!(mem.bytes()[..0x100].iter().all(|&b| b == 0));
+        assert_eq!(
+            site_patch::outcome(page + 0x45),
+            Some(site_patch::Outcome::CrossesQuadword)
+        );
+        // A lone clzero.
+        let page = code_page(&[(0, &[0x0f, 0x01, 0xfc, 0xc3])]);
+        let mut c = context();
+        c.Rip = page;
+        c.Rax = mem.addr(0x200);
+        assert_eq!(emulate(&mut c), EMULATED);
+        assert_eq!(c.Rip, page + 3);
+        assert_eq!(site_patch::outcome(page), Some(site_patch::Outcome::NoShortForm));
+        // SAFETY: our page.
+        assert_eq!(unsafe { *(page as *const u8) }, 0x0f, "left as it was");
+        assert!(site_patch::summary().contains("crosses_quadword"));
     }
 }
