@@ -349,6 +349,8 @@ fn count_stage(which: usize, bytes: u64) {
 /// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
 /// between them are then staged again, as without [`Config::stage_changed`]).
 const STALE_EXACT_RUNS: usize = 4096;
+/// Bytes [`ClassMem::check_kept`] compares per retired write at most.
+const KEPT_CHECK_BYTES: u64 = 32 << 20;
 const STALE_TOGETHER: u64 = OS_PAGE_BYTES;
 
 /// Over the run ([`gpu_protection_clips`]).
@@ -533,6 +535,17 @@ pub struct MechStats {
     /// [`Config::stage_changed`]: what the card changed was not known, or another
     /// submission's write was in flight over them out of order.
     pub stale_whole: u64,
+    /// With [`Config::stage_changed`] and [`Config::check_every`]: bytes kept fresh at a
+    /// retire that were compared with the card's copy then
+    /// ([`ClassMem::check_kept`]).
+    pub kept_checked: u64,
+    /// Of those, bytes where the card still held what the submission left (so what was
+    /// there before it: it did not change them) and the title held other bytes: the
+    /// title's side changed and `mem` did not learn it, or they were not fresh before.
+    pub kept_differing_title: u64,
+    /// Of those, bytes where the card no longer held what the submission left: something
+    /// changed the card's copy after the submission's copy out.
+    pub kept_differing_card: u64,
 }
 
 impl MechStats {
@@ -586,6 +599,9 @@ pub struct ClassMem<T, C, O> {
     stats: MechStats,
     /// Buffers kept between stagings and landings ([`crate::card::Buffers`]).
     buffers: crate::card::Buffers,
+    /// With [`Config::check_every`]: the bytes [`Config::stage_changed`] kept fresh, with
+    /// the submission at whose retire they last were (for the check's findings).
+    kept_by: HashMap<Backing, RangeMap<Fence>>,
     /// A check of the card's copy is due ([`Config::check_every`]).
     check_due: bool,
     /// Where the next check starts in its submission's bytes to compare (each compares a
@@ -642,6 +658,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
             buffers: crate::card::Buffers::default(),
+            kept_by: HashMap::new(),
             check_due: false,
             check_cursor: 0,
             #[cfg(test)]
@@ -817,6 +834,112 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let n = self.fresh_bytes(piece);
             self.stats.kept_fresh += n;
             count_stage(1, n);
+            if self.cfg.check_every > 0 {
+                self.check_kept(fence, piece);
+            }
+        }
+    }
+
+    /// [`Config::check_every`] with [`Config::stage_changed`], a diagnostic: the bytes of
+    /// `piece` kept fresh at submission `fence`'s retire are compared, now, three ways:
+    /// the title's, the card's current copy, and the card's copy as the submission left
+    /// it. Where the title's differ from the card's, either the card still holds what the
+    /// submission left (which is what was there before it: `changed` did not name these
+    /// bytes), so the title's side is not what was staged
+    /// ([`MechStats::kept_differing_title`]); or it does not, and something wrote the
+    /// card's copy after the submission's copy out ([`MechStats::kept_differing_card`]).
+    /// The first ranges of each kind are logged. Left out: bytes a write in flight covers,
+    /// bytes left on the card, bytes a staging in flight holds (its copy may not have
+    /// run), and everything past [`KEPT_CHECK_BYTES`] per retire. A card whose read-back
+    /// is not whole cannot tell the two kinds apart: all count as the title's.
+    fn check_kept(&mut self, fence: Fence, piece: PhysSpan) {
+        let Some(m) = self.fresh.get(&piece.backing) else { return };
+        let mut skip: RangeMap<()> = RangeMap::new();
+        if let Some(f) = self.in_flight.get(&piece.backing) {
+            for (s, _) in f.overlapping(piece.span) {
+                skip.insert(s, ());
+            }
+        }
+        for s in self.on_card_parts(piece) {
+            skip.insert(s, ());
+        }
+        for st in &self.staged {
+            for (to, _) in st.slices() {
+                if to.backing == piece.backing
+                    && let Some(s) = to.span.intersect(piece.span)
+                {
+                    skip.insert(s, ());
+                }
+            }
+        }
+        let kept: Vec<Span> = m.overlapping(piece.span).into_iter().flat_map(|(s, ())| skip.gaps(s)).collect();
+        let by = self.kept_by.entry(piece.backing).or_default();
+        for &k in &kept {
+            by.insert(k, fence);
+        }
+        if !self.title.carries_bytes() {
+            return;
+        }
+        let views = self.space.views_of(piece);
+        let whole = self.card.read_back_is_whole();
+        let (mut left, mut said) = (KEPT_CHECK_BYTES, 0);
+        let (mut title, mut now, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        for k in kept {
+            // Through the first view that shows the run's start, as far as it shows it.
+            let mut at = k.start;
+            while at < k.end && left > 0 {
+                let Some((va, shown)) = views.iter().find(|(_, p)| p.span.start <= at && at < p.span.end) else { break };
+                let part = Span::new(at, k.end.min(shown.span.end).min(at + left));
+                at = part.end;
+                left -= part.len();
+                let phys = PhysSpan::new(piece.backing, part);
+                let addr = va.start + (part.start - shown.span.start);
+                let n = part.len() as usize;
+                for b in [&mut title, &mut now, &mut after] {
+                    b.clear();
+                    b.resize(n, 0);
+                }
+                if self.title.read(addr, phys, &mut title).is_err() || self.card.read_now(phys, &mut now).is_err() {
+                    continue;
+                }
+                self.stats.kept_checked += part.len();
+                if title == now {
+                    continue;
+                }
+                let left_so = whole && self.card.read_back(fence, phys, &mut after).is_ok();
+                let (mut of_title, mut of_card, mut first) = (0u64, 0u64, None);
+                for i in (0..n).filter(|&i| title[i] != now[i]) {
+                    first.get_or_insert(i);
+                    if left_so && after[i] != now[i] {
+                        of_card += 1;
+                    } else {
+                        of_title += 1;
+                    }
+                }
+                self.stats.kept_differing_title += of_title;
+                self.stats.kept_differing_card += of_card;
+                said += 1;
+                if said <= 8 {
+                    let off = part.start + first.unwrap_or(0) as u64;
+                    let key = (piece.backing, off / PAGE_64K);
+                    tracing::warn!(
+                        fence = fence.0,
+                        at = format_args!("{:#x}", addr + first.unwrap_or(0) as u64),
+                        range = format_args!("{:#x}+{:#x}", addr, part.len()),
+                        backing = ?piece.backing,
+                        offset = format_args!("{off:#x}"),
+                        title_side = of_title,
+                        card_side = of_card,
+                        compared_three_ways = left_so,
+                        card_zero = now.iter().all(|&b| b == 0),
+                        title_zero = title.iter().all(|&b| b == 0),
+                        class = ?self.ranges.class_at(PhysSpan::new(piece.backing, Span::new(off, off + 1))),
+                        kind = ?self.kind(key),
+                        block = ?self.blocks.get(&key),
+                        "mem check: bytes kept fresh at a retire differ from the card's (title_side: the card holds what the submission left; card_side: the card changed since)"
+                    );
+                }
+            }
         }
     }
 
@@ -1464,6 +1587,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.in_flight.remove(&backing);
         self.landed_lately.retain(|l| l.over.backing != backing);
         self.fresh.remove(&backing);
+        self.kept_by.remove(&backing);
         self.on_card.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
         self.watched.remove(&backing);
@@ -2926,6 +3050,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     kind = ?self.kind(key),
                     block = ?self.blocks.get(&key),
                     fresh = self.is_fresh(one),
+                    kept_at_retire_of = ?self.kept_by.get(&backing).and_then(|m| m.get(off)).map(|(_, f)| f.0),
                     watched = self.watched.contains(&backing),
                     // Whether the title can have changed the byte unseen: through how
                     // many addresses it is shown (a store through one view of a page
