@@ -1739,10 +1739,11 @@ const DERIVED_COMPUTE_SIZE: usize = 4 + 24;
 /// Device method 0x1b8 `CreateDerivedGraphicsPipelineStateX(source, count,
 /// descriptions, iid, out)`: a graphics pipeline with the source's shaders
 /// and state, the depth-stencil (type 0), rasterizer (1), blend (2) or
-/// sample mask (3) of the descriptions in place of the source's. Types 4 to
-/// 7 (pixel shader and depth-stencil options, shader limits, tessellation
-/// parameters) change nothing a translated shader computes and are taken as
-/// the extended descriptions are ([`Extensions`]). As on the console, the
+/// sample mask (3) of the descriptions in place of the source's. Depth-stencil
+/// options (5) may turn the depth bounds test off; the other types 4 to 7
+/// (pixel shader options, shader limits, tessellation parameters) change
+/// nothing a translated shader computes and are taken as the extended
+/// descriptions are ([`Extensions`]). As on the console, the
 /// shaders are not translated again (the source's are shared) and the new
 /// pipeline holds a reference to its source while it lives. A source that is
 /// not a graphics pipeline of ours, a count without descriptions or a type
@@ -1782,11 +1783,14 @@ pub(crate) extern "system" fn create_derived_graphics(
                 1 => state.read(10, std::ptr::from_ref(&Sub(10, data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned())).cast()),
                 2 => state.read(8, std::ptr::from_ref(&Sub(8, data.cast::<D3D12_BLEND_DESC>().read_unaligned())).cast()),
                 3 => state.read(9, std::ptr::from_ref(&Sub(9, data.cast::<u32>().read_unaligned())).cast()),
-                4..=7 => {}
+                // Depth-stencil options: read as the stream's (a type, then its data at +4).
+                5 => state.read(26, at),
+                4 | 6 | 7 => {}
                 _ => return E_INVALIDARG,
             }
         }
     }
+    state.settle_depth_bounds();
     derived(source, src.shaders.clone(), Some(Box::new(state)), iid, out)
 }
 

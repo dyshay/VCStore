@@ -551,6 +551,13 @@ extern "system" fn stencil_ref(this: This, r: u32) {
     put(this, &Call::SetStencilRef(r));
 }
 
+/// The console's depth bounds setter (min, max): kept as list state, recorded on the host
+/// as `OMSetDepthBounds`. A NaN bound is taken as 0, as the console does.
+extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    let sane = |v: f32| if v.is_nan() { 0.0 } else { v };
+    put(this, &Call::SetDepthBounds([sane(min), sane(max)]));
+}
+
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     if pipeline.is_null() {
         return;
@@ -899,11 +906,10 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Methods with nothing for the host to do: markers, events, hints, debug and
-/// performance state, depth bounds, sample masks, shading rates (not applied yet; 0x3f0
-/// and 0x400 are the shading rate and its image, as `VIctory` infers them from the
-/// title's calls).
-const QUIET: [usize; 25] = [
-    0x58, 0x100, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x230, 0x258, 0x2a0, 0x300, 0x308, 0x310,
+/// performance state, sample masks, shading rates (not applied yet; 0x3f0 and 0x400 are
+/// the shading rate and its image, as `VIctory` infers them from the title's calls).
+const QUIET: [usize; 24] = [
+    0x58, 0x100, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x258, 0x2a0, 0x300, 0x308, 0x310,
     0x318, 0x328, 0x330, 0x338, 0x340, 0x348, 0x3f0, 0x400, 0x470,
 ];
 
@@ -959,6 +965,7 @@ const fn list_table() -> [*const (); 160] {
     f[0x1f8 / 8] = fill32 as *const ();
     f[0x200 / 8] = fill64 as *const ();
     f[0x228 / 8] = flush as *const ();
+    f[0x230 / 8] = depth_bounds as *const ();
     f[0x238 / 8] = write32 as *const ();
     f[0x240 / 8] = write64 as *const ();
     f[0x248 / 8] = wait32 as *const ();
@@ -1097,6 +1104,18 @@ mod tests {
         assert_eq!(call::<extern "system" fn(This, This, This) -> HRESULT>(l, 0x50)(l, a, std::ptr::null()), S_OK);
         assert!(lock(&list(l).stream).is_empty());
         assert_eq!(call::<extern "system" fn(This) -> u32>(l, 0x40)(l), 0);
+    }
+
+    /// The depth bounds setter (0x230) writes its min and max to the stream; a NaN bound
+    /// is taken as 0.
+    #[test]
+    fn depth_bounds_reach_the_stream() {
+        assert_ne!(FUNCTIONS.0[0x230 / 8], object::quiet_table::<LIST>()[0x230 / 8], "no longer quiet");
+        let l = new_list(0);
+        let set = call::<extern "system" fn(This, f32, f32)>(l, 0x230);
+        set(l, 0.25, 0.75);
+        set(l, f32::NAN, 1.0);
+        assert_eq!(calls_of(l), vec![Call::SetDepthBounds([0.25, 0.75]), Call::SetDepthBounds([0.0, 1.0])]);
     }
 
     /// A list executed before its close hands its commands over at the execution, at

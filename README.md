@@ -24,7 +24,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Loader | `vcs-loader`, `vcs-pe`, `vcs-core` | Loads the executable; emulates AMD-only instructions, rewrites their hot places so they stop trapping |
 | Console APIs | `vcs-hle` | The system libraries; every write to title memory goes through `vcs-mem` |
 | Device layer | `vcs-device` | The title's device, queues, lists, fences, heaps and resources |
-| Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes; Direct3D 12 encoder |
+| Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes and depth bounds; Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
 | Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps; a check asks `mem` once (+5.6 % fps) |

@@ -59,6 +59,9 @@ pub struct State {
     pub scissors: Vec<Scissor>,
     pub stencil_ref: u32,
     pub blend: [f32; 4],
+    /// Min and max of the depth bounds test; [0, 1] until the list sets them, as after a
+    /// reset on the console and on the host.
+    pub depth_bounds: [f32; 2],
 }
 
 impl Default for State {
@@ -76,6 +79,7 @@ impl Default for State {
             scissors: Vec::new(),
             stencil_ref: 0,
             blend: [1.0; 4],
+            depth_bounds: [0.0, 1.0],
         }
     }
 }
@@ -142,6 +146,7 @@ impl State {
             Call::SetScissors(s) => self.scissors.clone_from(s),
             Call::SetStencilRef(r) => self.stencil_ref = *r,
             Call::SetBlendFactor(b) => self.blend = *b,
+            Call::SetDepthBounds(b) => self.depth_bounds = *b,
             _ => return false,
         }
         true
@@ -181,6 +186,7 @@ impl State {
             out.push(Call::SetScissors(self.scissors.clone()));
             out.push(Call::SetStencilRef(self.stencil_ref));
             out.push(Call::SetBlendFactor(self.blend));
+            out.push(Call::SetDepthBounds(self.depth_bounds));
         }
         out
     }
@@ -432,6 +438,22 @@ mod tests {
         assert!(w.state.root_args(Bind::Compute).is_empty(), "a draw does not carry compute's arguments");
         assert_eq!(w.state.colors, s.colors);
         assert_eq!(w.state.topology, 4);
+    }
+
+    /// The depth bounds are list state: [0, 1] until set, the last ones set after, and a
+    /// draw carries them through its words; a dispatch does not.
+    #[test]
+    fn depth_bounds_are_list_state_a_draw_carries() {
+        let mut s = State::default();
+        assert_eq!(s.depth_bounds.map(f32::to_bits), [0.0f32, 1.0].map(f32::to_bits));
+        assert!(s.calls(Bind::Graphics).contains(&Call::SetDepthBounds([0.0, 1.0])));
+        assert!(s.apply(&Call::SetDepthBounds([0.25, 0.5])));
+        assert!(s.apply(&Call::SetDepthBounds([0.125, 0.75])));
+        assert_eq!(s.depth_bounds.map(f32::to_bits), [0.125f32, 0.75].map(f32::to_bits));
+        let draw = Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 };
+        let w = Work::read(&Work::words(&s, Some(Bind::Graphics), &draw, &Footprint::default())).expect("reads back");
+        assert_eq!(w.state.depth_bounds.map(f32::to_bits), [0.125f32, 0.75].map(f32::to_bits));
+        assert!(!s.calls(Bind::Compute).iter().any(|c| matches!(c, Call::SetDepthBounds(_))));
     }
 
     #[test]
