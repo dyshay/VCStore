@@ -40,7 +40,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## Memory model, graph and back end
 
 - `VCSTORE_FAULT_OPENS_BLOCK` — off, being measured. A guard fault opens the rest of its 64 KiB block, so a block written in full faults once (`vcs-mem/src/win/handler.rs`).
-- `VCSTORE_TRACE_ADDR` — off. `<address>:<bytes>`: follow every GPU-side write of those bytes from its list call to what a CPU load sees (`vcs-mem/src/traced.rs`, `vcs-gpu-front/src/build.rs`, `vcs-gpu-back/src/lander.rs`).
+- `VCSTORE_TRACE_ADDR` — off. `<address>:<bytes>`: follow every GPU-side write of those bytes from its list call to what a CPU load sees; an encoded work's line names the declared spans that reach them (named, unnamed, and the buffers of table entries its programs write through) (`vcs-mem/src/traced.rs`, `vcs-gpu-front/src/build.rs`, `vcs-gpu-back/src/lander.rs`).
 - `VCSTORE_TRACE` — none. A recorded memory trace for `bench replay-trace` and the ignored replay test (`bench/src/replay_trace.rs`, `vcs-mem/tests/versions.rs`).
 - `VCSTORE_LABEL_FENCE` — off. The graph follows label waits it can evaluate instead of the CPU path (`vcs-graph/src/runner.rs`).
 - `VCSTORE_FILL_WRITTEN` — off, being measured. The fills' worker hashes only the read-only textures' copies whose title bytes `mem` says may have been written since its last pass (`Mem::written_for`, the fills' own record), instead of every copy every pass (`vcs-gpu-back/src/d3d12/fill.rs`, `vcstore/src/descs.rs`).

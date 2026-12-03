@@ -350,6 +350,9 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                         index = work.index,
                         op = ?w.op,
                         named = vcs_mem::traced::hits_any(&w.memory.writes),
+                        named_spans = ?vcs_mem::traced::touching(&w.memory.writes),
+                        unnamed_spans = ?vcs_mem::traced::touching(&w.memory.unnamed),
+                        table_spans = ?vcs_mem::traced::touching(&written),
                         "trace-addr encoded: a recorded work writes it"
                     );
                 }

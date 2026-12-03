@@ -91,6 +91,28 @@ fn touches(traced: &[Span], s: Span) -> bool {
     traced.iter().any(|t| t.overlaps(s))
 }
 
+/// The most spans [`touching`] names: a work can write thousands.
+const TOLD: usize = 8;
+
+/// Those of `spans` that touch a traced span (the first few), for a log line to say
+/// which of a work's writes reached the traced bytes and how wide it was declared.
+#[must_use]
+pub fn touching(spans: &[Span]) -> Vec<Span> {
+    touching_of(self::spans(), spans)
+}
+
+fn touching_of(traced: &[Span], spans: &[Span]) -> Vec<Span> {
+    if traced.is_empty() {
+        return Vec::new();
+    }
+    spans
+        .iter()
+        .copied()
+        .filter(|&s| touches(traced, s))
+        .take(TOLD)
+        .collect()
+}
+
 /// Submissions that carry a traced write, until they pass.
 static SUBMITTED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
@@ -235,6 +257,17 @@ mod tests {
             [],
             "past the end of the space"
         );
+    }
+
+    #[test]
+    fn touching_names_the_first_spans_that_overlap() {
+        let traced = [Span::new(0x1000, 0x1008)];
+        let wide = Span::new(0, 0x10_0000);
+        let beside = Span::new(0x1008, 0x2000);
+        let inside = Span::new(0x1004, 0x1005);
+        assert_eq!(touching_of(&traced, &[beside, wide, inside]), [wide, inside]);
+        assert_eq!(touching_of(&[], &[wide]), [], "off: nothing");
+        assert_eq!(touching_of(&traced, &[wide; 20]).len(), TOLD);
     }
 
     #[test]
