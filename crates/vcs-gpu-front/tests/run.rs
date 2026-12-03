@@ -288,7 +288,10 @@ fn a_builders_root_writes_stay_on_the_card_but_its_size_outputs() {
     assert!(!is_size_output([1, 1, 1], &[&[0x1234_5000, 0x40, 1]]), "not a title address");
     // Through the encoder: the run's dispatch keeps its root read-write view on the card.
     let commands = FakeCommands {
-        kept_on_card: Some(|w| if w.bind.is_some() { (vec![0x20_0000], 0) } else { (Vec::new(), 0) }),
+        kept_on_card: Some(|w| {
+            use vcs_gpu_front::fake::Kept;
+            if w.bind.is_some() { Kept { by_address: true, roots: vec![0x20_0000], limit: 0 } } else { Kept::default() }
+        }),
         ..FakeCommands::default()
     };
     let mut w = world(BarrierModel::Enhanced, commands);

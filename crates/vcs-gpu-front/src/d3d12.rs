@@ -99,10 +99,10 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The descriptor at title address `at` (a slot of the title's view heap) is written
     /// through by a shader: its host view must take writes. Default: nothing.
     fn writable(&self, _at: u64) {}
-    /// The title memory of the buffer view at title address `at` (a slot of the title's
-    /// view heap), as the heap holds it now; `None` for an image, a null or an invalid
-    /// slot. Default: none.
-    fn buffer_at(&self, _at: u64) -> Option<vcs_mem::Span> {
+    /// The buffer view at title address `at` (a slot of the title's view heap) a program
+    /// writes through, as the heap holds it now: the title memory declared written and
+    /// what the view shows; `None` for an image, a null or an invalid slot. Default: none.
+    fn written_view(&self, _at: u64) -> Option<crate::encode::TableWrite> {
         None
     }
     /// The title memory the buffer views of the descriptor tables in `args` show, as the
@@ -1149,6 +1149,10 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     fn table_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        self.table_write_views(work).into_iter().filter_map(|v| v.span).collect()
+    }
+
+    fn table_write_views(&self, work: &Work) -> Vec<crate::encode::TableWrite> {
         let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return Vec::new() };
         let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p) else { return Vec::new() };
         let args = work.state.root_args(bind);
@@ -1157,14 +1161,15 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .iter()
             .flat_map(|s| s.table_uavs.iter())
             .filter_map(|&(slot, entry)| match args.get(&slot) {
-                Some(RootValue::Table(handle)) => self.objects.buffer_at(handle + u64::from(entry) * 32),
+                Some(RootValue::Table(handle)) => self.objects.written_view(handle + u64::from(entry) * 32),
                 _ => None,
             })
             .collect()
     }
 
-    fn kept_on_card(&self, work: &Work) -> (Vec<u64>, u64) {
-        let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return (Vec::new(), 0) };
+    fn kept_on_card(&self, work: &Work) -> crate::encode::KeptOnCard {
+        use crate::encode::KeptOnCard;
+        let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return KeptOnCard::default() };
         match self.objects.pipeline(p) {
             Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.by_address => {
                 let args = work.state.root_args(bind);
@@ -1190,9 +1195,9 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 // A diagnostic: where these programs point (the run's 5-second line).
                 crate::byaddr::note(&roots, &crate::byaddr::pointers(&constants), size_output);
                 let limit = if size_output { crate::encode::KEPT_ON_CARD } else { 0 };
-                (roots, limit)
+                KeptOnCard { by_address: true, roots, limit }
             }
-            _ => (Vec::new(), 0),
+            _ => KeptOnCard::default(),
         }
     }
 

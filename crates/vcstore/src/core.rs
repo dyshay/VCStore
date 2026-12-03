@@ -483,9 +483,10 @@ impl FrameThread {
                                 "landings: bytes landed at their own retire under a later write, and bytes left out because an earlier landing had brought them (whole run)"
                             );
                         }
-                        let cut = crate::plug::views_cut();
-                        if cut > 0 {
-                            tracing::info!(cut, "table entries' buffer views written through, taken only in part (larger than is brought back; whole run)");
+                        // How the card writes the works' words do not name were declared
+                        // (written table views, programs storing by address).
+                        if let Some(writes) = encoded.as_ref().map(|e| e.take_writes()).filter(|w| !w.is_empty()) {
+                            tracing::info!("card writes in the last 5 s: {writes}");
                         }
                         let [gpu_barred, not_compared] = vcs_mem::classed::gpu_protection_clips();
                         if gpu_barred + not_compared > 0 {

@@ -41,6 +41,7 @@ use vcs_gpu_front::binding::{
     Binding, RootView, StageBinding, TableAsk, TablePick, TableSpan, UserWord, ViewKind, ViewUse, Word,
 };
 use vcs_gpu_front::d3d12::{D3d12Commands, HostObjects, HostPipeline};
+use vcs_gpu_front::encode::TableWrite;
 use vcs_gpu_front::stream::{Bind, PipelineId, RootSigId, SignatureId};
 use vcs_gpu_front::{EncodeStats, FrontEncoder, Skip};
 use vcs_device::StreamFront;
@@ -244,32 +245,7 @@ const TABLE_VIEW_BYTES: u64 = 16 << 20;
 /// after `desc`'s last check), each cut to the title resource that holds it (none: not
 /// taken). Images are the textures' host copies; nulls and invalid slots show nothing.
 fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
-    table_buffers_from(handle, TABLE_SLOTS, false)
-}
-
-/// Buffer views of table entries a work writes through, taken for less than they show
-/// (past [`TABLE_VIEW_BYTES`]): what a program writes further on is not brought back.
-/// Counted, and the first of each address said.
-static VIEWS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Table buffer views taken as read only in part, over the run.
-pub fn views_cut() -> u64 {
-    VIEWS_CUT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn view_cut(address: u64, bytes: u64) {
-    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    VIEWS_CUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if said.len() < 64 && !said.contains(&address) {
-        said.push(address);
-        tracing::warn!(
-            address = format_args!("{address:#x}"),
-            mib = bytes >> 20,
-            read_mib = TABLE_VIEW_BYTES >> 20,
-            "a table entry's buffer view a work writes through is larger than what is taken of it: what the card writes past that does not land (the first time for this address)"
-        );
-    }
+    table_buffers_from(handle, TABLE_SLOTS)
 }
 
 /// [`table_buffers`] of `slots` slots from `handle`.
@@ -277,10 +253,9 @@ fn view_cut(address: u64, bytes: u64) {
 /// A view a work **reads** is taken whole, to the end of the resource holding it: a
 /// program reads a record wherever its view holds it, and one past the first
 /// [`TABLE_VIEW_BYTES`] of a larger view was never brought to the card for the work
-/// (`mem` copies only what is not fresh there, whatever is declared). A view it
-/// **writes** through (`cut`) is still taken for its first [`TABLE_VIEW_BYTES`]: the
-/// card's copy of a write is brought back whole to find what changed.
-fn table_buffers_from(handle: u64, slots: u64, cut: bool) -> Vec<vcs_mem::Span> {
+/// (`mem` copies only what is not fresh there, whatever is declared). The views it
+/// **writes** through are [`written_view`]'s.
+fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
     use vcs_mem::TitleMemory;
     let bytes = (slots * vcs_desc::heap::VIEW_SLOT_BYTES) as usize;
     let mut raw = vec![0u8; bytes];
@@ -297,16 +272,40 @@ fn table_buffers_from(handle: u64, slots: u64, cut: bool) -> Vec<vcs_mem::Span> 
             Ok(vcs_desc::View::Buffer(b)) if b.address != 0 => {
                 use vcs_gpu_front::Objects;
                 let (_, r) = vcs_device::layer().registry.resource_at(b.address)?;
-                let most = if cut { TABLE_VIEW_BYTES } else { u64::MAX };
-                if b.bytes().min(r.span.end.saturating_sub(b.address)) > most {
-                    view_cut(b.address, b.bytes());
-                }
-                let end = b.address.saturating_add(b.bytes().clamp(1, most)).min(r.span.end);
+                let end = b.address.saturating_add(b.bytes().max(1)).min(r.span.end);
                 (end > b.address).then(|| vcs_mem::Span::new(b.address, end))
             }
             _ => None,
         })
         .collect()
+}
+
+/// The buffer view in the slot of the title's view heap at title address `at`, as the
+/// heap holds it now: its address and bytes. `None` for an image, a null or an invalid
+/// slot, or a slot that cannot be read.
+fn buffer_view_at(at: u64) -> Option<(u64, u64)> {
+    use vcs_mem::TitleMemory;
+    let mut raw = [0u8; 32];
+    let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+    vcs_mem::win::ProcessTitle.read(at, none, &mut raw).ok()?;
+    match vcs_desc::decode_view(vcs_desc::decode::view_words(&raw)) {
+        Ok(vcs_desc::View::Buffer(b)) if b.address != 0 => Some((b.address, b.bytes())),
+        _ => None,
+    }
+}
+
+/// A buffer view of `bytes` at `address` a program writes through, as it is declared:
+/// within the title resource that holds its address (`resource`), its first
+/// [`TABLE_VIEW_BYTES`]; none of it when no resource holds it.
+fn written_view(address: u64, bytes: u64, resource: Option<vcs_mem::Span>) -> TableWrite {
+    match resource {
+        Some(r) => {
+            let view = bytes.max(1).min(r.end.saturating_sub(address));
+            let end = address + view.min(TABLE_VIEW_BYTES);
+            TableWrite { span: (end > address).then(|| vcs_mem::Span::new(address, end)), view, by_address: false }
+        }
+        None => TableWrite { span: None, view: bytes, by_address: true },
+    }
 }
 
 /// The title memory of the buffer views `list` (address, bytes) as a work may read it:
@@ -381,8 +380,11 @@ impl HostObjects for TitleObjects {
         Some(spans)
     }
 
-    fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
-        table_buffers_from(at, 1, true).into_iter().next()
+    fn written_view(&self, at: u64) -> Option<TableWrite> {
+        use vcs_gpu_front::Objects;
+        let (address, bytes) = buffer_view_at(at)?;
+        let resource = vcs_device::layer().registry.resource_at(address).map(|(_, r)| r.span);
+        Some(written_view(address, bytes, resource))
     }
 
     fn writable(&self, at: u64) {
@@ -391,7 +393,7 @@ impl HostObjects for TitleObjects {
         }
     }
     fn table_buffers(&self, handle: u64, entries: u32) -> Vec<vcs_mem::Span> {
-        table_buffers_from(handle, u64::from(entries.min(TABLE_SLOTS_MOST)), false)
+        table_buffers_from(handle, u64::from(entries.min(TABLE_SLOTS_MOST)))
     }
     fn table_spans(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<vcs_mem::Span> {
         args.iter()
@@ -555,6 +557,22 @@ mod tests {
         let guard = vcs_desc::SamplerLayout::default().guard();
         assert!(vcs_gpu_front::d3d12::OWN_SAMPLERS > guard);
         assert_eq!(vcs_gpu_front::d3d12::OWN_SAMPLERS, vcs_desc::HOST_SAMPLERS);
+    }
+
+    /// What is declared of a view a program writes through: its first 16 MiB within its
+    /// resource, and nothing of a view no resource holds; the rest is counted as left out.
+    #[test]
+    fn a_written_view_is_declared_in_part_and_the_rest_counted() {
+        use vcs_mem::Span;
+        let r = Span::new(0x1000_0000, 0x1000_0000 + (64 << 20));
+        let small = super::written_view(r.start + 0x100, 0x1000, Some(r));
+        assert_eq!((small.span, small.undeclared()), (Some(Span::new(r.start + 0x100, r.start + 0x1100)), 0));
+        // Larger than is taken: cut, 24 MiB left out.
+        let large = super::written_view(r.start, 40 << 20, Some(r));
+        assert_eq!((large.span, large.view, large.undeclared()), (Some(Span::new(r.start, r.start + (16 << 20))), 40 << 20, 24 << 20));
+        // In no resource: not taken at all.
+        let lone = super::written_view(0x7000_0000, 0x2000, None);
+        assert_eq!((lone.span, lone.by_address, lone.undeclared()), (None, true, 0x2000));
     }
 
     /// What a work that picks buffers from the whole heap is taken to read: each buffer
