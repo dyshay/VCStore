@@ -251,11 +251,14 @@ fn main() {
     let crates = here.join("..");
     let root = crates.join("..");
     let mut all = vec![
-        crates.join("vcstore-shader/Cargo.toml"),
+        crates.join("vcs-shader/Cargo.toml"),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
     ];
-    let source = crates.join("vcstore-shader/src");
+    let source = crates.join("vcs-shader/src");
+    // The translator's fingerprint is its source: a path that names nothing would hash
+    // nothing, and cached translations would outlive every change of the translator.
+    assert!(source.is_dir(), "the translator's source is not at {}", source.display());
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
     all.sort();
@@ -271,7 +274,7 @@ fn main() {
         let text =
             String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).replace('\r', "");
         let bytes = if name == "Cargo.lock" {
-            locked(&text, "vcstore-shader")
+            locked(&text, "vcs-shader")
         } else if name.ends_with("_tests.rs") && tests_only(path) {
             continue;
         } else if path.extension().is_some_and(|e| e == "rs") {
