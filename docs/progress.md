@@ -218,6 +218,13 @@ Ends of run, in MiB:
 - Almost all of the title's memory (about 10.7 GiB of 11.7 GiB) is S, stable, and watched
   again and again: 117 GiB watched and 62 GiB copied in over 300 s. Moving S to a class
   that is not watched is worth more than either fast class.
+- The census also logs, on a second line, the S bytes by what keeps them in S (#184):
+  S leaves only when a use by the card finds its 64 KiB block quiet, written at every
+  use, or written by the card, so each byte is counted under its block's state (never
+  used by the card, asked by watchers only, shared with a class that is never armed,
+  already cold, written by the CPU within the quiet time, or quiet and not used since),
+  with the cause that made it S, the bytes staged from those blocks and the write-watch
+  questions asked about them. Not measured yet.
 
 ### Texture-region copies (2026-12-03)
 

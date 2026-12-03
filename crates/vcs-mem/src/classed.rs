@@ -186,7 +186,24 @@ pub struct Block {
     /// Uses by the card in a row that found it written.
     pub streak: u32,
     /// A write was seen since the last use.
-    written: bool,
+    pub(crate) written: bool,
+    /// Submissions that used it (read or wrote it on the card), and the epoch of the last.
+    /// These four are counts for the census ([`crate::census::why_s`]): no mechanism reads
+    /// them.
+    pub uses: u64,
+    /// The epoch of its last use (with `uses` above 0).
+    pub used: Epoch,
+    /// Bytes of it staged for the card since it has a block.
+    pub staged: u64,
+    /// Write-watch questions asked about it.
+    pub asks: u64,
+}
+
+impl Block {
+    /// An open block, unguarded, last written at `now`.
+    pub(crate) const fn open(watch: bool, now: Epoch) -> Self {
+        Self { watch, phase: Phase::Open, guard: Guard::Open, last_write: now, streak: 0, written: false, uses: 0, used: now, staged: 0, asks: 0 }
+    }
 }
 
 /// How a block's writes are learnt, from the classes in it.
@@ -981,14 +998,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     fn block(&mut self, key: Key) -> &mut Block {
         let watch = self.watched.contains(&key.0);
         let now = self.now();
-        self.blocks.entry(key).or_insert(Block {
-            watch,
-            phase: Phase::Open,
-            guard: Guard::Open,
-            last_write: now,
-            streak: 0,
-            written: false,
-        })
+        self.blocks.entry(key).or_insert(Block::open(watch, now))
     }
 
     /// The guard a block should have now.
@@ -1345,6 +1355,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         count_watch(asked.len() as u64, run.len() as u64);
         for &key in run {
             let block = block_phys(key);
+            self.block(key).asks += 1;
             let mut any = false;
             for (va, phys, written) in &asked {
                 let Some(part) = phys.span.intersect(block.span) else {
@@ -1378,6 +1389,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let mut any = false;
         let views = self.space.views_of(block_phys(key));
         self.stats.watch_blocks += 1;
+        self.block(key).asks += 1;
         count_watch(views.len() as u64, 1);
         for (va, phys) in views {
             self.stats.watch_asks += 1;
@@ -1483,6 +1495,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let b = self.block(key);
         b.streak = if b.written { b.streak + 1 } else { 0 };
         b.written = false;
+        b.uses += 1;
+        b.used = now;
     }
 
     /// The fault handler's entry: the title's CPU faulted at `at` (`write`: on a write).
@@ -1632,6 +1646,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .note_copy_in(piece, t.elapsed().as_nanos() as u64);
             self.stats.bytes_in += part.len();
             count_stage(0, part.len());
+            for key in keys_of(piece) {
+                if let (Some(b), Some(s)) = (self.blocks.get_mut(&key), block_phys(key).span.intersect(part)) {
+                    b.staged += s.len();
+                }
+            }
             self.make_fresh(piece);
         }
         Ok(())
@@ -2675,7 +2694,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn census(&self) -> Option<crate::census::Census> {
-        Some(crate::census::take(self.ranges.book(), &self.space))
+        let mut census = crate::census::take(self.ranges.book(), &self.space);
+        let copied = !self.cfg.interpreted_changed_only;
+        census.s = crate::census::why_s(self.ranges.book(), &self.blocks, &self.on_card, self.cfg.quiet_epochs, copied);
+        Some(census)
     }
 
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {

@@ -521,6 +521,7 @@ impl FrameThread {
                             let started = Instant::now();
                             if let Some(c) = mem.with(|m| m.census()) {
                                 tracing::info!(took_ms = started.elapsed().as_millis(), "mem census: {}", c.line(&census_before));
+                                tracing::info!("mem census, what keeps S in S: {}", c.s.line());
                                 census_before = c;
                             }
                         }
@@ -727,7 +728,8 @@ fn choose_console(series_s: bool) {
 /// `VCSTORE_MEM_CENSUS=N` (a diagnostic, off by default, #159): every N seconds (at the
 /// next 5 s line), and at the end of the run, the class census of `mem`
 /// (`vcs_mem::census`): bytes, aliases and stable bytes per class, and what was counted
-/// under each since the last census. Walks every class record under mem's lock.
+/// under each since the last census; then, on a line of its own, the S bytes by what
+/// keeps them in S (#184). Walks every class record under mem's lock.
 fn census_every() -> Option<Duration> {
     let secs: u64 = std::env::var("VCSTORE_MEM_CENSUS").ok()?.parse().ok()?;
     (secs > 0).then(|| Duration::from_secs(secs))
@@ -744,6 +746,7 @@ fn log_at_end() {
             && let Some(c) = mem.with(|m| m.census())
         {
             tracing::info!("mem census at the end (whole run): {}", c.line(&vcs_mem::census::Census::default()));
+            tracing::info!("mem census at the end, what keeps S in S: {}", c.s.line());
         }
     }
 }

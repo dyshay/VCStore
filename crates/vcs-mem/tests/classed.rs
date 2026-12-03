@@ -248,6 +248,34 @@ fn the_census_sees_a_cold_texture_shown_at_three_addresses() {
     assert_eq!(census.upload_heap(), 0, "aliased, and not yet stable");
 }
 
+/// Three pool blocks the title says nothing of (S): one the card never uses, one it uses
+/// while the CPU writes it now and then, one it uses and the CPU leaves alone. The last
+/// leaves S; the census says what keeps the other two, and what the used one cost.
+#[test]
+fn the_census_says_what_keeps_s_blocks_in_s() {
+    use vcs_mem::census::WhyS;
+    let mut sc = Script::default();
+    let v = s(0x100 * P, 0x103 * P);
+    sc.push(Event::Reserve(v));
+    sc.push(Event::MapPages { at: v.start, pages: vec![20, 21, 22], prot: Protection::READ_WRITE });
+    let (written, quiet) = (s(v.start + P, v.start + 2 * P), s(v.start + 2 * P, v.end));
+    for i in 0..12 {
+        if i % 3 == 0 {
+            sc.push(Event::CpuWrite(s(written.start + 0x40, written.start + 0x80)));
+        }
+        sc.use_(&[written, quiet], &[]);
+    }
+    let (_, m, _) = run(&sc, QUIET, false);
+    let shared = vcs_mem::SharedMem::new(Box::new(m));
+    let census = shared.with(|m| m.census()).expect("ClassMem keeps a census");
+    assert_eq!(census.of(Class::S).bytes, 2 * P, "the quiet block left S: {census:?}");
+    let never = census.s.of(WhyS::NeverUsed);
+    assert_eq!((never.bytes, never.blocks, never.staged, never.used_lately), (P, 1, 0, 0), "{:?}", census.s);
+    let lately = census.s.of(WhyS::WrittenLately);
+    assert_eq!((lately.bytes, lately.blocks, lately.used_lately), (P, 1, P), "{:?}", census.s);
+    assert!(lately.staged >= 4 * P, "staged whole at each use after a write: {:?}", census.s);
+}
+
 #[test]
 fn a_write_through_any_alias_of_a_cold_block_faults_reopens_and_reclassifies() {
     let mut sc = Script::default();
