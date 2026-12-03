@@ -310,6 +310,20 @@ impl Work {
         })
     }
 
+    /// The call code of the work's operation (its last call), found by walking the call
+    /// headers without decoding them; `None` for damaged words.
+    #[must_use]
+    pub fn op_code(words: &[u32]) -> Option<u16> {
+        let mut at = 2 + *words.get(1)? as usize;
+        let mut last = None;
+        while at < words.len() {
+            let header = words[at];
+            last = Some((header & 0xFFFF) as u16);
+            at += 1 + (header >> 16) as usize;
+        }
+        (at == words.len()).then_some(last).flatten()
+    }
+
     /// The footprint alone, without reading the calls.
     pub fn footprint(words: &[u32]) -> Result<Footprint, BadWork> {
         Self::head(words).map(|(_, f)| f)
@@ -349,6 +363,19 @@ mod tests {
     use vcs_graph::Subresource;
 
     use super::*;
+
+    #[test]
+    fn the_op_code_is_found_from_the_headers() {
+        let op = Call::ExecuteIndirect { signature: crate::stream::SignatureId(3), max: 2, args: 0x100, count: None };
+        let mut state = State::default();
+        state.apply(&Call::SetPipeline(PipelineId(4)));
+        let words = Work::words(&state, Some(Bind::Compute), &op, &Footprint::default());
+        assert_eq!(Work::op_code(&words), Some(stream::op::EXECUTE_INDIRECT));
+        let draw = Work::words(&state, None, &Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 }, &Footprint::default());
+        assert_eq!(Work::op_code(&draw), Some(stream::op::DRAW));
+        assert_eq!(Work::op_code(&words[..words.len() - 1]), None, "a cut call is damaged");
+        assert_eq!(Work::op_code(&[]), None);
+    }
 
     #[test]
     fn a_draw_carries_its_whole_state() {

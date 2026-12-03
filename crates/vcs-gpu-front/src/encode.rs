@@ -240,7 +240,15 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         self.commands.plans()
     }
 
+    /// Hands the segment's works to [`HostCommands::begin`] only when one of them is an
+    /// indirect execution (found from the call headers alone, without decoding).
     fn begin(&self, host: &H, rec: &mut H::Recording, ahead: &[vcs_gpu_back::Ahead<'_>]) {
+        let indirect = ahead
+            .iter()
+            .any(|a| matches!(a, vcs_gpu_back::Ahead::Work(w) if Work::op_code(w.words) == Some(crate::stream::op::EXECUTE_INDIRECT)));
+        if !indirect {
+            return;
+        }
         let works: Vec<Option<(usize, Work)>> = ahead
             .iter()
             .map(|a| match a {

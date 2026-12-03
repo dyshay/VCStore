@@ -20,9 +20,9 @@
 //! pass, so the next work sees its bytes. Copy lists, which run no shader, copy with the
 //! host's copy when the two ends lie in different buffers, and refuse otherwise (counted).
 //!
-//! **Mesh dispatches** (`VCSTORE_MESH_INDIRECT`): direct ones run on the list's sixth
-//! interface; indirect ones read records a normalise pass copied and made safe first
-//! ([`normalise`]), planned per segment ([`crate::meshclamp`]).
+//! **Indirect executions** read records a normalise pass copied and bounded on the card
+//! first ([`normalise`]), planned per segment ([`crate::meshclamp`]). **Mesh dispatches**
+//! (`VCSTORE_MESH_INDIRECT`): direct ones run on the list's sixth interface.
 
 use std::sync::{Arc, Mutex};
 
@@ -1037,8 +1037,10 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         self.composition.record(host, rec, planes);
     }
 
+    /// Every segment with an indirect execution is planned (its records are bounded on
+    /// the card).
     fn plans(&self) -> bool {
-        self.mesh()
+        true
     }
 
     /// Plans the segment's normalise passes ([`crate::meshclamp`]).
@@ -1060,8 +1062,7 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 Call::ExecuteIndirect { signature, max, args, .. } => o
                     .command_signature(signature)
                     .ok()
-                    .filter(|(_, c)| c.work() == Some(crate::indirect::WorkKind::DispatchMesh))
-                    .and_then(|(_, c)| mesh_member(*index, &c, max, args)),
+                    .and_then(|(_, c)| member(*index, &c, max, args, &work.state)),
                 _ => None,
             };
             let records = member.as_ref().and_then(|m| vcs_mem::Span::at(m.args, m.span()));
@@ -1100,9 +1101,20 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
     }
 }
 
-/// The normalise pass's view of an indirect mesh execution of `console` (`max` records
-/// from `args`), when its record has the mesh dispatch at a known place.
-fn mesh_member(index: usize, console: &crate::indirect::Signature, max: u32, args: u64) -> Option<normalise::Member> {
+/// The normalise pass's view of an indirect execution of `console` (`max` records from
+/// `args`, under `state`), when its record has its work at a known place.
+fn member(index: usize, console: &crate::indirect::Signature, max: u32, args: u64, state: &State) -> Option<normalise::Member> {
+    use crate::indirect::{Argument, WorkKind};
+    let work = console.work()?;
+    // The indices of the bound index buffer, unless a record sets its own.
+    let elements = match (work, state.index) {
+        (WorkKind::DrawIndexed, Some(ib)) if !console.args.contains(&Argument::IndexBuffer) => match ib.format {
+            R16_UINT => ib.bytes / 2,
+            R32_UINT => ib.bytes / 4,
+            _ => u32::MAX,
+        },
+        _ => u32::MAX,
+    };
     Some(normalise::Member {
         index,
         args,
@@ -1110,19 +1122,25 @@ fn mesh_member(index: usize, console: &crate::indirect::Signature, max: u32, arg
         stride: console.stride,
         bytes: console.record_bytes()?,
         work: console.work_offset()?,
+        kind: crate::indirect::job_kind(work),
+        elements,
     })
 }
+
+/// `DXGI_FORMAT_R16_UINT` and `DXGI_FORMAT_R32_UINT`, as index buffers name them.
+const R16_UINT: u32 = 57;
+const R32_UINT: u32 = 42;
 
 impl<O: HostObjects> D3d12Commands<O> {
     fn normaliser(&self, host: &D3d12Host) -> Result<&normalise::Normaliser, Skip> {
         self.normaliser
             .get_or_init(|| {
                 normalise::Normaliser::new(host.device())
-                    .inspect_err(|e| tracing::error!(error = %e, "the mesh normalise pass did not build"))
+                    .inspect_err(|e| tracing::error!(error = %e, "the indirect normalise pass did not build"))
                     .ok()
             })
             .as_ref()
-            .ok_or(Skip::Unsupported("the indirect mesh normalise pass"))
+            .ok_or(Skip::Unsupported("the indirect normalise pass"))
     }
 
     /// The indirect census (always on, log only; `crate::indirect::Census`): the first
@@ -1249,15 +1267,12 @@ impl<O: HostObjects> D3d12Commands<O> {
                 let n = crate::indirect::command_count(max, None).max(1);
                 let span = u64::from(n - 1) * u64::from(console.stride) + u64::from(console.record_bytes().unwrap_or(console.stride));
                 let kind = console.work();
-                let (a, a_off) = if kind == Some(crate::indirect::WorkKind::DispatchMesh) {
-                    // The records as a normalise pass copied them, made safe on the card.
-                    let member = mesh_member(0, &console, max, args).ok_or(Skip::Unsupported("an indirect mesh signature of unknown layout"))?;
-                    let index = crate::encode::recording_index();
-                    let member = normalise::Member { index: index.unwrap_or(0), ..member };
-                    self.normaliser(host)?.records(host, rec, o, index, &member)?
-                } else {
-                    o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?
-                };
+                // Every record the execution may read lies in the title memory it names.
+                o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?;
+                // The records as a normalise pass copied them, bounded on the card.
+                let index = crate::encode::recording_index();
+                let member = member(index.unwrap_or(0), &console, max, args, state).ok_or(Skip::Unsupported("an indirect signature of unknown layout"))?;
+                let (a, a_off) = self.normaliser(host)?.records(host, rec, o, index, &member)?;
                 let c = match count {
                     Some(c) => Some(o.locate(c, 4).ok_or(Skip::Missing("indirect count on the card"))?),
                     None => None,

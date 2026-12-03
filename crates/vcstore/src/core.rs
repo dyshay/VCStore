@@ -434,7 +434,7 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
-                        let clamps = vcs_gpu_front::indirect::mesh_clamps();
+                        let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");
                         }

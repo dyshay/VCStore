@@ -1,14 +1,14 @@
-//! The normalise pass of indirect mesh executions on Direct3D 12
-//! (`VCSTORE_MESH_INDIRECT`; module notes of [`crate::indirect`] and
-//! [`crate::meshclamp`]).
+//! The normalise pass of indirect executions on Direct3D 12 (always on; module notes of
+//! [`crate::indirect`] and [`crate::meshclamp`]).
 //!
 //! A pass is one compute dispatch per source buffer ([`NORMALISE`]): each group copies
 //! one execution's records from title memory into a **scratch buffer of the list's own**,
-//! its mesh dispatch's counts made safe ([`crate::indirect::normalise_mesh`]), and counts
-//! the records it changed in a counter the CPU reads in place (a CPU-visible buffer the
-//! card writes; [`crate::indirect::mesh_clamps`]). The execution then reads its records
-//! from the scratch buffer. Before the pass the scratch buffer goes to unordered access,
-//! after it to indirect arguments (legacy transitions, or enhanced buffer barriers).
+//! its work's counts bounded ([`crate::indirect::normalise_record`]), and counts the
+//! records it changed, by reason, in a counter the CPU reads in place (a CPU-visible
+//! buffer the card writes; [`crate::indirect::clamps`]). The execution then reads its
+//! records from the scratch buffer. Before the pass the scratch buffer goes to unordered
+//! access, after it to indirect arguments (legacy transitions, or enhanced buffer
+//! barriers).
 //!
 //! **Lifetime.** Scratch and job-table buffers are kept per host list object (its
 //! address): the host gives a list out again only once its last run has passed its
@@ -32,11 +32,12 @@ use super::{HostObjects, compile};
 use crate::encode::Skip;
 
 /// The normalise kernel: group `first + g` copies job `first + g`'s records (`bytes`
-/// bytes each, `stride` apart) from `src` into `dst` and writes its mesh dispatch's
-/// counts at `work` in each record as (X if X <= 65,535 else 0, 1, 1); records whose X
-/// was zeroed are counted at byte 0 of `counts`, those whose Y or Z was not 1 at byte 4.
-/// A job is eight words: source offset, records, stride, destination offset, work
-/// offset, record bytes, two unused.
+/// bytes each, `stride` apart) from `src` into `dst`, and bounds the counts of each
+/// record's work at `work` as [`crate::indirect::normalise_record`] does for the job's
+/// `kind`, `elements` indices in the bound index buffer (`0xFFFFFFFF`: not known). Each
+/// record changed is counted at the word of its reason in `counts`
+/// ([`crate::indirect::CLAMP_REASONS`]). A job is eight words: source offset, records,
+/// stride, destination offset, work offset, record bytes, kind, elements.
 pub const NORMALISE: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), UAV(u1), SRV(t0), UAV(u2)"
 cbuffer N : register(b0) { uint jobs; uint first; };
@@ -44,25 +45,61 @@ RWByteAddressBuffer dst : register(u0);
 RWByteAddressBuffer src : register(u1);
 ByteAddressBuffer table : register(t0);
 RWByteAddressBuffer counts : register(u2);
+static const uint DIM_MAX = 65535;
+static const uint DISPATCH_MAX = 1u << 24;
+static const uint DRAW_MAX = 1u << 26;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
     if (g.x >= jobs) return;
     uint job = (first + g.x) * 32;
     uint4 a = table.Load4(job);
-    uint2 b = table.Load2(job + 16);
+    uint4 b = table.Load4(job + 16);
     for (uint r = t.x; r < a.y; r += 64) {
         uint s = a.x + r * a.z;
         uint d = a.w + r * a.z;
         for (uint i = 0; i < b.y; i += 4) dst.Store(d + i, src.Load(s + i));
         uint3 m = src.Load3(s + b.x);
-        bool past = m.x > 65535;
-        dst.Store3(d + b.x, uint3(past ? 0 : m.x, 1, 1));
-        if (past) counts.InterlockedAdd(0, 1);
-        if (m.y != 1 || m.z != 1) counts.InterlockedAdd(4, 1);
+        if (b.z == 0) {
+            // A mesh dispatch: one-dimensional.
+            bool past = m.x > DIM_MAX;
+            dst.Store3(d + b.x, uint3(past ? 0 : m.x, 1, 1));
+            if (past) counts.InterlockedAdd(0, 1);
+            if (m.y != 1 || m.z != 1) counts.InterlockedAdd(4, 1);
+        } else if (b.z == 1) {
+            // A dispatch: each dimension and the product bounded (x * y fits 32 bits once
+            // both are at most 65,535).
+            bool bad = m.x > DIM_MAX || m.y > DIM_MAX || m.z > DIM_MAX;
+            if (!bad && m.z != 0) bad = m.x * m.y > DISPATCH_MAX / m.z;
+            if (bad) {
+                dst.Store3(d + b.x, uint3(0, 0, 0));
+                counts.InterlockedAdd(8, 1);
+            }
+        } else {
+            // A draw (count, instances, first) or an indexed draw (count, instances,
+            // first index): within the index buffer, then within the bound.
+            uint n = m.x;
+            if (b.z == 3 && b.w != 0xFFFFFFFF) {
+                uint room = b.w > m.z ? b.w - m.z : 0;
+                if (n > room) {
+                    n = room;
+                    counts.InterlockedAdd(16, 1);
+                }
+            }
+            uint inst = m.y;
+            if (inst != 0 && n > DRAW_MAX / inst) {
+                n = 0;
+                inst = 0;
+                counts.InterlockedAdd(12, 1);
+            }
+            if (n != m.x || inst != m.y) dst.Store2(d + b.x, uint2(n, inst));
+        }
     }
 }
 "#;
+
+/// Words of the counter ([`crate::indirect::CLAMP_REASONS`]).
+const CLAMP_WORDS: usize = 5;
 
 /// Bytes of one job.
 const JOB: u64 = 32;
@@ -71,7 +108,7 @@ const CHUNK: u64 = 64 << 10;
 /// Groups of one dispatch at most.
 const GROUPS: u32 = 65_535;
 
-/// One indirect mesh execution whose records a pass copies.
+/// One indirect execution whose records a pass copies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     /// Its index in the segment.
@@ -82,8 +119,13 @@ pub struct Member {
     pub stride: u32,
     /// Bytes of one record's arguments.
     pub bytes: u32,
-    /// Offset of the mesh dispatch in a record.
+    /// Offset of the work (its draw or dispatch) in a record.
     pub work: u32,
+    /// Its work's kind (`crate::indirect::job_kind`).
+    pub kind: u32,
+    /// Indices in the index buffer bound for it, from the buffer's start (`u32::MAX`:
+    /// not known).
+    pub elements: u32,
 }
 
 impl Member {
@@ -209,19 +251,19 @@ impl Normaliser {
         let counter = match made(device, &custom, 256, uav, D3D12_RESOURCE_STATE_COMMON).and_then(|c| mapped(&c).map(|m| (c, m))) {
             Ok((c, at)) => {
                 // SAFETY: the counter's mapped bytes (256), before any pass writes them.
-                unsafe { std::ptr::write_bytes(at as *mut u8, 0, 8) };
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, 4 * CLAMP_WORDS) };
                 let keep = c.clone();
                 crate::indirect::set_clamp_reader(Box::new(move || {
                     let _alive = &keep;
                     // SAFETY: the counter stays mapped while `keep` holds it; the card
                     // writes the words atomically, so a read sees a whole value.
                     let w = |i: usize| u64::from(unsafe { std::ptr::read_volatile((at as *const u32).add(i)) });
-                    [w(0), w(1)]
+                    [w(0), w(1), w(2), w(3), w(4)]
                 }));
                 c
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no CPU-readable counter for the mesh normalise pass: its counts are not reported");
+                tracing::warn!(error = %e, "no CPU-readable counter for the indirect normalise pass: its counts are not reported");
                 let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 made(device, &card, 256, uav, D3D12_RESOURCE_STATE_COMMON)?
             }
@@ -269,8 +311,8 @@ impl Normaliser {
                 made(device, &props, size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON).map(|r| (r, 0))
             };
             let (res, mapped) = made.map_err(|e| {
-                tracing::error!(error = %e, "no buffer for the mesh normalise pass");
-                Skip::Unsupported("a buffer for the indirect mesh normalise pass")
+                tracing::error!(error = %e, "no buffer for the indirect normalise pass");
+                Skip::Unsupported("a buffer for the indirect normalise pass")
             })?;
             // SAFETY: a buffer of ours.
             let va = unsafe { res.GetGPUVirtualAddress() };
@@ -291,7 +333,7 @@ impl Normaliser {
     /// the card are left out.
     pub fn pass<O: HostObjects>(&self, host: &D3d12Host, rec: &mut D3d12Rec, objects: &O, members: &[Member], ordered: bool) -> Result<Vec<(usize, ID3D12Resource, u64)>, Skip> {
         if rec.kind == HostKind::Copy {
-            return Err(Skip::Unsupported("an indirect mesh execution on a list that runs no shader"));
+            return Err(Skip::Unsupported("an indirect execution on a list that runs no shader"));
         }
         // Each member's source buffer and GPU address.
         let mut found: Vec<(&Member, usize, u64)> = members
@@ -341,7 +383,7 @@ impl Normaliser {
                 _ => dispatches.push((va & !3, j as u32, 1)),
             }
             let src_base = dispatches.last().expect("pushed").0;
-            let job: [u32; 8] = [(va - src_base) as u32, m.records, m.stride, dst as u32, m.work, m.bytes, 0, 0];
+            let job: [u32; 8] = [(va - src_base) as u32, m.records, m.stride, dst as u32, m.work, m.bytes, m.kind, m.elements];
             // SAFETY: the job table's mapped bytes, taken for this pass above; the card
             // reads them only once the list runs.
             unsafe {

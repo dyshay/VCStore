@@ -662,7 +662,7 @@ fn indirect_mesh_records_are_made_safe_on_the_card() {
     // Two groups: the left half. (The pass, made now, reports the card's counts.)
     m.put(0x100, &[2, 1, 1]);
     assert_eq!(m.draw(&c, &[m.indirect(0x100)]), [true, true, false, false]);
-    let before = crate::indirect::mesh_clamps();
+    let before = crate::indirect::clamps();
 
     // Garbage in Y and Z: three groups all the same.
     m.put(0x100, &[3, 0xdead_beef, 7]);
@@ -672,13 +672,10 @@ fn indirect_mesh_records_are_made_safe_on_the_card() {
     m.put(0x100, &[70_000, 1, 1]);
     assert_eq!(m.draw(&c, &[m.indirect(0x100)]), [false; 4], "X past 65,535 zeroed");
 
-    let after = crate::indirect::mesh_clamps();
+    let after = crate::indirect::clamps();
     assert_eq!((after.records - before.records, after.passes - before.passes), (2, 2));
-    if let (Some(a), Some(b)) = (after.x_zeroed, before.x_zeroed) {
-        assert_eq!(a - b, 1, "the card counted the X it zeroed");
-    }
-    if let (Some(a), Some(b)) = (after.yz_forced, before.yz_forced) {
-        assert_eq!(a - b, 1, "the card counted the Y and Z it forced");
+    if let (Some(a), Some(b)) = (after.card, before.card) {
+        assert_eq!((a[0] - b[0], a[1] - b[1]), (1, 1), "the card counted the X it zeroed and the Y and Z it forced");
     }
 
     // A mesh dispatch under a pipeline with no mesh stage.
@@ -714,7 +711,7 @@ fn a_segment_s_mesh_executions_share_one_pass() {
         .enumerate()
         .map(|(index, words)| vcs_gpu_back::record::EncodeWork { segment, queue: vcs_graph::Queue::GRAPHICS, index, words, accesses: &[] })
         .collect();
-    let before = crate::indirect::mesh_clamps();
+    let before = crate::indirect::clamps();
     m.rig.run(|r| {
         let ahead: Vec<_> = encode_works
             .iter()
@@ -726,7 +723,7 @@ fn a_segment_s_mesh_executions_share_one_pass() {
             e.encode(&m.rig.host, r, w, &mut vcs_gpu_back::MemUse::default());
         }
     });
-    let after = crate::indirect::mesh_clamps();
+    let after = crate::indirect::clamps();
     assert_eq!(e.counters().skipped, 0, "every execution recorded");
     assert_eq!((after.records - before.records, after.passes - before.passes), (3, 1), "one pass for the three");
     assert_eq!(m.columns(), [true, true, false, false], "the first's one group and the third's two");
@@ -751,6 +748,173 @@ fn a_direct_mesh_dispatch_draws() {
     let mut refused = None;
     m.rig.run(|r| refused = off.record(&m.rig.host, r, &direct(Call::DispatchMesh { x: 1, y: 1, z: 1 }), &[], &mut Vec::new()).err());
     assert_eq!(refused, Some(Skip::Unsupported("a mesh dispatch (VCSTORE_MESH_INDIRECT off)")));
+}
+
+/// Title memory written on the card at `BASE + at` (the CPU never sees it, as with
+/// records the card wrote).
+fn put_on_card(rig: &Rig, memory: &ID3D12Resource, at: u64, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let upload = buffer(&rig.device, bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD).expect("upload");
+    // SAFETY: an upload buffer of that size, mapped for the write only.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        upload.Map(0, None, Some(&raw mut p)).expect("map");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+        upload.Unmap(0, None);
+    }
+    // SAFETY: an open list of ours.
+    rig.run(|r| unsafe { r.list.CopyBufferRegion(memory, at, &upload, 0, bytes.len() as u64) });
+}
+
+/// The card's counts of the normalise pass, by reason (zeros where they cannot be read).
+fn card_clamps() -> [u64; 5] {
+    crate::indirect::clamps().card.unwrap_or_default()
+}
+
+/// Indirect dispatches whose records hold garbage (a dimension past 65,535, or more
+/// groups in all than the bound) run nothing: the card is not left spinning on them (each
+/// list is waited for, the debug layer says nothing), and the card counts each record it
+/// zeroed. A good record still runs its groups.
+#[test]
+fn garbage_indirect_dispatches_run_nothing_and_are_counted() {
+    use crate::indirect::{Argument, Signature};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let code = compile(CS, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        let p: ID3D12PipelineState = device.CreateComputePipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    let id = SignatureId(17);
+    let commands = D3d12Commands::new(WithSignatures {
+        objects: Objects { memory: memory.clone(), root: Some(root), pipeline: Some(pipeline), binding: None },
+        device: device.clone(),
+        console: [(id, Signature { stride: 16, args: vec![Argument::DispatchX] })].into(),
+        host: crate::indirect::HostSignatures::default(),
+        cpu: None,
+    });
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Compute, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot { bind: Bind::Compute, slot: 0, value: RootValue::Constants { offset: 0, values: vec![7] } },
+        Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Uav(BASE + 0x200) },
+    ] {
+        state.apply(&c);
+    }
+    let w = work(Some(Bind::Compute), state, Call::ExecuteIndirect { signature: id, max: 1, args: BASE + 0x100, count: None });
+    let words = |n: u64| {
+        let b = rig.read_buffer(&memory, 0x200, n * 4);
+        (0..n as usize).map(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())).collect::<Vec<_>>()
+    };
+
+    // A good record: one group of 64 (the pass, made now, reports the card's counts).
+    put_on_card(&rig, &memory, 0x100, &[1, 1, 1, 0]);
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    assert_eq!(words(128)[63], 63 * 3 + 7);
+    assert_eq!(words(128)[64], 0, "one group, no more");
+    let before = card_clamps();
+
+    for garbage in [[0xdead_beef, 0xdead_beef, 0xdead_beef, 0], [65_536, 1, 1, 0], [65_535, 65_535, 65_535, 0]] {
+        put_on_card(&rig, &memory, 0x100, &garbage);
+        rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+        assert!(words(256)[64..].iter().all(|&v| v == 0), "{garbage:x?}: nothing ran");
+    }
+    let after = card_clamps();
+    if crate::indirect::clamps().card.is_some() {
+        assert_eq!(after[2] - before[2], 3, "three dispatches zeroed, counted on the card");
+    }
+}
+
+/// Indirect indexed draws: a count past the bound index buffer is cut to the indices it
+/// holds from the first index (the triangle still draws), and garbage counts draw nothing,
+/// with no hang. The card counts each reason.
+#[test]
+fn indexed_indirect_draws_stay_in_their_index_buffer() {
+    use crate::indirect::{Argument, Signature};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let vs = compile(VS, "vs", "vs_5_1");
+    let ps = compile(VS, "ps", "ps_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).expect("root");
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let p: ID3D12PipelineState = device.CreateGraphicsPipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    let id = SignatureId(18);
+    let commands = D3d12Commands::new(WithSignatures {
+        objects: Objects { memory: memory.clone(), root: Some(root), pipeline: Some(pipeline), binding: None },
+        device: device.clone(),
+        console: [(id, Signature { stride: 20, args: vec![Argument::DrawIndexed] })].into(),
+        host: crate::indirect::HostSignatures::default(),
+        cpu: None,
+    });
+    let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
+    rig.host.register(ResourceId(3), &rt, ResKind::Texture);
+    let view = TargetView { sub: Subresource::new(3, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    // Three 32-bit indices: one full-screen triangle.
+    put_on_card(&rig, &memory, 0x300, &[0, 1, 2]);
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Graphics, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot {
+            bind: Bind::Graphics,
+            slot: 0,
+            value: RootValue::Constants { offset: 0, values: [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits).to_vec() },
+        },
+        Call::SetTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32),
+        Call::SetIndexBuffer(Some(crate::stream::IndexBuffer { addr: BASE + 0x300, bytes: 12, format: 42 })),
+        Call::SetTargets { colors: vec![view], depth: None },
+        Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+    ] {
+        state.apply(&c);
+    }
+    let w = work(Some(Bind::Graphics), state, Call::ExecuteIndirect { signature: id, max: 1, args: BASE + 0x100, count: None });
+    let clear = work(None, State::default(), Call::ClearTarget { view, color: [0.0; 4] });
+    let draw = |record: &[u32]| {
+        put_on_card(&rig, &memory, 0x100, record);
+        rig.run(|r| commands.record(&rig.host, r, &clear, &[], &mut Vec::new()).expect("cleared"));
+        rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+        read_texture(&rig, &rt, 16, 16)[..4].to_vec()
+    };
+
+    // Three indices: the triangle (the pass, made now, reports the card's counts).
+    assert_eq!(draw(&[3, 1, 0, 0, 0]), [0, 255, 0, 255]);
+    let before = card_clamps();
+    // Six indices from a buffer of three: cut to three, the triangle still drawn.
+    assert_eq!(draw(&[6, 1, 0, 0, 0]), [0, 255, 0, 255]);
+    // Garbage: cut to three, then three times that many instances is past the bound.
+    assert_eq!(draw(&[0xdead_beef, 0xdead_beef, 0, 0, 0]), [0, 0, 0, 0], "nothing drawn");
+    let after = card_clamps();
+    if crate::indirect::clamps().card.is_some() {
+        assert_eq!((after[4] - before[4], after[3] - before[3]), (2, 1), "two counts cut to the buffer, one draw zeroed");
+    }
 }
 
 const VS: &str = r#"

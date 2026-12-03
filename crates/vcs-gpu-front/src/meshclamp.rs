@@ -1,6 +1,5 @@
-//! The plan of a segment's normalise passes (`VCSTORE_MESH_INDIRECT`, module notes of
-//! [`crate::indirect`]): which indirect mesh executions share one pass, and where it is
-//! recorded.
+//! The plan of a segment's normalise passes (module notes of [`crate::indirect`]):
+//! which indirect executions share one pass, and where it is recorded.
 //!
 //! A pass reads the executions' records in title memory, so it must run after every
 //! work that writes them. A segment is planned before its first work is recorded
