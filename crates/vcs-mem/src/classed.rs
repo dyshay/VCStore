@@ -1223,6 +1223,27 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
                     let changed = self.card.changed(sub.fence, piece)?;
+                    if crate::traced::on()
+                        && let (Some(first), Some(last)) = (changed.first(), changed.last())
+                    {
+                        // `VCSTORE_TRACE_ADDR`: where the card's changes lie in a write
+                        // that covers the traced bytes, as addresses of its first view.
+                        let views = self.space.views_of(piece);
+                        if crate::traced::hits_any(&views.iter().map(|v| v.0).collect::<Vec<_>>())
+                            && let Some(&(va, p)) = views.first()
+                        {
+                            let at = |x: u64| va.start + x.saturating_sub(p.span.start);
+                            tracing::info!(
+                                fence = sub.fence.0,
+                                declared = format_args!("{:#x}+{:#x}", at(piece.span.start), piece.span.len()),
+                                runs = changed.len(),
+                                bytes = changed.iter().map(|s| s.len()).sum::<u64>(),
+                                first = format_args!("{:#x}+{:#x}", at(first.start), first.len()),
+                                last = format_args!("{:#x}+{:#x}", at(last.start), last.len()),
+                                "trace-addr landing: what the card changed in a write over the traced bytes"
+                            );
+                        }
+                    }
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
                     self.land_or_leave_parts(sub.fence, piece, &changed, named)?;

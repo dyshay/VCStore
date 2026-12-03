@@ -127,6 +127,11 @@ pub trait HostObjects: Send + Sync + 'static {
     fn read_title(&self, _addr: u64, _out: &mut [u8]) -> bool {
         false
     }
+    /// What a view slot's 32 bytes describe, in a few words, for diagnostics. Default:
+    /// nothing said.
+    fn entry_view(&self, _words: &[u8; 32]) -> String {
+        String::new()
+    }
     /// The stages of the title's pipeline `id`, for diagnostics. Default: none.
     fn pipeline_stages(&self, _id: PipelineId) -> Option<String> {
         None
@@ -1106,6 +1111,28 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .filter_map(|&(slot, entry)| match args.get(&slot) {
                 Some(RootValue::Table(handle)) => self.objects.buffer_at(handle + u64::from(entry) * 32),
                 _ => None,
+            })
+            .collect()
+    }
+
+    fn stages_of(&self, work: &Work) -> Option<String> {
+        self.objects.pipeline_stages(work.state.pipeline?)
+    }
+
+    fn written_views(&self, work: &Work) -> Vec<(u64, [u8; 32], String)> {
+        let Some(bind) = work.bind else { return Vec::new() };
+        let args = work.state.root_args(bind);
+        self.table_write_entries(work)
+            .into_iter()
+            .filter_map(|(slot, entry)| match args.get(&slot) {
+                Some(RootValue::Table(handle)) => Some((slot, entry, handle + u64::from(entry) * 32)),
+                _ => None,
+            })
+            .map(|(slot, entry, at)| {
+                let mut words = [0u8; 32];
+                let read = self.objects.read_title(at, &mut words);
+                let what = if read { self.objects.entry_view(&words) } else { "unreadable".to_owned() };
+                (at, words, format!("{slot}.{entry}@{at:#x}: {what}"))
             })
             .collect()
     }

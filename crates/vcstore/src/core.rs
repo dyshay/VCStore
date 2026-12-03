@@ -456,6 +456,15 @@ impl FrameThread {
                                 "desc verify: table entries programs write through, compared after a check with what it placed (whole run; VCSTORE_TRACE_ADDR)"
                             );
                         }
+                        if vcs_mem::traced::on() {
+                            let [same, changed, unread] = vcs_gpu_back::verify::counts();
+                            tracing::info!(
+                                same,
+                                changed,
+                                unread,
+                                "table verify: entries traced works write through, compared at their submission's pass with their words when encoded (whole run; VCSTORE_TRACE_ADDR)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

@@ -141,6 +141,9 @@ fn run<H: Host, B: MemBridge>(s: &Shared, host: &H, bridge: &B) {
             let clock = |source| host.clock(source);
             for (seq, labels) in &passed {
                 bridge.passed(*seq, labels, &clock);
+                if vcs_mem::traced::on() {
+                    crate::verify::passed(*seq, vcs_mem::traced::read_into);
+                }
                 if vcs_mem::traced::passed(*seq) {
                     tracing::info!(
                         seq,

@@ -407,6 +407,22 @@ impl HostObjects for TitleObjects {
         let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
         vcs_mem::win::ProcessTitle.read(addr, none, out).is_ok()
     }
+    fn entry_view(&self, words: &[u8; 32]) -> String {
+        match vcs_desc::decode_view(vcs_desc::decode::view_words(words)) {
+            Ok(vcs_desc::View::Buffer(b)) => format!(
+                "buffer {:#x}+{:#x} stride {} records {} format {} oob {}",
+                b.address,
+                b.bytes(),
+                b.stride,
+                b.records,
+                b.format,
+                b.oob_select
+            ),
+            Ok(vcs_desc::View::Image(i)) => format!("image {:#x} {}x{} format {}", i.address, i.width, i.height, i.format),
+            Ok(vcs_desc::View::Null) => "null".to_owned(),
+            Err(e) => format!("invalid ({e})"),
+        }
+    }
     fn pipeline_stages(&self, id: PipelineId) -> Option<String> {
         vcs_res::pipeline_stages(id.0)
     }

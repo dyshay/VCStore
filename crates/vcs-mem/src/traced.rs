@@ -226,6 +226,26 @@ pub fn read_own(span: Span) -> Option<u64> {
     (ok != 0 && done == n).then(|| u64::from_le_bytes(buf))
 }
 
+/// The bytes at `at` in this process into `out`, through the system's copy (a guard of
+/// `mem`'s there fails the read instead of faulting); false if it would not copy them.
+#[cfg(windows)]
+#[must_use]
+pub fn read_into(at: u64, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0usize;
+    // SAFETY: our own process; the system checks the range and fails instead of faulting.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const std::ffi::c_void, out.as_mut_ptr().cast(), out.len(), &raw mut done) };
+    ok != 0 && done == out.len()
+}
+
+/// Without the system's copy (tests on other hosts), nothing is read.
+#[cfg(not(windows))]
+#[must_use]
+pub fn read_into(_at: u64, _out: &mut [u8]) -> bool {
+    false
+}
+
 /// Without the system's copy (tests on other hosts), nothing is read.
 #[cfg(not(windows))]
 pub fn look(why: &str) {

@@ -99,6 +99,18 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The programs of `work`'s pipeline, for `VCSTORE_TRACE_ADDR`'s line. Default: none.
+    fn stages_of(&self, _work: &Work) -> Option<String> {
+        None
+    }
+
+    /// Each table entry `work`'s programs write through: its title address, its 32
+    /// bytes as the title holds them now, and what they describe, for
+    /// `VCSTORE_TRACE_ADDR`'s line. Default: none.
+    fn written_views(&self, _work: &Work) -> Vec<(u64, [u8; 32], String)> {
+        Vec::new()
+    }
+
     /// The table entries `work`'s programs write through, as (root slot, entry in the
     /// table), for `VCSTORE_TRACE_ADDR`'s line. Default: none.
     fn table_write_entries(&self, _work: &Work) -> Vec<(u32, u32)> {
@@ -393,8 +405,14 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                         pipeline = ?w.state.pipeline,
                         args = %w.bind.map(|b| describe_args(w.state.root_args(b))).unwrap_or_default(),
                         written_entries = ?self.commands.table_write_entries(&w),
+                        stages = ?self.commands.stages_of(&w),
+                        written_views = ?self.commands.written_views(&w).iter().map(|v| &v.2).collect::<Vec<_>>(),
                         "trace-addr encoded: a recorded work writes it"
                     );
+                    // Their words now, compared again when the submission passes.
+                    for (at, words, _) in self.commands.written_views(&w) {
+                        vcs_gpu_back::verify::note(work.segment, at, words);
+                    }
                 }
                 memory.reads.extend_from_slice(&written);
                 memory.unnamed.extend(written);

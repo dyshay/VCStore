@@ -697,6 +697,9 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
                 || vcs_mem::traced::hits_any(&buffer.memory.unnamed))
         {
             vcs_mem::traced::submitted(seq);
+            if let Some(segment) = buffer.segment {
+                crate::verify::submitted(segment, seq);
+            }
             tracing::info!(
                 seq,
                 ?queue,

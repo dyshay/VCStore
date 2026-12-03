@@ -59,6 +59,7 @@ pub mod tables;
 pub mod resources;
 pub mod ring;
 pub mod timeline;
+pub mod verify;
 
 pub use backend::{Backend, BackendConfig, BackendCounters};
 pub use barrier::{BarrierModel, HostBarrier};
