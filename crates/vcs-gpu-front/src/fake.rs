@@ -27,7 +27,13 @@ pub struct FakeCommands {
     pub table_writes: Option<fn(&Work) -> Vec<vcs_mem::Span>>,
     /// Root read-write views whose writes stay on the card ([`HostCommands::kept_on_card`]).
     pub kept_on_card: Option<KeptOnCard>,
+    /// Whether a work's programs pick buffers from the whole heap
+    /// ([`HostCommands::whole_heap_reads`]: then the spans of `HEAP_SPANS`).
+    pub whole_heap: Option<fn(&Work) -> bool>,
 }
+
+/// What a fake heap's buffer views show ([`FakeCommands::whole_heap`]).
+pub const HEAP_SPANS: [vcs_mem::Span; 2] = [vcs_mem::Span::new(0x7200_0000, 0x7200_1000), vcs_mem::Span::new(0x7300_0000, 0x7300_0100)];
 
 impl FakeCommands {
     /// The ops of the works recorded.
@@ -61,6 +67,10 @@ impl HostCommands<FakeHost> for FakeCommands {
 
     fn table_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
         self.table_writes.map_or_else(Vec::new, |f| f(work))
+    }
+
+    fn whole_heap_reads(&self, work: &Work) -> Option<std::sync::Arc<Vec<vcs_mem::Span>>> {
+        self.whole_heap.is_some_and(|f| f(work)).then(|| std::sync::Arc::new(HEAP_SPANS.to_vec()))
     }
 
     fn kept_on_card(&self, work: &Work) -> (Vec<u64>, u64) {

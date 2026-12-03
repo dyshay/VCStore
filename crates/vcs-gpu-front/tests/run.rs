@@ -297,6 +297,24 @@ fn a_builders_root_writes_stay_on_the_card_but_its_size_outputs() {
     assert!(submitted.iter().all(|s| !s.1.unnamed.contains(&span(0x20_0000, 0x1000))), "kept on the card");
 }
 
+/// Works that pick buffers from the whole view heap read every buffer view it holds:
+/// declared once a segment, however many such works it has.
+#[test]
+fn the_whole_heaps_buffers_are_declared_once_a_segment() {
+    use vcs_gpu_front::fake::HEAP_SPANS;
+    let commands = FakeCommands { whole_heap: Some(|_| true), ..FakeCommands::default() };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    let with: Vec<_> = submitted.iter().filter(|s| s.1.reads.contains(&HEAP_SPANS[0])).collect();
+    assert!(!with.is_empty(), "declared");
+    for s in with {
+        let n = s.1.reads.iter().filter(|r| **r == HEAP_SPANS[0]).count();
+        assert_eq!(n, 1, "once a segment");
+        assert!(s.1.reads.contains(&HEAP_SPANS[1]));
+    }
+}
+
 #[test]
 fn a_work_the_host_cannot_record_declares_its_reads_only() {
     let commands = FakeCommands {

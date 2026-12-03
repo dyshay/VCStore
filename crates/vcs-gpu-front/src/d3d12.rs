@@ -114,8 +114,8 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The title memory every buffer view of the title's heap shows (as the last check
     /// placed them), for works whose programs pick buffers from the whole heap
     /// ([`crate::binding::Binding::whole_heap`]). Default: none.
-    fn heap_buffers(&self) -> Vec<vcs_mem::Span> {
-        Vec::new()
+    fn heap_buffers(&self) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        None
     }
     /// The console signature the title made as `id`, whether or not the host runs it
     /// (for the indirect census). Default: none.
@@ -1059,15 +1059,16 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .filter(|(_, v)| matches!(v, RootValue::Table(_)))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
-        let mut spans = if args.is_empty() { Vec::new() } else { self.objects.table_spans(&args) };
+        if args.is_empty() { Vec::new() } else { self.objects.table_spans(&args) }
+    }
+
+    fn whole_heap_reads(&self, work: &Work) -> Option<Arc<Vec<vcs_mem::Span>>> {
         // Programs that pick buffers from the whole heap may read any of them.
-        if let Some(p) = work.state.pipeline
-            && let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p)
-            && binding.whole_heap
-        {
-            spans.extend(self.objects.heap_buffers());
+        let p = work.state.pipeline?;
+        match self.objects.pipeline(p) {
+            Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.whole_heap => self.objects.heap_buffers(),
+            _ => None,
         }
-        spans
     }
 
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access], held: &mut Vec<u64>) -> Result<(), Skip> {

@@ -309,19 +309,19 @@ fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::
 }
 
 impl HostObjects for TitleObjects {
-    fn heap_buffers(&self) -> Vec<vcs_mem::Span> {
-        let Some(desc) = &self.desc else { return Vec::new() };
+    fn heap_buffers(&self) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        let desc = self.desc.as_ref()?;
         let registry = &vcs_device::layer().registry;
         let (version, generation) = (desc.direct_buffers_version(), registry.generation());
-        let Some(mem) = &self.mem else { return Vec::new() };
+        let mem = self.mem.as_ref()?;
         let mut cached = self.heap_buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        // `mem`'s mappings move apart from the heap and the registry: the spans kept are
-        // asked again, under one hold of `mem`, and made again if one is no longer mapped.
+        // Kept until the heap's buffer views or the registry's resources change. Not asked
+        // of `mem` again at each use (that held its lock against the submitting thread for
+        // every such work): a part it unmaps meanwhile is cut out by the bridge.
         if let Some((v, g, spans)) = cached.as_ref()
             && (*v, *g) == (version, generation)
-            && mem.with(|m| spans.iter().all(|&s| m.maps(s) == Some(true)))
         {
-            return spans.to_vec();
+            return Some(Arc::clone(spans));
         }
         let (version, list) = desc.direct_buffers();
         // One hold of `mem` for every question.
@@ -337,7 +337,7 @@ impl HostObjects for TitleObjects {
             )
         }));
         *cached = Some((version, generation, Arc::clone(&spans)));
-        spans.to_vec()
+        Some(spans)
     }
 
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {

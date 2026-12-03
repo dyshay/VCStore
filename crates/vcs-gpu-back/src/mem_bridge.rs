@@ -37,6 +37,10 @@ pub struct MemUse {
     pub tables: Vec<u64>,
     /// The title queue the submission runs on, for the log when `mem` refuses part of it.
     pub queue: Option<vcs_graph::Queue>,
+    /// The buffer views of the whole view heap are in `reads` already (a work that picks
+    /// buffers from the whole heap declared them): the segment's other such works add
+    /// them no more.
+    pub heap_read: bool,
 }
 
 impl MemUse {
@@ -553,6 +557,7 @@ mod tests {
             unnamed: Vec::new(),
             tables: Vec::new(),
             queue: None,
+            heap_read: false,
         };
         let label = WriteLabel::set(0x10_8000, Width::W32, 0xABCD);
         let st = bridge.submit(1, &use_, &[]);
@@ -571,6 +576,7 @@ mod tests {
             unnamed: vec![Span::new(0x10_2000, 0x10_3000)],
             tables: Vec::new(),
             queue: None,
+            heap_read: false,
         };
         let _ = bridge.submit(3, &unnamed, &[]);
         bridge.passed(3, &[], &|_| 0);
@@ -1034,6 +1040,7 @@ mod tests {
                 },
                 tables: Vec::new(),
                 queue: None,
+                heap_read: false,
             };
             let labels: Vec<WriteLabel> = if rng.below(3) == 0 {
                 vec![WriteLabel::set(A + 5 * PG + 8 * rng.below(16), Width::W64, seq)]

@@ -85,6 +85,13 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The title memory every buffer view of the view heap shows, if `work`'s programs pick
+    /// buffers from the whole heap (shared: the same for every such work until the heap
+    /// changes). Default: none.
+    fn whole_heap_reads(&self, _work: &Work) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        None
+    }
+
     /// Title memory `work` may write that its words do not name: the buffers of the
     /// descriptor-table entries its programs write through. They are unnamed writes
     /// (landed in full). Default: none.
@@ -309,6 +316,14 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         // name, and the buffers its descriptor tables hold views of.
         memory.reads.extend_from_slice(&w.memory.reads);
         memory.reads.extend(self.commands.table_reads(&w));
+        // Every buffer view of the heap, once a segment: many works of a segment pick from
+        // the whole heap, and each added the same thousands of spans for `mem` to sort.
+        if !memory.heap_read
+            && let Some(spans) = self.commands.whole_heap_reads(&w)
+        {
+            memory.reads.extend_from_slice(&spans);
+            memory.heap_read = true;
+        }
         let traced = vcs_mem::traced::on()
             && (vcs_mem::traced::hits_any(&w.memory.writes)
                 || vcs_mem::traced::hits_any(&w.memory.unnamed));
@@ -374,6 +389,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             unnamed: w.memory.unnamed,
             tables: Vec::new(),
             queue: None,
+            heap_read: false,
         })
     }
 
