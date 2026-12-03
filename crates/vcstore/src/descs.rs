@@ -602,7 +602,14 @@ impl DescRun {
         let layout = heaps.views;
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
-        let heap = DescHeap::new(layout, &mut dhost);
+        let mut heap = DescHeap::new(layout, &mut dhost);
+        // `VCSTORE_DESC_PAGE_SKIP=1` (off by default; being measured): a 4 KiB page a
+        // check reads whose bytes are the slots' last words is not decoded slot by slot
+        // (`vcs_desc::DescHeap::set_page_skip`; the same slots change).
+        if std::env::var_os("VCSTORE_DESC_PAGE_SKIP").is_some_and(|v| v == "1") {
+            heap.set_page_skip(true);
+            tracing::info!("desc: pages whose bytes are unchanged are not decoded (VCSTORE_DESC_PAGE_SKIP=1)");
+        }
         let samplers = SamplerHeap::new(heaps.samplers, &mut dhost);
         let visible = dhost.heap().clone();
         let sampler_visible = dhost.sampler_heap().clone();
@@ -1110,7 +1117,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, pages read {} (4 KiB), pages with a changed slot {}, most in a check: slots read {} pages changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, pages read {} (4 KiB), pages with a changed slot {}, pages skipped {}, most in a check: slots read {} pages changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
             self.gate.take_line(),
             inner.heaps.len(),
             c.checks,
@@ -1119,6 +1126,7 @@ impl DescRun {
             c.slots_changed,
             c.pages_read,
             c.pages_changed,
+            c.pages_skipped,
             most.0,
             most.1,
             c.invalid,

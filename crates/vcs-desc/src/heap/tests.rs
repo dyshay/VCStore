@@ -1084,3 +1084,68 @@ fn a_check_counts_pages_read_and_pages_changed() {
     assert_eq!(w.check(), CheckReport::default(), "nothing written: nothing read or counted");
     assert_eq!(w.heap.counters().pages_changed, before.pages_changed);
 }
+
+/// Skipping the pages whose bytes are the shadow's gives the host the same calls, and the
+/// heap the same counts but for the pages skipped: random writes (some of the words a
+/// slot holds), checks, resources placed again and released views.
+#[test]
+fn skipping_unchanged_pages_makes_the_same_calls() {
+    const SLOTS: u32 = 5_000;
+    let mk = |skip: bool| {
+        let mut title = FakeTitle::new();
+        title.map(BASE..BASE + u64::from(SLOTS) * VIEW_SLOT_BYTES);
+        let mut host = Logged { host: FakeHost::new(8_192, 8_192), log: Vec::new(), told: Vec::new(), checking_told: true };
+        let mut heap = DescHeap::new(Layout::new(8_192, 4_800).unwrap(), &mut host);
+        heap.set_page_skip(skip);
+        let id = heap.register(TitleHeap { base: BASE, slots: SLOTS });
+        heap.set_direct(Some(id));
+        (title, host, heap)
+    };
+    let (mut ta, mut ha, mut a) = mk(false);
+    let (mut tb, mut hb, mut b) = mk(true);
+    let mut seed = 23u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    for round in 0..300 {
+        for _ in 0..rnd() % 48 {
+            let slot = (rnd() % u64::from(SLOTS)) as u32;
+            let words = match rnd() % 5 {
+                0 => [0; 8],
+                1 => buffer(0x1000 * (rnd() % 64 + 1)),
+                2 => image(0x1_0000 * (rnd() % 64 + 1)),
+                // The words the slot holds: a write that changes nothing.
+                3 => a.heaps[0].as_ref().unwrap().shadow[slot as usize],
+                _ => {
+                    let mut w = buffer(0x1000);
+                    w[3] |= 0x7 << 28;
+                    w
+                }
+            };
+            for t in [&mut ta, &mut tb] {
+                t.write_words(BASE + u64::from(slot) * VIEW_SLOT_BYTES, &words);
+            }
+        }
+        if round % 7 == 3 {
+            let at = 0x1_0000 * (rnd() % 64 + 1);
+            a.resource_moved(at..at + 1);
+            b.resource_moved(at..at + 1);
+        }
+        if round % 11 == 5 {
+            // A released view's slots made null and their words forgotten: written again
+            // with the same words, they are placed again.
+            let at = [0x1_0000 * (rnd() % 64 + 1)];
+            a.views_gone(&at, &mut |_| false, &mut ha);
+            b.views_gone(&at, &mut |_| false, &mut hb);
+        }
+        let ra = a.check_at_submission(&mut ta, &mut ha);
+        let rb = b.check_at_submission(&mut tb, &mut hb);
+        assert_eq!(ra, rb, "round {round}");
+        assert_eq!(ha.log, hb.log, "round {round}");
+    }
+    let (ca, cb) = (a.counters(), b.counters());
+    assert!(cb.pages_skipped > 1_000, "pages were skipped: {}", cb.pages_skipped);
+    assert_eq!(ca, Counters { pages_skipped: 0, ..cb });
+    assert!(ha.host.visible == hb.host.visible, "the same host slots");
+}

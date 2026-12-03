@@ -227,6 +227,8 @@ pub struct Counters {
     /// it learnt writes page by page instead of by the 64 KiB blocks `mem` gives.
     pub pages_read: u64,
     pub pages_changed: u64,
+    /// Pages whose bytes were the shadow's, not decoded ([`DescHeap::set_page_skip`]).
+    pub pages_skipped: u64,
     /// Changed slots holding words that are no descriptor (read as null).
     pub invalid: u64,
     /// Slots that could not be read (read as null).
@@ -283,6 +285,15 @@ pub struct CheckReport {
 /// Bytes of a page of title memory, for the counts of pages.
 const PAGE_4K: u64 = 4096;
 
+/// Whether `bytes`, slots as read from title memory, hold the words of `shadow`.
+fn same_bytes(shadow: &[[u32; 8]], bytes: &[u8]) -> bool {
+    shadow
+        .as_flattened()
+        .iter()
+        .zip(bytes.as_chunks::<4>().0)
+        .all(|(w, b)| *w == u32::from_le_bytes(*b))
+}
+
 struct Registered {
     heap: TitleHeap,
     /// The words of each slot as last checked.
@@ -331,6 +342,8 @@ pub struct DescHeap {
     buffers_version: u64,
     /// The pages holding a changed slot in the check under way (counted once each).
     changed_pages: std::collections::HashSet<u64>,
+    /// A page read whose bytes are the shadow's is not decoded ([`Self::set_page_skip`]).
+    page_skip: bool,
     /// Tests: each changed direct slot is placed as soon as it is read, as before the
     /// placing was put after the reading (the order of the host's calls is the same).
     #[cfg(test)]
@@ -383,6 +396,7 @@ impl DescHeap {
             buffers: BTreeMap::new(),
             buffers_version: 0,
             changed_pages: std::collections::HashSet::new(),
+            page_skip: false,
             #[cfg(test)]
             place_at_once: false,
         }
@@ -451,6 +465,13 @@ impl DescHeap {
             self.direct = None;
             self.refresh_direct = true;
         }
+    }
+
+    /// Whether a check compares each 4 KiB page it reads with the shadow as a whole first,
+    /// and decodes and compares slot by slot only the pages that differ (the same slots
+    /// change; what it saves is the per-slot work on pages nobody changed).
+    pub fn set_page_skip(&mut self, on: bool) {
+        self.page_skip = on;
     }
 
     /// The title bound `id` as its view heap: its slots take the direct region from the
@@ -700,13 +721,36 @@ impl DescHeap {
         buf.clear();
         buf.resize(n as usize * IMAGE_BYTES, 0);
         let whole = mem.read(base, buf);
-        for k in 0..n {
+        let mut k = 0;
+        while k < n {
+            // A 4 KiB page read whole whose bytes are the shadow's holds no changed slot:
+            // counted as read, not decoded (`page_skip`).
+            if self.page_skip && whole {
+                let at = base + u64::from(k) * VIEW_SLOT_BYTES;
+                if k == 0 || at.is_multiple_of(PAGE_4K) {
+                    let len = (((at / PAGE_4K + 1) * PAGE_4K - at) / VIEW_SLOT_BYTES).min(u64::from(n - k)) as u32;
+                    let Some(reg) = self.heaps[h].as_ref() else {
+                        return;
+                    };
+                    let (from, to) = ((first + k) as usize, (first + k + len) as usize);
+                    let bytes = &buf[k as usize * IMAGE_BYTES..(k + len) as usize * IMAGE_BYTES];
+                    if same_bytes(&reg.shadow[from..to], bytes) {
+                        self.counters.slots_read += u64::from(len);
+                        self.counters.pages_skipped += 1;
+                        report.read += u64::from(len);
+                        k += len;
+                        continue;
+                    }
+                }
+            }
             let i = first + k;
+            k += 1;
+            let at = k - 1;
             let bytes: &mut [u8; IMAGE_BYTES] = (&mut buf
-                [k as usize * IMAGE_BYTES..(k as usize + 1) * IMAGE_BYTES])
+                [at as usize * IMAGE_BYTES..(at as usize + 1) * IMAGE_BYTES])
                 .try_into()
                 .expect("32 bytes");
-            if !whole && !mem.read(base + u64::from(k) * VIEW_SLOT_BYTES, bytes) {
+            if !whole && !mem.read(base + u64::from(at) * VIEW_SLOT_BYTES, bytes) {
                 // Unmapped: the GPU would fault; the host reads null.
                 *bytes = [0; IMAGE_BYTES];
                 self.counters.unreadable += 1;
@@ -723,7 +767,7 @@ impl DescHeap {
             }
             self.counters.slots_changed += 1;
             report.changed += 1;
-            self.changed_pages.insert((base + u64::from(k) * VIEW_SLOT_BYTES) / PAGE_4K);
+            self.changed_pages.insert((base + u64::from(at) * VIEW_SLOT_BYTES) / PAGE_4K);
             let decoded = decode_view(words);
             if decoded.is_err() {
                 self.counters.invalid += 1;
