@@ -934,16 +934,6 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
         self.submit_unnamed(sub, unnamed)
     }
 
-    // The trace keeps no queue (its format is unchanged): a replay copies as a `mem` told
-    // of none.
-    fn submit_on(&mut self, queue: Option<u32>, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
-        self.log(Event::SubmitUnnamed {
-            sub: sub.clone(),
-            unnamed: unnamed.to_vec(),
-        });
-        self.inner.submit_on(queue, sub, unnamed)
-    }
-
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.log(Event::Reserve(span));
         self.inner.reserve(span)
