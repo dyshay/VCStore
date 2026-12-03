@@ -111,7 +111,8 @@ pub struct KeptOnCard {
 }
 
 /// Card writes by how they are declared, counted over recorded works (since the counts
-/// were last taken: [`EncodeStats::take_writes`]). The three ways a card write can miss
+/// were last taken: [`EncodeStats::take_writes`]); a table view is counted once a segment,
+/// with the first work that writes through it. The three ways a card write can miss
 /// its declaration: a table view cut short, a table view in no title resource, and a
 /// program that stores by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -549,7 +550,10 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                 let kept = self.commands.kept_on_card(&w);
                 let landed = landed_unnamed(&w.memory.unnamed, &kept.roots, kept.limit);
                 let views = self.commands.table_write_views(&w);
-                self.stats.count_writes(&WriteCensus::of(&views, &w.memory.unnamed, &landed, &kept));
+                // A view many works of the segment write through is counted once (the card
+                // brings it back once a submission, however many works name it).
+                let first: Vec<TableWrite> = views.iter().copied().filter(|v| v.span.is_none_or(|s| !memory.unnamed.contains(&s))).collect();
+                self.stats.count_writes(&WriteCensus::of(&first, &w.memory.unnamed, &landed, &kept));
                 memory.unnamed.extend(landed);
                 let written: Vec<vcs_mem::Span> = views.iter().filter_map(|v| v.span).collect();
                 if traced || vcs_mem::traced::hits_any(&written) {
@@ -702,8 +706,11 @@ mod tests {
         let e = FrontEncoder::new(Writing);
         let mut memory = MemUse::default();
         let footprint = crate::work::Footprint { unnamed: vec![ROOT], ..crate::work::Footprint::default() };
+        // Two dispatches through the same views in one segment (the views are counted
+        // once), and a draw the host skips.
         for op in [
             Call::Dispatch { x: 1, y: 1, z: 1 },
+            Call::Dispatch { x: 2, y: 1, z: 1 },
             Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 },
         ] {
             let words = Work::words(&crate::work::State::default(), None, &op, &footprint);
@@ -712,11 +719,13 @@ mod tests {
         }
         let c = e.stats().take_writes();
         assert_eq!((c.large_works, c.large_views, c.large_bytes), (1, 1, 40 << 20));
-        assert_eq!((c.address_works, c.address_views, c.address_bytes), (1, 1, 0x2000));
-        assert_eq!((c.undeclared_views, c.undeclared_bytes), (2, (40 << 20) - LARGE_VIEW + 0x2000));
-        assert_eq!((c.directory_works, c.kept_views, c.kept_bytes), (1, 1, ROOT.len()));
+        // A view none of which is declared cannot be told from one work to the next.
+        assert_eq!((c.address_works, c.address_views, c.address_bytes), (2, 2, 0x4000));
+        assert_eq!((c.undeclared_views, c.undeclared_bytes), (3, (40 << 20) - LARGE_VIEW + 0x4000));
+        assert_eq!((c.directory_works, c.kept_views, c.kept_bytes), (2, 2, 2 * ROOT.len()));
         // What is declared: the views' spans, written unnamed and read; not the kept root view.
-        assert_eq!(memory.unnamed, [CUT, vcs_mem::Span::new(0x5000, 0x6000)]);
+        let small = vcs_mem::Span::new(0x5000, 0x6000);
+        assert_eq!(memory.unnamed, [CUT, small, CUT, small]);
         assert!(memory.reads.contains(&CUT));
         assert!(e.stats().take_writes().is_empty(), "taken once");
         let line = c.to_string();
