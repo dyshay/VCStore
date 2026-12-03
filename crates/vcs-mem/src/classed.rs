@@ -107,6 +107,17 @@ pub struct Config {
     /// CPU read of such memory goes to memory at every access). On by default until
     /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
     pub compare_uncached: bool,
+    /// A card write makes stale only the bytes the card changed, when it lands, instead of
+    /// all it declares, when it is submitted (#140). A declared write names what the card
+    /// **may** write (often a whole buffer); marked stale whole, the next submission that
+    /// used it staged all of it again, though neither the card nor the title had changed
+    /// most of it. With this, a byte of a declared write that was fresh when the write was
+    /// submitted stays fresh unless the card changed it ([`CardMemory::changed`]) or a CPU
+    /// write to it was seen, as for any other byte. All of a write is still made stale
+    /// where what the card changed is not known ([`CardMemory::changes_known`]) or where
+    /// submissions retire out of the order they wrote in (an earlier one still in flight
+    /// over the same bytes). Off by default until measured (`VCSTORE_STAGE_CHANGED`).
+    pub stage_changed: bool,
 }
 
 impl Config {
@@ -119,6 +130,7 @@ impl Config {
         check_every: 0,
         fresh_by_compare: true,
         compare_uncached: true,
+        stage_changed: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -313,6 +325,32 @@ fn count_watch(queries: u64, blocks: u64) {
     WATCH_BLOCKS.fetch_add(blocks, Relaxed);
 }
 
+/// Since the last [`take_stage_counts`].
+static STAGE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Since the last call (the run's 5-second line): bytes staged for the card; bytes of
+/// retired card writes held fresh because the card did not change them
+/// ([`Config::stage_changed`]; staged again at their next use without it); bytes of card
+/// writes made stale whole there (what the card changed was not known, or an earlier
+/// write was still in flight over them); and bytes made stale block by block at a use
+/// with no look at what was written: in blocks copied at every use, and in blocks with
+/// neither write-watch nor a guard.
+#[must_use]
+pub fn take_stage_counts() -> [u64; 5] {
+    std::array::from_fn(|i| STAGE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn count_stage(which: usize, bytes: u64) {
+    STAGE[which].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Up to this many changed runs of a card write are taken out of the fresh bytes one by
+/// one ([`ClassMem::card_changed`]); past it, runs that lie within [`STALE_TOGETHER`] bytes
+/// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
+/// between them are then staged again, as without [`Config::stage_changed`]).
+const STALE_EXACT_RUNS: usize = 4096;
+const STALE_TOGETHER: u64 = OS_PAGE_BYTES;
+
 /// Over the run ([`gpu_protection_clips`]).
 static GPU_BARRED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NOT_COMPARED_UNCACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -488,6 +526,13 @@ pub struct MechStats {
     /// Landings of several runs whose fresh bytes were found by comparing the title's
     /// with the card's ([`Config::fresh_by_compare`]).
     pub fresh_by_compare: u64,
+    /// Bytes of retired card writes held fresh because the card did not change them
+    /// ([`Config::stage_changed`]).
+    pub kept_fresh: u64,
+    /// Bytes of card writes made stale whole when they retired, with
+    /// [`Config::stage_changed`]: what the card changed was not known, or another
+    /// submission's write was in flight over them out of order.
+    pub stale_whole: u64,
 }
 
 impl MechStats {
@@ -699,13 +744,75 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(m) = self.fresh.get_mut(&phys.backing) {
             m.remove(phys.span);
         }
-        // What the watchers were given there is out of date too, through every view.
+        self.unseen(phys);
+    }
+
+    /// What the watchers were given in `phys` is out of date, through every view.
+    fn unseen(&mut self, phys: PhysSpan) {
         if self.seen.iter().any(|s| !s.is_empty()) {
             for (va, _) in self.space.views_of(phys) {
                 for s in &mut self.seen {
                     s.remove(va);
                 }
             }
+        }
+    }
+
+    /// Bytes of `phys` held fresh.
+    fn fresh_bytes(&self, phys: PhysSpan) -> u64 {
+        self.fresh.get(&phys.backing).map_or(0, |m| m.overlapping(phys.span).into_iter().map(|(s, ())| s.len()).sum())
+    }
+
+    /// [`Config::stage_changed`]: submission `fence` retired and its card changed the runs
+    /// `changed` (sorted) of its write over `piece`: those stop being fresh (what lands of
+    /// them is fresh again once landed); the others stay as they were. `own`: the bytes
+    /// are still this submission's (no later one took them over; else that one is still
+    /// in flight and says what it changed in its turn).
+    ///
+    /// All of `piece` stops being fresh if the card cannot tell what it changed. So do,
+    /// of its own bytes, those an earlier submission still to land declared written too
+    /// (it runs on another queue: its stores may reach the card before this one's copy
+    /// before or after its copy out, where this one's copies do not show them, and they
+    /// land late or never).
+    fn card_changed(&mut self, fence: Fence, piece: PhysSpan, changed: &[Span], own: bool) {
+        let mut whole: Vec<Span> = Vec::new();
+        if !self.card.changes_known(fence, piece) {
+            whole.push(piece.span);
+        } else if own {
+            for p in self.pending.iter().take_while(|p| p.fence < fence) {
+                whole.extend(p.targets[..p.writes].iter().filter(|t| t.backing == piece.backing).filter_map(|t| t.span.intersect(piece.span)));
+            }
+        }
+        for w in whole {
+            let n = self.fresh_bytes(PhysSpan::new(piece.backing, w));
+            self.stats.stale_whole += n;
+            count_stage(2, n);
+            if let Some(m) = self.fresh.get_mut(&piece.backing) {
+                m.remove(w);
+            }
+        }
+        if let Some(m) = self.fresh.get_mut(&piece.backing) {
+            // Run by run; past `STALE_EXACT_RUNS`, runs that lie close go as one.
+            let together = if changed.len() > STALE_EXACT_RUNS { STALE_TOGETHER } else { 0 };
+            let mut run: Option<Span> = None;
+            for &c in changed {
+                match &mut run {
+                    Some(r) if c.start < r.end.saturating_add(together.max(1)) => r.end = r.end.max(c.end),
+                    _ => {
+                        if let Some(r) = run.replace(c) {
+                            m.remove(r);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = run {
+                m.remove(r);
+            }
+        }
+        if own {
+            let n = self.fresh_bytes(piece);
+            self.stats.kept_fresh += n;
+            count_stage(1, n);
         }
     }
 
@@ -1199,6 +1306,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let b = *self.block(key);
         match kind {
             Kind::Copied => {
+                count_stage(3, PAGE_64K);
                 self.stale(block_phys(key));
                 self.block(key).phase = Phase::Open;
             }
@@ -1209,6 +1317,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     self.block(key).phase = Phase::Open;
                 }
                 if !b.watch {
+                    count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
                 } else if now.0 - b.last_write.0 >= quiet {
                     self.arm(key);
@@ -1227,6 +1336,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 Phase::Open => {
                     // No write-watch: guard it from now on; what was written while it was
                     // open is not known, so all of it is stale.
+                    count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
                     self.block(key).phase = Phase::Guarded;
                 }
@@ -1390,6 +1500,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .book_mut()
                 .note_copy_in(piece, t.elapsed().as_nanos() as u64);
             self.stats.bytes_in += part.len();
+            count_stage(0, part.len());
             self.make_fresh(piece);
         }
         Ok(())
@@ -1473,6 +1584,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             };
             self.passed_alone.remove(&sub.fence);
             self.census_at_retire(&sub);
+            if self.cfg.stage_changed {
+                self.stale_unowned(&sub);
+            }
             // What this one landed under later writes: once, however its targets overlap.
             let mut under_later: Vec<PhysSpan> = Vec::new();
             for (i, &target) in sub.targets.iter().enumerate() {
@@ -1514,6 +1628,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
                     let changed = self.card.changed(sub.fence, piece)?;
+                    if self.cfg.stage_changed {
+                        self.card_changed(sub.fence, piece, &changed, true);
+                    }
                     let changed = self.without_landed_lately(sub.fence, piece, changed)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
@@ -1528,6 +1645,26 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.landed_lately.retain(|l| oldest.is_some_and(|f| f <= l.upto));
         }
         Ok(())
+    }
+
+    /// [`Config::stage_changed`]: the bytes of a retiring submission's writes that no
+    /// write in flight covers any more are made stale whole. A later submission took them
+    /// over and landed first (on another queue), or a kernel write dropped them: nothing
+    /// of this one's lands there, so what its card changed there is never looked at.
+    /// Taken before its own bytes leave `in_flight` (its targets may overlap).
+    fn stale_unowned(&mut self, sub: &Pending) {
+        for &target in &sub.targets[..sub.writes] {
+            let gaps = self.in_flight.get(&target.backing).map_or_else(|| vec![target.span], |m| m.gaps(target.span));
+            for gap in gaps {
+                let piece = PhysSpan::new(target.backing, gap);
+                let n = self.fresh_bytes(piece);
+                self.stats.stale_whole += n;
+                count_stage(2, n);
+                if let Some(m) = self.fresh.get_mut(&target.backing) {
+                    m.remove(gap);
+                }
+            }
+        }
     }
 
     /// The bytes submission `fence`'s card changed in its write `target` where a later
@@ -1559,6 +1696,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// owns: only its runs' bytes, and not those an earlier landing brought already.
     fn land_changed_under_later(&mut self, fence: Fence, piece: PhysSpan) -> Result<(), MemError> {
         let changed = self.card.changed(fence, piece)?;
+        if self.cfg.stage_changed {
+            self.card_changed(fence, piece, &changed, false);
+        }
         let changed = self.without_landed_lately(fence, piece, changed)?;
         OWN_UNDER_LATER.fetch_add(changed.iter().map(|s| s.len()).sum(), std::sync::atomic::Ordering::Relaxed);
         self.land_parts(fence, piece.backing, &changed)
@@ -2383,7 +2523,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         // order: its bytes land over these, and no wait for it (another queue may wait
         // for the CPU, which may wait for this label).
         if self.in_flight_over(phys) {
-            return self.title.update(at, phys, bytes, f);
+            let value = self.title.update(at, phys, bytes, f)?;
+            if self.cfg.stage_changed {
+                // Written past the guards, and the write in flight may leave these bytes
+                // alone: the card's copy is stale unless that write changes them.
+                self.stale(phys);
+            }
+            return Ok(value);
         }
         // Else the value is the newest of the title's and the card's.
         self.settle_and_land(&pieces)?;
@@ -2573,13 +2719,20 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         TAKEN[0].fetch_add(took.iter().map(|e| e.1).sum(), std::sync::atomic::Ordering::Relaxed);
-        for &t in &targets {
+        for (i, &t) in targets.iter().enumerate() {
             self.in_flight
                 .entry(t.backing)
                 .or_default()
                 .insert(t.span, sub.fence);
-            // The card's copy is newer until it lands.
-            self.stale(t);
+            // The card's copy is newer until it lands. With `stage_changed`, a write's
+            // bytes stay as they are until it retires, when the card says which of them
+            // it changed ([`card_changed`](Self::card_changed)); in flight they are not
+            // copied in either way. The watchers are told now in both cases.
+            if self.cfg.stage_changed && i < card_sub.writes.len() {
+                self.unseen(t);
+            } else {
+                self.stale(t);
+            }
         }
         let quiet = self.cfg.quiet_epochs;
         let now = self.now();
