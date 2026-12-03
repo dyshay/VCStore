@@ -385,38 +385,78 @@ fn reopen_opened(changed: &[(u64, Entry)]) {
 }
 
 /// Guard changes under way, for the fault handler: what it sees of a page (the table,
-/// then the OS, then the table) is one moment of it only if no change of ours was under
-/// way or began meanwhile. A change can take a page's guard off and put it back, or put
-/// one on and take it off, between two of the handler's looks, and the entry reads the
-/// same at both ends (it has no room for a version): the handler, with no guard in the
-/// table and the OS closing the page, then took the title's write for the title's own
-/// fault and passed it on. Two counts, bumped once per call (not per page).
+/// then the OS, then the table) is one moment of it only if no change of ours over that
+/// page was under way or began meanwhile. A change can take a page's guard off and put it
+/// back, or put one on and take it off, between two of the handler's looks, and the entry
+/// reads the same at both ends (it has no room for a version): the handler, with no guard
+/// in the table and the OS closing the page, then took the title's write for the title's
+/// own fault and passed it on.
+///
+/// Counted per 64 KiB block, in [`STRIPES`] pairs of counts a block shares with the blocks
+/// a multiple of `STRIPES` away: a fault waits only for changes over its own block (and
+/// the rare one sharing its stripe), never for the core busy elsewhere. A change bumps
+/// the counts of each stripe its span reaches, once per call (two atomics for one block,
+/// every stripe for a span of `STRIPES` blocks or more).
 pub(super) mod changes {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static BEGUN: AtomicU64 = AtomicU64::new(0);
-    static ENDED: AtomicU64 = AtomicU64::new(0);
+    use crate::span::Span;
+
+    /// Pairs of counts.
+    pub(crate) const STRIPES: usize = 1024;
+    const BLOCK_SHIFT: u32 = 16;
+
+    static BEGUN: [AtomicU64; STRIPES] = [const { AtomicU64::new(0) }; STRIPES];
+    static ENDED: [AtomicU64; STRIPES] = [const { AtomicU64::new(0) }; STRIPES];
 
     thread_local! {
         /// Changes under way on this thread: its own faults never wait for them.
         static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
-    /// A change of guards under way, until dropped (on the thread that began it).
-    pub(crate) struct Changing(std::marker::PhantomData<*const ()>);
+    const fn stripe(block: u64) -> usize {
+        (block % STRIPES as u64) as usize
+    }
+
+    /// A change of guards under way, until dropped (on the thread that began it): the
+    /// stripes from `first`'s, `n` of them.
+    pub(crate) struct Changing {
+        first: u64,
+        n: u64,
+        _here: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Changing {
+        fn each(&self, f: impl Fn(usize)) {
+            for b in self.first..self.first + self.n {
+                f(stripe(b));
+            }
+        }
+    }
 
     impl Drop for Changing {
         fn drop(&mut self) {
-            ENDED.fetch_add(1, Ordering::SeqCst);
+            self.each(|s| {
+                ENDED[s].fetch_add(1, Ordering::SeqCst);
+            });
             MINE.set(MINE.get() - 1);
         }
     }
 
-    /// Begins a change: before the first entry or protection it changes.
-    pub(crate) fn begin() -> Changing {
+    /// Begins a change over `va`: before the first entry or protection it changes.
+    pub(crate) fn begin(va: Span) -> Changing {
+        let (first, n) = if va.is_empty() {
+            (0, 0)
+        } else {
+            let first = va.start >> BLOCK_SHIFT;
+            (first, ((va.end - 1) >> BLOCK_SHIFT).saturating_sub(first).saturating_add(1).min(STRIPES as u64))
+        };
         MINE.set(MINE.get() + 1);
-        BEGUN.fetch_add(1, Ordering::SeqCst);
-        Changing(std::marker::PhantomData)
+        let c = Changing { first, n, _here: std::marker::PhantomData };
+        c.each(|s| {
+            BEGUN[s].fetch_add(1, Ordering::SeqCst);
+        });
+        c
     }
 
     /// Whether this thread has a change under way.
@@ -424,21 +464,22 @@ pub(super) mod changes {
         MINE.get() != 0
     }
 
-    /// The counts now (begun, ended), read before a look.
+    /// The counts of `at`'s stripe now (begun, ended), read before a look.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) struct Seen(u64, u64);
 
-    pub(crate) fn seen() -> Seen {
+    pub(crate) fn seen(at: u64) -> Seen {
+        let s = stripe(at >> BLOCK_SHIFT);
         // Ended first: a change ended after this read and begun before the next is seen as
         // under way (begun > ended), never as none.
-        let ended = ENDED.load(Ordering::SeqCst);
-        Seen(BEGUN.load(Ordering::SeqCst), ended)
+        let ended = ENDED[s].load(Ordering::SeqCst);
+        Seen(BEGUN[s].load(Ordering::SeqCst), ended)
     }
 
-    /// Whether no change was under way at `before` and none began since.
-    pub(crate) fn quiet_since(before: Seen) -> bool {
+    /// Whether no change over `at`'s stripe was under way at `before` and none began since.
+    pub(crate) fn quiet_since(at: u64, before: Seen) -> bool {
         let Seen(begun, ended) = before;
-        begun == ended && seen() == before
+        begun == ended && seen(at) == before
     }
 }
 
@@ -491,7 +532,7 @@ impl WinGuards {
     ///   it), the claim is seen here, waited out, and the page reopened; if it came after,
     ///   the handler's own protection is the last word, as its entry says.
     pub(crate) fn set_guard_between(&mut self, va: Span, guard: Guard, between: &mut dyn FnMut()) {
-        let _changing = changes::begin();
+        let _changing = changes::begin(va);
         self.guard_calls += 1;
         stats::call(va.len().div_ceil(OS_PAGE));
         let mut runs = Runs::default();
@@ -662,7 +703,7 @@ pub fn title_mapped(at: u64, len: u64, protect: u32) {
 /// alike (after the title's call, usually one).
 pub fn title_protected(at: u64, len: u64) {
     let Some(va) = Span::at(at, len) else { return };
-    let _changing = changes::begin();
+    let _changing = changes::begin(va);
     let mut runs = Runs::default();
     let mut asked = Asked::default();
     let mut changed: Vec<(u64, Entry)> = Vec::new();
@@ -858,7 +899,7 @@ mod tests {
     #[test]
     fn writes_through_the_handler_keep_the_table_and_the_os_in_step() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         // The handler and its sink are the process's: one faulting test at a time.
         let _one = crate::win::tests::faulting();
         super::super::handler::install();
@@ -866,8 +907,9 @@ mod tests {
         let base = alloc(BLOCK);
         let block = Span::new(base, base + BLOCK);
         let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicU64::new(0));
         let writer = {
-            let stop = Arc::clone(&stop);
+            let (stop, written) = (Arc::clone(&stop), Arc::clone(&written));
             std::thread::spawn(move || {
                 let mut i = 0u64;
                 while !stop.load(Ordering::Relaxed) {
@@ -876,21 +918,27 @@ mod tests {
                     // handler, which opens them.
                     unsafe { std::ptr::write_volatile(at as *mut u64, i) };
                     i += 1;
+                    written.store(i, Ordering::Relaxed);
                 }
                 i
             })
         };
-        for round in 0..3000u64 {
+        // At least 3000 rounds, and as many more as the writer needs for 1000 writes
+        // among them (on a loaded machine it may not run for a while): the count of
+        // writes, not a time, says the two raced.
+        let mut round = 0u64;
+        while round < 3000 || written.load(Ordering::Relaxed) < 1000 {
             os.set_guard(block, Guard::ReadOnly);
             let page = base + (round % 16) * PAGE;
             // The title's own protection call, then the HLE's word to the table.
             protect(page, PAGE, PAGE_READWRITE);
             title_protected(page, PAGE);
-            os.set_guard(block, if round % 3 == 0 { Guard::ReadOnly } else { Guard::Open });
+            os.set_guard(block, if round.is_multiple_of(3) { Guard::ReadOnly } else { Guard::Open });
+            round += 1;
         }
         stop.store(true, Ordering::Relaxed);
         let writes = writer.join().expect("the writer");
-        assert!(writes > 1000, "{writes} writes");
+        assert!(writes >= 1000, "{writes} writes");
         for k in 0..16 {
             let page = base + k * PAGE;
             let os_says = now(page);

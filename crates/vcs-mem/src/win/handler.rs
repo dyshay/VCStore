@@ -338,7 +338,7 @@ fn respond(at: u64, access: Access, between: &mut dyn FnMut(Look)) -> Answer {
     let mut round = 0u32;
     let mut waiting_since = None;
     loop {
-        let quiet = changes::seen();
+        let quiet = changes::seen(page);
         between(Look::Table);
         let seen = guard_fault(at, access);
         if let Guarded::Answered { read_only } = seen {
@@ -350,7 +350,7 @@ fn respond(at: u64, access: Access, between: &mut dyn FnMut(Look)) -> Answer {
         }
         between(Look::TableAgain);
         let now = table::get(page);
-        let settled = changes::mine() || changes::quiet_since(quiet);
+        let settled = changes::mine() || changes::quiet_since(page, quiet);
         match seen {
             Guarded::Declined => return Answer::NotOurs,
             Guarded::Unsettled if settled => return Answer::NotOurs,
@@ -666,8 +666,9 @@ mod tests {
         let page = fresh_page();
         assert!(protect(page, OS_PAGE, PAGE_READONLY));
         let (begun, end) = (mpsc::channel(), mpsc::channel::<()>());
+        // A change over this page only: other tests' faults are not held back by it.
         let stuck = std::thread::spawn(move || {
-            let _changing = changes::begin();
+            let _changing = changes::begin(crate::span::Span::new(page, page + OS_PAGE));
             begun.0.send(()).unwrap();
             end.1.recv().unwrap();
         });
@@ -696,7 +697,7 @@ mod tests {
         let _one = crate::win::tests::faulting();
         let page = fresh_page();
         assert!(protect(page, OS_PAGE, PAGE_READONLY));
-        let changing = changes::begin();
+        let changing = changes::begin(crate::span::Span::new(page, page + OS_PAGE));
         let mut looks = 0;
         assert_eq!(respond(page, Access::Write, &mut |_| looks += 1), Answer::NotOurs);
         drop(changing);
