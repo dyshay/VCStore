@@ -467,7 +467,7 @@ impl FrameThread {
                         }
                         let cut = crate::plug::views_cut();
                         if cut > 0 {
-                            tracing::info!(cut, "table entries' buffer views taken as read only in part (larger than a work is taken to read; whole run)");
+                            tracing::info!(cut, "table entries' buffer views written through, taken only in part (larger than is brought back; whole run)");
                         }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
