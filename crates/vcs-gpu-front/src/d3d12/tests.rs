@@ -767,7 +767,7 @@ fn put_on_card(rig: &Rig, memory: &ID3D12Resource, at: u64, words: &[u32]) {
 }
 
 /// The card's counts of the normalise pass, by reason (zeros where they cannot be read).
-fn card_clamps() -> [u64; 5] {
+fn card_clamps() -> [u32; crate::indirect::CLAMP_WORDS] {
     crate::indirect::clamps().card.unwrap_or_default()
 }
 
@@ -823,6 +823,12 @@ fn garbage_indirect_dispatches_run_nothing_and_are_counted() {
     assert_eq!(words(128)[64], 0, "one group, no more");
     let before = card_clamps();
 
+    // A big dispatch that is no fault: past 2^24 groups, it runs (the bound was 2^24).
+    put_on_card(&rig, &memory, 0x100, &[1, 4097, 4096, 0]);
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    let unchanged = card_clamps();
+    assert_eq!(unchanged[..6], before[..6], "past 2^24 groups ran: nothing zeroed");
+
     for garbage in [[0xdead_beef, 0xdead_beef, 0xdead_beef, 0], [65_536, 1, 1, 0], [65_535, 65_535, 65_535, 0]] {
         put_on_card(&rig, &memory, 0x100, &garbage);
         rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
@@ -830,7 +836,8 @@ fn garbage_indirect_dispatches_run_nothing_and_are_counted() {
     }
     let after = card_clamps();
     if crate::indirect::clamps().card.is_some() {
-        assert_eq!(after[2] - before[2], 3, "three dispatches zeroed, counted on the card");
+        assert_eq!((after[2] - before[2], after[3] - before[3]), (2, 1), "two dispatches past a dimension, one past the groups, counted on the card");
+        assert_eq!(after[6..9], [65_535, 65_535, 65_535], "the last dispatch zeroed, as its record held it");
     }
 }
 
@@ -913,7 +920,8 @@ fn indexed_indirect_draws_stay_in_their_index_buffer() {
     assert_eq!(draw(&[0xdead_beef, 0xdead_beef, 0, 0, 0]), [0, 0, 0, 0], "nothing drawn");
     let after = card_clamps();
     if crate::indirect::clamps().card.is_some() {
-        assert_eq!((after[4] - before[4], after[3] - before[3]), (2, 1), "two counts cut to the buffer, one draw zeroed");
+        assert_eq!((after[5] - before[5], after[4] - before[4]), (2, 1), "two counts cut to the buffer, one draw zeroed");
+        assert_eq!(after[9..11], [0xdead_beef, 0xdead_beef], "the last draw zeroed, as its record held it");
     }
 }
 

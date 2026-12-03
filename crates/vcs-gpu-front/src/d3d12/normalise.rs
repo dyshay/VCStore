@@ -36,7 +36,8 @@ use crate::encode::Skip;
 /// record's work at `work` as [`crate::indirect::normalise_record`] does for the job's
 /// `kind`, `elements` indices in the bound index buffer (`0xFFFFFFFF`: not known). Each
 /// record changed is counted at the word of its reason in `counts`
-/// ([`crate::indirect::CLAMP_REASONS`]). A job is eight words: source offset, records,
+/// ([`crate::indirect::CLAMP_REASONS`]), and the last dispatch and draw zeroed are kept
+/// after them ([`crate::indirect::CLAMP_WORDS`]). A job is eight words: source offset, records,
 /// stride, destination offset, work offset, record bytes, kind, elements.
 pub const NORMALISE: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), UAV(u1), SRV(t0), UAV(u2)"
@@ -46,8 +47,8 @@ RWByteAddressBuffer src : register(u1);
 ByteAddressBuffer table : register(t0);
 RWByteAddressBuffer counts : register(u2);
 static const uint DIM_MAX = 65535;
-static const uint DISPATCH_MAX = 1u << 24;
-static const uint DRAW_MAX = 1u << 26;
+static const uint DISPATCH_MAX = 1u << 28;
+static const uint DRAW_MAX = 1u << 30;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
@@ -69,11 +70,12 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
         } else if (b.z == 1) {
             // A dispatch: each dimension and the product bounded (x * y fits 32 bits once
             // both are at most 65,535).
-            bool bad = m.x > DIM_MAX || m.y > DIM_MAX || m.z > DIM_MAX;
-            if (!bad && m.z != 0) bad = m.x * m.y > DISPATCH_MAX / m.z;
-            if (bad) {
+            bool dim = m.x > DIM_MAX || m.y > DIM_MAX || m.z > DIM_MAX;
+            bool many = !dim && m.z != 0 && m.x * m.y > DISPATCH_MAX / m.z;
+            if (dim || many) {
                 dst.Store3(d + b.x, uint3(0, 0, 0));
-                counts.InterlockedAdd(8, 1);
+                counts.InterlockedAdd(dim ? 8 : 12, 1);
+                counts.Store3(24, m);
             }
         } else {
             // A draw (count, instances, first) or an indexed draw (count, instances,
@@ -83,14 +85,15 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
                 uint room = b.w > m.z ? b.w - m.z : 0;
                 if (n > room) {
                     n = room;
-                    counts.InterlockedAdd(16, 1);
+                    counts.InterlockedAdd(20, 1);
                 }
             }
             uint inst = m.y;
             if (inst != 0 && n > DRAW_MAX / inst) {
                 n = 0;
                 inst = 0;
-                counts.InterlockedAdd(12, 1);
+                counts.InterlockedAdd(16, 1);
+                counts.Store2(36, m.xy);
             }
             if (n != m.x || inst != m.y) dst.Store2(d + b.x, uint2(n, inst));
         }
@@ -98,8 +101,7 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
 }
 "#;
 
-/// Words of the counter ([`crate::indirect::CLAMP_REASONS`]).
-const CLAMP_WORDS: usize = 5;
+use crate::indirect::CLAMP_WORDS;
 
 /// Bytes of one job.
 const JOB: u64 = 32;
@@ -257,8 +259,7 @@ impl Normaliser {
                     let _alive = &keep;
                     // SAFETY: the counter stays mapped while `keep` holds it; the card
                     // writes the words atomically, so a read sees a whole value.
-                    let w = |i: usize| u64::from(unsafe { std::ptr::read_volatile((at as *const u32).add(i)) });
-                    [w(0), w(1), w(2), w(3), w(4)]
+                    std::array::from_fn(|i| unsafe { std::ptr::read_volatile((at as *const u32).add(i)) })
                 }));
                 c
             }

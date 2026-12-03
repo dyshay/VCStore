@@ -28,17 +28,19 @@
 //! list's own and bounds each record's work ([`normalise_record`], `d3d12`'s
 //! `NORMALISE`); the execution reads that copy. The bounds:
 //! - a dispatch with a dimension past 65,535 groups (the console's own limit: such a
-//!   record is outside what the console runs) or more than [`DISPATCH_GROUPS_MAX`] groups
-//!   in all runs nothing (its counts zeroed; a count of 0 runs nothing, as on the
+//!   record is outside what the console runs, and the host does not run it either) or
+//!   more than [`DISPATCH_GROUPS_MAX`] groups in all (seconds of work: the device would be
+//!   removed) runs nothing (its counts zeroed; a count of 0 runs nothing, as on the
 //!   console);
 //! - an indexed draw draws at most the indices its bound index buffer holds from its
 //!   first index (the host reads zeros past the buffer; a record set by the title names
 //!   the bound buffer), and a draw of more than [`DRAW_MAX`] vertices or indices times
-//!   instances draws nothing;
+//!   instances (seconds of work) draws nothing;
 //! - a mesh dispatch runs (X if X <= 65,535 else 0, 1, 1) ([`normalise_mesh`]).
 //!
-//! The pass counts on the card the records it changed, by reason ([`clamps`], the
-//! 5-second line). The executions of a segment whose records no earlier work of the
+//! The bounds are a safety net: they zero only what no frame can run. The pass counts on
+//! the card the records it changed, by reason, and keeps the last dispatch and draw it
+//! zeroed ([`clamps`], the 5-second line), so a run shows what fired. The executions of a segment whose records no earlier work of the
 //! segment may write share one pass ([`crate::meshclamp`]). The count of an execution
 //! with a count buffer is left to the host, which runs at most its maximum (every
 //! record up to the maximum is bounded).
@@ -723,12 +725,14 @@ pub fn direct_mesh(op: &crate::stream::Call, on: bool) -> Result<u32, crate::Ski
 }
 
 /// The most thread groups an indirect dispatch runs in all (each dimension at most
-/// [`MESH_X_MAX`]); past it, nothing runs. A safety bound far past any real dispatch.
-pub const DISPATCH_GROUPS_MAX: u32 = 1 << 24;
+/// [`MESH_X_MAX`]); past it, nothing runs. Seconds of work for the smallest groups: no
+/// frame runs it, and the device would be removed. (A bound of 2^24 zeroed records a run
+/// of the title then failed on.)
+pub const DISPATCH_GROUPS_MAX: u32 = 1 << 28;
 
 /// The most vertices (or indices) times instances an indirect draw draws; past it,
-/// nothing is drawn. A safety bound far past any real draw.
-pub const DRAW_MAX: u32 = 1 << 26;
+/// nothing is drawn. Seconds of work: no frame draws it.
+pub const DRAW_MAX: u32 = 1 << 30;
 
 /// The kinds of work the normalise pass bounds, as its jobs name them.
 pub mod job_kind {
@@ -749,14 +753,20 @@ pub const fn job_kind(work: WorkKind) -> u32 {
     }
 }
 
-/// What the normalise pass counts, in the order of its counter's words.
-pub const CLAMP_REASONS: [&str; 5] = [
+/// What the normalise pass counts, in the order of its counter's first words.
+pub const CLAMP_REASONS: [&str; 6] = [
     "mesh X past 65,535 zeroed",
     "mesh Y or Z not 1",
-    "dispatch past the limits zeroed",
-    "draw past the limit zeroed",
+    "dispatch with a dimension past 65,535 zeroed",
+    "dispatch past 2^28 groups zeroed",
+    "draw past 2^30 vertices x instances zeroed",
     "index count cut to the index buffer",
 ];
+
+/// Words of the normalise pass's counter: a count per reason ([`CLAMP_REASONS`]), then
+/// the last dispatch it zeroed (three counts) and the last draw (count, instances), as
+/// the record held them.
+pub const CLAMP_WORDS: usize = 11;
 
 /// The CPU model of the normalise pass (`d3d12`'s `NORMALISE`) on one record's work
 /// words `w` (a draw's, an indexed draw's, a dispatch's or a mesh dispatch's, from its
@@ -764,9 +774,9 @@ pub const CLAMP_REASONS: [&str; 5] = [
 /// in the bound index buffer (`u32::MAX`: not known). Returns the words and which of
 /// [`CLAMP_REASONS`] it counted.
 #[must_use]
-pub fn normalise_record(kind: u32, w: [u32; 5], elements: u32) -> ([u32; 5], [bool; 5]) {
+pub fn normalise_record(kind: u32, w: [u32; 5], elements: u32) -> ([u32; 5], [bool; 6]) {
     let mut out = w;
-    let mut why = [false; 5];
+    let mut why = [false; 6];
     match kind {
         job_kind::MESH => {
             let (m, past, yz) = normalise_mesh(w[0], w[1], w[2]);
@@ -776,10 +786,13 @@ pub fn normalise_record(kind: u32, w: [u32; 5], elements: u32) -> ([u32; 5], [bo
         }
         job_kind::DISPATCH => {
             // Each dimension at most 65,535 first: the product then fits 64 bits.
-            let past = w[..3].iter().any(|&d| d > MESH_X_MAX);
-            if past || u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]) > u64::from(DISPATCH_GROUPS_MAX) {
-                out[..3].fill(0);
+            if w[..3].iter().any(|&d| d > MESH_X_MAX) {
                 why[2] = true;
+            } else if u64::from(w[0]) * u64::from(w[1]) * u64::from(w[2]) > u64::from(DISPATCH_GROUPS_MAX) {
+                why[3] = true;
+            }
+            if why[2] || why[3] {
+                out[..3].fill(0);
             }
         }
         job_kind::DRAW | job_kind::DRAW_INDEXED => {
@@ -787,13 +800,13 @@ pub fn normalise_record(kind: u32, w: [u32; 5], elements: u32) -> ([u32; 5], [bo
                 let room = elements.saturating_sub(w[2]);
                 if w[0] > room {
                     out[0] = room;
-                    why[4] = true;
+                    why[5] = true;
                 }
             }
             if u64::from(out[0]) * u64::from(out[1]) > u64::from(DRAW_MAX) {
                 out[0] = 0;
                 out[1] = 0;
-                why[3] = true;
+                why[4] = true;
             }
         }
         _ => {}
@@ -802,29 +815,32 @@ pub fn normalise_record(kind: u32, w: [u32; 5], elements: u32) -> ([u32; 5], [bo
 }
 
 /// What the normalise pass did (whole run): records copied, passes recorded, and, as
-/// the card counted them, records changed by reason ([`CLAMP_REASONS`]; `None` where the
-/// card's counts cannot be read).
+/// the card counted them, records changed by reason ([`CLAMP_REASONS`]) and the last
+/// dispatch and draw it zeroed ([`CLAMP_WORDS`]; `None` where the card's counter cannot
+/// be read).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clamps {
     pub records: u64,
     pub passes: u64,
-    pub card: Option<[u64; 5]>,
+    pub card: Option<[u32; CLAMP_WORDS]>,
 }
 
 impl std::fmt::Display for Clamps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "indirect records bounded on the card {} in {} passes", self.records, self.passes)?;
-        match self.card {
-            None => write!(f, "; changed: unknown"),
-            Some(c) => {
-                for (why, n) in CLAMP_REASONS.iter().zip(c) {
-                    if n > 0 {
-                        write!(f, "; {why}: {n}")?;
-                    }
-                }
-                Ok(())
+        let Some(c) = self.card else { return write!(f, "; changed: unknown") };
+        for (why, n) in CLAMP_REASONS.iter().zip(c) {
+            if n > 0 {
+                write!(f, "; {why}: {n}")?;
             }
         }
+        if c[2] + c[3] > 0 {
+            write!(f, "; last dispatch zeroed {:?}", [c[6], c[7], c[8]])?;
+        }
+        if c[4] > 0 {
+            write!(f, "; last draw zeroed {:?}", [c[9], c[10]])?;
+        }
+        Ok(())
     }
 }
 
@@ -834,8 +850,8 @@ mod clamps {
 
     pub static RECORDS: AtomicU64 = AtomicU64::new(0);
     pub static PASSES: AtomicU64 = AtomicU64::new(0);
-    /// Reads the card's counts.
-    pub type Reader = Box<dyn Fn() -> [u64; 5] + Send + Sync>;
+    /// Reads the card's counter.
+    pub type Reader = Box<dyn Fn() -> [u32; super::CLAMP_WORDS] + Send + Sync>;
     pub static CARD: Mutex<Option<Reader>> = Mutex::new(None);
 }
 
@@ -847,7 +863,7 @@ pub fn note_normalised(records: u64) {
 }
 
 /// Where the card's counts of the normalise pass are read from (the latest given).
-pub fn set_clamp_reader(read: Box<dyn Fn() -> [u64; 5] + Send + Sync>) {
+pub fn set_clamp_reader(read: Box<dyn Fn() -> [u32; CLAMP_WORDS] + Send + Sync>) {
     *clamps::CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(read);
 }
 
@@ -1051,29 +1067,32 @@ mod tests {
 
     #[test]
     fn the_clamp_line_says_what_the_card_counted() {
-        let c = Clamps { records: 9, passes: 2, card: Some([1, 0, 3, 0, 0]) };
+        let c = Clamps { records: 9, passes: 2, card: Some([1, 0, 3, 0, 0, 0, 70_000, 1, 1, 0, 0]) };
         assert_eq!(
             c.to_string(),
-            "indirect records bounded on the card 9 in 2 passes; mesh X past 65,535 zeroed: 1; dispatch past the limits zeroed: 3"
+            "indirect records bounded on the card 9 in 2 passes; mesh X past 65,535 zeroed: 1; \
+             dispatch with a dimension past 65,535 zeroed: 3; last dispatch zeroed [70000, 1, 1]"
         );
         let c = Clamps { records: 1, passes: 1, card: None };
         assert!(c.to_string().ends_with("changed: unknown"));
     }
 
     #[test]
-    fn dispatches_past_the_console_s_limits_run_nothing() {
+    fn dispatches_zero_only_what_no_frame_runs() {
         use job_kind::DISPATCH;
         let ok = [4, 3, 2, 9, 9];
-        assert_eq!(normalise_record(DISPATCH, ok, u32::MAX), (ok, [false; 5]), "words past the work kept");
+        assert_eq!(normalise_record(DISPATCH, ok, u32::MAX), (ok, [false; 6]), "words past the work kept");
         let (w, why) = normalise_record(DISPATCH, [65_536, 1, 1, 7, 0], u32::MAX);
-        assert_eq!((w, why[2]), ([0, 0, 0, 7, 0], true));
+        assert_eq!((w, why[2], why[3]), ([0, 0, 0, 7, 0], true, false));
         let (w, why) = normalise_record(DISPATCH, [0xdead_beef, 0xdead_beef, 0xdead_beef, 0, 0], u32::MAX);
         assert_eq!((w[..3].to_vec(), why[2]), (vec![0, 0, 0], true));
-        let (_, why) = normalise_record(DISPATCH, [65_535, 65_535, 1, 0, 0], u32::MAX);
-        assert!(why[2], "a product past the bound");
-        let (_, why) = normalise_record(DISPATCH, [4096, 4096, 1, 0, 0], u32::MAX);
-        assert!(!why[2], "2^24 groups is the bound itself");
-        assert_eq!(normalise_record(DISPATCH, [0, 5, 5, 0, 0], u32::MAX).1, [false; 5], "0 runs nothing already");
+        let (_, why) = normalise_record(DISPATCH, [65_535, 65_535, 65_535, 0, 0], u32::MAX);
+        assert_eq!((why[2], why[3]), (false, true), "a product past the bound");
+        let (_, why) = normalise_record(DISPATCH, [65_535, 4096, 1, 0, 0], u32::MAX);
+        assert_eq!(why, [false; 6], "2^28 groups and under run: a big dispatch is no fault (2^24 was too tight)");
+        let (_, why) = normalise_record(DISPATCH, [16_384, 16_384, 1, 0, 0], u32::MAX);
+        assert_eq!(why, [false; 6], "2^28 groups is the bound itself");
+        assert_eq!(normalise_record(DISPATCH, [0, 5, 5, 0, 0], u32::MAX).1, [false; 6], "0 runs nothing already");
     }
 
     #[test]
@@ -1081,16 +1100,16 @@ mod tests {
         use job_kind::{DRAW, DRAW_INDEXED};
         // Indexed: count, instances, first index, base vertex, first instance.
         let (w, why) = normalise_record(DRAW_INDEXED, [600, 2, 500, 0, 0], 1000);
-        assert_eq!((w, why), ([500, 2, 500, 0, 0], [false, false, false, false, true]));
+        assert_eq!((w, why), ([500, 2, 500, 0, 0], [false, false, false, false, false, true]));
         let (w, _) = normalise_record(DRAW_INDEXED, [6, 1, 2000, 0, 0], 1000);
         assert_eq!(w[0], 0, "a first index past the buffer draws nothing");
-        assert_eq!(normalise_record(DRAW_INDEXED, [600, 2, 0, 0, 0], u32::MAX).1, [false; 5], "buffer not known: no cut");
+        assert_eq!(normalise_record(DRAW_INDEXED, [600, 2, 0, 0, 0], u32::MAX).1, [false; 6], "buffer not known: no cut");
         let (w, why) = normalise_record(DRAW, [0xdead_beef, 0xdead_beef, 3, 4, 0], u32::MAX);
-        assert_eq!((w, why[3]), ([0, 0, 3, 4, 0], true));
-        let (_, why) = normalise_record(DRAW, [3, 1 << 20, 0, 0, 0], u32::MAX);
-        assert!(!why[3], "3 x 2^20 is within the bound");
-        let (w, why) = normalise_record(DRAW_INDEXED, [u32::MAX, 1, 0, 0, 0], 3 << 25);
-        assert_eq!((w[0], why[4], why[3]), (0, true, true), "cut to the buffer, still past the bound");
+        assert_eq!((w, why[4]), ([0, 0, 3, 4, 0], true));
+        let (_, why) = normalise_record(DRAW, [6, 100_000_000, 0, 0, 0], u32::MAX);
+        assert!(!why[4], "6 x 10^8 is within the bound: big instanced draws are no fault");
+        let (w, why) = normalise_record(DRAW_INDEXED, [u32::MAX, 3, 0, 0, 0], 3 << 29);
+        assert_eq!((w[0], why[5], why[4]), (0, true, true), "cut to the buffer, still past the bound");
     }
 
     #[test]
