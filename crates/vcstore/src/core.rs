@@ -446,6 +446,16 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        let [taken, left, retires_leaving, landings_carrying] = vcs_mem::classed::census();
+                        if taken > 0 {
+                            tracing::info!(
+                                taken_over_mib = taken >> 20,
+                                left_to_later_mib = left >> 20,
+                                retires_leaving,
+                                landings_carrying,
+                                "landing census: write bytes a later submission took over from one in flight, and bytes left to a later one at retire (whole run)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

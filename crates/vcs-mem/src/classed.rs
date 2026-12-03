@@ -261,6 +261,29 @@ struct Pending {
     writes: usize,
     /// How many of the writes the graph named (the rest are unnamed: they land in full).
     named: usize,
+    /// The earlier submissions still in flight whose write bytes this one took over when
+    /// it was submitted (it became their last writer), with the bytes: those land only
+    /// through this one's copies out, when it retires ([`census`]).
+    took: Vec<(Fence, u64)>,
+}
+
+/// A census of write bytes changing hands between submissions in flight, over the run
+/// ([`census`]): `mem` lands a submission's write only where it is still the bytes'
+/// last writer when it retires. Bytes a later submission declared meanwhile are left to
+/// that one, which lands what its own copies out, before and after it, show changed:
+/// the earlier one's stores there land late (at the later one's retire, if they ran
+/// between its copies) or never (if they ran before).
+static TAKEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Lines the census logs over a run.
+const CENSUS_LINES: u64 = 2000;
+static CENSUS_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Over the run: write bytes a later submission took over from one still in flight;
+/// write bytes a retiring submission left to a later one (not landed at its retire);
+/// retirements that left some; landings by a submission that had taken bytes over.
+#[must_use]
+pub fn census() -> [u64; 4] {
+    std::array::from_fn(|i| TAKEN[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// What the mechanisms did.
@@ -1190,6 +1213,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 break;
             };
             self.passed_alone.remove(&sub.fence);
+            self.census_at_retire(&sub);
             for (i, &target) in sub.targets.iter().enumerate() {
                 let label = i >= sub.writes;
                 let named = i < sub.named;
@@ -1231,6 +1255,52 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.card.release(sub.fence);
         }
         Ok(())
+    }
+
+    /// The census of a retiring submission ([`census`]): the write bytes it leaves to a
+    /// later submission (not landed now), and the earlier submissions whose bytes it took
+    /// over and now lands through its own copies out, with whether each had retired
+    /// already (its title-visible completion came before this landing). Counted; the
+    /// first [`CENSUS_LINES`] such retirements are logged while `VCSTORE_TRACE_ADDR` is on.
+    fn census_at_retire(&mut self, sub: &Pending) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = 0u64;
+        let mut to: Vec<Fence> = Vec::new();
+        for &target in &sub.targets[..sub.writes] {
+            if let Some(m) = self.in_flight.get(&target.backing) {
+                for (s, f) in m.overlapping(target.span) {
+                    if f != sub.fence {
+                        left += s.len();
+                        if !to.contains(&f) {
+                            to.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        if left != 0 {
+            TAKEN[1].fetch_add(left, Relaxed);
+            TAKEN[2].fetch_add(1, Relaxed);
+        }
+        if !sub.took.is_empty() {
+            TAKEN[3].fetch_add(1, Relaxed);
+        }
+        if (left == 0 && sub.took.is_empty()) || !crate::traced::on() || CENSUS_SAID.fetch_add(1, Relaxed) >= CENSUS_LINES {
+            return;
+        }
+        // Of those it took over: retired before this landing (no longer pending)?
+        let carried: Vec<(u64, u64, bool)> = sub
+            .took
+            .iter()
+            .map(|&(f, bytes)| (f.0, bytes, !self.pending.iter().any(|p| p.fence == f)))
+            .collect();
+        tracing::info!(
+            fence = sub.fence.0,
+            left_to_later_bytes = left,
+            left_to = ?to.iter().map(|f| f.0).collect::<Vec<_>>(),
+            carried = ?carried,
+            "landing census: write bytes left to a later submission, and earlier ones' bytes this one lands (fence, bytes, retired before this landing)"
+        );
     }
 
     /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
@@ -2104,6 +2174,22 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .copied()
             .chain(labels.iter().map(|l| l.0))
             .collect();
+        // Whose bytes this one takes over: earlier writers still in flight ([`census`]).
+        let mut took: Vec<(Fence, u64)> = Vec::new();
+        for &t in &card_sub.writes {
+            if let Some(m) = self.in_flight.get(&t.backing) {
+                for (s, f) in m.overlapping(t.span) {
+                    if f == sub.fence {
+                        continue;
+                    }
+                    match took.iter_mut().find(|e| e.0 == f) {
+                        Some(e) => e.1 += s.len(),
+                        None => took.push((f, s.len())),
+                    }
+                }
+            }
+        }
+        TAKEN[0].fetch_add(took.iter().map(|e| e.1).sum(), std::sync::atomic::Ordering::Relaxed);
         for &t in &targets {
             self.in_flight
                 .entry(t.backing)
@@ -2160,6 +2246,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             targets,
             writes: card_sub.writes.len(),
             named,
+            took,
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
@@ -2755,6 +2842,45 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// The census counts write bytes changing hands: a second submission declaring the
+    /// range of one still in flight takes its bytes over, and the first leaves them to it
+    /// when it retires (nothing of it lands then).
+    #[test]
+    fn the_census_counts_write_bytes_taken_over_in_flight() {
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        let before = census();
+        for fence in [1, 2] {
+            m.submit_with_unnamed(
+                &Submission {
+                    fence: Fence(fence),
+                    writes: vec![buf],
+                    ..Submission::default()
+                },
+                &[buf],
+            )
+            .unwrap();
+        }
+        let landed = m.stats().bytes_out;
+        m.retire_one(Fence(1)).unwrap();
+        assert_eq!(m.stats().bytes_out, landed, "the first lands nothing: the second owns its bytes");
+        let now = census();
+        // (Counted over the process: other tests may add to them meanwhile.)
+        assert!(now[0] - before[0] >= 0x1000, "taken over at the second's submit");
+        assert!(now[1] - before[1] >= 0x1000 && now[2] > before[2], "left to it at the first's retire");
+        m.retire_one(Fence(2)).unwrap();
+        assert!(census()[3] > before[3], "the second lands as one that took bytes over");
+        assert!(m.stats().bytes_out > landed);
     }
 
     /// As above, on a card that reads back only the bytes it changed (the device's card
