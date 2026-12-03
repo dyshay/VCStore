@@ -549,6 +549,26 @@ impl FrameThread {
                             tracing::info!(enqueued = d.enqueued, completed = d.completed, failed = d.failed, pending = d.pending, dropped = d.dropped, mib = d.bytes >> 20, decodes = d.decodes, decode_ms = d.decode_ms, decode_longest_us = d.decode_longest_us, "dstorage in the last 5 s");
                         }
                         // Card memory behind title memory (tiles mapped for pages in use).
+                        // A diagnostic of the programs that reach title memory by address
+                        // (what they read and store there is named by no submission):
+                        // where their root views and root constants point, and the pages
+                        // they reached that the card has no copy of (read from the card
+                        // only when such works ran; the notes are never cleared).
+                        if let Some(noted) = vcs_gpu_front::byaddr::take() {
+                            tracing::info!("programs reaching title memory by address in the last 5 s: {noted}");
+                            if let Some(pages) = card.as_ref().and_then(|c| c.fault_notes()) {
+                                let mut by_gib: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+                                for p in &pages {
+                                    // 16,384 pages of 64 KiB a GiB.
+                                    *by_gib.entry(p >> 14).or_default() += 1;
+                                }
+                                tracing::info!(
+                                    pages = pages.len(),
+                                    by_gib_of_title_addresses = ?by_gib,
+                                    "pages reached by address with no copy on the card (fault notes, whole run; a note is kept until another page takes its place)"
+                                );
+                            }
+                        }
                         if let Some(c) = &card {
                             let n = c.counters();
                             // Writes into title memory (landings) that went page by page,

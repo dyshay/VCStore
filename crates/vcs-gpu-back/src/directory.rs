@@ -45,6 +45,27 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use crate::card::{TILE, VIEW_BYTES, VIEW_STEP};
 use crate::d3d12::buffer;
 
+/// The pages translated shaders noted as reached by address with no copy, from the fault
+/// notes' bytes (`notes`: [`MEMORY_FAULTS`] dwords; a shader stores page `p` at dword
+/// `p % (MEMORY_FAULTS - 1) + 1`, dword 0 being a sink): sorted. A dword that is not at
+/// its page's place is not a note. Two pages that share a place leave the last stored.
+#[must_use]
+pub fn noted_pages(notes: &[u8]) -> Vec<u32> {
+    let mut pages: Vec<u32> = notes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(place, w)| {
+            let page = u32::from_le_bytes(*w);
+            (page != 0 && page < MEMORY_PAGES && (page % (MEMORY_FAULTS - 1) + 1) as usize == place).then_some(page)
+        })
+        .collect();
+    pages.sort_unstable();
+    pages
+}
+
 /// Bytes of a directory entry.
 pub const ENTRY_BYTES: u64 = 8;
 
@@ -247,7 +268,6 @@ impl D3d12Directory {
     }
 
     /// The fault notes.
-    #[cfg(test)]
     pub(crate) const fn faults(&self) -> &ID3D12Resource {
         &self.faults
     }
