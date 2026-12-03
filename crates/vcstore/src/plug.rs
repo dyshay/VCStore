@@ -232,6 +232,53 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
 /// Slots of a descriptor table whose buffer views a work is taken to read (the table's
 /// length is the translation's; this many cover what the title's tables hold).
 const TABLE_SLOTS: u64 = 32;
+/// `VCSTORE_TABLE_WORDS`: the table entry at `at`, which a program being encoded writes
+/// through, compared with the words it had when the title set its table, and logged
+/// (its first few different values, and every one unlike the last set up to a bound)
+/// with its words, what they decode to and the title resource holding its address.
+fn written_entry_words(at: u64) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use vcs_device::tablewords::Verdict;
+    use vcs_gpu_front::Objects;
+    use vcs_mem::TitleMemory;
+    /// Lines for entries unlike their last set, over the run.
+    const UNLIKE_LINES: u32 = 400;
+    static UNLIKE: AtomicU32 = AtomicU32::new(0);
+    let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+    let mut raw = [0u8; vcs_device::tablewords::SLOT];
+    if vcs_mem::win::ProcessTitle.read(at, none, &mut raw).is_err() {
+        return;
+    }
+    let (verdict, first) = vcs_device::tablewords::compare(at, &raw);
+    let differs = matches!(verdict, Verdict::Older | Verdict::Unlike);
+    if !(first || differs && UNLIKE.fetch_add(1, Ordering::Relaxed) < UNLIKE_LINES) {
+        return;
+    }
+    let words = vcs_desc::decode::view_words(&raw);
+    let decoded = vcs_desc::decode_view(words);
+    let address = match &decoded {
+        Ok(vcs_desc::View::Buffer(b)) => Some(b.address),
+        Ok(vcs_desc::View::Image(i)) => Some(i.address),
+        _ => None,
+    };
+    let bytes = match &decoded {
+        Ok(vcs_desc::View::Buffer(b)) => Some(b.bytes()),
+        _ => None,
+    };
+    let resource = address
+        .and_then(|a| vcs_device::layer().registry.resource_at(a))
+        .map(|(_, r)| (r.kind, r.span));
+    tracing::info!(
+        entry = format_args!("{at:#x}"),
+        ?verdict,
+        words = format_args!("{words:08x?}"),
+        ?decoded,
+        ?bytes,
+        ?resource,
+        "table words: an entry a program writes through, as the encoder reads it"
+    );
+}
+
 /// Bytes of a buffer view taken as read at most.
 const TABLE_VIEW_BYTES: u64 = 16 << 20;
 
@@ -342,6 +389,9 @@ impl HostObjects for TitleObjects {
     }
 
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
+        if vcs_device::tablewords::on() {
+            written_entry_words(at);
+        }
         table_buffers_from(at, 1).into_iter().next()
     }
 

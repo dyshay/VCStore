@@ -446,6 +446,16 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        if vcs_device::tablewords::on() {
+                            let [latest, older, unlike, unrecorded] = vcs_device::tablewords::counts();
+                            tracing::info!(
+                                latest,
+                                older,
+                                unlike,
+                                unrecorded,
+                                "table words: entries programs write through, compared when encoded with their table's last set (whole run)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

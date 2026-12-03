@@ -37,6 +37,7 @@
 pub mod front;
 pub mod timing;
 pub mod registry;
+pub mod tablewords;
 
 #[cfg(windows)]
 pub mod device;

@@ -538,12 +538,37 @@ fn root(this: This, bind: Bind, slot: u32, value: RootValue) {
     put(this, &Call::SetRoot { bind, slot, value });
 }
 
+/// `VCSTORE_TABLE_WORDS`: keeps the words of the table's first entries as they are now,
+/// when the title sets it, for the encoder to compare with what it reads later.
+fn keep_table_words(handle: u64) {
+    use crate::tablewords::{SLOT, SLOTS};
+    use vcs_mem::TitleMemory;
+    let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+    let mut words = [0u8; SLOT * SLOTS];
+    // The table may end before the entries kept: then its first one alone.
+    let n = if vcs_mem::win::ProcessTitle.read(handle, none, &mut words).is_ok() {
+        words.len()
+    } else if vcs_mem::win::ProcessTitle.read(handle, none, &mut words[..SLOT]).is_ok() {
+        SLOT
+    } else {
+        return;
+    };
+    crate::tablewords::set(handle, &words[..n]);
+}
+
+fn table(this: This, bind: Bind, slot: u32, handle: u64) {
+    if crate::tablewords::on() {
+        keep_table_words(handle);
+    }
+    root(this, bind, slot, RootValue::Table(handle));
+}
+
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-    root(this, Bind::Compute, slot, RootValue::Table(handle));
+    table(this, Bind::Compute, slot, handle);
 }
 
 extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-    root(this, Bind::Graphics, slot, RootValue::Table(handle));
+    table(this, Bind::Graphics, slot, handle);
 }
 
 extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
