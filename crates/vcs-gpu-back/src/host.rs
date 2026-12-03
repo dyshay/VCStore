@@ -132,6 +132,9 @@ pub trait Host: Send + Sync + 'static {
     /// `mem`'s card copy (the copies of the textures the card only reads) is brought up
     /// to date before it, on that queue. Default: nothing kept.
     fn before_segment(&self, _queue: HostQueueId) {}
+    /// A present is made next (the frame's end), whatever the presenter does with it.
+    /// Default: nothing.
+    fn presented(&self) {}
     /// Whether the card side copies out what submission `seq` writes, as it was before
     /// the submission ([`card_before`](Self::card_before)) and after it
     /// ([`card_after`](Self::card_after)), so `mem` lands only the bytes it changed.

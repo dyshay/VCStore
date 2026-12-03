@@ -794,6 +794,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
 
     fn present(&mut self, queue: Queue, planes: &[Plane]) {
         let start = Instant::now();
+        self.host.presented();
         self.flush(queue);
         let Ok(hq) = self.host_queue(queue) else {
             return;

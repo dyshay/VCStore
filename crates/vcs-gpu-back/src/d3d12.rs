@@ -1310,6 +1310,10 @@ impl Host for D3d12Host {
         self.read_only.fill(self, queue);
     }
 
+    fn presented(&self) {
+        self.read_only.presented();
+    }
+
     fn card_map(&self, queue: HostQueueId) {
         if let Some(card) = read(&self.card).as_ref() {
             // Every queue's work so far, this one's included: the card's own queue

@@ -85,6 +85,17 @@ pub fn hash_cap() -> Option<u64> {
     *CAP.get_or_init(|| std::env::var("VCSTORE_FILL_HASH_MBPS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0))
 }
 
+/// `VCSTORE_FILL_PROBE_PER_FRAME=1` (off by default; a path being measured): the copies
+/// last filled all zero are probed ([`probe`]) at the first submission after each present
+/// only, instead of before every submission. A title's write into one (a decoder's first
+/// frame) is then filled at the next frame's first submission at the latest: a frame that
+/// samples it after the write and before that may still show the zeros.
+#[must_use]
+pub fn probe_per_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_PROBE_PER_FRAME").is_some_and(|v| v == "1"))
+}
+
 /// A copy named by a draw's table within this is hashed first under the cap.
 pub const NAMED_LATELY: Duration = Duration::from_secs(2);
 
@@ -149,8 +160,13 @@ pub struct FillCounters {
     /// written.
     pub probes: u64,
     pub probe_found: u64,
-    /// The time the probes took, on the submitting thread.
+    /// The time the probes took, on the submitting thread (with the choice of the copies
+    /// to probe).
     pub probe_ns: u64,
+    /// Presents seen (per frame: `probes / frames`, `probe_ns / frames`), and the
+    /// submissions whose probes were left to the next frame (`VCSTORE_FILL_PROBE_PER_FRAME`).
+    pub frames: u64,
+    pub probe_rounds_skipped: u64,
     /// Copies not filled: a format the host stands in for, depth or stencil, multisampled,
     /// a layout the detiling does not address.
     pub unsupported: u64,
@@ -246,11 +262,20 @@ struct Entry {
     named: Option<Instant>,
     /// Its last fill was all zero: probed at every submission ([`probe`]).
     zero: bool,
+    /// Its place among the copies made (`State::order`), for [`State::zeros`].
+    seq: u64,
 }
 
 #[derive(Default)]
 struct State {
     entries: HashMap<ResourceId, Entry>,
+    /// The copies whose last fill was all zero, by their place in `order` (`Entry::seq`):
+    /// the probes go over these, not over every copy.
+    zeros: std::collections::BTreeSet<(u64, ResourceId)>,
+    /// Copies made so far (the next `Entry::seq`).
+    made_seq: u64,
+    /// The present after which the probes last ran (`VCSTORE_FILL_PROBE_PER_FRAME`).
+    probed_frame: Option<u64>,
     /// Copies made, in the order they are checked for changes.
     order: Vec<ResourceId>,
     /// Upload buffers of their own (a fill the ring could not take) until their copies have
@@ -408,7 +433,35 @@ fn probe(address: u64, bytes: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> boo
 pub const HOT: u8 = 16;
 
 impl State {
+    /// Whether copy `id`'s last fill was all zero ([`State::zeros`] kept with it).
+    fn set_zero(&mut self, id: ResourceId, zero: bool) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.zero = zero;
+            let key = (e.seq, id);
+            if zero {
+                self.zeros.insert(key);
+            } else {
+                self.zeros.remove(&key);
+            }
+        }
+    }
+
+    /// Whether the probes run at this submission: always, or with `per_frame` once after
+    /// each present (the others counted).
+    fn probe_round(&mut self, per_frame: bool) -> bool {
+        let round = !per_frame || self.probed_frame != Some(self.counters.frames);
+        if round {
+            self.probed_frame = Some(self.counters.frames);
+        } else {
+            self.counters.probe_rounds_skipped += 1;
+        }
+        round
+    }
+
     fn remove(&mut self, id: ResourceId) {
+        if let Some(e) = self.entries.get(&id) {
+            self.zeros.remove(&(e.seq, id));
+        }
         if self.entries.remove(&id).is_some_and(|e| e.made) {
             self.order.retain(|r| *r != id);
             self.fresh.retain(|r| *r != id);
@@ -557,7 +610,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None, zero: false });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None, zero: false, seq: 0 });
     }
 
     /// The title released `id`.
@@ -620,6 +673,12 @@ impl ReadOnly {
         ))
     }
 
+    /// A present was made (counted; with `VCSTORE_FILL_PROBE_PER_FRAME`, the probes run
+    /// again at the next submission).
+    pub fn presented(&self) {
+        presented(&mut lock(&self.0));
+    }
+
     /// A copy of an image view was not made: `mem` maps nothing at its address.
     pub fn view_unmapped(&self) {
         lock(&self.0).counters.unmapped_views += 1;
@@ -646,10 +705,13 @@ impl ReadOnly {
     /// Its copy was made: it is filled before the next submission.
     pub fn made(&self, id: ResourceId) {
         let mut st = lock(&self.0);
+        let seq = st.made_seq;
         if let Some(e) = st.entries.get_mut(&id)
             && !e.made
         {
             e.made = true;
+            e.seq = seq;
+            st.made_seq += 1;
             st.order.push(id);
             st.fresh.push(id);
             st.counters.made += 1;
@@ -778,14 +840,15 @@ impl ReadOnly {
         // (`VCSTORE_FILL_WRITTEN` steers the worker only): a write `mem` does not see (a
         // decoder's) is still found at the next submission. Hot copies are read whole
         // above already.
-        let zeros: Vec<(ResourceId, u64, u64)> = st
-            .order
-            .iter()
-            .filter(|id| !st.hot.contains_key(id))
-            .filter_map(|id| st.entries.get(id).filter(|e| e.zero && !e.on_card && !e.skip).map(|e| (*id, e.desc.address, e.bytes)))
-            .filter(|z| !todo.iter().any(|t| t.0 == z.0))
-            .collect();
+        // With `VCSTORE_FILL_PROBE_PER_FRAME`, once per present.
         let probing = Instant::now();
+        let round = st.probe_round(probe_per_frame());
+        let zeros = if round && !st.zeros.is_empty() {
+            let filling: std::collections::HashSet<ResourceId> = todo.iter().map(|t| t.0).collect();
+            to_probe(&st, &filling)
+        } else {
+            Vec::new()
+        };
         let mut written = Vec::new();
         for (id, address, bytes) in zeros {
             st.counters.probes += 1;
@@ -853,8 +916,8 @@ impl ReadOnly {
                         e.bytes = len;
                         e.fill_no += 1;
                         e.filled = Some((std::time::Instant::now(), queue));
-                        e.zero = zero;
                     }
+                    st.set_zero(id, zero);
                     st.counters.fills += 1;
                     st.counters.bytes += len;
                     if is_view(id) {
@@ -900,6 +963,24 @@ impl ReadOnly {
             }
         }
     }
+}
+
+/// The copies to probe ([`probe`]): last filled all zero, not hot, not written on the
+/// card, not skipped, not being filled now (`filling`); in the order they were made. The
+/// same as a walk over every copy made (`State::order`), at the cost of the zero ones.
+fn to_probe(st: &State, filling: &std::collections::HashSet<ResourceId>) -> Vec<(ResourceId, u64, u64)> {
+    st.zeros
+        .iter()
+        .map(|&(_, id)| id)
+        .filter(|id| !st.hot.contains_key(id))
+        .filter_map(|id| st.entries.get(&id).filter(|e| e.zero && !e.on_card && !e.skip).map(|e| (id, e.desc.address, e.bytes)))
+        .filter(|z| !filling.contains(&z.0))
+        .collect()
+}
+
+/// A present was made: the probes may run again (`VCSTORE_FILL_PROBE_PER_FRAME`).
+fn presented(st: &mut State) {
+    st.counters.frames += 1;
 }
 
 /// The worker (module documentation): a pass over the filled copies at most every
@@ -1506,5 +1587,94 @@ mod tests {
         assert!(probe(0x1000, bytes, &read));
         // Too small to hold a word, or unreadable: not seen.
         assert!(!probe(0x1000, 7, &read) && !probe(0x1000, bytes, &|_, _| false));
+    }
+}
+
+/// The choice of the copies to probe, and how often they are probed.
+#[cfg(test)]
+mod probe_cost_tests {
+    use super::*;
+
+    /// The walk [`to_probe`] replaced: every copy made, in order.
+    fn walk(st: &State, todo: &[ResourceId]) -> Vec<(ResourceId, u64, u64)> {
+        st.order
+            .iter()
+            .filter(|id| !st.hot.contains_key(id))
+            .filter_map(|id| st.entries.get(id).filter(|e| e.zero && !e.on_card && !e.skip).map(|e| (*id, e.desc.address, e.bytes)))
+            .filter(|z| !todo.contains(&z.0))
+            .collect()
+    }
+
+    struct Gen(u64);
+    impl Gen {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Copies made, filled zero or not, made hot, written on the card, released and made
+    /// again, some being filled: the copies probed are the walk's, in the walk's order.
+    #[test]
+    fn the_copies_probed_are_the_walks_in_its_order() {
+        let ro = ReadOnly::default();
+        let mut g = Gen(0x2545_f491_4f6c_dd1d);
+        let mut next = 1u32;
+        let mut live: Vec<ResourceId> = Vec::new();
+        for round in 0..3000 {
+            match g.below(6) {
+                0 | 1 => {
+                    let id = ResourceId(next);
+                    next += 1;
+                    let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: u64::from(id.0) << 16 };
+                    ro.told(id, desc);
+                    ro.made(id);
+                    live.push(id);
+                }
+                2 if !live.is_empty() => {
+                    let id = live.swap_remove(g.below(live.len() as u64) as usize);
+                    ro.forget(id);
+                }
+                _ if !live.is_empty() => {
+                    let id = live[g.below(live.len() as u64) as usize];
+                    let mut st = lock(&ro.0);
+                    match g.below(4) {
+                        0 => {
+                            st.hot.insert(id, HOT);
+                        }
+                        1 => {
+                            st.hot.remove(&id);
+                        }
+                        2 => st.entries.get_mut(&id).unwrap().on_card = g.below(4) == 0,
+                        _ => {
+                            st.entries.get_mut(&id).unwrap().bytes = 64 + g.below(64);
+                            let zero = g.below(2) == 0;
+                            st.set_zero(id, zero);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let st = lock(&ro.0);
+            let filling: Vec<ResourceId> = live.iter().copied().filter(|_| g.below(5) == 0).collect();
+            let set = filling.iter().copied().collect();
+            assert_eq!(to_probe(&st, &set), walk(&st, &filling), "round {round}");
+        }
+    }
+
+    /// Unset, the probes run at every submission; per frame, once after each present.
+    #[test]
+    fn per_frame_the_probes_run_once_after_each_present() {
+        let mut st = State::default();
+        assert!(st.probe_round(false) && st.probe_round(false));
+        let mut st = State::default();
+        assert!(st.probe_round(true), "the first submission");
+        assert!(!st.probe_round(true) && !st.probe_round(true));
+        presented(&mut st);
+        assert!(st.probe_round(true), "the first after a present");
+        assert!(!st.probe_round(true));
+        assert_eq!((st.counters.frames, st.counters.probe_rounds_skipped), (1, 3));
     }
 }
