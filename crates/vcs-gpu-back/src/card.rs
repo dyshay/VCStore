@@ -1484,27 +1484,75 @@ impl CardSpace for CardShared {
     }
 }
 
-/// The runs where `a` and `b` differ: (start, end) byte offsets.
+/// The runs where `a` and `b` differ: (start, end) byte offsets, at byte precision,
+/// sorted and never touching (runs that touch are one).
+///
+/// Compared 32 bytes at a time (four words, which the compiler makes vector compares);
+/// a block that differs is looked at word by word, and a word that differs gives its runs
+/// of changed bytes from the difference of its two halves ([`word_runs`]), with no loop
+/// over its bytes. The result is the byte-by-byte comparison's ([`differ_bytes`] in the
+/// tests): a retire's diff over tens of MiB found millions of runs of two or three bytes.
 #[must_use]
 pub fn differ(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+    const BLOCK: usize = 32;
     let mut out: Vec<(usize, usize)> = Vec::new();
-    let n = a.len().min(b.len());
-    let mut i = 0;
-    while i < n {
-        // Eight bytes at a time where they are equal.
-        if i + 8 <= n && a[i..i + 8] == b[i..i + 8] {
-            i += 8;
-            continue;
-        }
-        if a[i] != b[i] {
-            match out.last_mut() {
-                Some((_, end)) if *end == i => *end = i + 1,
-                _ => out.push((i, i + 1)),
+    let len = a.len().min(b.len());
+    let (before, after) = (&a[..len], &b[..len]);
+    let word = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().expect("eight bytes"));
+    let mut at = 0;
+    while at + BLOCK <= len {
+        let (was, now) = (&before[at..at + BLOCK], &after[at..at + BLOCK]);
+        if was != now {
+            for k in (0..BLOCK).step_by(8) {
+                let diff = word(was, k) ^ word(now, k);
+                if diff != 0 {
+                    word_runs(&mut out, at + k, diff);
+                }
             }
         }
-        i += 1;
+        at += BLOCK;
+    }
+    while at + 8 <= len {
+        let diff = word(before, at) ^ word(after, at);
+        if diff != 0 {
+            word_runs(&mut out, at, diff);
+        }
+        at += 8;
+    }
+    while at < len {
+        if before[at] != after[at] {
+            push_run(&mut out, at, at + 1);
+        }
+        at += 1;
     }
     out
+}
+
+/// Adds the run `[start, end)` to `out`, joined to the last one if they touch.
+fn push_run(out: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    match out.last_mut() {
+        Some((_, last)) if *last == start => *last = end,
+        _ => out.push((start, end)),
+    }
+}
+
+/// The runs of changed bytes of the word at byte `at` whose two halves differ by `d`
+/// (little-endian: byte `k` is bits `8k..8k + 8`), added to `out`.
+fn word_runs(out: &mut Vec<(usize, usize)>, at: usize, d: u64) {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    // Bit 0 of each byte: whether that byte differs.
+    let mut t = d | (d >> 4);
+    t |= t >> 2;
+    t |= t >> 1;
+    let mut changed = t & LOW;
+    while changed != 0 {
+        let first = changed.trailing_zeros() as usize / 8;
+        // The first byte after it that is the same.
+        let same = !changed & LOW & (u64::MAX << (first * 8));
+        let end = if same == 0 { 8 } else { same.trailing_zeros() as usize / 8 };
+        push_run(out, at + first, at + end);
+        changed = if end == 8 { 0 } else { changed & (u64::MAX << (end * 8)) };
+    }
 }
 
 /// Remembers tile `off`'s bytes (the card's hash of them `hash`) for [`pieces`], dropping

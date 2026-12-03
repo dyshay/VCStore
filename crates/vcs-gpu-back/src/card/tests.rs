@@ -28,6 +28,95 @@ fn differ_finds_the_runs_that_changed() {
     assert_eq!(differ(&a, &b), vec![(3, 5), (17, 18), (39, 40)]);
 }
 
+/// The byte-by-byte comparison [`differ`] must give: runs of changed bytes, those that
+/// touch joined.
+fn differ_bytes(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for i in 0..a.len().min(b.len()) {
+        if a[i] != b[i] {
+            match out.last_mut() {
+                Some((_, end)) if *end == i => *end = i + 1,
+                _ => out.push((i, i + 1)),
+            }
+        }
+    }
+    out
+}
+
+/// A small generator of test bytes (xorshift), so the cases are the same every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// Random buffers, at every length and offset near the word and block edges, with changes
+/// from none to all bytes, single bits and whole stretches: the runs are the byte-by-byte
+/// ones, exactly.
+#[test]
+fn differ_gives_the_byte_by_byte_runs() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let base: Vec<u8> = (0..4096).map(|_| r.next() as u8).collect();
+    let mut cases = 0;
+    for density in [0u64, 1, 8, 64, 128, 250, 256] {
+        for len in (0..130).chain([255, 256, 257, 1000, 4000]) {
+            for off in [0usize, 1, 3, 7, 8, 31] {
+                let a = &base[off..off + len];
+                let mut b = a.to_vec();
+                for x in &mut b {
+                    // `density` in 256 bytes changed: one bit, or the whole byte.
+                    let v = r.next();
+                    if (v & 0xff) < density {
+                        *x ^= if v & 0x100 != 0 { 1 << ((v >> 9) & 7) } else { ((v >> 16) as u8) | 1 };
+                    }
+                }
+                // Stretches changed whole, across word and block edges.
+                if len > 40 && density == 8 {
+                    for x in &mut b[5..37] {
+                        *x = !*x;
+                    }
+                }
+                assert_eq!(differ(a, &b), differ_bytes(a, &b), "density {density}, len {len}, offset {off}");
+                cases += 1;
+            }
+        }
+    }
+    // Buffers of different lengths: the common part.
+    let (a, mut b) = (base[..100].to_vec(), base[..77].to_vec());
+    b[76] ^= 0x80;
+    assert_eq!(differ(&a, &b), vec![(76, 77)]);
+    assert_eq!(differ(&b, &a), vec![(76, 77)]);
+    assert!(cases > 5000);
+}
+
+/// What the word-wise diff costs against the byte-by-byte one over 16 MiB with one byte in
+/// 64 changed (a retire's case: millions of runs of a few bytes). No timing is asserted:
+/// `cargo test --release -p vcs-gpu-back --lib -- differ_over --nocapture` prints it.
+#[test]
+fn differ_over_sixteen_mebibytes() {
+    let mut r = Rng(7);
+    let a: Vec<u8> = (0..16 << 20).map(|_| r.next() as u8).collect();
+    let mut b = a.clone();
+    for x in &mut b {
+        if r.next().trailing_zeros() >= 6 {
+            *x ^= 0x5a;
+        }
+    }
+    let t = std::time::Instant::now();
+    let words = differ(&a, &b);
+    let word_took = t.elapsed();
+    let t = std::time::Instant::now();
+    let bytes = differ_bytes(&a, &b);
+    let byte_took = t.elapsed();
+    assert_eq!(words, bytes);
+    println!("{} runs: by words {word_took:?}, byte by byte {byte_took:?}", words.len());
+}
+
 pub(crate) fn device() -> Option<ID3D12Device> {
     let v = std::env::var("VCSTORE_TEST_DEVICE").ok()?;
     Some(create_device(v.eq_ignore_ascii_case("warp"), true).expect("a device"))
