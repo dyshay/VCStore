@@ -39,6 +39,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, Once, PoisonError};
 
+use vcs_gpu_front::events::{self, Event};
 use vcs_res::object::{E_INVALIDARG, E_OUTOFMEMORY, HRESULT, S_OK, This};
 
 /// 64 KiB, the pool's page unless 2 MiB pages are asked for.
@@ -225,6 +226,7 @@ pub fn copy(queue_kind: u32, batches: &[(u64, &[Range])], pool: u64, pool_pages:
     const COMPUTE: u32 = 2;
     if queue_kind == COMPUTE {
         static SAID: Once = Once::new();
+        events::note(Event::PageRefused, 1);
         SAID.call_once(|| tracing::warn!("a page-mapping copy on a compute queue, which the console refuses (first of them)"));
         return E_INVALIDARG;
     }
@@ -232,10 +234,15 @@ pub fn copy(queue_kind: u32, batches: &[(u64, &[Range])], pool: u64, pool_pages:
         Ok(views) => views,
         Err(refusal) => {
             static SAID: Once = Once::new();
+            events::note(Event::PageRefused, 1);
             SAID.call_once(|| tracing::warn!(?refusal, pool = format_args!("{pool:#x}"), pool_pages, "a page-mapping copy the console refuses (first of them)"));
             return E_INVALIDARG;
         }
     };
+    // The GPU-event census (`vcs_gpu_front::events`): the ranges of a copy made, and
+    // the pages it changes.
+    events::note(Event::PageRange, batches.iter().map(|(_, r)| r.len() as u64).sum());
+    events::note(Event::PageChanged, views.iter().map(|&(_, _, bytes)| bytes / PAGE).sum());
     if !views.is_empty() && !map(&views) {
         static SAID: Once = Once::new();
         SAID.call_once(|| {
