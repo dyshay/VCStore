@@ -1994,6 +1994,9 @@ impl CardMemory for D3d12Card {
     fn changes_known(&mut self, fence: Fence, _from: PhysSpan) -> bool {
         // Not brought back (too large, or no readback memory), or its copies before never
         // recorded: `changed` names nothing of it, whatever the submission wrote.
+        // A plan hashed by pieces, in one batch or several, knows them: every tile holding
+        // a declared byte is in one batch's layout, and it either has every batch's
+        // buffers or falls back whole (copied out if that fits, else not brought back).
         lock(&self.0.state).plans.get(&fence.0).is_some_and(|plan| !plan.unlanded && !plan.wants_diff && !plan.wants_pieces)
     }
 
