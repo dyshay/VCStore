@@ -514,12 +514,10 @@ pub(crate) fn is_ours(slot: u8, uav: bool) -> bool {
 pub(crate) fn own_name(slot: u8, uav: bool) -> Option<&'static str> {
     use vcs_shader::emit::{
         SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TABLE_STRIDES,
-        SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, SLOT_WRITTEN, SLOT_READ,
+        SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES,
     };
     Some(match (uav, slot) {
         (true, SLOT_FAULTS) => crate::OWN_MEMORY_FAULTS,
-        (true, SLOT_WRITTEN) => crate::OWN_MEMORY_WRITTEN,
-        (true, SLOT_READ) => crate::OWN_MEMORY_READ,
         (true, SLOT_SAMPLED) => "sampled-texture notes",
         (true, SLOT_MEET) => "meeting counter",
         (true, SLOT_PAIR_MISSES) => crate::OWN_PAIR_MISSES,

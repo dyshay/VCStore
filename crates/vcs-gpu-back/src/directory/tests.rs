@@ -104,42 +104,6 @@ fn entries_are_two_dwords_copy_then_byte() {
     assert_eq!(&bytes[8..], &[3, 0, 0, 0, 0, 0, 1, 0]);
 }
 
-/// Pages the title made GPU read-only are closed to stores: their entries carry the
-/// read-only bit, rewritten (both ways) as the ranges change; a copy that comes later
-/// carries it from the start. Only pages wholly inside a range are closed.
-#[test]
-fn pages_made_gpu_read_only_are_closed_to_stores() {
-    let mut d = Directory::new(RUN);
-    d.update([]);
-    let v = d.version();
-    // Two pages wholly inside, one only partly.
-    let ro = [Span::new(GIB + 0x1_0000, GIB + 0x3_0000), Span::new(GIB + 0x5_8000, GIB + 0x6_0000)];
-    let p = d.set_read_only(&ro);
-    assert_eq!(p.len(), 1, "one run of two pages");
-    assert_eq!((p[0].copy, p[0].first_page, p[0].entries.len()), (0, (GIB / TILE) as u32 + 1, 2));
-    assert_eq!(p[0].entries[0], [1 | MEMORY_READ_ONLY, 0x1_0000]);
-    assert_eq!(d.entry(GIB + 0x2_0000), [1 | MEMORY_READ_ONLY, 0x2_0000]);
-    assert_eq!(d.entry(GIB + 0x5_0000), [1, 0x5_0000], "partly read-only: open");
-    assert_eq!(d.version(), v + 1);
-    // The same ranges again: nothing.
-    assert!(d.set_read_only(&ro).is_empty());
-    // A copy that comes later carries the bit; reopening rewrites the entry.
-    let far = [Span::new(6 * GIB, 6 * GIB + TILE)];
-    assert!(!d.set_read_only(&far).is_empty(), "the two pages reopen");
-    assert_eq!(d.entry(GIB + 0x1_0000), [1, 0x1_0000]);
-    let p = d.update([5]);
-    assert_eq!(p[0].entries[0], [5 | MEMORY_READ_ONLY, 0]);
-}
-
-/// The pages newly noted are the bits set since the last look, each once.
-#[test]
-fn newly_noted_pages_are_given_once() {
-    let mut seen = vec![0u32; 4];
-    assert_eq!(newly_noted(&mut seen, &[0b101, 0, 1 << 31, 0]), [0, 2, 95]);
-    assert!(newly_noted(&mut seen, &[0b101, 0, 1 << 31, 0]).is_empty());
-    assert_eq!(newly_noted(&mut seen, &[0b111, 0, 1 << 31, 1]), [1, 96]);
-}
-
 /// What a translated shader does to read title memory by address (module notes), in the
 /// language the system's compiler takes: a dword of each of `words` addresses from `lo`,
 /// `hi` into `outb`.

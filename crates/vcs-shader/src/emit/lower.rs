@@ -1001,25 +1001,6 @@ pub fn sampled_marks_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VCSTORE_SAMPLED_MARKS").is_some_and(|v| v == "1"))
 }
 
-/// `VCSTORE_DIRECTORY_STORES=1` (measuring, off by default): translated stores through
-/// the directory of title memory by address note the page they reach in a bitmap the
-/// host reads (`shader::SLOT_WRITTEN`), so it learns where such stores go
-/// (`vcs_gpu_back::directory`). In the translation's key.
-pub fn directory_stores_on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = DIRECTORY_STORES_HERE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_DIRECTORY_STORES").is_some_and(|v| v == "1"))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's own [`directory_stores_on`].
-    pub(crate) static DIRECTORY_STORES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -3502,63 +3483,13 @@ impl<'a> Lower<'a> {
         let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
-            if directory_stores_on() {
-                // The page a store reaches is noted for the host (`SLOT_WRITTEN`), under the
-                // store's own conditions: a lane that runs, a copy, a page open to stores.
-                let one = self.s.m.bool(true);
-                let open = self.s.m.bin(c, Bin::Xor, closed, one);
-                let mut noted = self.s.m.bin(c, Bin::And, there, open);
-                if let Some(g) = guard {
-                    noted = self.s.m.bin(c, Bin::And, noted, g);
-                }
-                self.note_page(super::shader::SLOT_WRITTEN, page, noted);
-            }
-            let c = self.cur;
             self.s.m.select(c, closed, zero, copy)
         } else {
-            if directory_stores_on() {
-                // The page a load reaches is noted for the host (`SLOT_READ`), for lanes
-                // that run, with a copy or not: the host learns what to send to the card.
-                let noted = guard.unwrap_or_else(|| self.s.m.bool(true));
-                self.note_page(super::shader::SLOT_READ, page, noted);
-            }
             copy
         };
-        let c = self.cur;
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         (slot, start, there)
-    }
-
-    /// Sets page `page`'s bit in the bitmap of pages reached by address at root view
-    /// `slot` (`SLOT_WRITTEN` for stores, `SLOT_READ` for loads) for lanes where `when`
-    /// holds: a plain load first, the atomic only when the bit is clear (accesses keep
-    /// to a few pages).
-    fn note_page(&mut self, slot: u8, page: V, when: V) {
-        use super::shader::WRITTEN_WORDS;
-        let at = self.begin_guarded(Some(when));
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
-        let notes = self.s.root_uav_handle(slot);
-        let c = self.cur;
-        let (k5, k31, k2, one) = (self.s.m.i32(5), self.s.m.i32(31), self.s.m.i32(2), self.s.m.i32(1));
-        let last = self.s.m.i32(WRITTEN_WORDS - 1);
-        let word = self.s.m.bin(c, Bin::LShr, page, k5);
-        let word = self.s.m.bin(c, Bin::And, word, last);
-        let byte = self.s.m.bin(c, Bin::Shl, word, k2);
-        let shift = self.s.m.bin(c, Bin::And, page, k31);
-        let bit = self.s.m.bin(c, Bin::Shl, one, shift);
-        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
-        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[notes, byte, iu, mask, align]);
-        let was = self.s.m.extract(c, r, 0);
-        let was = self.as_int(was);
-        let has = self.s.m.bin(c, Bin::And, was, bit);
-        let zero = self.s.m.i32(0);
-        let missing = self.s.m.cmp(c, pred::EQ, has, zero);
-        let set = self.begin_guarded(Some(missing));
-        let or = self.s.m.i32(2);
-        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[notes, or, byte, iu, iu, bit]);
-        self.end_guarded(set, &[]);
-        self.end_guarded(at, &[]);
     }
 
     /// `byte` with its two low bits cleared, as the console's dword

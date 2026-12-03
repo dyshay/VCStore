@@ -1938,14 +1938,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Some(self.space.mapped(span).into_iter().map(|(va, _)| va).collect())
     }
 
-    fn attrs_at(&self, at: Addr) -> Option<Attrs> {
-        Some(self.attrs.get(at).map_or_else(Attrs::default, |(_, a)| *a))
-    }
-
-    fn gpu_read_only(&self) -> Option<Vec<Span>> {
-        Some(self.attrs.pieces().filter(|(_, a)| a.gpu == crate::iface::GpuAccess::Read).map(|(s, _)| s).collect())
-    }
-
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         // A part `mem` does not map: it cannot learn writes there.
         self.space.resolve(within).ok()?;

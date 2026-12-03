@@ -111,20 +111,11 @@ pub const OWN_MEMORY_DIRECTORY: &str = "title memory by address (its directory)"
 /// memory by address that had no copy (the translation's own root view `SLOT_FAULTS`).
 pub const OWN_MEMORY_FAULTS: &str = "fault notes";
 
-/// The name [`LayoutView::own`] gives the bitmap where translations note the pages they
-/// store to through the directory (the translation's own root view `SLOT_WRITTEN`, with
-/// `VCSTORE_DIRECTORY_STORES=1`).
-pub const OWN_MEMORY_WRITTEN: &str = "pages stored to by address";
-
-/// The name [`LayoutView::own`] gives the bitmap where translations note the pages they
-/// load from through the directory (`SLOT_READ`, with `VCSTORE_DIRECTORY_STORES=1`).
-pub const OWN_MEMORY_READ: &str = "pages read by address";
-
 /// The shape of the directory of title memory by address the host keeps for
 /// translated shaders (`vcs_shader::emit::SLOT_MEMORY`): its entries (one per 64 KiB
 /// page of title addresses, two dwords each), the read-only bit of an entry's first
 /// dword, and the dwords of the fault notes.
-pub use vcs_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, WRITTEN_WORDS, directory_stores_on};
+pub use vcs_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 
 /// The name [`LayoutView::own`] gives the heap's table of strides read by programs that
 /// pick buffers from the whole view heap (the translation's own root view

@@ -259,11 +259,6 @@ impl Gpu {
                 Ok(b) => tracing::info!(base = b.base, "title memory by address: a directory of the card's copies"),
                 Err(e) => tracing::error!(%e, "no directory of title memory by address: works that need it are skipped"),
             }
-            // With `VCSTORE_DIRECTORY_STORES=1`: the directory's pages closed to stores
-            // follow what the title made GPU read-only.
-            if vcs_res::directory_stores_on() {
-                c.attach_read_only(Arc::new(crate::stores::MemReadOnly::new(Arc::clone(mem))));
-            }
             // The heap's table of strides, its changes taken from `desc` at each mapping.
             if let Err(e) = c.attach_strides(Arc::clone(d) as Arc<dyn vcs_gpu_back::tables::StrideSource>) {
                 tracing::error!(%e, "no table of strides: works that need it are skipped");

@@ -118,13 +118,6 @@ pub trait StrideSource: Send + Sync {
     fn take_strides(&self) -> Vec<(u32, Vec<u32>)>;
 }
 
-/// Where the directory's pages closed to stores come from: `mem`'s attributes (the ranges
-/// the title made GPU read-only), with `VCSTORE_DIRECTORY_STORES=1`.
-pub trait ReadOnlySource: Send + Sync {
-    /// The ranges the title made GPU read-only, if they changed since the last call.
-    fn read_only(&self) -> Option<Vec<vcs_mem::Span>>;
-}
-
 /// The table of strides on the card (module documentation).
 pub(crate) struct D3d12Strides {
     buffer: ID3D12Resource,

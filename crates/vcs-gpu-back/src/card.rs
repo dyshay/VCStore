@@ -59,7 +59,7 @@ use windows::core::Interface;
 
 use crate::d3d12::{CardSpace, buffer, wait_fence};
 use crate::directory::{D3d12Directory, DirectoryBinding};
-use crate::tables::{D3d12Strides, ReadOnlySource, StrideSource};
+use crate::tables::{D3d12Strides, StrideSource};
 use crate::mem_bridge::lock;
 
 /// Bytes of a tile.
@@ -238,9 +238,6 @@ pub struct CardShared {
     directory_seen: AtomicU64,
     /// The table of strides ([`crate::tables`]), once attached.
     strides: Mutex<Option<D3d12Strides>>,
-    /// Where the directory's pages closed to stores come from, with
-    /// `VCSTORE_DIRECTORY_STORES=1` ([`crate::directory`]).
-    read_only: Mutex<Option<Arc<dyn ReadOnlySource>>>,
     /// The card fence value after the host tables' last upload (0: none).
     tables_done: AtomicU64,
 }
@@ -340,7 +337,6 @@ impl CardShared {
             views_made: AtomicU64::new(0),
             directory_seen: AtomicU64::new(0),
             strides: Mutex::new(None),
-            read_only: Mutex::new(None),
             tables_done: AtomicU64::new(0),
         }))
     }
@@ -789,50 +785,6 @@ impl CardShared {
         Ok(at)
     }
 
-    /// With `VCSTORE_DIRECTORY_STORES=1`: the directory's pages closed to stores follow
-    /// `source` (taken at each submission's mapping).
-    pub fn attach_read_only(&self, source: Arc<dyn ReadOnlySource>) {
-        *lock(&self.read_only) = Some(source);
-    }
-
-    /// With `VCSTORE_DIRECTORY_STORES=1`: the pages translated stores and loads were seen
-    /// to reach since the last call (page numbers of 64 KiB), from the bitmaps' last copy
-    /// out.
-    #[must_use]
-    pub fn take_noted(&self) -> (Vec<u32>, Vec<u32>) {
-        lock(&self.directory).as_mut().map(|d| d.noted(&self.fence)).unwrap_or_default()
-    }
-
-    /// Whether the address tile of `addr` shows card memory now.
-    #[must_use]
-    pub fn tile_mapped(&self, addr: u64) -> bool {
-        lock(&self.state).va.contains_key(&(addr / TILE))
-    }
-
-    /// With stores noted: the pages closed to stores brought up to date and the bitmap
-    /// copied out when due, on the card's queue before the signal of `next`. Whether
-    /// anything was sent.
-    fn send_stores(&self, next: u64, spans: Option<Vec<Span>>) -> bool {
-        if !vcs_res::directory_stores_on() {
-            return false;
-        }
-        let mut dir = lock(&self.directory);
-        let Some(d) = dir.as_mut() else { return false };
-        let closed = spans.is_some_and(|s| d.set_read_only(&s, &self.queue, &self.fence, next));
-        let copied = d.copy_noted(&self.queue, next);
-        closed || copied
-    }
-
-    /// The ranges closed to stores, if they changed (asked before the card's value is
-    /// held: `mem` may call the card).
-    fn read_only_spans(&self) -> Option<Vec<Span>> {
-        if !vcs_res::directory_stores_on() {
-            return None;
-        }
-        let source = lock(&self.read_only).clone()?;
-        source.read_only()
-    }
-
     /// The host address of the table of strides, if attached.
     #[must_use]
     pub fn strides_address(&self) -> Option<u64> {
@@ -847,9 +799,8 @@ impl CardShared {
     /// Sends what the host tables need (the directory if view buffers were made, the
     /// strides `changes`) on the card's queue before the signal of `next`. Whether
     /// anything was sent.
-    fn send_tables(&self, next: u64, changes: &[(u32, Vec<u32>)], closed: Option<Vec<Span>>) -> bool {
+    fn send_tables(&self, next: u64, changes: &[(u32, Vec<u32>)]) -> bool {
         let dir = self.directory_due() && self.sync_directory(next);
-        let stores = self.send_stores(next, closed);
         let strides = !changes.is_empty()
             && lock(&self.strides).as_mut().is_some_and(|s| match s.send(changes, &self.queue, &self.fence, next) {
                 Ok(()) => true,
@@ -858,10 +809,10 @@ impl CardShared {
                     false
                 }
             });
-        if dir || strides || stores {
+        if dir || strides {
             self.tables_done.fetch_max(next, Ordering::AcqRel);
         }
-        dir || strides || stores
+        dir || strides
     }
 
     /// The buffer a copy of window bytes from `off` goes through, and the offset in it:
@@ -921,9 +872,8 @@ impl CardSpace for CardShared {
     }
 
     fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)], bounded: bool) {
-        // Asked before the card's value is held: `desc` and `mem` may call the card.
+        // Asked before the card's value is held: `desc` may call the card.
         let changes = self.stride_changes();
-        let closed = self.read_only_spans();
         // Held over the whole call: the card queue's commands go in the order of their
         // fence values.
         let mut v = lock(&self.value);
@@ -1016,7 +966,7 @@ impl CardSpace for CardShared {
         // The host tables (the directory of title memory by address, the heap's table of
         // strides): their changes on the card's queue after the mappings, which every
         // queue waits for below as for mappings.
-        if self.send_tables(*v + 1, &changes, closed) {
+        if self.send_tables(*v + 1, &changes) {
             signal(&mut v);
             need = Some(*v);
         }

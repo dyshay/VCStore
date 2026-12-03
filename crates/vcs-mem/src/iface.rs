@@ -518,17 +518,4 @@ pub trait Mem {
         let _ = span;
         None
     }
-
-    /// The attributes the title gave the range holding `at` (`Some(default)` where it
-    /// gave none); `None` when this `mem` keeps no attributes.
-    fn attrs_at(&self, at: Addr) -> Option<Attrs> {
-        let _ = at;
-        None
-    }
-
-    /// The ranges the title made GPU read-only ([`GpuAccess::Read`]), in address order;
-    /// `None` when this `mem` keeps no attributes.
-    fn gpu_read_only(&self) -> Option<Vec<Span>> {
-        None
-    }
 }

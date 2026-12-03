@@ -191,14 +191,6 @@ pub struct Binding {
     /// (they read the heap's table of strides): what every buffer view of the heap shows
     /// is taken as read ([`crate::d3d12::HostObjects::heap_buffers`]).
     pub whole_heap: bool,
-    /// Its programs store through the directory of title memory by address and note the
-    /// pages they reach (`VCSTORE_DIRECTORY_STORES=1`): the pages learnt so are taken as
-    /// written ([`crate::d3d12::HostObjects::directory_writes`]).
-    pub stores_by_address: bool,
-    /// Its programs load through the directory and note the pages they read
-    /// (`VCSTORE_DIRECTORY_STORES=1`): the pages learnt so, and those its root constants
-    /// name, are taken as read ([`crate::d3d12::HostObjects::directory_reads`]).
-    pub reads_by_address: bool,
     /// Its programs reach title memory by address (they bind the directory).
     pub by_address: bool,
     /// Its shaders, for reports (`crate::marker`).

@@ -92,30 +92,12 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// A recorded work declared it may write `spans` (its named and unnamed writes).
-    /// Default: nothing.
-    fn declared(&self, _spans: &[vcs_mem::Span]) {}
-
-    /// Title memory `work`'s programs were seen to store to through the directory of
-    /// title memory by address (learnt, not named): read and written unnamed, so `mem`
-    /// lands it by its difference. Default: none.
-    fn directory_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
-        Vec::new()
-    }
-
     /// The title addresses of `work`'s root read-write views whose writes stay on the card,
     /// and the largest buffer among them whose writes land all the same (0: none): those
     /// of a program that reaches title memory by address ([`KEPT_ON_CARD`]). Default:
     /// none.
     fn kept_on_card(&self, _work: &Work) -> (Vec<u64>, u64) {
         (Vec::new(), 0)
-    }
-
-    /// Title memory `work`'s programs may load through the directory of title memory by
-    /// address (learnt, or named by its root constants): read, so it is on the card.
-    /// Default: none.
-    fn directory_reads(&self, _work: &Work) -> Vec<vcs_mem::Span> {
-        Vec::new()
     }
 
     /// Records the composition of `planes` into the presenter's output. Default:
@@ -341,9 +323,6 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         match recorded {
             Ok(()) => {
                 self.stats.recorded(&w.op);
-                // What it may load by address, learnt: only for a work that runs (a skipped
-                // one reads nothing, and declaring guesses changes how `mem` treats them).
-                memory.reads.extend(self.commands.directory_reads(&w));
                 memory.writes.extend_from_slice(&w.memory.writes);
                 // The writes over root read-write views of a program that reaches memory by
                 // address stay on the card, but for its size outputs ([`KEPT_ON_CARD`]).
@@ -360,13 +339,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                     );
                 }
                 memory.reads.extend_from_slice(&written);
-                self.commands.declared(&w.memory.writes);
-                self.commands.declared(&w.memory.unnamed);
-                self.commands.declared(&written);
                 memory.unnamed.extend(written);
-                let learnt = self.commands.directory_writes(&w);
-                memory.reads.extend_from_slice(&learnt);
-                memory.unnamed.extend(learnt);
             }
             Err(skip)
                 if traced

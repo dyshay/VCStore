@@ -30,32 +30,17 @@
 //! new copy is, never a wrong copy. Pages whose tiles are not mapped read zeros through
 //! their copy, as reserved buffers do.
 //!
-//! **Pages closed to stores** (with `VCSTORE_DIRECTORY_STORES=1`): an entry's
-//! [`MEMORY_READ_ONLY`] bit follows what the title made GPU read-only (`mem`'s
-//! attributes, given by [`crate::tables::ReadOnlySource`]); stores there are dropped, as
-//! the console drops them. That bit is the one part of an entry that is rewritten, both
-//! ways, in the same uploads: a work in flight may see it change, which only moves a
-//! store between dropped and kept.
-//!
-//! **Where stores go** (with `VCSTORE_DIRECTORY_STORES=1`): translated stores set their
-//! page's bit in a bitmap ([`WRITTEN_WORDS`] dwords, never cleared). The card copies it
-//! out now and then ([`D3d12Directory::noted`]); the host learns from it which pages such
-//! works write, and declares them written for their next works, so `mem` lands them by
-//! its usual before-and-after difference. It is a learner, never a source of landings.
-//!
 //! **Not yet:** the fault notes are bound for the shaders to write but not read back.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::time::Duration;
 
-pub use vcs_res::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, WRITTEN_WORDS};
+pub use vcs_res::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use vcs_mem::Span;
 // The D3D12 namespace is used by many names here.
 #[allow(clippy::wildcard_imports)]
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
-use windows::core::Interface;
 
 use crate::card::{TILE, VIEW_BYTES, VIEW_STEP};
 use crate::d3d12::buffer;
@@ -80,8 +65,6 @@ pub struct Directory {
     window: Span,
     present: BTreeSet<u32>,
     version: u64,
-    /// Pages closed to stores.
-    read_only: BTreeSet<u32>,
 }
 
 impl Directory {
@@ -89,7 +72,7 @@ impl Directory {
     /// [`Directory::update`]).
     #[must_use]
     pub fn new(window: Span) -> Self {
-        Self { window, present: BTreeSet::new(), version: 0, read_only: BTreeSet::new() }
+        Self { window, present: BTreeSet::new(), version: 0 }
     }
 
     /// The view-heap slots the copies of `window` take, the null view included.
@@ -155,51 +138,9 @@ impl Directory {
             }
             let (_, _, first) = Self::copy_of(span.start - self.window.start);
             let base = self.window.start + first;
-            let entries = pages.clone().map(|p| [self.number(copy, p), (u64::from(p) * TILE - base) as u32]).collect();
+            let entries = pages.clone().map(|p| [copy, (u64::from(p) * TILE - base) as u32]).collect();
             out.push(Patch { copy, first_page: pages.start, entries });
             self.present.insert(copy);
-        }
-        if !out.is_empty() {
-            self.version += 1;
-        }
-        out
-    }
-
-    /// An entry's first dword for copy `copy` at page `page`: closed pages have the
-    /// read-only bit.
-    fn number(&self, copy: u32, page: u32) -> u32 {
-        if self.read_only.contains(&page) { copy | MEMORY_READ_ONLY } else { copy }
-    }
-
-    /// The pages wholly inside `spans` (title ranges the title made GPU read-only)
-    /// become the pages closed to stores; gives the entries that change (of copies given
-    /// out), joined in runs. Nothing when nothing changes (the version stays).
-    pub fn set_read_only(&mut self, spans: &[Span]) -> Vec<Patch> {
-        let mut now = BTreeSet::new();
-        for s in spans {
-            let lo = s.start.div_ceil(TILE);
-            let hi = (s.end / TILE).min(u64::from(MEMORY_PAGES - 1));
-            for p in lo..hi.max(lo) {
-                now.insert(p as u32);
-            }
-        }
-        let changed: BTreeSet<u32> = now.symmetric_difference(&self.read_only).copied().collect();
-        self.read_only = now;
-        let mut out: Vec<Patch> = Vec::new();
-        for p in changed {
-            let [copy, start] = self.entry(u64::from(p) * TILE);
-            let addr = u64::from(p) * TILE;
-            if !(self.window.start..self.window.end).contains(&addr) {
-                continue;
-            }
-            let (c, _, _) = Self::copy_of(addr - self.window.start);
-            if !self.present.contains(&c) {
-                continue;
-            }
-            match out.last_mut() {
-                Some(run) if run.first_page + run.entries.len() as u32 == p => run.entries.push([copy, start]),
-                _ => out.push(Patch { copy: 0, first_page: p, entries: vec![[copy, start]] }),
-            }
         }
         if !out.is_empty() {
             self.version += 1;
@@ -228,7 +169,7 @@ impl Directory {
         }
         let off = page * TILE - self.window.start;
         let (copy, _, base) = Self::copy_of(off);
-        if self.present.contains(&copy) { [self.number(copy, page as u32), (off - base) as u32] } else { [0, 0] }
+        if self.present.contains(&copy) { [copy, (off - base) as u32] } else { [0, 0] }
     }
 }
 
@@ -240,50 +181,7 @@ pub struct DirectoryBinding {
     pub directory: u64,
     pub faults: u64,
     pub base: u32,
-    /// The bitmap of pages stored to by address (a root read-write view).
-    pub written: u64,
-    /// The bitmap of pages loaded from by address (a root read-write view).
-    pub read: u64,
 }
-
-/// The pages whose bits are set in `now` and not in `seen`, which takes them.
-#[must_use]
-pub fn newly_noted(seen: &mut [u32], now: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    for (i, (s, &n)) in seen.iter_mut().zip(now).enumerate() {
-        let mut new = n & !*s;
-        *s |= n;
-        while new != 0 {
-            let b = new.trailing_zeros();
-            out.push(i as u32 * 32 + b);
-            new &= new - 1;
-        }
-    }
-    out
-}
-
-/// The copy out of the bitmap of pages stored to by address (module documentation).
-struct Noted {
-    bitmap: ID3D12Resource,
-    /// The pages loaded from, the same shape.
-    read: ID3D12Resource,
-    /// Both bitmaps, the stores' first.
-    back: ID3D12Resource,
-    alloc: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    /// The card's fence value after the last copy out not read yet (0: none).
-    pending: u64,
-    last: Option<std::time::Instant>,
-    /// The bits read so far, of each bitmap.
-    seen: Vec<u32>,
-    seen_read: Vec<u32>,
-    /// Copies out read, and when the last count was said.
-    reads: u64,
-    said: Option<std::time::Instant>,
-}
-
-/// How often the bitmap of pages stored to is copied out, at most.
-const NOTED_EVERY: Duration = Duration::from_millis(250);
 
 /// The directory on the card: its buffer, the fault notes, the copies' views in the
 /// host's view heap, and the uploads of its entries (module documentation).
@@ -298,7 +196,6 @@ pub(crate) struct D3d12Directory {
     base: u32,
     /// Its uploads (lists and upload buffers in turn).
     up: crate::tables::Uploader,
-    noted: Noted,
 }
 
 impl D3d12Directory {
@@ -313,36 +210,6 @@ impl D3d12Directory {
             .map_err(|e| format!("the directory: {e}"))?;
         let faults = buffer(device, u64::from(MEMORY_FAULTS) * 4, D3D12_HEAP_TYPE_DEFAULT)
             .map_err(|e| format!("the fault notes: {e}"))?;
-        let bitmap = buffer(device, u64::from(WRITTEN_WORDS) * 4, D3D12_HEAP_TYPE_DEFAULT)
-            .map_err(|e| format!("the pages stored to: {e}"))?;
-        let read = buffer(device, u64::from(WRITTEN_WORDS) * 4, D3D12_HEAP_TYPE_DEFAULT)
-            .map_err(|e| format!("the pages loaded from: {e}"))?;
-        let back = buffer(device, u64::from(WRITTEN_WORDS) * 8, D3D12_HEAP_TYPE_READBACK)
-            .map_err(|e| format!("the pages stored to and loaded from (read back): {e}"))?;
-        // SAFETY: plain object creation.
-        let (note_alloc, note_list) = unsafe {
-            let a: ID3D12CommandAllocator = device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .map_err(|e| format!("CreateCommandAllocator(noted): {e}"))?;
-            let l: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None::<&ID3D12PipelineState>)
-                .map_err(|e| format!("CreateCommandList(noted): {e}"))?;
-            l.Close().map_err(|e| format!("Close(noted): {e}"))?;
-            (a, l)
-        };
-        let noted = Noted {
-            bitmap,
-            read,
-            back,
-            alloc: note_alloc,
-            list: note_list,
-            pending: 0,
-            last: None,
-            seen: vec![0; WRITTEN_WORDS as usize],
-            seen_read: vec![0; WRITTEN_WORDS as usize],
-            reads: 0,
-            said: None,
-        };
         // SAFETY: queries of a heap and a device of ours.
         let (heap_cpu, step) = unsafe {
             (heap.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
@@ -357,7 +224,6 @@ impl D3d12Directory {
             step,
             base: own.start,
             up,
-            noted,
         };
         // Every slot a null raw view until its copy appears: no entry names one before
         // then, but a slot left unwritten is no view of any kind (a table over them, or an
@@ -376,8 +242,6 @@ impl D3d12Directory {
                 directory: self.buffer.GetGPUVirtualAddress(),
                 faults: self.faults.GetGPUVirtualAddress(),
                 base: self.base,
-                written: self.noted.bitmap.GetGPUVirtualAddress(),
-                read: self.noted.read.GetGPUVirtualAddress(),
             }
         }
     }
@@ -443,84 +307,8 @@ impl D3d12Directory {
         }
     }
 
-    /// Closes to stores the pages wholly inside `spans` (and opens the others), sending
-    /// the entries that change on `queue` before the signal of `next`. Whether anything
-    /// was sent.
-    pub(crate) fn set_read_only(&mut self, spans: &[Span], queue: &ID3D12CommandQueue, fence: &ID3D12Fence, next: u64) -> bool {
-        let patches = self.cpu.set_read_only(spans);
-        if patches.is_empty() {
-            return false;
-        }
-        match self.send(&patches, queue, fence, next) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::error!(%e, "the directory's pages closed to stores were not brought up to date");
-                false
-            }
-        }
-    }
-
-    /// Copies the bitmap of pages stored to out on `queue` (before the signal of `next`),
-    /// at most every [`NOTED_EVERY`] and once the last copy was read. Whether it did.
-    pub(crate) fn copy_noted(&mut self, queue: &ID3D12CommandQueue, next: u64) -> bool {
-        let n = &mut self.noted;
-        if n.pending != 0 || n.last.is_some_and(|t| t.elapsed() < NOTED_EVERY) {
-            return false;
-        }
-        // SAFETY: our list and allocator, idle (the last copy was read after its fence);
-        // buffers of ours.
-        let ok = unsafe {
-            n.alloc.Reset().is_ok()
-                && n.list.Reset(&n.alloc, None::<&ID3D12PipelineState>).is_ok()
-                && {
-                    let bytes = u64::from(WRITTEN_WORDS) * 4;
-                    n.list.CopyBufferRegion(&n.back, 0, &n.bitmap, 0, bytes);
-                    n.list.CopyBufferRegion(&n.back, bytes, &n.read, 0, bytes);
-                    n.list.Close().is_ok()
-                }
-        };
-        if !ok {
-            return false;
-        }
-        // SAFETY: a closed list of ours on our queue.
-        unsafe { queue.ExecuteCommandLists(&[n.list.cast::<ID3D12CommandList>().ok()]) };
-        n.pending = next;
-        n.last = Some(std::time::Instant::now());
-        true
-    }
-
-    /// The pages newly noted stored to and loaded from in the last copy out, once its
-    /// copy has run (`fence` passed its value); empty otherwise.
-    pub(crate) fn noted(&mut self, fence: &ID3D12Fence) -> (Vec<u32>, Vec<u32>) {
-        let n = &mut self.noted;
-        // SAFETY: a fence of ours.
-        if n.pending == 0 || unsafe { fence.GetCompletedValue() } < n.pending {
-            return (Vec::new(), Vec::new());
-        }
-        n.pending = 0;
-        let mut p = std::ptr::null_mut();
-        // SAFETY: a readback buffer of ours whose copy has run, twice WRITTEN_WORDS dwords.
-        unsafe {
-            if n.back.Map(0, None, Some(&raw mut p)).is_err() {
-                return (Vec::new(), Vec::new());
-            }
-            let words = WRITTEN_WORDS as usize;
-            let stores = std::slice::from_raw_parts(p.cast::<u32>(), words);
-            let loads = std::slice::from_raw_parts(p.cast::<u32>().add(words), words);
-            let out = (newly_noted(&mut n.seen, stores), newly_noted(&mut n.seen_read, loads));
-            n.back.Unmap(0, None);
-            n.reads += 1;
-            // Whether any access through the directory happened at all, every 5 s.
-            if n.said.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                n.said = Some(std::time::Instant::now());
-                let bits = |v: &[u32]| v.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
-                tracing::info!(copies_read = n.reads, pages_stored = bits(&n.seen), pages_loaded = bits(&n.seen_read), "directory notes so far");
-            }
-            out
-        }
-    }
-
-    /// Uploads `patches` and copies them into the directory on `queue`.
+    /// Uploads `patches` and copies them into the directory on `queue`, whose next signal
+    /// of `fence` is `next`.
     fn send(&mut self, patches: &[Patch], queue: &ID3D12CommandQueue, fence: &ID3D12Fence, next: u64) -> Result<(), String> {
         // Through lists and upload buffers used in turn: two uploads before one signal
         // (new copies and pages closed to stores at one mapping) never share a list, and
