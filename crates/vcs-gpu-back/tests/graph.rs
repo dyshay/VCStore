@@ -381,8 +381,14 @@ fn a_submission_that_staged_nothing_waits_for_the_copies_before_it() {
     for batch in [false, true] {
         let mut w = world(BarrierModel::Enhanced, batch, 64);
         let mut frame = Frame::new();
+        // Compute's work is ordered after graphics' (a fence), so graphics has staged its
+        // bytes when compute's submissions are made: without it the two queues race and
+        // compute may have nothing to wait for yet.
+        let after = FenceId(7);
         frame
             .execute(Queue::GRAPHICS, &[vec![read_mem(0x10_0000, 256, &[])].into()])
+            .signal(Queue::GRAPHICS, after, 1)
+            .wait_fence(Queue::COMPUTE, after, 1)
             .execute(Queue::COMPUTE, &[vec![work(&[])].into()])
             .execute(Queue::COMPUTE, &[vec![work(&[])].into()]);
         let report = w.runner.run_frame(&frame);
@@ -400,8 +406,10 @@ fn a_submission_that_staged_nothing_waits_for_the_copies_before_it() {
         let wait = format!("wait {:?}", w.host.queue_fence(upload));
         let waits = ran.iter().filter(|(q, op)| *q == compute && op.starts_with(&wait)).count();
         assert_eq!(waits, 1, "compute waits once for copies it did not stage: {ran:?}");
-        let first = ran.iter().position(|(q, _)| *q == compute).unwrap();
-        assert!(ran[first].1.starts_with(&wait), "before anything else it runs: {ran:?}");
+        // Before any work of its own (waits on other fences may come first).
+        let first = ran.iter().position(|(q, op)| *q == compute && !op.starts_with("wait")).unwrap();
+        let upload_wait = ran.iter().position(|(q, op)| *q == compute && op.starts_with(&wait)).unwrap();
+        assert!(upload_wait < first, "before anything else it runs: {ran:?}");
     }
 }
 
