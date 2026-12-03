@@ -446,6 +446,16 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        if vcs_mem::traced::on() {
+                            let [same, ring, differing, unread] = crate::descs::verified();
+                            tracing::info!(
+                                same,
+                                ring_tables = ring,
+                                differing,
+                                unread,
+                                "desc verify: table entries programs write through, compared after a check with what it placed (whole run; VCSTORE_TRACE_ADDR)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

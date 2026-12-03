@@ -206,6 +206,33 @@ impl vcs_desc::Interpreted for WatchedHeaps {
     }
 }
 
+/// Table entries programs write through, encoded since the last check
+/// ([`verify_later`]), and what came of comparing them: same, past the direct region
+/// (not compared), differing, unreadable.
+static VERIFY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static VERIFIED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Differing entries logged over a run.
+const VERIFY_LINES: u64 = 2000;
+/// Entries kept between two checks.
+const VERIFY_KEPT: usize = 1 << 16;
+
+/// `VCSTORE_TRACE_ADDR`: the table entry at title address `at`, which a program being
+/// encoded writes through, is compared after the next check with what that check
+/// placed for its slot ([`Descs::verify_written_entries`]).
+pub fn verify_later(at: u64) {
+    let mut v = lock(&VERIFY);
+    if v.len() < VERIFY_KEPT {
+        v.push(at);
+    }
+}
+
+/// Written-through table entries verified so far: (same as placed, past the direct
+/// region, differing, unreadable).
+#[must_use]
+pub fn verified() -> [u64; 4] {
+    std::array::from_fn(|i| VERIFIED[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 struct Inner {
     heap: DescHeap,
     host: DescHost<ViewMaker<CardResolve>>,
@@ -762,6 +789,7 @@ impl DescRun {
             &mut TimedHost { host: &mut inner.host, split: &split },
         );
         inner.samplers.check_at_submission(&mut inner.title, &mut inner.host);
+        self.verify_written_entries(inner);
         let took = start.elapsed();
         inner.busy += took;
         inner.times.add(&split, moved, took);
@@ -791,6 +819,55 @@ impl DescRun {
         let mut inner = lock(&self.inner);
         inner.heap.retire(vcs_desc::Fence(seq));
         inner.samplers.retire(vcs_desc::Fence(seq));
+    }
+
+    /// `VCSTORE_TRACE_ADDR`: after a check, each table entry a program writes through that
+    /// was encoded since the last one ([`verify_later`]) is read from title memory again
+    /// and compared with the words the check holds for its slot (what the host's slot was
+    /// placed from). They differ only if the check did not read a slot the title had
+    /// written (`mem` did not tell it of the write), or the title wrote the entry after
+    /// the work that uses it was recorded. Entries past the direct region are host tables
+    /// made from title memory when the work is recorded: counted, not compared.
+    fn verify_written_entries(&self, inner: &Inner) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use vcs_mem::TitleMemory;
+        let asked = std::mem::take(&mut *lock(&VERIFY));
+        if asked.is_empty() {
+            return;
+        }
+        let Some((base, direct, _)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else { return };
+        let Some(id) = inner.direct.and_then(|b| inner.heaps.get(&b)).map(|&(id, _)| id) else { return };
+        let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+        for at in asked {
+            let slot = at.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES);
+            let Some(slot) = slot.filter(|&i| i < u64::from(direct)) else {
+                VERIFIED[1].fetch_add(1, Relaxed);
+                continue;
+            };
+            let mut raw = [0u8; 32];
+            let placed = inner.heap.slot_words(id, slot as u32);
+            if vcs_mem::win::ProcessTitle.read(at, none, &mut raw).is_err() || placed.is_none() {
+                VERIFIED[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            let (title, placed) = (vcs_desc::decode::view_words(&raw), placed.unwrap_or_default());
+            if title == placed {
+                VERIFIED[0].fetch_add(1, Relaxed);
+                continue;
+            }
+            if VERIFIED[2].fetch_add(1, Relaxed) < VERIFY_LINES {
+                tracing::warn!(
+                    entry = format_args!("{at:#x}"),
+                    slot,
+                    check = inner.checks,
+                    title = format_args!("{title:08x?}"),
+                    placed = format_args!("{placed:08x?}"),
+                    title_view = ?vcs_desc::decode_view(title),
+                    placed_view = ?vcs_desc::decode_view(placed),
+                    "desc verify: a table entry a program writes through differs from what the last check placed for its slot"
+                );
+            }
+        }
     }
 
     /// The direct heap's slot at title address `at` is written through by a shader: it is

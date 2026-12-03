@@ -342,6 +342,9 @@ impl HostObjects for TitleObjects {
     }
 
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
+        if vcs_mem::traced::on() {
+            crate::descs::verify_later(at);
+        }
         table_buffers_from(at, 1).into_iter().next()
     }
 
