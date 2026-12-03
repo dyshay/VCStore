@@ -109,6 +109,7 @@ pub mod landing;
 pub mod range_map;
 pub mod ranges;
 pub mod replay;
+pub mod shadow;
 pub mod shared;
 pub mod side;
 pub mod space;

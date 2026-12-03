@@ -446,6 +446,21 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        // What telling the title's stores from the card's, under card
+                        // writes in flight, holds and costs (whole run).
+                        let shadow = vcs_mem::shadow::totals();
+                        if shadow.held > 0 {
+                            tracing::info!(
+                                held_mib = shadow.held >> 20,
+                                compared_mib = shadow.compared >> 20,
+                                copied_bytes = shadow.copied,
+                                runs = shadow.runs,
+                                kept_from_landings = shadow.kept,
+                                ms = shadow.nanos / 1_000_000,
+                                unknown_mib = shadow.unknown >> 20,
+                                "shadow: title stores under card writes in flight, copied to the card alone (whole run)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

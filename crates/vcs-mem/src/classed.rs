@@ -102,6 +102,12 @@ pub struct Config {
     /// depends on how the card's writes were cut, so tests that compare two cuttings
     /// turn it off.
     pub fresh_by_compare: bool,
+    /// Most bytes kept of what `mem` last put on the card under declared card writes
+    /// ([`crate::shadow`]): with them, the title's stores under a card write still in
+    /// flight are copied to the card (those bytes alone) for the next submission, and
+    /// that write's landing leaves them alone. 0: none kept; such stores then wait for
+    /// the write to land. Ranges past the limit are handled that way too.
+    pub shadow_limit: u64,
 }
 
 impl Config {
@@ -113,6 +119,7 @@ impl Config {
         keep_hot: true,
         check_every: 0,
         fresh_by_compare: true,
+        shadow_limit: 256 << 20,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -368,6 +375,14 @@ pub struct ClassMem<T, C, O> {
     blocks: BTreeMap<Key, Block>,
     /// Bytes the card wrote and `mem` left there: the card's copy is newer.
     on_card: HashMap<Backing, RangeMap<()>>,
+    /// What `mem` last put on the card under declared card writes ([`Config::shadow_limit`]).
+    shadow: crate::shadow::Shadow,
+    /// Bytes the title stored under a card write in flight, copied to the card since:
+    /// that write's landing leaves them alone.
+    stored: HashMap<Backing, RangeMap<()>>,
+    /// Bytes compared with the shadow, or copied, since `mem` last had to take them for
+    /// written by the title: not compared again until then.
+    checked: HashMap<Backing, RangeMap<()>>,
     /// Stagings of submissions in flight, in fence order.
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
@@ -403,6 +418,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     pub fn new(title: T, card: C, os: O, cfg: Config) -> Self {
         let mut ranges = Ranges::new();
         ranges.set_keep_hot(cfg.keep_hot);
+        // Sides that keep versions move no bytes: nothing to compare.
+        let title_carries = title.carries_bytes();
         Self {
             cfg,
             space: AddressSpace::new(),
@@ -423,6 +440,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             fresh: HashMap::new(),
             blocks: BTreeMap::new(),
             on_card: HashMap::new(),
+            shadow: crate::shadow::Shadow::new(if title_carries { cfg.shadow_limit } else { 0 }),
+            stored: HashMap::new(),
+            checked: HashMap::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
             seen: std::array::from_fn(|_| RangeMap::new()),
@@ -530,6 +550,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     fn stale(&mut self, phys: PhysSpan) {
         if let Some(m) = self.fresh.get_mut(&phys.backing) {
+            m.remove(phys.span);
+        }
+        if let Some(m) = self.checked.get_mut(&phys.backing) {
             m.remove(phys.span);
         }
         // What the watchers were given there is out of date too, through every view.
@@ -1058,6 +1081,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for key in keys {
             self.blocks.remove(&key);
         }
+        self.shadow.unknown(phys);
         self.stale(phys);
     }
 
@@ -1069,6 +1093,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.in_flight.remove(&backing);
         self.fresh.remove(&backing);
         self.on_card.remove(&backing);
+        self.shadow.forget_backing(backing);
+        self.stored.remove(&backing);
+        self.checked.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
         self.watched.remove(&backing);
     }
@@ -1076,7 +1103,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     // --- Copies -------------------------------------------------------------------------
 
     /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
-    /// a GPU write in flight.
+    /// a GPU write in flight; under a write in flight, the bytes the title stored since
+    /// `mem` last put them on the card ([`crate::shadow`]), those alone.
     fn copy_in(&mut self, va: Addr, phys: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
         // What not to copy: in flight, kept on the card, fresh. Its gaps by one sorted
         // sweep (`uncovered`), not a map built piece by piece: the pieces are thousands
@@ -1090,12 +1118,48 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         self.stats.kept_on_card += in_flight;
+        let flight = skip.len();
         skip.extend(self.on_card_parts(phys));
+        // Under a write in flight, where the shadow knows what the card was given (and
+        // nothing was left on the card): compared with the title's bytes below.
+        let mut compare: Vec<Span> = Vec::new();
+        let tracked = if self.shadow.held() == 0 { Vec::new() } else { self.shadow.tracked_parts(phys) };
+        let mut unknown = Vec::new();
+        if !tracked.is_empty() {
+            let mut known = self.shadow.valid_parts(phys);
+            unknown = tracked.iter().flat_map(|&t| crate::span::uncovered(t, &mut known)).collect();
+            if flight != 0 {
+                let mut left = skip[flight..].to_vec();
+                for &f in &skip[..flight] {
+                    for v in self.shadow.valid_parts(PhysSpan::new(phys.backing, f)) {
+                        compare.extend(crate::span::uncovered(v, &mut left));
+                    }
+                }
+                compare = crate::span::merged(&compare);
+                // Not what was compared already with no title write taken since.
+                if let Some(m) = self.checked.get(&phys.backing) {
+                    let mut done: Vec<Span> = m.overlapping(phys.span).into_iter().map(|(s, ())| s).collect();
+                    if !done.is_empty() {
+                        compare = compare.iter().flat_map(|&c| crate::span::uncovered(c, &mut done)).collect();
+                    }
+                }
+            }
+        }
+        if flight != 0 {
+            crate::shadow::note_unknown(in_flight - compare.iter().map(|s| s.len()).sum::<u64>());
+        }
         // Fresh is on the card for every queue: the backend runs every staging's copies on
         // one upload queue, in the order they are staged, and a submission's queue waits for
-        // its copies there.
+        // its copies there. Tracked bytes the shadow does not know yet are copied once
+        // more all the same: only what `mem` itself copied or landed is known.
         if let Some(m) = self.fresh.get(&phys.backing) {
-            skip.extend(m.overlapping(phys.span).into_iter().map(|(s, ())| s));
+            for (s, ()) in m.overlapping(phys.span) {
+                if unknown.is_empty() {
+                    skip.push(s);
+                } else {
+                    skip.extend(crate::span::uncovered(s, &mut unknown));
+                }
+            }
         }
         for part in crate::span::uncovered(phys.span, &mut skip) {
             let piece = PhysSpan::new(phys.backing, part);
@@ -1104,12 +1168,52 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             // Read straight into the staging (a kept buffer: `Buffers`).
             let title = &mut self.title;
             staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out))?;
+            if !tracked.is_empty()
+                && let Some((_, bytes)) = staging.slices().last()
+            {
+                self.shadow.put(piece, bytes);
+            }
             self.ranges
                 .book_mut()
                 .note_copy_in(piece, t.elapsed().as_nanos() as u64);
             self.stats.bytes_in += part.len();
             self.make_fresh(piece);
         }
+        for part in compare {
+            self.copy_in_stored(va + (part.start - phys.span.start), PhysSpan::new(phys.backing, part), staging)?;
+        }
+        Ok(())
+    }
+
+    /// Under a card write in flight: copies the bytes of `piece` (reached at `at`, all
+    /// known to the shadow) that the title stored since `mem` last put them on the card,
+    /// and those alone. The card's copy is the newer one wherever the card wrote, so the
+    /// rest is left to it; the console's CPU stores are visible to later GPU work at
+    /// once, so these cannot wait for the write to land. The write's landing then leaves
+    /// them alone (`stored`): a store there is the title's, whatever the card's copies
+    /// out before and after show.
+    fn copy_in_stored(&mut self, at: Addr, piece: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
+        let t = Instant::now();
+        let mut buf = self.buffers.take(piece.span.len() as usize);
+        let n = piece.span.len() as usize;
+        if let Err(e) = self.title.read(at, piece, &mut buf[..n]) {
+            self.buffers.give(buf);
+            return Err(e);
+        }
+        let runs = self.shadow.stored(piece, &buf[..n]);
+        let mut copied = 0;
+        for &run in &runs {
+            let to = PhysSpan::new(piece.backing, run);
+            let bytes = part_of(&buf, (run.start - piece.span.start) as usize, run.len());
+            staging.push(to, bytes);
+            self.shadow.put(to, bytes);
+            self.stored.entry(piece.backing).or_default().insert(run, ());
+            copied += run.len();
+        }
+        self.buffers.give(buf);
+        self.checked.entry(piece.backing).or_default().insert(piece.span, ());
+        self.stats.bytes_in += copied;
+        crate::shadow::note_compare(piece.span.len(), copied, runs.len() as u64, t.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -1120,6 +1224,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let mut buf = self.buffers.take(buffer_len(&self.title, phys.span.len()));
         self.card.read_back(fence, phys, &mut buf)?;
         let written = self.write_title(phys, &buf);
+        if buf.len() as u64 >= phys.span.len() {
+            self.shadow.put(phys, &buf);
+        }
         self.buffers.give(buf);
         written?;
         // Newer than anything left on the card there.
@@ -1222,7 +1329,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     }
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
-                    let changed = self.card.changed(sub.fence, piece)?;
+                    let mut changed = self.card.changed(sub.fence, piece)?;
+                    // Not what the title stored, and `mem` copied to the card, while it
+                    // was in flight: those bytes are the title's (a copy that ran between
+                    // the card's copies out shows there as a change of the card's).
+                    if let Some(m) = self.stored.get_mut(&target.backing) {
+                        let mut kept: Vec<Span> = m.remove(span).into_iter().map(|(s, ())| s).collect();
+                        if !kept.is_empty() {
+                            let before: u64 = changed.iter().map(|s| s.len()).sum();
+                            changed = changed.iter().flat_map(|&c| crate::span::uncovered(c, &mut kept)).collect();
+                            crate::shadow::note_kept(before - changed.iter().map(|s| s.len()).sum::<u64>());
+                        }
+                    }
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
                     self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
@@ -1378,6 +1496,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for &p in parts {
             self.stats.left_on_card += p.len();
             m.insert(p, ());
+            self.shadow.unknown(PhysSpan::new(backing, p));
         }
         for key in keys_in_order(backing, parts) {
             self.block(key);
@@ -1412,6 +1531,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         let written = self.write_title_parts(Some(fence), over, &buf, parts);
+        if buf.len() as u64 >= over.span.len() && self.shadow.held() != 0 {
+            // What landed is what the card holds there.
+            for &p in parts {
+                let bytes = part_of(&buf, (p.start - over.span.start) as usize, p.len());
+                self.shadow.put(PhysSpan::new(backing, p), bytes);
+            }
+        }
         self.buffers.give(buf);
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
@@ -2070,6 +2196,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if check.is_some() {
             self.check_due = false;
         }
+        // What the card may write is tracked from here on: what this submission copies in
+        // of it is the first the shadow knows.
+        for &(_, phys) in &writes {
+            self.shadow.track(phys);
+        }
         let mut staging = Staging::reusing(sub.fence, self.buffers.take(0));
         for (backing, pieces) in wanted {
             for (span, via) in pieces {
@@ -2109,8 +2240,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .entry(t.backing)
                 .or_default()
                 .insert(t.span, sub.fence);
-            // The card's copy is newer until it lands.
+            // The card's copy is newer until it lands. (What was compared with the shadow
+            // stays compared: this is no write of the title's.)
+            let checked: Vec<Span> = self
+                .checked
+                .get(&t.backing)
+                .map_or_else(Vec::new, |m| m.overlapping(t.span).into_iter().map(|(s, ())| s).collect());
             self.stale(t);
+            if !checked.is_empty() {
+                let m = self.checked.entry(t.backing).or_default();
+                for s in checked {
+                    m.insert(s, ());
+                }
+            }
         }
         let quiet = self.cfg.quiet_epochs;
         let now = self.now();
@@ -2753,6 +2895,117 @@ mod tests {
             } else {
                 assert_eq!(inserts, 1, "one insert for the landing");
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
+            }
+        }
+    }
+
+    /// The console's CPU stores are visible to later GPU work at once, also under a card
+    /// write still in flight that was declared over them (a whole buffer bound for
+    /// writing): the next submission's copy takes the bytes the title stored since `mem`
+    /// last put them on the card, and those alone (the card's output beside them stays);
+    /// the write's landing leaves them alone, and still lands what the card wrote
+    /// elsewhere. Without the shadow, such stores wait for the write to land.
+    #[test]
+    fn a_title_store_under_a_write_in_flight_reaches_the_card_and_survives_its_landing() {
+        for shadow_limit in [Config::DEFAULT.shadow_limit, 0] {
+            let mut m = FakeClassMem::fake(Config {
+                lazy_s: false,
+                shadow_limit,
+                ..Config::default()
+            });
+            m.card_mut().touch_stride = 2;
+            let block = s(0x10 * P, 0x11 * P);
+            let buf = s(block.start, block.start + 0x1000);
+            m.reserve(block).unwrap();
+            m.section_created(1, P).unwrap();
+            m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+            m.set_attrs(
+                block,
+                Attrs {
+                    gpu: GpuAccess::ReadWrite,
+                    ..Attrs::default()
+                },
+            )
+            .unwrap();
+            m.cpu_write(buf, 100).unwrap();
+            m.submit_with_unnamed(
+                &Submission {
+                    fence: Fence(1),
+                    writes: vec![buf],
+                    ..Submission::default()
+                },
+                &[buf],
+            )
+            .unwrap();
+            // The card wrote every other two bytes. The title stores to two it left alone
+            // (2..4), and to two it wrote (0x100..0x102: a store after the card's).
+            let left = s(buf.start + 2, buf.start + 4);
+            let over = s(buf.start + 0x100, buf.start + 0x102);
+            m.cpu_write(left, 200).unwrap();
+            m.cpu_write(over, 201).unwrap();
+            let title = |m: &mut FakeClassMem, at: Span| {
+                let mut out = vec![0; at.len() as usize];
+                assert!(m.read_unfaulting(at.start, &mut out));
+                out
+            };
+            let card = |m: &mut FakeClassMem, at: Span| {
+                let mut out = vec![0; at.len() as usize];
+                let phys = PhysSpan::new(Backing::Section(1), s(at.start - block.start, at.end - block.start));
+                m.card_mut().pages.read(phys, &mut out);
+                out
+            };
+            let card_output = card(&mut m, s(buf.start, buf.start + 2));
+            let before = m.stats();
+            m.submit(&Submission {
+                fence: Fence(2),
+                reads: vec![buf],
+                ..Submission::default()
+            })
+            .unwrap();
+            let copied = m.stats().bytes_in - before.bytes_in;
+            // A reader with no store since copies nothing; a store after it is found.
+            let again = s(buf.start + 0x202, buf.start + 0x204);
+            let mut copied_later = 0;
+            for (fence, store) in [(3, false), (4, true)] {
+                if store {
+                    m.cpu_write(again, 202).unwrap();
+                }
+                let before = m.stats();
+                m.submit(&Submission {
+                    fence: Fence(fence),
+                    reads: vec![buf],
+                    ..Submission::default()
+                })
+                .unwrap();
+                copied_later = m.stats().bytes_in - before.bytes_in;
+                if !store {
+                    assert_eq!(copied_later, 0);
+                }
+            }
+            // (A read of the title's bytes below lands the write in flight, as a CPU read
+            // does: what lands is counted from here.)
+            let before = m.stats();
+            if shadow_limit == 0 {
+                assert_eq!(copied, 0, "as before: nothing under a write in flight");
+                assert_ne!(card(&mut m, left), title(&mut m, left));
+            } else {
+                assert_eq!(copied, 4, "the title's stores, those alone");
+                assert_eq!(copied_later, 2, "a later store alone");
+                assert_eq!(card(&mut m, again), title(&mut m, again));
+                assert_eq!(card(&mut m, left), title(&mut m, left), "the next submission reads the store");
+                assert_eq!(card(&mut m, over), title(&mut m, over));
+                assert_eq!(card(&mut m, s(buf.start, buf.start + 2)), card_output, "the card's output stays on the card");
+            }
+            let (stored_left, stored_over) = (title(&mut m, left), title(&mut m, over));
+            m.retire(Fence(1)).unwrap();
+            assert_eq!(title(&mut m, left), stored_left, "a store beside the card's writes always stayed");
+            assert_eq!(title(&mut m, s(buf.start, buf.start + 2)), card_output, "what the card wrote lands");
+            let landed = m.stats().bytes_out - before.bytes_out;
+            if shadow_limit == 0 {
+                assert_eq!(landed, 0x800);
+            } else {
+                assert_eq!(title(&mut m, over), stored_over, "the landing leaves the title's later store alone");
+                assert_eq!(landed, 0x800 - 2, "and lands the rest of what the card wrote");
             }
         }
     }
