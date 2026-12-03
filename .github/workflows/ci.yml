@@ -1,6 +1,11 @@
 # Tests and lints every pull request on Windows (not pushes to main: every change reaches
 # main through a pull request that already ran this) (CPU only: tests that need
 # a graphics device are gated on VCSTORE_TEST_DEVICE and are run on maintainers' machines).
+#
+# Only the crates a pull request touches, and every crate that depends on them, are
+# tested and linted (.github/scripts/affected.py). A change to the workspace files
+# (Cargo.toml, Cargo.lock, toolchain, .github, tests/) tests everything; a change to
+# documentation alone tests nothing.
 name: CI
 
 on:
@@ -14,9 +19,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Which crates to test: cheap, on Linux.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      shader: ${{ steps.affected.outputs.shader }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Crates the change touches, and their dependents
+        id: affected
+        run: python3 .github/scripts/affected.py "origin/${{ github.base_ref }}"
+
   # Two jobs in parallel: the shader translator's tests (the longest) apart from the rest,
   # so a run takes about as long as the longer of the two instead of their sum.
   test:
+    needs: plan
+    if: needs.plan.outputs.packages != ''
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -26,12 +47,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace
-      - name: Tests (all crates but the shader translator)
-        run: cargo test --workspace --exclude vcs-shader --locked
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests (the affected crates, but the shader translator)
+        run: cargo test ${{ needs.plan.outputs.packages }} --locked
+      - name: Clippy (the affected crates)
+        run: cargo clippy ${{ needs.plan.outputs.packages }} --all-targets --locked -- -D warnings
 
   shader:
+    needs: plan
+    if: needs.plan.outputs.shader == 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -43,3 +66,5 @@ jobs:
           shared-key: shader
       - name: Tests (shader translator)
         run: cargo test -p vcs-shader --locked
+      - name: Clippy (shader translator)
+        run: cargo clippy -p vcs-shader --all-targets --locked -- -D warnings
