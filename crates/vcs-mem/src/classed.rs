@@ -251,6 +251,71 @@ fn keys_in_order(backing: Backing, parts: &[Span]) -> Vec<Key> {
     keys
 }
 
+/// A landing made while other submissions were in flight over its bytes. The card's
+/// stores it brought to title memory may lie between those submissions' copies out
+/// (before and after them), where they show as bytes *they* changed: landed again at
+/// their retire, later, they would go over what the title stored since it was told of
+/// this one. So their landings leave out the bytes that are still what landed here.
+#[derive(Debug)]
+struct LandedLately {
+    /// The submission that landed.
+    by: Fence,
+    /// The last submission taken when it landed: those up to it may hold its stores
+    /// between their copies.
+    upto: Fence,
+    /// The range its runs lie in, the runs (sorted), and the range's bytes as landed.
+    over: PhysSpan,
+    parts: Vec<Span>,
+    bytes: Vec<u8>,
+}
+
+/// Bytes [`LandedLately`] entries may hold in all; past it, landings are not kept (their
+/// bytes may then land twice, as before).
+const LATELY_BYTES: u64 = 64 << 20;
+
+/// Over the run ([`landing_fixes`]).
+static OWN_UNDER_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOT_TWICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATELY_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Over the run: bytes a submission landed at its own retire under a later one that had
+/// taken them over; bytes a landing left out because an earlier submission's landing had
+/// brought them already; landings not kept for that (over [`LATELY_BYTES`]).
+#[must_use]
+pub fn landing_fixes() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
+}
+
+/// `changed` (sorted runs) without the parts that lie in `landed` (sorted runs) and for
+/// which `same` holds: the bytes there are still what an earlier landing brought.
+fn not_landed_already(changed: &[Span], landed: &[Span], mut same: impl FnMut(Span) -> bool) -> Vec<Span> {
+    let mut out = Vec::with_capacity(changed.len());
+    let mut j = 0;
+    for &c in changed {
+        while j < landed.len() && landed[j].end <= c.start {
+            j += 1;
+        }
+        let mut at = c.start;
+        let mut k = j;
+        while k < landed.len() && landed[k].start < c.end {
+            if let Some(x) = landed[k].intersect(c)
+                && same(x)
+            {
+                if x.start > at {
+                    out.push(Span::new(at, x.start));
+                }
+                at = at.max(x.end);
+            }
+            k += 1;
+        }
+        if at < c.end {
+            out.push(Span::new(at, c.end));
+        }
+    }
+    out
+}
+
 /// A submission whose writes are not landed yet.
 #[derive(Clone, Debug)]
 struct Pending {
@@ -261,6 +326,29 @@ struct Pending {
     writes: usize,
     /// How many of the writes the graph named (the rest are unnamed: they land in full).
     named: usize,
+    /// The earlier submissions still in flight whose write bytes this one took over when
+    /// it was submitted (it became their last writer), with the bytes: those land only
+    /// through this one's copies out, when it retires ([`census`]).
+    took: Vec<(Fence, u64)>,
+}
+
+/// A census of write bytes changing hands between submissions in flight, over the run
+/// ([`census`]): `mem` lands a submission's write only where it is still the bytes'
+/// last writer when it retires. Bytes a later submission declared meanwhile are left to
+/// that one, which lands what its own copies out, before and after it, show changed:
+/// the earlier one's stores there land late (at the later one's retire, if they ran
+/// between its copies) or never (if they ran before).
+static TAKEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Lines the census logs over a run.
+const CENSUS_LINES: u64 = 2000;
+static CENSUS_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Over the run: write bytes a later submission took over from one still in flight;
+/// write bytes a retiring submission left to a later one (not landed at its retire);
+/// retirements that left some; landings by a submission that had taken bytes over.
+#[must_use]
+pub fn census() -> [u64; 4] {
+    std::array::from_fn(|i| TAKEN[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// What the mechanisms did.
@@ -368,6 +456,9 @@ pub struct ClassMem<T, C, O> {
     blocks: BTreeMap<Key, Block>,
     /// Bytes the card wrote and `mem` left there: the card's copy is newer.
     on_card: HashMap<Backing, RangeMap<()>>,
+    /// What landed while other submissions were in flight over the same bytes
+    /// ([`LandedLately`]), for their own landings to leave out.
+    landed_lately: Vec<LandedLately>,
     /// Stagings of submissions in flight, in fence order.
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
@@ -423,6 +514,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             fresh: HashMap::new(),
             blocks: BTreeMap::new(),
             on_card: HashMap::new(),
+            landed_lately: Vec::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
             seen: std::array::from_fn(|_| RangeMap::new()),
@@ -1067,6 +1159,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.card
             .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.in_flight.remove(&backing);
+        self.landed_lately.retain(|l| l.over.backing != backing);
         self.fresh.remove(&backing);
         self.on_card.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
@@ -1190,6 +1283,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 break;
             };
             self.passed_alone.remove(&sub.fence);
+            self.census_at_retire(&sub);
+            // What this one landed under later writes: once, however its targets overlap.
+            let mut under_later: Vec<PhysSpan> = Vec::new();
             for (i, &target) in sub.targets.iter().enumerate() {
                 let label = i >= sub.writes;
                 let named = i < sub.named;
@@ -1209,6 +1305,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // changed: the label, which it may never store over, lands now, when
                     // its own queue passed it, and the later one's bytes over it after.
                     self.land_label_under_later(sub.fence, target)?;
+                } else {
+                    // So does what this one's card changed under a later submission's
+                    // write: the title is told of this one now, and the later one lands
+                    // only what lies between its own copies out (this one's stores made
+                    // before them would never land; made between them, only at its retire).
+                    self.land_write_under_later(sub.fence, target, &mut under_later)?;
                 }
                 for span in mine {
                     let piece = PhysSpan::new(target.backing, span);
@@ -1223,6 +1325,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
                     let changed = self.card.changed(sub.fence, piece)?;
+                    let changed = self.without_landed_lately(sub.fence, piece, changed)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
                     self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
@@ -1230,7 +1333,151 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
             self.card.release(sub.fence);
         }
+        // Kept only while a submission that was in flight then is still to land.
+        if !self.landed_lately.is_empty() {
+            let oldest = self.pending.front().map(|p| p.fence);
+            self.landed_lately.retain(|l| oldest.is_some_and(|f| f <= l.upto));
+        }
         Ok(())
+    }
+
+    /// The bytes submission `fence`'s card changed in its write `target` where a later
+    /// submission, still in flight, took the bytes over: landed now, at its own retire
+    /// (they stay the later one's in `in_flight`, which lands what it changed after).
+    fn land_write_under_later(&mut self, fence: Fence, target: PhysSpan, done: &mut Vec<PhysSpan>) -> Result<(), MemError> {
+        let later: Vec<Span> = self
+            .in_flight
+            .get(&target.backing)
+            .map_or_else(Vec::new, |m| {
+                m.overlapping(target.span)
+                    .into_iter()
+                    .filter(|&(_, f)| f > fence)
+                    .map(|(s, _)| s)
+                    .collect()
+            });
+        for span in later {
+            let mut already: Vec<Span> = done.iter().filter(|d| d.backing == target.backing).map(|d| d.span).collect();
+            for span in crate::span::uncovered(span, &mut already) {
+                let piece = PhysSpan::new(target.backing, span);
+                done.push(piece);
+                self.land_changed_under_later(fence, piece)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lands what submission `fence`'s card changed in `piece`, which a later submission
+    /// owns: only its runs' bytes, and not those an earlier landing brought already.
+    fn land_changed_under_later(&mut self, fence: Fence, piece: PhysSpan) -> Result<(), MemError> {
+        let changed = self.card.changed(fence, piece)?;
+        let changed = self.without_landed_lately(fence, piece, changed)?;
+        OWN_UNDER_LATER.fetch_add(changed.iter().map(|s| s.len()).sum(), std::sync::atomic::Ordering::Relaxed);
+        self.land_parts(fence, piece.backing, &changed)
+    }
+
+    /// `changed` (what submission `fence`'s copies out show changed in `piece`) without
+    /// the bytes an earlier landing brought to title memory while `fence` was in flight
+    /// and that are still what it brought ([`LandedLately`]): another submission's
+    /// stores between this one's copies, landed in their time.
+    fn without_landed_lately(&mut self, fence: Fence, piece: PhysSpan, mut changed: Vec<Span>) -> Result<Vec<Span>, MemError> {
+        if changed.is_empty() || self.landed_lately.is_empty() {
+            return Ok(changed);
+        }
+        for i in 0..self.landed_lately.len() {
+            let l = &self.landed_lately[i];
+            if l.by == fence || fence > l.upto || l.over.backing != piece.backing {
+                continue;
+            }
+            let Some(both) = l.over.span.intersect(piece.span) else { continue };
+            // This one's bytes there as it left them, read once.
+            let mut after = self.buffers.take(both.len() as usize);
+            if let Err(e) = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]) {
+                self.buffers.give(after);
+                return Err(e);
+            }
+            let l = &self.landed_lately[i];
+            let before: u64 = changed.iter().map(|s| s.len()).sum();
+            let kept = not_landed_already(&changed, &l.parts, |x| {
+                let Some(x) = x.intersect(both) else { return false };
+                let mine = (x.start - both.start) as usize..(x.end - both.start) as usize;
+                let theirs = (x.start - l.over.span.start) as usize..(x.end - l.over.span.start) as usize;
+                matches!((after.get(mine), l.bytes.get(theirs)), (Some(a), Some(b)) if a == b)
+            });
+            NOT_TWICE.fetch_add(before - kept.iter().map(|s| s.len()).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+            changed = kept;
+            self.buffers.give(after);
+            if changed.is_empty() {
+                break;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Keeps what just landed (`parts` of `over`, `buf` its bytes) if other submissions
+    /// are in flight over it: their landings leave those bytes out ([`LandedLately`]).
+    fn note_landed(&mut self, fence: Fence, over: PhysSpan, parts: &[Span], buf: &[u8]) {
+        let n = over.span.len() as usize;
+        if buf.len() < n || !self.pending.iter().any(|p| p.fence != fence && p.targets[..p.writes].iter().any(|t| t.overlaps(over))) {
+            return;
+        }
+        let held: u64 = self.landed_lately.iter().map(|l| l.bytes.len() as u64).sum();
+        if held + n as u64 > LATELY_BYTES {
+            LATELY_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.landed_lately.push(LandedLately {
+            by: fence,
+            upto: self.submitted,
+            over,
+            parts: parts.to_vec(),
+            bytes: buf[..n].to_vec(),
+        });
+    }
+
+    /// The census of a retiring submission ([`census`]): the write bytes it leaves to a
+    /// later submission (not landed now), and the earlier submissions whose bytes it took
+    /// over and now lands through its own copies out, with whether each had retired
+    /// already (its title-visible completion came before this landing). Counted; the
+    /// first [`CENSUS_LINES`] such retirements are logged while `VCSTORE_TRACE_ADDR` is on.
+    fn census_at_retire(&mut self, sub: &Pending) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut left = 0u64;
+        let mut to: Vec<Fence> = Vec::new();
+        for &target in &sub.targets[..sub.writes] {
+            if let Some(m) = self.in_flight.get(&target.backing) {
+                for (s, f) in m.overlapping(target.span) {
+                    if f != sub.fence {
+                        left += s.len();
+                        if !to.contains(&f) {
+                            to.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        if left != 0 {
+            TAKEN[1].fetch_add(left, Relaxed);
+            TAKEN[2].fetch_add(1, Relaxed);
+        }
+        if !sub.took.is_empty() {
+            TAKEN[3].fetch_add(1, Relaxed);
+        }
+        if (left == 0 && sub.took.is_empty()) || !crate::traced::on() || CENSUS_SAID.fetch_add(1, Relaxed) >= CENSUS_LINES {
+            return;
+        }
+        // Of those it took over: retired before this landing (no longer pending)?
+        let carried: Vec<(u64, u64, bool)> = sub
+            .took
+            .iter()
+            .map(|&(f, bytes)| (f.0, bytes, !self.pending.iter().any(|p| p.fence == f)))
+            .collect();
+        tracing::info!(
+            fence = sub.fence.0,
+            left_to_later_bytes = left,
+            left_to = ?to.iter().map(|f| f.0).collect::<Vec<_>>(),
+            carried = ?carried,
+            "landing census: write bytes left to a later submission, and earlier ones' bytes this one lands (fence, bytes, retired before this landing)"
+        );
     }
 
     /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
@@ -1412,6 +1659,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         let written = self.write_title_parts(Some(fence), over, &buf, parts);
+        self.note_landed(fence, over, parts, &buf);
         self.buffers.give(buf);
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
@@ -2104,6 +2352,22 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .copied()
             .chain(labels.iter().map(|l| l.0))
             .collect();
+        // Whose bytes this one takes over: earlier writers still in flight ([`census`]).
+        let mut took: Vec<(Fence, u64)> = Vec::new();
+        for &t in &card_sub.writes {
+            if let Some(m) = self.in_flight.get(&t.backing) {
+                for (s, f) in m.overlapping(t.span) {
+                    if f == sub.fence {
+                        continue;
+                    }
+                    match took.iter_mut().find(|e| e.0 == f) {
+                        Some(e) => e.1 += s.len(),
+                        None => took.push((f, s.len())),
+                    }
+                }
+            }
+        }
+        TAKEN[0].fetch_add(took.iter().map(|e| e.1).sum(), std::sync::atomic::Ordering::Relaxed);
         for &t in &targets {
             self.in_flight
                 .entry(t.backing)
@@ -2160,6 +2424,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             targets,
             writes: card_sub.writes.len(),
             named,
+            took,
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
@@ -2755,6 +3020,74 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// A submission lands what its card changed at its own retire, also where a later
+    /// submission still in flight declared the same range and took its bytes over (the
+    /// title is told of the first one then; the later one lands only what lies between
+    /// its own copies out). The census counts the bytes changing hands.
+    #[test]
+    fn a_write_lands_at_its_own_retire_under_a_later_write_in_flight() {
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        let before = census();
+        let card = |m: &mut FakeClassMem| {
+            let mut out = vec![0; 0x1000];
+            m.card_mut().pages.read(PhysSpan::new(Backing::Section(1), s(0, 0x1000)), &mut out);
+            out
+        };
+        let mut outputs = Vec::new();
+        for fence in [1, 2] {
+            m.submit_with_unnamed(
+                &Submission {
+                    fence: Fence(fence),
+                    writes: vec![buf],
+                    ..Submission::default()
+                },
+                &[buf],
+            )
+            .unwrap();
+            outputs.push(card(&mut m));
+        }
+        assert_ne!(outputs[0], outputs[1], "each wrote its own bytes");
+        let landed = m.stats().bytes_out;
+        m.retire_one(Fence(1)).unwrap();
+        assert_eq!(m.stats().bytes_out - landed, 0x1000, "the first lands its bytes at its own retire");
+        let mut title = vec![0; 0x1000];
+        // (Read past the write still in flight: the title's own bytes, as a load sees them.)
+        m.title_mut().read(buf.start, PhysSpan::new(Backing::Section(1), s(0, 0x1000)), &mut title).unwrap();
+        assert_eq!(title, outputs[0], "what the title is told of is in its memory");
+        let now = census();
+        // (Counted over the process: other tests may add to them meanwhile.)
+        assert!(now[0] - before[0] >= 0x1000, "taken over at the second's submit");
+        assert!(now[1] - before[1] >= 0x1000 && now[2] > before[2], "under the second at the first's retire");
+        m.retire_one(Fence(2)).unwrap();
+        assert!(census()[3] > before[3]);
+        m.title_mut().read(buf.start, PhysSpan::new(Backing::Section(1), s(0, 0x1000)), &mut title).unwrap();
+        assert_eq!(title, outputs[1], "then the second's, which it wrote after");
+    }
+
+    /// A landing leaves out the bytes an earlier landing brought while it was in flight
+    /// and that are still those: only where its own bytes differ does it land.
+    #[test]
+    fn a_landing_leaves_out_what_an_earlier_one_brought() {
+        let changed = [s(0, 8), s(16, 32), s(40, 48)];
+        let landed = [s(4, 20), s(44, 60)];
+        // Nothing the same: all of it lands.
+        assert_eq!(not_landed_already(&changed, &landed, |_| false), changed);
+        // All the same where they overlap: only the rest lands.
+        assert_eq!(not_landed_already(&changed, &landed, |_| true), [s(0, 4), s(20, 32), s(40, 44)]);
+        // The same in one place only.
+        assert_eq!(not_landed_already(&changed, &landed, |x| x == s(16, 20)), [s(0, 8), s(20, 32), s(40, 48)]);
+        assert_eq!(not_landed_already(&changed, &[], |_| true), changed);
     }
 
     /// As above, on a card that reads back only the bytes it changed (the device's card

@@ -446,6 +446,25 @@ impl FrameThread {
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
                         }
+                        let [taken, left, retires_leaving, landings_carrying] = vcs_mem::classed::census();
+                        if taken > 0 {
+                            tracing::info!(
+                                taken_over_mib = taken >> 20,
+                                left_to_later_mib = left >> 20,
+                                retires_leaving,
+                                landings_carrying,
+                                "landing census: write bytes a later submission took over from one in flight, and bytes left to a later one at retire (whole run)"
+                            );
+                        }
+                        let [own_under_later, not_twice, not_kept] = vcs_mem::classed::landing_fixes();
+                        if own_under_later + not_twice + not_kept > 0 {
+                            tracing::info!(
+                                own_under_later_bytes = own_under_later,
+                                not_landed_twice_bytes = not_twice,
+                                landings_not_kept = not_kept,
+                                "landings: bytes landed at their own retire under a later write, and bytes left out because an earlier landing had brought them (whole run)"
+                            );
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");
