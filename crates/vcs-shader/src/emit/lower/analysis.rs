@@ -450,9 +450,20 @@ pub(super) fn lane_uniform(
     ordered_lds: bool,
     unstable: &HashSet<(usize, usize)>,
 ) -> HashSet<Value> {
+    lane_uniform_with(p, st, all, ordered_lds, unstable, uniform_loads_on())
+}
+
+/// [`lane_uniform`], with buffer loads from such addresses counted (`loads`) or not.
+fn lane_uniform_with(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    ordered_lds: bool,
+    unstable: &HashSet<(usize, usize)>,
+    loads: bool,
+) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut same: HashSet<Value> = HashSet::new();
-    let loads = uniform_loads_on();
     let writes = |inst: &Inst| {
         matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
             && (inst.name().contains("store") || inst.name().contains("atomic"))
@@ -628,6 +639,55 @@ pub(super) fn lane_uniform(
     same
 }
 
+/// Values a `v_readfirstlane_b32` reads in place, as the first lane of the console's whole wave
+/// of 64 (issue #172): those [`lane_uniform`] finds the same in every lane, counting buffer
+/// loads from such addresses (a first-lane read of one was always taken per host wave; this
+/// keeps it so). `ordered_lds`: LDS reads from such addresses too, where the two host waves
+/// keep the console's order of LDS accesses.
+pub(super) fn first_lane_alike(
+    p: &Program,
+    st: &Structured,
+    ordered_lds: bool,
+    unstable: &HashSet<(usize, usize)>,
+) -> HashSet<Value> {
+    let all = all_lane_blocks(st).unwrap_or_else(|| vec![false; p.blocks.len()]);
+    lane_uniform_with(p, st, &all, ordered_lds, unstable, true)
+}
+
+/// Whether a console wave64 program reads the first lane of a value that may differ between
+/// lanes (`v_readfirstlane_b32`, not a waterfall loop's read of a descriptor dword, which each
+/// lane takes as its own): on a host of 32-lane waves that lane may be in the other host wave
+/// (issue #172), so the program crosses halves. Each host wave reading its own first lane
+/// differs from the console wherever the value does. A first-lane read of a value every lane
+/// holds alike ([`first_lane_alike`]) does not cross: the cheap path, no exchange.
+pub(super) fn first_lane_varies(
+    p: &Program,
+    st: &Structured,
+    waterfall: &[Value],
+    ordered_lds: bool,
+    unstable: &HashSet<(usize, usize)>,
+) -> bool {
+    let reads: Vec<Value> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_readfirstlane_b32")
+        .filter(|i| !i.writes.first().is_some_and(|w| waterfall.contains(&w.1)))
+        .filter_map(|i| match &i.fields {
+            Fields::Valu(v) => match v.src.first() {
+                Some(&Operand::Vector { reg, .. }) => i.read(Reg::V(reg)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if reads.is_empty() {
+        return false;
+    }
+    let alike = first_lane_alike(p, st, ordered_lds, unstable);
+    reads.iter().any(|x| !alike.contains(x))
+}
+
 /// `VCSTORE_UNIFORM_LOADS=1`: [`lane_uniform`] also takes what a buffer load reads from an
 /// address made of values every lane holds alike, so a `v_readfirstlane` of it needs no exchange
 /// of the two host waves (an LDS store and load between two group barriers). Only where every
@@ -638,6 +698,10 @@ fn uniform_loads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VCSTORE_UNIFORM_LOADS").is_some_and(|v| v == "1"))
 }
+
+/// [`wave_local`]'s refusal of a first-lane read of a value that may differ between lanes: the
+/// console reads the first lane of all 64, which may be in the other host wave.
+pub(in crate::emit) const FIRST_LANE_VARYING: Why = "a first-lane read of a value that differs between lanes";
 
 /// What a register value holds, for [`wave_local`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,9 +729,13 @@ enum Wave {
 /// say) and is refused, with the offset and what was found.
 /// Lane masks read as numbers by other instructions and lane reads outside whole-wave sections
 /// are stopped by the lowering itself.
-// shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
-// host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
-// the only mix of old and new lanes that is looked at.
+// A `v_readfirstlane` reads the first lane of the console's 64: each host wave on its own would
+// read its own half's first lane, so one of a value that may differ between lanes is refused
+// ([`FIRST_LANE_VARYING`]), and the program goes on to the forms where the halves exchange.
+// Only a value every lane holds alike ([`first_lane_alike`]: the same in both halves) or what the
+// idiom's own reservation returned (each half reserved its own slots) is read in place.
+// shortcut: a guarded write of a plain value over a wave-dependent one is the only mix of old
+// and new lanes that is looked at.
 pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
     use crate::emit::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
@@ -685,6 +753,9 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
             kind.insert(v, k);
         }
     }
+    // values every lane holds alike, so both halves' first lanes hold the console's (no LDS
+    // reads: each host wave reads LDS at its own time here)
+    let alike = first_lane_alike(p, st, false, &HashSet::new());
     let wild = |k: Wave| !matches!(k, Wave::Plain | Wave::Base);
     let why = |k: Wave| match k {
         Wave::First => FIRST,
@@ -740,6 +811,12 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
             }
         }
         let w = kinds.iter().copied().find(|&k| wild(k)).unwrap_or(Wave::Mixed);
+        if name == "v_readfirstlane_b32"
+            && let (Some(&Operand::Vector { reg, .. }), Some(Wave::Plain)) = (ops.first(), kinds.first())
+            && !inst.read(Reg::V(reg)).is_some_and(|x| alike.contains(&x))
+        {
+            return Err(FIRST_LANE_VARYING);
+        }
         let sum = |k: Wave| k == Wave::Total(Op::AddU);
         let is_mask = |o: &Operand| {
             val(o).is_some_and(|v| st.masks.contains_key(&v) || st.highs.contains_key(&v))
