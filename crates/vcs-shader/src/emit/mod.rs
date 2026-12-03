@@ -4436,10 +4436,15 @@ mod tests {
             l
         };
         let (before, after) = (lowered(false), lowered(true));
+        // Both also read the table of strides: the store through the table's
+        // raw UAV adds its view's bias (#188).
+        let strides = super::SLOT_TABLE_STRIDES;
         assert_eq!(before.root_cbvs, vec![0]);
-        assert!(before.root_srvs.is_empty());
+        assert_eq!(before.root_srvs, vec![strides]);
         assert!(after.root_cbvs.is_empty());
-        assert_eq!(after.root_srvs, vec![0]);
+        let mut srvs = after.root_srvs.clone();
+        srvs.sort_unstable();
+        assert_eq!(srvs, vec![0, strides]);
 
         let data: Vec<u32> = (0..16u32).map(|i| 0x0202_0202u32.wrapping_mul(i + 5) ^ 0x3000_0000).collect();
         let want: Vec<u32> = data[4..8].to_vec();

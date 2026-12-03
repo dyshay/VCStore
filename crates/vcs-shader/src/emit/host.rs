@@ -1294,6 +1294,21 @@ pub fn strides_of(views: &[View]) -> Vec<u32> {
     words
 }
 
+/// The root parameter [`Host::compute_pipeline`] gives `shader`'s root view
+/// at `slot` (`kind` 0 CBV, 1 SRV, 2 UAV): after the user data, by slot then
+/// kind. Tests bind by it, not by a count that moves when the translation asks
+/// for one more of its own views (the table of strides, say).
+#[cfg(test)]
+pub fn root_param(shader: &HostShader, slot: u8, kind: u8) -> u32 {
+    let mut views: Vec<(u8, u8)> = shader.root_cbvs.iter().map(|&r| (r, 0)).collect();
+    views.extend(shader.root_srvs.iter().map(|&r| (r, 1)));
+    views.extend(shader.root_uavs.iter().map(|&r| (r, 2)));
+    views.sort_unstable();
+    views.dedup();
+    let at = views.iter().position(|&v| v == (slot, kind));
+    1 + at.unwrap_or_else(|| panic!("no root view {kind} at {slot}: {views:?}")) as u32
+}
+
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
 /// the sampler heap, and the group counts.
 #[cfg(test)]

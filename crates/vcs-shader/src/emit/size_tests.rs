@@ -196,7 +196,11 @@ fn guest_address_from_a_computed_heap_slot() {
     assert!(build(&two_offsets(4), (4, 0)).is_err());
     let one_term = build(&program(5, 0xffff, &[]), (4, 0)).expect("address read translates");
     let two_terms = build(&two_offsets(5), (4, 0)).expect("two aligned offsets translate");
-    assert_eq!(one_term.root_srvs, [super::SLOT_VIEW_ADDRESSES]);
+    // The addresses by slot, and the table of strides: the result's store
+    // through the table's raw UAV adds its view's bias (#188).
+    let mut srvs = one_term.root_srvs.clone();
+    srvs.sort_unstable();
+    assert_eq!(srvs, [super::SLOT_VIEW_ADDRESSES, super::SLOT_TABLE_STRIDES]);
     assert_eq!(two_terms.root_srvs, one_term.root_srvs);
     let addresses = [0x0000_0123_8910_ab00u64, 0x0000_0034_abcd_ef00, 0x0000_0056_7812_3400];
     let table: Vec<u32> = [3, addresses[0], addresses[1], addresses[2], 0]
@@ -216,7 +220,7 @@ fn guest_address_from_a_computed_heap_slot() {
                 let dispatch = Dispatch {
                     roots: vec![
                         (0, Root::Constants(vec![0; shader.user_data_dwords() as usize])),
-                        (1, Root::View { srv: true, data: table.clone() }),
+                        (super::host::root_param(shader, super::SLOT_VIEW_ADDRESSES, 1), Root::View { srv: true, data: table.clone() }),
                     ],
                     views: &views,
                     samplers: &[],
