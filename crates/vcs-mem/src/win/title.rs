@@ -801,7 +801,8 @@ mod tests {
     impl Drop for TestSection {
         fn drop(&mut self) {
             for &v in &self.views {
-                // SAFETY: views of ours (one already gone is refused).
+                // SAFETY: views of ours, still mapped (a test that unmaps one takes it out
+                // of `views`: its address may be another test's view by now).
                 unsafe { UnmapViewOfFile(v as *const c_void) };
             }
             // SAFETY: ours.
@@ -927,7 +928,7 @@ mod tests {
     fn a_section_freed_mid_landing_waits_for_its_copies() {
         const ID: u64 = 0x7a_0003;
         const RUNS: u64 = 4_000;
-        let s = TestSection::new(4, 2);
+        let mut s = TestSection::new(4, 2);
         let (window, title) = (s.views[0], s.views[1]);
         let (tx, rx) = std::sync::mpsc::channel();
         let w = std::sync::Arc::new(TestWindow {
@@ -952,7 +953,11 @@ mod tests {
         let (offsets, _) = scattered(RUNS, 4 * OS_PAGE);
         let value = [0x77u8];
         ProcessTitle.write_runs(&runs_at(ID, title, &offsets, &value)).unwrap();
-        assert_eq!(freer.join().unwrap(), RUNS, "the window went only after the landing's copies");
+        let calls = freer.join().unwrap();
+        // Unmapped: not again when the section drops (another test may have a view there
+        // by then; unmapping it took that test's memory away under it).
+        s.views.retain(|&v| v != window);
+        assert_eq!(calls, RUNS, "the window went only after the landing's copies");
         let all = read_back(title, (4 * OS_PAGE) as usize);
         assert!(offsets.iter().all(|&o| all[o as usize] == 0x77));
         // The window is gone: the next landing takes the title's view.
