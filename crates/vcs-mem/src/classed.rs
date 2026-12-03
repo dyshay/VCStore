@@ -63,6 +63,19 @@ use crate::replay::Harness;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
+/// Submissions whose copy waited for card writes in flight ([`Config::settle_before_copy`]),
+/// and the time waiting and landing, over the run.
+static SETTLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETTLE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`Config::settle_before_copy`]: submissions that waited for card writes in flight
+/// before their copy, and the nanoseconds it took, over the run.
+#[must_use]
+pub fn settles() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SETTLES.load(Relaxed), SETTLE_NANOS.load(Relaxed))
+}
+
 /// Bytes of a page of the host's protections (a guard covers whole pages).
 const OS_PAGE_BYTES: u64 = 0x1000;
 
@@ -102,6 +115,16 @@ pub struct Config {
     /// depends on how the card's writes were cut, so tests that compare two cuttings
     /// turn it off.
     pub fresh_by_compare: bool,
+    /// For measuring only, off by default (`VCSTORE_SETTLE_BEFORE_COPY=1` in the game):
+    /// before a submission's copy to the card, every card write still in flight over the
+    /// bytes it reads or writes is waited for and landed. A declared write names what
+    /// the card *may* write (a whole buffer at times), and while it is in flight the
+    /// copy leaves all of it out, the title's stores to the bytes the card does not
+    /// touch among them; with this, the copy sees the card's bytes landed and the
+    /// title's stores, as the console's GPU does. It waits for the card on the
+    /// submitting thread at every such submission (and for good if that write's queue
+    /// waits for the title's CPU): it shows what those stale bytes cost, it is no fix.
+    pub settle_before_copy: bool,
 }
 
 impl Config {
@@ -113,6 +136,7 @@ impl Config {
         keep_hot: true,
         check_every: 0,
         fresh_by_compare: true,
+        settle_before_copy: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -2025,6 +2049,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             return Err(MemError::Locked(phys.span));
         }
 
+        if self.cfg.settle_before_copy {
+            // Measuring only ([`Config::settle_before_copy`]): the card writes in flight
+            // over what this submission names land first. One a lock holds stays in
+            // flight, and its bytes are left out of the copy as without the switch.
+            let under: Vec<(Span, PhysSpan)> =
+                reads.iter().chain(&writes).copied().filter(|&(_, p)| self.in_flight_over(p)).collect();
+            if !under.is_empty() {
+                let t = Instant::now();
+                match self.settle_pieces(&under) {
+                    Ok(()) | Err(MemError::Locked(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                SETTLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SETTLE_NANOS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
         let mut views: Vec<(Span, PhysSpan)> = reads.iter().chain(&writes).copied().collect();
         for (label, &(phys, _)) in sub.labels.iter().zip(&labels) {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
@@ -2753,6 +2794,79 @@ mod tests {
             } else {
                 assert_eq!(inserts, 1, "one insert for the landing");
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
+            }
+        }
+    }
+
+    /// [`Config::settle_before_copy`] (measuring only): a submission that reads under a
+    /// declared card write still in flight has that write landed first, so its copy
+    /// takes the title's stores to the bytes the card left alone, and the card's bytes
+    /// are in title memory. Without it, the copy leaves the whole declared range out.
+    #[test]
+    fn settling_before_the_copy_shows_the_card_the_title_s_stores_under_a_write_in_flight() {
+        for settle_before_copy in [true, false] {
+            let mut m = FakeClassMem::fake(Config {
+                lazy_s: false,
+                settle_before_copy,
+                ..Config::default()
+            });
+            m.card_mut().touch_stride = 2;
+            let block = s(0x10 * P, 0x11 * P);
+            let buf = s(block.start, block.start + 0x1000);
+            m.reserve(block).unwrap();
+            m.section_created(1, P).unwrap();
+            m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+            m.set_attrs(
+                block,
+                Attrs {
+                    gpu: GpuAccess::ReadWrite,
+                    ..Attrs::default()
+                },
+            )
+            .unwrap();
+            m.cpu_write(buf, 100).unwrap();
+            m.submit_with_unnamed(
+                &Submission {
+                    fence: Fence(1),
+                    writes: vec![buf],
+                    ..Submission::default()
+                },
+                &[buf],
+            )
+            .unwrap();
+            // The card wrote every other two bytes; the title stores to two it left alone.
+            let left = s(buf.start + 2, buf.start + 4);
+            m.cpu_write(left, 200).unwrap();
+            let card = |m: &mut FakeClassMem, at: Span| {
+                let mut out = vec![0; at.len() as usize];
+                let phys = PhysSpan::new(Backing::Section(1), s(at.start - block.start, at.end - block.start));
+                m.card_mut().pages.read(phys, &mut out);
+                out
+            };
+            let card_output = card(&mut m, s(buf.start, buf.start + 2));
+            let before = m.stats();
+            m.submit(&Submission {
+                fence: Fence(2),
+                reads: vec![buf],
+                ..Submission::default()
+            })
+            .unwrap();
+            let st = m.stats();
+            assert_eq!(st.bytes_out - before.bytes_out, if settle_before_copy { 0x800 } else { 0 }, "landed before the copy");
+            assert_eq!(m.card_mut().passed(), Fence(u64::from(settle_before_copy)), "the write was waited for");
+            // (Reading the title's bytes lands the write in flight: only now.)
+            let mut stored = [0u8; 2];
+            assert!(m.read_unfaulting(left.start, &mut stored));
+            if settle_before_copy {
+                assert!(st.bytes_in > before.bytes_in);
+                assert_eq!(card(&mut m, left), stored, "the next submission reads the title's store");
+                assert_eq!(card(&mut m, s(buf.start, buf.start + 2)), card_output, "beside what the card wrote");
+                let mut landed = [0u8; 2];
+                assert!(m.read_unfaulting(buf.start, &mut landed));
+                assert_eq!(landed.to_vec(), card_output, "which is in title memory");
+            } else {
+                assert_eq!(st.bytes_in, before.bytes_in, "the declared range is left out");
+                assert_ne!(card(&mut m, left), stored);
             }
         }
     }

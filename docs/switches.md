@@ -40,6 +40,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## Memory model, graph and back end
 
 - `VCSTORE_FAULT_OPENS_BLOCK` — off, being measured. A guard fault opens the rest of its 64 KiB block, so a block written in full faults once (`vcs-mem/src/win/handler.rs`).
+- `VCSTORE_SETTLE_BEFORE_COPY` — off. `1`: measuring only, not a fix. Before a submission's copy to the card, every card write still in flight over the bytes it reads or writes is waited for and landed, so the copy takes the title's stores under a declared write (which names what the card may write, a whole buffer at times) instead of leaving the whole declared range out. Stalls the submitting thread on the card at each such submission, and for good if that write's queue waits for the title's CPU; the 5-second line counts the submissions that waited and the time (`vcstore/src/core.rs`, `vcs-mem/src/classed.rs`).
 - `VCSTORE_TRACE_ADDR` — off. `<address>:<bytes>`: follow every GPU-side write of those bytes from its list call to what a CPU load sees; an encoded work's line names the declared spans that reach them (named, unnamed, and the buffers of table entries its programs write through) (`vcs-mem/src/traced.rs`, `vcs-gpu-front/src/build.rs`, `vcs-gpu-back/src/lander.rs`).
 - `VCSTORE_TRACE` — none. A recorded memory trace for `bench replay-trace` and the ignored replay test (`bench/src/replay_trace.rs`, `vcs-mem/tests/versions.rs`).
 - `VCSTORE_LABEL_FENCE` — off. The graph follows label waits it can evaluate instead of the CPU path (`vcs-graph/src/runner.rs`).

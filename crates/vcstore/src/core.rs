@@ -76,7 +76,15 @@ fn mem_config() -> vcs_mem::Config {
     if check_every > 0 {
         tracing::info!(check_every, "mem: the card's copy checked against the title's every N submissions (VCSTORE_MEM_CHECK_EVERY)");
     }
-    vcs_mem::Config { check_every, ..vcs_mem::Config::default() }
+    // VCSTORE_SETTLE_BEFORE_COPY=1 (off by default; measuring only): before a submission's
+    // copy to the card, the card writes still in flight over the bytes it names are waited
+    // for and landed (`vcs_mem::Config::settle_before_copy`). It stalls the submitting
+    // thread on the card, and for good if such a write's queue waits for the title's CPU.
+    let settle_before_copy = std::env::var("VCSTORE_SETTLE_BEFORE_COPY").is_ok_and(|v| v == "1");
+    if settle_before_copy {
+        tracing::info!("mem: card writes in flight are landed before each copy that names their bytes (VCSTORE_SETTLE_BEFORE_COPY; measuring only)");
+    }
+    vcs_mem::Config { check_every, settle_before_copy, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -445,6 +453,14 @@ impl FrameThread {
                         let sigs = vcs_gpu_front::indirect::signature_counts();
                         if !sigs.is_empty() {
                             tracing::info!("{sigs}");
+                        }
+                        let (settles, settle_ns) = vcs_mem::classed::settles();
+                        if settles > 0 {
+                            tracing::info!(
+                                submissions = settles,
+                                ms = settle_ns / 1_000_000,
+                                "settle before copy: submissions that waited for card writes in flight over their bytes (whole run; VCSTORE_SETTLE_BEFORE_COPY)"
+                            );
                         }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
