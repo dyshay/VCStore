@@ -39,6 +39,9 @@ queue.rs, list.rs, fence.rs, descriptor.rs, resource.rs and frame.rs, as
 each of its files names on its first line. It takes one file of VIctory's
 victory-gpu: dxgi.rs (the DXGI device, adapter and output the device hands
 out), as crates/vcs-device/src/dxgi.rs.
+vcs-mem takes the plain copy that fails instead of faulting of VIctory's
+victory-gpu safecopy.rs (its copy routine and failing exit), as
+crates/vcs-mem/src/win/safecopy.rs.
 
 VIctory authors, as named in the git history of the taken paths
 (commit authors and Co-authored-by trailers; AI assistants left out):
@@ -80,7 +83,7 @@ VIctory authors, as named in the git history of the taken paths
   mgunes1311-lab, Michael Strassburger, mikan123pro, mikey, mint17,
   Mit1123, mizzied, MMaddoux, moe-miau, mstrmoos, Mumogg, nathanbzrr,
   Nazzgy, NemesisDawn, nidea1, nino-exe, Nixitov, noahp, Noname0202,
-  Nosheboo, Nostyxx, NotADonky43, notquiteog, nyxctura, oddiums, Ondra97,
+  Nosheboo, Nostyxx, NotADonky43, notquiteog, nyxctura, oddiums, OGShotz, Ondra97,
   P2GR, Pedro Castro, Pedro Fortunato, pes7, pgm1207, pharos-off, Pietro,
   psttt432454, PsyloZ, qlfu, quaternion, r4., raffclar, RanoGames,
   RB-404, readmet3xt-lab, regiumlepidi, remijn, Richard, RVZO6,

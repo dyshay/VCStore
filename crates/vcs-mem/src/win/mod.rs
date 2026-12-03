@@ -12,6 +12,9 @@
 //!   the handler with no lock.
 //! - [`window`]: the sections' own writable views, registered by the HLE, through which
 //!   landings into section bytes go with plain copies.
+//! - `safecopy`: a plain copy into title memory that fails instead of faulting (its
+//!   faults go to its failing exit, in [`handler`]), for landings with
+//!   `VCSTORE_BULK_LANDING=1`.
 //! - [`ring`]: the last protection and table changes of ours, dumped for a page when the
 //!   handler passes a fault there on.
 
@@ -19,6 +22,8 @@ pub mod gap;
 pub mod guards;
 pub mod handler;
 pub mod ring;
+#[cfg(target_arch = "x86_64")]
+mod safecopy;
 pub mod table;
 pub mod title;
 pub mod window;

@@ -504,6 +504,26 @@ impl FrameThread {
                         // The longest hold of mem's lock in the last 5 s, and where.
                         let (held, longest, at) = vcs_mem::shared::holds::take();
                         tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
+                        // Landings (card bytes into title memory, under mem's lock): runs,
+                        // pages and bytes written, the system calls they took, and their
+                        // time (#152; `VCSTORE_BULK_LANDING` writes runs with plain stores).
+                        let landed = vcs_mem::landing::take();
+                        if landed.lands > 0 {
+                            tracing::info!(
+                                lands = landed.lands,
+                                runs = landed.runs,
+                                pages = landed.pages,
+                                bytes = landed.bytes,
+                                syscalls = landed.syscalls(),
+                                os_writes = landed.os_writes,
+                                protects = landed.protects,
+                                os_questions = landed.slow_queries,
+                                plain_runs = landed.plain_runs,
+                                window_runs = landed.window_runs,
+                                land_ms = landed.ns / 1_000_000,
+                                "landing in the last 5 s"
+                            );
+                        }
                         let g = vcs_mem::win::guard_stats::take();
                         tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, "guards in the last 5 s");
                         // The title's DirectStorage reads: enqueued, finished, still pending,

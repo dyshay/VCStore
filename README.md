@@ -45,6 +45,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 - Verify stencil-plane clears in a debug-layer loading run.
 - A boot with the title's own memory figures (#138): the `the title asks how much memory it uses` line, its use against its 13,312 MiB beside our process's commit.
 - Measure the directory of title memory by address and the heap's table of strides in a boot; then read the fault notes back.
+- Measure `VCSTORE_BULK_LANDING` (landings with plain stores, not a system call per run, #152) in the heavy scene: frames, mem's lock, `landing in the last 5 s`.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
 - Dispatches past 65,535 groups in a dimension now run as several (direct ones, and

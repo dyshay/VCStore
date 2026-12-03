@@ -461,6 +461,9 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 lands = d.lands,
                 bytes = d.bytes,
                 land_ms = d.ns / 1_000_000,
+                runs = d.runs,
+                pages = d.pages,
+                syscalls = d.syscalls(),
                 page_by_page = d.slow_pages,
                 os_questions = d.slow_queries,
                 opening_waits = d.opening_waits,
@@ -497,7 +500,10 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         if d.ns >= 100_000_000 || d.slow_pages >= 1000 {
             tracing::info!(
                 lands = d.lands,
+                runs = d.runs,
+                pages = d.pages,
                 bytes = d.bytes,
+                syscalls = d.syscalls(),
                 land_ms = d.ns / 1_000_000,
                 page_by_page = d.slow_pages,
                 opening_waits = d.opening_waits,

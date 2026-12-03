@@ -1,6 +1,10 @@
 //! The fault handler: one vectored exception handler for `mem`'s guards and for the gaps
 //! of mapping changes.
 //!
+//! First, a fault inside `mem`'s own plain copy into title memory
+//! ([`super::safecopy`], a landing with `VCSTORE_BULK_LANDING=1`) goes to the copy's
+//! failing exit, whatever the page is: the landing then writes the rest the old way.
+//!
 //! On an access violation at an address:
 //!
 //! 1. **A gap** ([`super::gap`]): a change of mapping the HLE is making covers it. The
@@ -236,7 +240,50 @@ fn counted(i: usize) {
     FAULTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A fault inside our own plain copy into title memory ([`super::safecopy`]) goes to its
+/// failing exit, before any other look: the copy's caller then writes the rest the old
+/// way, which answers the page as it always did. A guard page the copy touched (the OS
+/// took its guard off to raise this) gets its guard back, so the title's own next touch
+/// finds it. `false`: not a fault of the copy's.
+#[cfg(target_arch = "x86_64")]
+fn copy_fault(info: *mut EXCEPTION_POINTERS) -> bool {
+    const GUARD_PAGE_VIOLATION: NTSTATUS = 0x8000_0001_u32 as NTSTATUS;
+    const IN_PAGE_ERROR: NTSTATUS = 0xC000_0006_u32 as NTSTATUS;
+    const PAGE_GUARD: u32 = 0x100;
+    // SAFETY: the system passes a valid record and context for the exception.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    let Some(exit) = super::safecopy::failing_exit(record.ExceptionAddress as usize) else {
+        return false;
+    };
+    let code = record.ExceptionCode;
+    if code != EXCEPTION_ACCESS_VIOLATION && code != GUARD_PAGE_VIOLATION && code != IN_PAGE_ERROR {
+        return false;
+    }
+    if code == GUARD_PAGE_VIOLATION && record.NumberParameters >= 2 {
+        let page = record.ExceptionInformation[1] as u64 & !(OS_PAGE - 1);
+        if let Some(now) = protection_now(page) {
+            protect(page, OS_PAGE, now | PAGE_GUARD);
+        }
+    }
+    context.Rip = exit as u64;
+    COPY_FAULTS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Faults of our plain copy sent to its failing exit, since the start.
+static COPY_FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Faults of our plain copy into title memory sent to its failing exit, since the start.
+#[must_use]
+pub fn copy_faults() -> u64 {
+    COPY_FAULTS.load(Ordering::Relaxed)
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if copy_fault(info) {
+        return CONTINUE_EXECUTION;
+    }
     // SAFETY: the system passes a valid record for the exception.
     let record = unsafe { &*(*info).ExceptionRecord };
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {

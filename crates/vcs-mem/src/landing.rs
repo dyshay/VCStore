@@ -43,6 +43,13 @@ pub struct Totals {
     pub os_writes: u64,
     pub window_runs: u64,
     pub window_bytes: u64,
+    /// Pages of title memory landed into, runs given to the title's side, runs written
+    /// there with plain stores (`VCSTORE_BULK_LANDING`), and protection changes to open
+    /// pages for a landing and close them again (Windows only; zeros elsewhere).
+    pub pages: u64,
+    pub runs: u64,
+    pub plain_runs: u64,
+    pub protects: u64,
 }
 
 impl Totals {
@@ -61,7 +68,18 @@ impl Totals {
             os_writes: self.os_writes.saturating_sub(earlier.os_writes),
             window_runs: self.window_runs.saturating_sub(earlier.window_runs),
             window_bytes: self.window_bytes.saturating_sub(earlier.window_bytes),
+            pages: self.pages.saturating_sub(earlier.pages),
+            runs: self.runs.saturating_sub(earlier.runs),
+            plain_runs: self.plain_runs.saturating_sub(earlier.plain_runs),
+            protects: self.protects.saturating_sub(earlier.protects),
         }
+    }
+
+    /// The system calls landings made into title memory: the OS's copies, protection
+    /// changes, and questions about a page's protection.
+    #[must_use]
+    pub const fn syscalls(&self) -> u64 {
+        self.os_writes + self.protects + self.slow_queries
     }
 }
 
@@ -69,10 +87,35 @@ impl Totals {
 #[must_use]
 pub fn totals() -> Totals {
     #[cfg(windows)]
-    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns, os_writes, window_runs, window_bytes] =
-        crate::win::title::write_totals();
+    let [
+        slow_writes,
+        slow_pages,
+        slow_queries,
+        opening_waits,
+        opening_ns,
+        os_writes,
+        window_runs,
+        window_bytes,
+        pages,
+        runs,
+        plain_runs,
+        protects,
+    ] = crate::win::title::write_totals();
     #[cfg(not(windows))]
-    let [slow_writes, slow_pages, slow_queries, opening_waits, opening_ns, os_writes, window_runs, window_bytes] = [0u64; 8];
+    let [
+        slow_writes,
+        slow_pages,
+        slow_queries,
+        opening_waits,
+        opening_ns,
+        os_writes,
+        window_runs,
+        window_bytes,
+        pages,
+        runs,
+        plain_runs,
+        protects,
+    ] = [0u64; 12];
     Totals {
         lands: LANDS.load(Ordering::Relaxed),
         bytes: BYTES.load(Ordering::Relaxed),
@@ -85,7 +128,40 @@ pub fn totals() -> Totals {
         os_writes,
         window_runs,
         window_bytes,
+        pages,
+        runs,
+        plain_runs,
+        protects,
     }
+}
+
+/// The totals as the last call took them.
+static TAKEN: std::sync::Mutex<Totals> = std::sync::Mutex::new(Totals {
+    lands: 0,
+    bytes: 0,
+    ns: 0,
+    slow_writes: 0,
+    slow_pages: 0,
+    slow_queries: 0,
+    opening_waits: 0,
+    opening_ns: 0,
+    os_writes: 0,
+    window_runs: 0,
+    window_bytes: 0,
+    pages: 0,
+    runs: 0,
+    plain_runs: 0,
+    protects: 0,
+});
+
+/// What landed since the last call (the run's 5-second line).
+#[must_use]
+pub fn take() -> Totals {
+    let now = totals();
+    let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let d = now.since(&taken);
+    *taken = now;
+    d
 }
 
 /// One landing of `bytes` within `phys` for `fence` is done: `before` are the totals
@@ -109,6 +185,9 @@ pub fn landed(fence: Fence, phys: PhysSpan, bytes: u64, before: &Totals, took: D
             opening_ms = d.opening_ns / 1_000_000,
             os_writes = d.os_writes,
             window_runs = d.window_runs,
+            runs = d.runs,
+            plain_runs = d.plain_runs,
+            syscalls = d.syscalls(),
             ms = took.as_millis(),
             "a slow landing (mem's lock held throughout)"
         );
