@@ -129,6 +129,8 @@ struct QueueState<L> {
     /// too. Only the graph's own waits (never a title fence, which the CPU may signal
     /// only after the direct queue has moved).
     waits: Vec<(HostFenceId, u64)>,
+    /// The upload queue's fence value this queue last waited for on the card.
+    uploads_waited: u64,
 }
 
 /// Lists the resource side runs (`vcs_res::seam::Submission`), put on the graphics queue
@@ -223,6 +225,8 @@ pub struct Backend<H: Host, B: MemBridge> {
     /// The host queue every staging's copies run on (made on first use;
     /// [`upload`](Self::upload)), and its kind.
     uploads: Option<(HostQueueId, HostKind)>,
+    /// The value the upload queue's fence reaches after the last copies run on it.
+    uploads_last: Option<u64>,
 }
 
 impl<H: Host, B: MemBridge> Backend<H, B> {
@@ -247,6 +251,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             last_error: None,
             on_epoch: None,
             uploads: None,
+            uploads_last: None,
         }
     }
 
@@ -394,6 +399,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
                     batch: Vec::new(),
                     batch_seqs: Vec::new(),
                     waits: Vec::new(),
+                    uploads_waited: 0,
                 },
             );
         }
@@ -575,17 +581,40 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         self.counters.executes += 1;
         self.counters.lists += 1;
         let r = self.host.execute(u, vec![list]);
-        self.note(r)
+        let value = self.note(r);
+        self.uploads_last = value.or(self.uploads_last);
+        value
     }
 
     /// `queue` waits on the card for the upload queue's copies up to `value`.
     fn wait_uploads(&mut self, queue: Queue, u: HostQueueId, value: Option<u64>) {
         let Some(value) = value else { return };
+        if self.queues.get(&queue).is_some_and(|s| s.uploads_waited >= value) {
+            return;
+        }
         self.flush(queue);
         let Ok(s) = self.state(queue) else { return };
         let hq = s.host;
         let r = self.host.wait(hq, self.host.queue_fence(u), value);
         self.note(r);
+        if let Some(s) = self.queues.get_mut(&queue) {
+            s.uploads_waited = value;
+        }
+    }
+
+    /// `queue` waits on the card for every copy run on the upload queue so far, before a
+    /// submission that staged nothing itself.
+    ///
+    /// `mem` stages nothing for bytes it holds fresh, and it holds them fresh from the
+    /// moment an earlier submission staged them, on whatever queue. Their copies may not
+    /// have run yet: a queue that did not wait would read the card's older bytes, and,
+    /// when the submission's writes are copied out before and after it, a copy that runs
+    /// between the two shows as bytes the card changed, which then land over what the
+    /// title stored since they were staged.
+    fn wait_all_uploads(&mut self, queue: Queue) {
+        if let (Some((u, _)), Some(value)) = (self.uploads, self.uploads_last) {
+            self.wait_uploads(queue, u, Some(value));
+        }
     }
 
     /// A submission with no list: it stands behind the last work of `queue`.
@@ -686,7 +715,9 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
             self.host.before_segment(hq);
         }
         let reads_back = self.host.card_reads_back(seq);
-        if !stagings.is_empty() {
+        if stagings.is_empty() {
+            self.wait_all_uploads(queue);
+        } else {
             self.upload(queue, &stagings);
         }
         // What the submission writes, as it is before it runs: a call of its own after

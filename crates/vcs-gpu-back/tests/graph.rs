@@ -371,6 +371,40 @@ fn copies_run_on_one_upload_queue_while_their_queue_waits_for_the_title() {
     }
 }
 
+/// A submission that staged nothing still waits for the upload stream: `mem` holds bytes
+/// fresh from the moment another submission staged them, so a later one on another queue
+/// stages nothing for them, and must not run (nor copy out what it writes) before those
+/// copies have. Without the wait, a copy that ran between its copies out showed as bytes
+/// the card changed, and landed over what the title stored since.
+#[test]
+fn a_submission_that_staged_nothing_waits_for_the_copies_before_it() {
+    for batch in [false, true] {
+        let mut w = world(BarrierModel::Enhanced, batch, 64);
+        let mut frame = Frame::new();
+        frame
+            .execute(Queue::GRAPHICS, &[vec![read_mem(0x10_0000, 256, &[])].into()])
+            .execute(Queue::COMPUTE, &[vec![work(&[])].into()])
+            .execute(Queue::COMPUTE, &[vec![work(&[])].into()]);
+        let report = w.runner.run_frame(&frame);
+        assert!(report.stuck.is_none(), "every node went to the host");
+        w.runner.queues_mut().flush_all();
+        let lander = w.runner.queues().lander();
+        assert!(lander.wait_landed(lander.last(), Duration::from_secs(5)));
+        w.check();
+        assert_eq!(w.host.uploaded(), 64, "graphics alone staged bytes");
+        let backend = w.runner.queues_mut();
+        let gfx = backend.host_queue(Queue::GRAPHICS).unwrap();
+        let compute = backend.host_queue(Queue::COMPUTE).unwrap();
+        let ran = w.host.ran();
+        let upload = ran.iter().map(|(q, _)| *q).find(|&q| q != gfx && q != compute).expect("an upload queue");
+        let wait = format!("wait {:?}", w.host.queue_fence(upload));
+        let waits = ran.iter().filter(|(q, op)| *q == compute && op.starts_with(&wait)).count();
+        assert_eq!(waits, 1, "compute waits once for copies it did not stage: {ran:?}");
+        let first = ran.iter().position(|(q, _)| *q == compute).unwrap();
+        assert!(ran[first].1.starts_with(&wait), "before anything else it runs: {ran:?}");
+    }
+}
+
 #[test]
 fn one_graphics_queue_and_compute_priorities_reach_the_host() {
     use vcs_graph::{QueueDesc, QueueError, QueuePriority};
