@@ -75,6 +75,12 @@ pub trait Host {
     }
     /// Makes the host view of `view` used as `usage` into staging slot `into`.
     fn make(&mut self, view: &View, usage: Usage, into: Staged) -> Result<(), MakeError>;
+    /// The views a check is about to place in direct slots, in order, before any of them
+    /// is made: a host that asks something of each view's address may ask for all of them
+    /// at once here. Asks nothing of the placing itself. Default: nothing.
+    fn will_place(&mut self, views: &[View]) {
+        let _ = views;
+    }
     /// Samplers the shader-visible sampler heap holds (0: none).
     fn samplers(&self) -> u32 {
         0

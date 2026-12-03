@@ -318,6 +318,10 @@ pub struct DescHeap {
     buffers: BTreeMap<u32, (u64, u64)>,
     /// Moves each time `buffers` changes.
     buffers_version: u64,
+    /// Tests: each changed direct slot is placed as soon as it is read, as before the
+    /// placing was put after the reading (the order of the host's calls is the same).
+    #[cfg(test)]
+    place_at_once: bool,
 }
 
 impl DescHeap {
@@ -365,6 +369,8 @@ impl DescHeap {
             strides: Strides::new(),
             buffers: BTreeMap::new(),
             buffers_version: 0,
+            #[cfg(test)]
+            place_at_once: false,
         }
     }
 
@@ -481,6 +487,10 @@ impl DescHeap {
                 ranges = vec![span.clone()];
             }
             let direct = self.direct == Some(HeapId(h as u32));
+            // The direct slots that changed, placed once all the heap's ranges are read
+            // (in the order read), so the host is told of their views at once first
+            // (`Host::will_place`).
+            let mut to_place = Vec::new();
             for r in ranges {
                 let start = r.start.max(span.start);
                 let end = r.end.min(span.end);
@@ -492,10 +502,19 @@ impl DescHeap {
                 let mut at = first;
                 while at < last {
                     let n = READ_CHUNK.min(last - at);
-                    self.check_slots(h, at, n, direct, &mut buf, mem, host, &mut report);
+                    self.check_slots(h, at, n, direct, &mut buf, mem, &mut report, &mut to_place);
+                    #[cfg(test)]
+                    if self.place_at_once {
+                        // As before: each chunk's slots placed as read, the host told of
+                        // nothing.
+                        for (i, decoded) in std::mem::take(&mut to_place) {
+                            self.place_direct(i, decoded, host);
+                        }
+                    }
                     at += n;
                 }
             }
+            self.place_read(to_place, host);
         }
         if self.refresh_direct {
             self.refresh_direct = false;
@@ -598,9 +617,26 @@ impl DescHeap {
             .into_iter()
             .filter_map(|i| Some((i, *reg.shadow.get(i as usize)?)))
             .collect();
-        for (i, w) in words {
-            self.counters.moved += 1;
-            self.place_direct(i, decode_view(w), host);
+        let decoded: Vec<(u32, Result<View, Invalid>)> = words.into_iter().map(|(i, w)| (i, decode_view(w))).collect();
+        self.counters.moved += decoded.len() as u64;
+        self.place_read(decoded, host);
+    }
+
+    /// Places direct slots `slots` (slot, what its words decode to), in order, after
+    /// telling the host of their views (`Host::will_place`).
+    fn place_read(&mut self, slots: Vec<(u32, Result<View, Invalid>)>, host: &mut dyn Host) {
+        if slots.is_empty() {
+            return;
+        }
+        let views: Vec<View> = slots
+            .iter()
+            .filter_map(|(_, d)| d.as_ref().ok().filter(|v| **v != View::Null).copied())
+            .collect();
+        if !views.is_empty() {
+            host.will_place(&views);
+        }
+        for (i, decoded) in slots {
+            self.place_direct(i, decoded, host);
         }
     }
 
@@ -635,8 +671,8 @@ impl DescHeap {
         direct: bool,
         buf: &mut Vec<u8>,
         mem: &mut dyn Interpreted,
-        host: &mut dyn Host,
         report: &mut CheckReport,
+        to_place: &mut Vec<(u32, Result<View, Invalid>)>,
     ) {
         let Some(reg) = self.heaps[h].as_mut() else {
             return;
@@ -678,7 +714,7 @@ impl DescHeap {
             }
             if i < self.layout.direct() {
                 if !self.refresh_direct {
-                    self.place_direct(i, decoded, host);
+                    to_place.push((i, decoded));
                 }
             } else {
                 let was = !matches!(decode_view(old), Ok(View::Null) | Err(_));
@@ -704,6 +740,14 @@ impl DescHeap {
         };
         self.by_address.clear();
         self.direct_address.clear();
+        let told: Vec<View> = words
+            .iter()
+            .take(self.layout.direct() as usize)
+            .filter_map(|w| decode_view(*w).ok().filter(|v| *v != View::Null))
+            .collect();
+        if !told.is_empty() {
+            host.will_place(&told);
+        }
         for i in 0..self.layout.direct() {
             if let Some(w) = words.get(i as usize) {
                 self.place_direct(i, decode_view(*w), host);

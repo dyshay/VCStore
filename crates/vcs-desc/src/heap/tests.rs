@@ -965,3 +965,102 @@ fn views_not_made_go_to_the_census_from_direct_slots_and_tables() {
     let _ = w.table(20, &[Usage::Srv], 1);
     assert!(count() > checked, "a table entry");
 }
+
+use crate::host::{MakeError, Staged};
+
+/// A [`FakeHost`] that logs every call that writes a slot or makes a view, in order, and
+/// the views it was told of before placing (`Host::will_place`).
+struct Logged {
+    host: FakeHost,
+    log: Vec<String>,
+    told: Vec<View>,
+    /// Every view made must have been told of first.
+    checking_told: bool,
+}
+
+impl Host for Logged {
+    fn views(&self) -> u32 {
+        self.host.views()
+    }
+    fn staging(&self) -> u32 {
+        self.host.staging()
+    }
+    fn null(&mut self, slot: HostSlot) {
+        self.log.push(format!("null {slot}"));
+        self.host.null(slot);
+    }
+    fn null_as(&mut self, slot: HostSlot, dim: crate::views::HostDim, uav: bool) {
+        self.log.push(format!("null {slot} {dim:?} {uav}"));
+        self.host.null_as(slot, dim, uav);
+    }
+    fn copy(&mut self, slot: HostSlot, from: Staged) {
+        self.log.push(format!("copy {slot} {}", from.0));
+        self.host.copy(slot, from);
+    }
+    fn generation(&self, view: &View) -> u32 {
+        self.host.generation(view)
+    }
+    fn make(&mut self, view: &View, usage: Usage, into: Staged) -> Result<(), MakeError> {
+        assert!(!self.checking_told || self.told.contains(view), "a view placed in a direct slot is told of before it is made: {view:?}");
+        self.log.push(format!("make {view:?} {usage:?} {}", into.0));
+        self.host.make(view, usage, into)
+    }
+    fn will_place(&mut self, views: &[View]) {
+        self.told.extend_from_slice(views);
+    }
+}
+
+/// Placing the changed direct slots after the heap's slots are read gives the host the
+/// same calls, in the same order, as placing each as it is read: random writes to a heap
+/// of several read chunks, checks, and resources placed again.
+#[test]
+fn placing_after_reading_makes_the_same_calls_as_placing_at_once() {
+    const SLOTS: u32 = 5_000;
+    let mk = |at_once: bool| {
+        let mut title = FakeTitle::new();
+        title.map(BASE..BASE + u64::from(SLOTS) * VIEW_SLOT_BYTES);
+        let mut host = Logged { host: FakeHost::new(8_192, 8_192), log: Vec::new(), told: Vec::new(), checking_told: !at_once };
+        let mut heap = DescHeap::new(Layout::new(8_192, 4_800).unwrap(), &mut host);
+        heap.place_at_once = at_once;
+        let id = heap.register(TitleHeap { base: BASE, slots: SLOTS });
+        heap.set_direct(Some(id));
+        (title, host, heap)
+    };
+    let (mut ta, mut ha, mut a) = mk(true);
+    let (mut tb, mut hb, mut b) = mk(false);
+    let mut seed = 11u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    for round in 0..200 {
+        for _ in 0..rnd() % 64 {
+            let slot = (rnd() % u64::from(SLOTS)) as u32;
+            let words = match rnd() % 4 {
+                0 => [0; 8],
+                1 => buffer(0x1000 * (rnd() % 64 + 1)),
+                2 => image(0x1_0000 * (rnd() % 64 + 1)),
+                _ => {
+                    let mut w = buffer(0x1000);
+                    w[3] |= 0x7 << 28;
+                    w
+                }
+            };
+            for t in [&mut ta, &mut tb] {
+                t.write_words(BASE + u64::from(slot) * VIEW_SLOT_BYTES, &words);
+            }
+        }
+        if round % 7 == 3 {
+            let at = 0x1_0000 * (rnd() % 64 + 1);
+            a.resource_moved(at..at + 1);
+            b.resource_moved(at..at + 1);
+        }
+        let ra = a.check_at_submission(&mut ta, &mut ha);
+        let rb = b.check_at_submission(&mut tb, &mut hb);
+        assert_eq!(ra, rb);
+        assert_eq!(ha.log, hb.log, "round {round}");
+    }
+    assert!(hb.log.iter().filter(|l| l.starts_with("make")).count() > 100, "views were made");
+    assert_eq!(a.counters(), b.counters());
+    assert!(ha.host.visible == hb.host.visible, "the same host slots");
+}
