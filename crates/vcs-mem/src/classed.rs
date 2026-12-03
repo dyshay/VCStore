@@ -293,6 +293,26 @@ pub fn landing_fixes() -> [u64; 3] {
     [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
 }
 
+/// Since the last [`take_watch_counts`]: write-watch questions `mem` asked the OS, and the
+/// 64 KiB blocks they covered.
+static WATCH_QUERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCH_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write-watch questions `mem` asked the OS and the 64 KiB blocks they covered, since the
+/// last call (the run's 5-second line). [`ClassMem::written_for`] asks once per run of
+/// adjacent blocks of a view, so blocks exceed questions there.
+#[must_use]
+pub fn take_watch_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [WATCH_QUERIES.swap(0, Relaxed), WATCH_BLOCKS.swap(0, Relaxed)]
+}
+
+fn count_watch(queries: u64, blocks: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WATCH_QUERIES.fetch_add(queries, Relaxed);
+    WATCH_BLOCKS.fetch_add(blocks, Relaxed);
+}
+
 /// Over the run ([`gpu_protection_clips`]).
 static GPU_BARRED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NOT_COMPARED_UNCACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -420,6 +440,9 @@ pub struct MechStats {
     pub watch_asks: u64,
     /// Bytes write-watch was asked about.
     pub watch_asked_bytes: u64,
+    /// 64 KiB blocks write-watch was asked about (one question covers several where
+    /// [`ClassMem::written_for`] asks for a run of them).
+    pub watch_blocks: u64,
     /// Bytes a guard was put on (each time; a guard kept costs nothing more).
     pub guarded_bytes: u64,
     /// Blocks armed.
@@ -523,6 +546,10 @@ pub struct ClassMem<T, C, O> {
     /// Tests only: arm without asking once more (to show the replay catches it).
     #[cfg(test)]
     skip_once_more: bool,
+    /// Tests only: [`written_for`](Self::written_for) asks block by block, as before it
+    /// asked once per run of blocks (the reference the batched questions are held to).
+    #[cfg(test)]
+    per_block_asks: bool,
 }
 
 /// The address a physical piece was reached through (for the copy in).
@@ -570,6 +597,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             check_cursor: 0,
             #[cfg(test)]
             skip_once_more: false,
+            #[cfg(test)]
+            per_block_asks: false,
         }
     }
 
@@ -931,8 +960,38 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        for key in keys {
-            self.learn_writes(key);
+        #[cfg(test)]
+        if self.per_block_asks {
+            for key in keys {
+                self.learn_writes(key);
+            }
+            let seen = &mut self.seen[who as usize];
+            let out = seen.gaps(within);
+            seen.insert(within, ());
+            return out;
+        }
+        // Write-watch is asked once per run of adjacent watched blocks of a backing (one
+        // question per view piece of the run), not once per block and view: the same
+        // pages are taken and reset, and each block learns what was written in it, in the
+        // same order as block by block.
+        let mut i = 0;
+        while i < keys.len() {
+            let key = keys[i];
+            if !self.block(key).watch {
+                self.learn_writes(key);
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < keys.len()
+                && keys[j].0 == key.0
+                && keys[j].1 == keys[j - 1].1 + 1
+                && self.block(keys[j]).watch
+            {
+                j += 1;
+            }
+            self.learn_watched_run(&keys[i..j]);
+            i = j;
         }
         let seen = &mut self.seen[who as usize];
         let out = seen.gaps(within);
@@ -1013,11 +1072,77 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
     }
 
+    /// [`learn_writes`](Self::learn_writes) for `run`, adjacent watched blocks of one
+    /// backing in order: write-watch is asked once per view piece of the whole run (pieces
+    /// that touch, in address and in the backing, are asked as one: a watched backing is
+    /// one private allocation), then each block, in order, marks stale what was written in
+    /// it and is seen written if anything was, as [`ask`](Self::ask) would per block.
+    fn learn_watched_run(&mut self, run: &[Key]) {
+        let (Some(&first), Some(&last)) = (run.first(), run.last()) else {
+            return;
+        };
+        let whole = PhysSpan::new(
+            first.0,
+            Span::new(first.1 * PAGE_64K, (last.1 + 1) * PAGE_64K),
+        );
+        let mut pieces: Vec<(Span, PhysSpan)> = Vec::new();
+        for (va, phys) in self.space.views_of(whole) {
+            match pieces.last_mut() {
+                Some((lva, lphys))
+                    if lva.end == va.start
+                        && lphys.backing == phys.backing
+                        && lphys.span.end == phys.span.start =>
+                {
+                    lva.end = va.end;
+                    lphys.span.end = phys.span.end;
+                }
+                _ => pieces.push((va, phys)),
+            }
+        }
+        let asked: Vec<(Span, PhysSpan, Vec<Span>)> = pieces
+            .into_iter()
+            .map(|(va, phys)| (va, phys, self.os.take_written(va)))
+            .collect();
+        self.stats.watch_asks += asked.len() as u64;
+        self.stats.watch_blocks += run.len() as u64;
+        count_watch(asked.len() as u64, run.len() as u64);
+        for &key in run {
+            let block = block_phys(key);
+            let mut any = false;
+            for (va, phys, written) in &asked {
+                let Some(part) = phys.span.intersect(block.span) else {
+                    continue;
+                };
+                let at = va.start + (part.start - phys.span.start);
+                let bva = Span::new(at, at + part.len());
+                self.stats.watch_asked_bytes += bva.len();
+                self.ranges
+                    .book_mut()
+                    .note_watched(PhysSpan::new(phys.backing, part));
+                for w in written {
+                    let Some(w) = w.intersect(bva) else { continue };
+                    let start = phys.span.start + (w.start - va.start);
+                    self.stale(PhysSpan::new(
+                        phys.backing,
+                        Span::new(start, start + w.len()),
+                    ));
+                    any = true;
+                }
+            }
+            if any {
+                self.saw_write(key, block, false);
+            }
+        }
+    }
+
     /// Asks write-watch about the block; marks what was written stale. Whether anything
     /// was.
     fn ask(&mut self, key: Key) -> bool {
         let mut any = false;
-        for (va, phys) in self.space.views_of(block_phys(key)) {
+        let views = self.space.views_of(block_phys(key));
+        self.stats.watch_blocks += 1;
+        count_watch(views.len() as u64, 1);
+        for (va, phys) in views {
             self.stats.watch_asks += 1;
             self.stats.watch_asked_bytes += va.len();
             self.ranges.book_mut().note_watched(phys);
@@ -3439,5 +3564,169 @@ mod tests {
         assert_eq!(m.stats().checks, 1, "taken by the next that reads");
         submit(&mut m, 5, vec![all]);
         assert_eq!(m.stats().checks, 1, "not due again until the sixth");
+    }
+
+    /// Random layouts: private allocations (watched or not, touching or apart, some freed
+    /// or reprotected in part, so a backing shows in several pieces) and a section shown
+    /// at two addresses; random CPU and kernel writes, uses by the card, and questions of
+    /// each watcher over random ranges. Asking write-watch once per run of blocks gives
+    /// every watcher the same spans as asking block by block, leaves the same pages to be
+    /// reported later (the same reset), and keeps every other count the same.
+    #[test]
+    fn written_for_by_runs_gives_what_block_by_block_gives() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let watchers = [Watcher::Desc, Watcher::Fill, Watcher::Refill];
+        let mut queries = [0u64; 2];
+        for _layout in 0..60 {
+            let mut a = FakeClassMem::fake(Config::quiet(2));
+            let mut b = FakeClassMem::fake(Config::quiet(2));
+            b.per_block_asks = true;
+            let base = 0x100 * P;
+            let mut at = base;
+            let mut allocs = Vec::new();
+            for _ in 0..=next(6) {
+                at += [0, 0x1000 * next(16), P * next(3)][next(3) as usize];
+                let len = (1 + next(6)) * P - 0x1000 * next(16);
+                let span = s(at, at + len);
+                let watch = next(4) != 0;
+                let attrs = if next(2) == 0 { texture() } else { Attrs::default() };
+                for m in [&mut a, &mut b] {
+                    m.os_mut().can_watch = watch;
+                    m.allocate(span, attrs).unwrap();
+                }
+                allocs.push(span);
+                at = span.end;
+            }
+            // A section shown at two addresses past the allocations (never watched).
+            let sec_at = (at / P + 2) * P;
+            let sec = s(sec_at, sec_at + 4 * P);
+            let alias = s(sec.end + P, sec.end + 5 * P);
+            for m in [&mut a, &mut b] {
+                m.reserve(s(sec.start, alias.end)).unwrap();
+                m.section_created(1, 4 * P).unwrap();
+                m.map_view(sec, 1, 0, Protection::READ_WRITE).unwrap();
+                m.map_view(alias, 1, 0, Protection::READ_WRITE).unwrap();
+            }
+            let end = alias.end;
+            let rand_span = |next: &mut dyn FnMut(u64) -> u64| {
+                let start = base + 0x1000 * next((end - base) / 0x1000);
+                let len = 0x1000 * (1 + next(48));
+                s(start, (start + len).min(end))
+            };
+            let mut fence = 0;
+            for _step in 0..120 {
+                match next(9) {
+                    0..=2 => {
+                        let span = rand_span(&mut next);
+                        let seed = next(1000);
+                        let ra = a.cpu_write(span, seed);
+                        let rb = b.cpu_write(span, seed);
+                        assert_eq!(ra.is_ok(), rb.is_ok());
+                    }
+                    3..=5 => {
+                        let who = watchers[next(3) as usize];
+                        let span = rand_span(&mut next);
+                        assert_eq!(a.written_for(who, span), b.written_for(who, span), "{who:?} {span:?}");
+                    }
+                    6 => {
+                        let span = rand_span(&mut next);
+                        if a.space().resolve(span).is_ok() {
+                            fence += 1;
+                            let sub = Submission {
+                                fence: Fence(fence),
+                                reads: vec![span],
+                                ..Submission::default()
+                            };
+                            for m in [&mut a, &mut b] {
+                                m.submit(&sub).unwrap();
+                                m.retire(Fence(fence)).unwrap();
+                            }
+                        }
+                    }
+                    7 => {
+                        let span = rand_span(&mut next);
+                        assert_eq!(a.kernel_wrote(span).is_ok(), b.kernel_wrote(span).is_ok());
+                    }
+                    _ => {
+                        let alloc = allocs[next(allocs.len() as u64) as usize];
+                        let from = alloc.start + 0x1000 * next(alloc.len() / 0x1000);
+                        let part = s(from, (from + 0x1000 * (1 + next(8))).min(alloc.end));
+                        if a.space().resolve(part).is_err() {
+                            continue;
+                        }
+                        if next(4) == 0 {
+                            a.free(part).unwrap();
+                            b.free(part).unwrap();
+                        } else {
+                            let prot = if next(2) == 0 { Protection::READ } else { Protection::READ_WRITE };
+                            a.protect(part, prot).unwrap();
+                            b.protect(part, prot).unwrap();
+                        }
+                    }
+                }
+            }
+            for who in watchers {
+                let all = s(base, end);
+                assert_eq!(a.written_for(who, all), b.written_for(who, all), "{who:?}");
+            }
+            let all = s(0, end + P);
+            assert_eq!(a.os_mut().take_written(all), b.os_mut().take_written(all), "the same pages left to report");
+            let (sa, mut sb) = (a.stats(), b.stats());
+            assert!(sa.watch_asks <= sb.watch_asks);
+            queries[0] += sa.watch_asks;
+            queries[1] += sb.watch_asks;
+            sb.watch_asks = sa.watch_asks;
+            assert_eq!(sa, sb);
+            let (ca, cb) = (Mem::counters(&a), Mem::counters(&b));
+            for class in crate::class::Class::ALL {
+                let untimed = |c: &crate::class::Counter| crate::class::Counter { nanos: 0, ..*c };
+                assert_eq!(untimed(ca.get(class)), untimed(cb.get(class)), "{class:?}");
+            }
+            assert!(a.os().watch_calls <= b.os().watch_calls);
+        }
+        assert!(queries[0] < queries[1], "fewer questions: {queries:?}");
+    }
+
+    /// One watched allocation of 16 blocks, its view cut in pieces by a change of
+    /// protection: one question for all of it, where block by block asked 16 (17 with
+    /// the cut), and none for a section the OS does not watch.
+    #[test]
+    fn written_for_asks_write_watch_once_per_run_of_blocks() {
+        let heap = s(0x100 * P, 0x110 * P);
+        let sec = s(0x200 * P, 0x204 * P);
+        let calls = |per_block: bool| {
+            let mut m = FakeClassMem::fake(Config::quiet(2));
+            m.per_block_asks = per_block;
+            m.allocate(heap, Attrs::default()).unwrap();
+            m.protect(s(heap.start + 0x3000, heap.start + P + 0x2000), Protection::READ).unwrap();
+            m.reserve(sec).unwrap();
+            m.section_created(1, 4 * P).unwrap();
+            m.map_view(sec, 1, 0, Protection::READ_WRITE).unwrap();
+            m.cpu_write(s(heap.start + 5 * P, heap.start + 5 * P + 0x10), 1).unwrap();
+            m.cpu_write(s(heap.start + 6 * P - 0x10, heap.start + 6 * P + 0x10), 2).unwrap();
+            let before = m.os().watch_calls;
+            let first = m.written_for(Watcher::Fill, heap);
+            let given = m.written_for(Watcher::Fill, s(heap.start, sec.end));
+            let mid = s(heap.start + 4 * P, heap.start + 8 * P);
+            m.cpu_write(s(mid.start + 0x2000, mid.start + 0x2010), 3).unwrap();
+            let third = m.written_for(Watcher::Fill, mid);
+            (m.os().watch_calls - before, m.stats(), (first, given, third))
+        };
+        let (batched, st, got) = calls(false);
+        let (per_block, _, reference) = calls(true);
+        assert_eq!(got, reference);
+        assert_eq!(got.0, vec![heap], "all of it, the first time");
+        assert_eq!(got.1, vec![s(heap.end, sec.end)], "then only what it had not been given");
+        assert_eq!(got.2, vec![s(0x104 * P + 0x2000, 0x104 * P + 0x3000)]);
+        // 16 blocks, then 16 again (and the section's 4 blocks asked nothing), then 4.
+        assert_eq!(batched, 3, "one question per run of blocks");
+        assert_eq!(per_block, 18 + 18 + 4, "block by block, and the two cut blocks twice");
+        assert_eq!(st.watch_blocks, 16 + 16 + 4);
     }
 }

@@ -74,6 +74,9 @@ pub struct FakeOs {
     pub can_watch: bool,
     /// Guard calls made.
     pub guard_calls: u64,
+    /// Write-watch questions asked ([`take_written`](Guards::take_written) calls: each a
+    /// system call on the OS).
+    pub watch_calls: u64,
 }
 
 impl Default for FakeOs {
@@ -84,6 +87,7 @@ impl Default for FakeOs {
             written: RangeMap::new(),
             can_watch: true,
             guard_calls: 0,
+            watch_calls: 0,
         }
     }
 }
@@ -144,6 +148,7 @@ impl Guards for FakeOs {
     }
 
     fn take_written(&mut self, va: Span) -> Vec<Span> {
+        self.watch_calls += 1;
         self.written
             .remove(va)
             .into_iter()
