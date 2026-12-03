@@ -83,7 +83,14 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, ..vcs_mem::Config::default() }
+    // `VCSTORE_STAGE_CHANGED=1` (off by default, being measured, #140): a card write makes
+    // stale only the bytes the card changed, when it lands, instead of all it declares, so
+    // the rest is not staged again at its next use (`vcs_mem::Config::stage_changed`).
+    let stage_changed = std::env::var("VCSTORE_STAGE_CHANGED").is_ok_and(|v| v == "1");
+    if stage_changed {
+        tracing::info!("mem: a card write makes stale only what the card changed (VCSTORE_STAGE_CHANGED)");
+    }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -550,6 +557,18 @@ impl FrameThread {
                                 "landing in the last 5 s"
                             );
                         }
+                        // What mem staged for the card, what `VCSTORE_STAGE_CHANGED` kept
+                        // from being staged again, and what goes stale with no look at
+                        // what was written (#140).
+                        let [staged, kept_fresh, stale_whole, stale_copied, stale_unwatched] = vcs_mem::classed::take_stage_counts();
+                        tracing::info!(
+                            staged_mib = staged >> 20,
+                            kept_fresh_mib = kept_fresh >> 20,
+                            stale_whole_mib = stale_whole >> 20,
+                            stale_copied_mib = stale_copied >> 20,
+                            stale_unwatched_mib = stale_unwatched >> 20,
+                            "staging in the last 5 s: bytes staged; bytes of retired card writes kept fresh (the card did not change them); card writes made stale whole (changes not known, or an earlier write still in flight); blocks made stale at a use unasked (copied at every use; neither watched nor guarded)"
+                        );
                         let g = vcs_mem::win::guard_stats::take();
                         // And mem's write-watch questions, with the 64 KiB blocks they
                         // covered (one question per run of blocks where it can).
