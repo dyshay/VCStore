@@ -16,17 +16,6 @@ use vcs_mem::{
     CardMemory, CardSubmission, Fence, Label, Mem, MemError, PhysSpan, Span, Staging, Submission,
 };
 
-/// A number for `mem` naming the queue a submission runs on ([`Mem::submit_on`]): its
-/// copies run there, unordered with other queues'.
-fn queue_number(q: vcs_graph::Queue) -> u32 {
-    let kind = match q.kind {
-        vcs_graph::QueueKind::Graphics => 0,
-        vcs_graph::QueueKind::Compute => 1,
-        vcs_graph::QueueKind::Copy => 2,
-    };
-    (kind << 8) | u32::from(q.index)
-}
-
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -378,7 +367,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             }
         }
         loop {
-            let e = match mem.submit_on(memory.queue.map(queue_number), &sub, &unnamed) {
+            let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
                 Ok(()) => break,
                 Err(e) => e,
             };
@@ -603,11 +592,11 @@ mod tests {
         assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
     }
 
-    /// The bridge tells `mem` each submission's queue: what one queue's submission copied
-    /// is copied again for another queue's until that copy has passed (the two queues are
-    /// not ordered), and not again on the same queue.
+    /// One upload stream (the backend runs every staging's copies on one queue, in order,
+    /// and each submission's queue waits for its own): what one queue's submission copied
+    /// is not copied again for another queue's, whether or not that copy has passed.
     #[test]
-    fn a_read_on_another_queue_is_staged_again_until_the_first_copy_passed() {
+    fn a_read_on_another_queue_is_not_staged_again() {
         let (tap, taken) = Tap::new(FakeCard::default(), true);
         let mut mem = ClassMem::new(
             FakeTitle::default(),
@@ -639,7 +628,7 @@ mod tests {
         };
         assert!(!bridge.submit(1, &on(vcs_graph::Queue::GRAPHICS), &[]).is_empty());
         assert!(bridge.submit(2, &on(vcs_graph::Queue::GRAPHICS), &[]).is_empty());
-        assert!(!bridge.submit(3, &on(compute), &[]).is_empty(), "graphics' copy may not have run");
+        assert!(bridge.submit(3, &on(compute), &[]).is_empty(), "graphics' copy is ahead of it");
         for seq in 1..=3 {
             bridge.passed(seq, &[], &|_| 0);
         }

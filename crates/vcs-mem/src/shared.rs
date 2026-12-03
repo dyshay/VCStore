@@ -488,14 +488,6 @@ impl Mem for SharedHandle {
     ) -> Result<(), MemError> {
         self.0.with(|m| m.submit_unnamed_writes(submission, unnamed))
     }
-    fn submit_on(
-        &mut self,
-        queue: Option<u32>,
-        submission: &Submission,
-        unnamed: &[Span],
-    ) -> Result<(), MemError> {
-        self.0.with(|m| m.submit_on(queue, submission, unnamed))
-    }
     fn retire(&mut self, fence: Fence) -> Result<(), MemError> {
         self.0.with(|m| m.retire(fence))
     }
