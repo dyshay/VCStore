@@ -15,7 +15,7 @@ use vcs_gpu_back::record::EncodeWork;
 use vcs_gpu_back::{Encoder, Host, MemUse};
 use vcs_graph::{Access, ConsoleActions, Plane, Queue};
 
-use crate::stream::Call;
+use crate::stream::{Call, RootValue};
 use crate::work::Work;
 
 /// Why a work was not recorded.
@@ -99,6 +99,12 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The table entries `work`'s programs write through, as (root slot, entry in the
+    /// table), for `VCSTORE_TRACE_ADDR`'s line. Default: none.
+    fn table_write_entries(&self, _work: &Work) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+
     /// The title addresses of `work`'s root read-write views whose writes stay on the card,
     /// and the largest buffer among them whose writes land all the same (0: none): those
     /// of a program that reaches title memory by address ([`KEPT_ON_CARD`]). Default:
@@ -127,6 +133,37 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
 
 thread_local! {
     static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Constants told of a root argument in [`describe_args`].
+const ARG_DWORDS: usize = 16;
+
+/// A work's root arguments in one line, for `VCSTORE_TRACE_ADDR`'s line: each slot with
+/// its constants (the first [`ARG_DWORDS`], from their offset), the address of its root
+/// view, or its table's handle. They are the title's data: for the run's log only.
+#[must_use]
+pub fn describe_args(args: &BTreeMap<u32, RootValue>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (slot, value) in args {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let _ = match value {
+            RootValue::Constants { offset, values } => {
+                let _ = write!(out, "{slot}:const@{offset}[");
+                for (i, v) in values.iter().take(ARG_DWORDS).enumerate() {
+                    let _ = write!(out, "{}{v:x}", if i == 0 { "" } else { "," });
+                }
+                write!(out, "{}]", if values.len() > ARG_DWORDS { ",.." } else { "" })
+            }
+            RootValue::Cbv(a) => write!(out, "{slot}:cbv@{a:#x}"),
+            RootValue::Srv(a) => write!(out, "{slot}:srv@{a:#x}"),
+            RootValue::Uav(a) => write!(out, "{slot}:uav@{a:#x}"),
+            RootValue::Table(h) => write!(out, "{slot}:table@{h:#x}"),
+        };
+    }
+    out
 }
 
 /// The index in its segment of the work being recorded on this thread, while
@@ -353,6 +390,9 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                         named_spans = ?vcs_mem::traced::touching(&w.memory.writes),
                         unnamed_spans = ?vcs_mem::traced::touching(&w.memory.unnamed),
                         table_spans = ?vcs_mem::traced::touching(&written),
+                        pipeline = ?w.state.pipeline,
+                        args = %w.bind.map(|b| describe_args(w.state.root_args(b))).unwrap_or_default(),
+                        written_entries = ?self.commands.table_write_entries(&w),
                         "trace-addr encoded: a recorded work writes it"
                     );
                 }
@@ -417,6 +457,20 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_arguments_are_told_slot_by_slot() {
+        let mut args = BTreeMap::new();
+        args.insert(0, RootValue::Constants { offset: 2, values: vec![0x10, 0, 0xabc] });
+        args.insert(1, RootValue::Table(0x8000_1000));
+        args.insert(3, RootValue::Uav(0x12_3400));
+        args.insert(4, RootValue::Constants { offset: 0, values: vec![7; ARG_DWORDS + 1] });
+        assert_eq!(
+            describe_args(&args),
+            format!("0:const@2[10,0,abc] 1:table@0x80001000 3:uav@0x123400 4:const@0[{},..]", ["7"; ARG_DWORDS].join(","))
+        );
+        assert_eq!(describe_args(&BTreeMap::new()), "");
+    }
 
     /// Holds a host table for every work, and records only draws.
     struct Holding;

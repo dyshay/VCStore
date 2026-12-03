@@ -1110,6 +1110,12 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .collect()
     }
 
+    fn table_write_entries(&self, work: &Work) -> Vec<(u32, u32)> {
+        let Some(p) = work.state.pipeline else { return Vec::new() };
+        let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p) else { return Vec::new() };
+        binding.stages.iter().flat_map(|s| s.table_uavs.iter().copied()).collect()
+    }
+
     fn kept_on_card(&self, work: &Work) -> (Vec<u64>, u64) {
         let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return (Vec::new(), 0) };
         match self.objects.pipeline(p) {
