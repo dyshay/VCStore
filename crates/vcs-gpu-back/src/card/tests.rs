@@ -550,9 +550,9 @@ fn device_landing_hashed_by_pieces_matches_the_copies_out() {
 }
 
 /// A large write is hashed by pieces whatever the mode, in batches when it has more
-/// pieces than one pass takes (here: a write of one tile or more is large, and a batch is
-/// one piece, so the sparse case's two tiles are two batches with a run of changes
-/// across their edge): the bytes the copies out land, and only the pieces come back.
+/// pieces than one pass takes (here: a write of 32 KiB or more is large, which the sparse
+/// case's write of 32,782 bytes over two tiles is, and a batch is one piece, so its two
+/// tiles are two batches): the bytes the copies out land, and only the pieces come back.
 #[test]
 fn device_a_large_write_is_hashed_by_pieces_in_batches_whatever_the_mode() {
     let Some(device) = device() else { return };
@@ -561,7 +561,7 @@ fn device_a_large_write_is_hashed_by_pieces_in_batches_whatever_the_mode() {
     assert_eq!(n.pieces_hashed, 0, "a small write is copied out");
     for mode in [Compare::Copy, Compare::Diff, Compare::Pieces] {
         let rig = Rig::finding(device.clone(), mode);
-        rig.card.set_large(TILE, 1);
+        rig.card.set_large(0x8000, 1);
         let (pieced, want, n) = sparse_landing_on(&rig);
         assert!(pieced == want, "{mode:?}, large: the bytes that landed");
         assert_eq!((n.pieces_hashed, n.pieces_changed, n.compared, n.unlanded), (2, 2, 0, 0), "{mode:?}");
