@@ -1334,6 +1334,17 @@ fn decoded(d: &mut Diffed, targets: usize, read_back: &AtomicU64) -> Result<(), 
     Ok(())
 }
 
+/// The card side goes once its queue has run its mappings and table uploads: D3D12
+/// refuses a queue (or the lists and buffers it uses) released while still in use.
+impl Drop for CardShared {
+    fn drop(&mut self) {
+        let value = *self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if value > 0 && !matches!(wait_fence(&self.fence, value, Duration::from_secs(10)), Ok(true)) {
+            tracing::error!(value, "the card's queue did not finish its work at its end");
+        }
+    }
+}
+
 /// [`CardMemory`] on the device: what `mem` holds (module documentation).
 pub struct D3d12Card(pub Arc<CardShared>);
 

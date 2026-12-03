@@ -1865,6 +1865,28 @@ impl SwapChain {
     }
 }
 
+/// The host goes only once its queues have run what they were given: D3D12 refuses a
+/// queue, list, allocator or buffer released while the card still uses it ("final-released
+/// while still in use", and the device may be removed). Every queue's last signalled value
+/// is waited for, the upload queue's included; the ring, the lists and their allocators,
+/// the card space and the resources are released after, as fields.
+impl Drop for D3d12Host {
+    fn drop(&mut self) {
+        let queues: Vec<Arc<HostQ>> = read(&self.queues).clone();
+        for q in queues {
+            let value = *lock(&q.value);
+            if value == 0 {
+                continue;
+            }
+            match wait_fence(&q.fence, value, Duration::from_secs(10)) {
+                Ok(true) | Err(HostError::Lost) => {}
+                Ok(false) => tracing::error!(?q.kind, value, "a queue's work did not finish within 10 s of the host's end"),
+                Err(e) => tracing::error!(error = %e, "waiting for a queue at the host's end"),
+            }
+        }
+    }
+}
+
 impl Drop for SwapChain {
     fn drop(&mut self) {
         // SAFETY: the chain's own waitable object, closed once.

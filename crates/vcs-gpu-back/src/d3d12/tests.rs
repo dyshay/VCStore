@@ -320,6 +320,33 @@ fn device_uploads_a_staging_into_the_card_space() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
+/// A host dropped while its queues still run (here a large copy just executed) waits for
+/// them: D3D12 reports a queue final-released while in use, in the device's messages,
+/// which the next host on the same device reads.
+#[test]
+fn device_a_host_dropped_with_work_in_flight_waits_for_it() {
+    let Some(device) = device() else { return };
+    let len = 256u64 << 20;
+    // The buffers outlive the host (the copy uses them until it has waited).
+    let from = super::buffer(&device, len, D3D12_HEAP_TYPE_DEFAULT).expect("buffer");
+    let to = super::buffer(&device, len, D3D12_HEAP_TYPE_DEFAULT).expect("buffer");
+    {
+        let host = D3d12Host::new(&device, false).expect("host");
+        let q = host.create_queue(HostKind::Copy, crate::HostPriority::Normal).expect("queue");
+        let rec = host.open(HostKind::Copy).expect("open");
+        // SAFETY: buffers of ours, of `len` bytes.
+        unsafe { rec.list.CopyBufferRegion(&to, 0, &from, 0, len) };
+        let list = host.close(rec).expect("close");
+        host.execute(q, vec![list]).expect("execute");
+    }
+    let next = D3d12Host::new(&device, false).expect("host");
+    let errors = next.debug_errors();
+    assert!(
+        !errors.iter().any(|e| e.contains("while still in use")),
+        "{errors:#?}"
+    );
+}
+
 /// A staging four times the upload ring streams through it: the host stops when the ring
 /// holds only this list's copies, the list runs, and the next one goes on from there;
 /// every byte reaches the card.
