@@ -412,6 +412,7 @@ impl FrameThread {
                 let census_every = census_every();
                 let mut census_said = Instant::now();
                 let mut census_before = vcs_mem::census::Census::default();
+                let mut events_said = vcs_gpu_front::events::Census::default();
                 let mut pushes = 0u64;
                 let mut machine = MachineLine::default();
                 while !s.load(Ordering::Acquire) {
@@ -490,6 +491,14 @@ impl FrameThread {
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");
+                        }
+                        // GPU events mem does not model yet (#175): page remaps on a
+                        // queue, labels inside a segment, top-of-pipe and clock writes.
+                        // Whole run, said when it changed.
+                        let events = vcs_gpu_front::events::census();
+                        if events != events_said {
+                            tracing::info!("gpu events (whole run): {events}");
+                            events_said = events;
                         }
                         let null_root_views = vcs_gpu_front::build::null_root_views();
                         if null_root_views > 0 {
@@ -723,6 +732,7 @@ static AT_END: std::sync::OnceLock<(Arc<SharedMem>, Arc<StreamFront>)> = std::sy
 fn log_at_end() {
     if let Some((mem, front)) = AT_END.get() {
         tracing::info!(mem = ?mem.counters(), front = ?front.counters(), "at the end");
+        tracing::info!("gpu events at the end (whole run): {}", vcs_gpu_front::events::census());
         if census_every().is_some()
             && let Some(c) = mem.with(|m| m.census())
         {
@@ -789,6 +799,8 @@ fn log_fps_at_end() {
 /// `vcstore run` (module documentation).
 pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     vcs_hle::modules::lifecycle::wait_for_previous();
+    // First-seen times of the GPU-event census count from here.
+    vcs_gpu_front::events::start();
     vcs_loader::report_crashes();
     vcs_loader::log_crashes_to(folder.crashes());
     // `VCSTORE_STACKS` (every thread's stack to stderr at the times listed) and

@@ -485,9 +485,9 @@ extern "system" fn begin_query(_: This, heap: This, kind: u32, index: u32) {
     crate::query::begin_or_end(heap, kind, index);
 }
 
-/// `EndQuery(heap, type, index)`: nothing for the host yet ([`crate::query`]).
+/// `EndQuery(heap, type, index)`: nothing for the host yet, counted ([`crate::query::end`]).
 extern "system" fn end_query(_: This, heap: This, kind: u32, index: u32) {
-    crate::query::begin_or_end(heap, kind, index);
+    crate::query::end(heap, kind, index);
 }
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: the results as the

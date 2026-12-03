@@ -41,6 +41,16 @@ pub struct Counters {
     pub works: u32,
     pub waits: u32,
     pub labels: u32,
+    /// Labels by timing (they add up to [`Counters::labels`]).
+    pub labels_bottom: u32,
+    pub labels_top: u32,
+    pub labels_end_of_stage: u32,
+    /// Labels with more work after them in their segment (before the list's next memory
+    /// wait): the graph lands them at the segment's end ([`labels_inside`]).
+    pub labels_inside: u32,
+    /// Labels whose value is a reading of the GPU's clock, or of the system clock.
+    pub clocks_gpu: u32,
+    pub clocks_system: u32,
     /// Console barrier actions kept.
     pub actions: u32,
     /// Title resource barriers (their transitions come from the accesses).
@@ -71,6 +81,27 @@ static NULL_ROOT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 #[must_use]
 pub fn null_root_views() -> u64 {
     NULL_ROOT_VIEWS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Labels of `list` followed by work in their segment: a later command before the next
+/// memory wait (where the graph cuts the list) that is neither a label nor a barrier.
+/// The graph lands a segment's labels after all its work, so these land later than the
+/// console writes them (issue #175's census).
+#[must_use]
+pub fn labels_inside(list: &[Command]) -> u32 {
+    let (mut inside, mut pending) = (0, 0);
+    for c in list {
+        match c {
+            Command::WriteLabel(_) => pending += 1,
+            Command::WaitMemory(_) => pending = 0,
+            Command::Barrier { .. } => {}
+            _ => {
+                inside += pending;
+                pending = 0;
+            }
+        }
+    }
+    inside
 }
 
 /// A list built from its stream.
@@ -302,6 +333,8 @@ pub fn build(stream: &[u32], objects: &dyn Objects) -> Built {
         }
         b.call(call);
     }
+    b.counters.labels_inside = labels_inside(&b.out);
+    crate::events::note_build(&b.counters);
     Built {
         list: b.out.into(),
         counters: b.counters,
@@ -412,6 +445,16 @@ impl Builder<'_> {
         timing: LabelTiming,
     ) -> &mut WriteLabel {
         self.counters.labels += 1;
+        match timing {
+            LabelTiming::BottomOfPipe => self.counters.labels_bottom += 1,
+            LabelTiming::TopOfPipe => self.counters.labels_top += 1,
+            LabelTiming::EndOfStage => self.counters.labels_end_of_stage += 1,
+        }
+        match clock {
+            Some(TimeSource::Gpu) => self.counters.clocks_gpu += 1,
+            Some(TimeSource::System) => self.counters.clocks_system += 1,
+            None => {}
+        }
         let width = if wide { Width::W64 } else { Width::W32 };
         self.out.push(Command::WriteLabel(WriteLabel {
             addr,

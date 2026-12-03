@@ -25,6 +25,7 @@
 
 use std::sync::Once;
 
+use vcs_gpu_front::events::{self, Event};
 use vcs_gpu_front::stream::{self, Call};
 use vcs_res::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, S_FALSE, Table, This, guid};
 
@@ -164,6 +165,16 @@ pub fn begin_or_end(heap: This, kind: u32, index: u32) {
     }
 }
 
+/// `EndQuery(heap, type, index)`: as [`begin_or_end`]; an ended timestamp query (the
+/// title asks for a clock reading at that place) is counted for the GPU-event census
+/// (`vcs_gpu_front::events`).
+pub fn end(heap: This, kind: u32, index: u32) {
+    begin_or_end(heap, kind, index);
+    if matches!(Family::of_query(kind), Some((Family::Timestamp, _))) && checked(heap, kind, index, 1).is_some() {
+        events::note(Event::TimestampEnded, 1);
+    }
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)` as the list's calls:
 /// one value write per timestamp or occlusion query, a zero fill for statistics (the
 /// module's documentation). `to` is the destination's address in title memory (the
@@ -187,7 +198,10 @@ pub fn resolve(heap: This, kind: u32, first: u32, count: u32, to: Option<u64>, o
         flags,
     };
     match Family::of_query(kind).map(|f| f.0) {
-        Some(Family::Timestamp) => (0..u64::from(count)).map(|i| label(to + i * 8, 0, stream::WRITE_GPU_TIMESTAMP)).collect(),
+        Some(Family::Timestamp) => {
+            events::note(Event::TimestampResolved, u64::from(count));
+            (0..u64::from(count)).map(|i| label(to + i * 8, 0, stream::WRITE_GPU_TIMESTAMP)).collect()
+        }
         Some(Family::Occlusion) => {
             let value = if kind == BINARY_OCCLUSION { 1 } else { VISIBLE_SAMPLES };
             (0..u64::from(count)).map(|i| label(to + i * 8, value, 0)).collect()
@@ -245,6 +259,25 @@ mod tests {
             .collect();
         assert_eq!(at, vec![0x1010, 0x1018, 0x1020]);
         assert_eq!(release(h), 0);
+    }
+
+    /// Ended and resolved timestamp queries reach the GPU-event census; other queries
+    /// and ones the console refuses do not (other tests may add to it meanwhile, so only
+    /// a lower bound is checked).
+    #[test]
+    fn timestamp_queries_are_counted() {
+        let ts = make(1, 4);
+        let occ = make(0, 4);
+        let before = events::census();
+        end(ts, 2, 0);
+        end(ts, 2, 1);
+        let _ = resolve(ts, 2, 0, 2, Some(0x1000), 0);
+        let after = events::census();
+        assert!(after.count(Event::TimestampEnded) >= before.count(Event::TimestampEnded) + 2);
+        assert!(after.count(Event::TimestampResolved) >= before.count(Event::TimestampResolved) + 2);
+        assert!(after.first_ms(Event::TimestampEnded).is_some());
+        assert_eq!(release(ts), 0);
+        assert_eq!(release(occ), 0);
     }
 
     /// Occlusion resolves to "visible": a large count, or 1 for binary queries.

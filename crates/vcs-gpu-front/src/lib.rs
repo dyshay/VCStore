@@ -25,6 +25,8 @@
 //!   execution, copies, clears); [`fake`] logs them on the CPU.
 //! - [`meshclamp`]: which indirect executions of a segment share one normalise pass
 //!   (their records bounded on the card).
+//! - [`events`]: a census of the GPU events `mem` does not model yet (page remaps on a
+//!   queue, labels inside a segment, top-of-pipe writes and clock values), for the log.
 //! - [`marker`]: a line per recorded work for device-removed reports
 //!   (`VCSTORE_DRAW_MARKERS`, a diagnostic).
 //!
@@ -46,6 +48,7 @@ pub mod build;
 #[cfg(windows)]
 pub mod d3d12;
 pub mod encode;
+pub mod events;
 pub mod fake;
 pub mod indirect;
 pub mod marker;

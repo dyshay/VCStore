@@ -15,6 +15,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use vcs_gpu_front::events::{self, Event};
 use vcs_gpu_front::stream::{self, Call as ListCall};
 use vcs_graph::{
     Call, Front, Placement, Plane, PresentFlags, Queue, QueueDesc, QueueKind, QueuePriority, QueueSet, Rect, Scaling, Subresource,
@@ -325,12 +326,14 @@ extern "system" fn desc(this: This, out: *mut QueueDesc0) {
 /// `CopyPageMappingsX(destination, count, ranges, pool, pool pages, flags)`: pool pages
 /// mapped at the destination ([`page_pool`]).
 extern "system" fn copy_page_mappings(this: This, destination: u64, count: u32, ranges: *const Range, pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
+    events::note(Event::PageCopy, 1);
     let ranges = page_pool::ranges(ranges, count);
     page_pool::copy(queue(this).desc.kind, &[(destination, ranges)], pool, pool_pages, flags)
 }
 
 /// `ClearPageMappingsX(destination, pages, flags)`: a copy of one range of no pages.
 extern "system" fn clear_page_mappings(this: This, destination: u64, pages: u32, flags: u32) -> HRESULT {
+    events::note(Event::PageClear, 1);
     if pages == 0 {
         return E_INVALIDARG;
     }
@@ -341,6 +344,7 @@ extern "system" fn clear_page_mappings(this: This, destination: u64, pages: u32,
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the batches' copies
 /// in order, checked as one ([`page_pool`]).
 extern "system" fn copy_page_mappings_batch(this: This, count: u32, batches: *const Batch, pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
+    events::note(Event::PageBatch, 1);
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
@@ -352,6 +356,19 @@ extern "system" fn copy_page_mappings_batch(this: This, count: u32, batches: *co
     };
     let all: Vec<(u64, &[Range])> = batches.iter().map(|b| (b.destination, page_pool::ranges(b.ranges, b.count))).collect();
     page_pool::copy(queue(this).desc.kind, &all, pool, pool_pages, flags)
+}
+
+/// `UpdateTileMappings(resource, regions, …)`: a reserved resource's tile mappings
+/// changed at the call's place on the queue. Not carried yet: counted for the GPU-event
+/// census (`vcs_gpu_front::events`), nothing else, as when the slot was empty.
+extern "system" fn update_tile_mappings(_: This, _resource: This, _regions: u32) {
+    events::note(Event::TileUpdate, 1);
+}
+
+/// `CopyTileMappings(destination, …, source, …)`: not carried yet, counted
+/// ([`update_tile_mappings`]).
+extern "system" fn copy_tile_mappings(_: This, _destination: This) {
+    events::note(Event::TileCopy, 1);
 }
 
 /// `D3D12XBOX_PRESENT_PLANE_PARAMETERS`.
@@ -479,6 +496,8 @@ static FUNCTIONS: Table<46> = {
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[8] = update_tile_mappings as *const (); // 0x40 UpdateTileMappings
+    f[9] = copy_tile_mappings as *const (); // 0x48 CopyTileMappings
     f[10] = execute as *const (); // 0x50 ExecuteCommandLists
     f[16] = signal as *const (); // 0x80 Signal
     f[17] = wait as *const (); // 0x88 Wait
@@ -535,6 +554,7 @@ mod tests {
         let mut h = 0usize;
         let pool = 0x60_0000_0000;
         assert_eq!(page_pool::register(std::ptr::null(), pool, 2, &mut h), S_OK);
+        let before = events::census();
         let ranges = [Range { kind: 1, start: 1, count: 2 }];
         let batch = [Batch { destination: 0x70_0000_0000, count: 1, ranges: ranges.as_ptr() }];
         type CopyBatch = extern "system" fn(This, u32, *const Batch, u64, u32, u32) -> HRESULT;
@@ -551,6 +571,28 @@ mod tests {
         assert_eq!(page_pool::tests::mapped(), vec![(0x70_0000_0000, 0, p)]);
         assert_eq!(at(0xe8), copy_page_mappings as *const ());
         assert_eq!(page_pool::unregister(std::ptr::null(), h), S_OK);
+        // The census counts them (other tests may add to it meanwhile).
+        let after = events::census();
+        let grew = |e: Event| after.count(e) - before.count(e);
+        assert!(grew(Event::PageBatch) >= 1);
+        assert!(grew(Event::PageClear) >= 2, "a refused clear is still a call");
+        assert!(grew(Event::PageRange) >= 2, "the batch's range and the clear's");
+        assert!(grew(Event::PageChanged) >= 3, "two pages copied, one cleared");
+        assert!(after.first_ms(Event::PageBatch).is_some());
+    }
+
+    /// The tile-mapping slots are answered and counted, and change nothing.
+    #[test]
+    fn tile_mapping_calls_are_counted() {
+        let at = |offset: usize| FUNCTIONS.0[offset / 8];
+        assert_eq!(at(0x40), update_tile_mappings as *const ());
+        assert_eq!(at(0x48), copy_tile_mappings as *const ());
+        let before = events::census();
+        update_tile_mappings(std::ptr::null(), std::ptr::null(), 1);
+        copy_tile_mappings(std::ptr::null(), std::ptr::null());
+        let after = events::census();
+        assert!(after.count(Event::TileUpdate) > before.count(Event::TileUpdate));
+        assert!(after.count(Event::TileCopy) > before.count(Event::TileCopy));
     }
 
     #[test]
