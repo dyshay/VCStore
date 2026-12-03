@@ -426,6 +426,52 @@ fn clock_writes_name_their_clock_and_each_timing_is_kept() {
     );
     assert_eq!(b.counters.actions, 1);
     assert_eq!(b.counters.labels, 4);
+    let c = b.counters;
+    assert_eq!((c.labels_bottom, c.labels_top, c.labels_end_of_stage), (1, 2, 1), "labels by timing");
+    assert_eq!((c.clocks_gpu, c.clocks_system), (1, 1), "a 32-bit top-of-pipe write reads no clock");
+    assert_eq!(c.labels_inside, 0, "no work after them");
+}
+
+/// A value write followed by work before the list's next wait sits inside its segment
+/// (the graph lands it at the segment's end); one followed only by a barrier, a wait or
+/// the list's end does not (#175's census).
+#[test]
+fn labels_with_work_after_them_in_their_segment_are_counted_inside() {
+    let o = objects();
+    let label = |addr| Call::WriteBottom {
+        addr,
+        value: 1,
+        wide: false,
+        flush: 0,
+        flags: 0,
+    };
+    let mut calls = graphics_state();
+    calls.extend([
+        draw_indexed(),
+        label(0x1000), // inside: a draw follows before the wait
+        label(0x1004), // inside too
+        Call::Barrier { transitions: 1 },
+        draw_indexed(),
+        label(0x1008), // last write before the wait: not inside
+        Call::Wait32 {
+            addr: 0x1000,
+            compare: 3,
+            reference: 1,
+            mask: !0,
+            flags: 0,
+        },
+        label(0x100c), // inside: the draw after the wait is in its segment
+        draw_indexed(),
+        label(0x1010), // last of the list
+        Call::Barrier { transitions: 1 },
+    ]);
+    let b = build(&stream_of(&calls), &o);
+    assert_eq!(b.counters.labels, 5);
+    assert_eq!(b.counters.labels_inside, 3);
+    assert_eq!(vcs_gpu_front::build::labels_inside(&b.list), 3);
+    let census = vcs_gpu_front::events::census();
+    assert!(census.count(vcs_gpu_front::events::Event::LabelInside) >= 3, "built lists reach the run's census");
+    assert!(census.first_ms(vcs_gpu_front::events::Event::LabelInside).is_some());
 }
 
 #[test]
