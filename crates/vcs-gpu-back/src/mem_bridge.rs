@@ -161,6 +161,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         self.inner.read_back_is_whole()
     }
 
+    fn read_back_whole_for(&self, fence: Fence) -> bool {
+        self.inner.read_back_whole_for(fence)
+    }
+
     fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<vcs_mem::Span>> {
         self.inner.same_as(fence, from, title)
     }

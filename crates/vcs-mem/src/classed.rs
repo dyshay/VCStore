@@ -2243,7 +2243,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for s in self.on_card_parts(over) {
             not.insert(s, ());
         }
-        if let Some(fence) = fence.filter(|_| !self.card.read_back_is_whole()) {
+        if let Some(fence) = fence.filter(|&f| !self.card.read_back_whole_for(f)) {
             let same = self.card.same_as(fence, over, &title)?;
             let mut said: RangeMap<()> = RangeMap::new();
             for s in same {
@@ -3718,6 +3718,58 @@ mod tests {
         });
         m.card_mut().touch_stride = 2;
         m.card_mut().changed_only = true;
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.set_attrs(
+            block,
+            Attrs {
+                gpu: GpuAccess::ReadWrite,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        m.submit_with_unnamed(
+            &Submission {
+                fence: Fence(1),
+                writes: vec![buf],
+                ..Submission::default()
+            },
+            &[buf],
+        )
+        .unwrap();
+        // Bytes 2..4, a run the card does not touch: the title stores zeros.
+        let phys = |a, b| PhysSpan::new(Backing::Section(1), s(a, b));
+        m.cpu_write(s(buf.start + 2, buf.start + 4), 200).unwrap();
+        m.title_mut().pages.write(phys(2, 4), &[0, 0]);
+        let before = m.stats();
+        m.retire(Fence(1)).unwrap();
+        let st = m.stats();
+        assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
+        assert_eq!(st.fresh_by_compare - before.fresh_by_compare, 1, "the card told");
+        assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
+        assert!(m.is_fresh(phys(0, 2)) && m.is_fresh(phys(4, 0xffe)));
+        assert_eq!(st.fresh_inserts - before.fresh_inserts, 2, "around the title's store");
+        let mut got = [9u8; 2];
+        m.title_mut().pages.read(phys(2, 4), &mut got);
+        assert_eq!(got, [0, 0], "the title's store stays");
+    }
+
+    /// As above, on a card that reads back in part only its large writes (the device's
+    /// card hashes those by pieces whatever its mode, and copies the others out whole):
+    /// asked by submission, not once for the card, or the zeros such a read-back has
+    /// between the runs would be compared as the card's bytes.
+    #[test]
+    fn a_large_landing_read_back_in_part_is_compared_by_the_card() {
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        m.card_mut().touch_stride = 2;
+        m.card_mut().changed_only_from = 0x1000;
         let block = s(0x10 * P, 0x11 * P);
         let buf = s(block.start, block.start + 0x1000);
         m.reserve(block).unwrap();

@@ -272,6 +272,13 @@ pub trait CardMemory {
     fn read_back_is_whole(&self) -> bool {
         true
     }
+    /// [`read_back_is_whole`](Self::read_back_is_whole) for submission `fence`'s writes,
+    /// for a card that finds the changes itself for some submissions only (the large
+    /// ones). By default, the same for all.
+    fn read_back_whole_for(&self, fence: Fence) -> bool {
+        let _ = fence;
+        self.read_back_is_whole()
+    }
     /// For a card whose read-back is not whole: the parts of `from` (within one of
     /// submission `fence`'s writes, the fence passed) where its bytes as the submission
     /// left them are known to equal `title` (the title's bytes of `from` now), sorted. A
@@ -320,6 +327,9 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     }
     fn read_back_is_whole(&self) -> bool {
         (**self).read_back_is_whole()
+    }
+    fn read_back_whole_for(&self, fence: Fence) -> bool {
+        (**self).read_back_whole_for(fence)
     }
     fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
         (**self).same_as(fence, from, title)
@@ -624,6 +634,16 @@ impl FakeCardSide for FakeCard {
     }
 }
 
+impl FakeCard {
+    /// Whether submission `fence`'s read-back holds only the bytes it changed
+    /// (`changed_only`, or `changed_only_from` and one of its writes that large).
+    fn in_part(&self, fence: Fence) -> bool {
+        self.changed_only
+            || self.changed_only_from > 0
+                && self.snapshots.get(&fence).is_some_and(|s| s.iter().any(|(t, _, _)| t.span.len() >= self.changed_only_from))
+    }
+}
+
 /// One target of a submission, the parts of it written, and its bytes afterwards.
 type Snapshot = (PhysSpan, Vec<Span>, Vec<u8>);
 
@@ -641,6 +661,10 @@ pub struct FakeCard {
     /// `read_back` gives only the bytes `changed` names (zeros elsewhere), as a card that
     /// finds the changes itself does ([`CardMemory::read_back_is_whole`]).
     pub changed_only: bool,
+    /// When not 0: as `changed_only`, for the submissions with a write of at least this
+    /// many bytes only (a card that finds the changes itself for large writes:
+    /// [`CardMemory::read_back_whole_for`]).
+    pub changed_only_from: u64,
     /// Per submission: each target, the parts of it the submission wrote, and its bytes
     /// after the submission.
     snapshots: HashMap<Fence, Vec<Snapshot>>,
@@ -763,7 +787,7 @@ impl CardMemory for FakeCard {
             .ok_or(MemError::Card("not written by this submission"))?;
         let at = (from.span.start - target.span.start) as usize;
         out.copy_from_slice(&bytes[at..at + out.len()]);
-        if self.changed_only {
+        if self.in_part(fence) {
             let mut kept = vec![0; out.len()];
             for p in parts.iter().filter_map(|p| p.intersect(from.span)) {
                 let r = (p.start - from.span.start) as usize..(p.end - from.span.start) as usize;
@@ -778,8 +802,12 @@ impl CardMemory for FakeCard {
         !self.changed_only
     }
 
+    fn read_back_whole_for(&self, fence: Fence) -> bool {
+        !self.in_part(fence)
+    }
+
     fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
-        if !self.changed_only || fence > self.passed {
+        if !self.in_part(fence) || fence > self.passed {
             return None;
         }
         let (target, _, bytes) = self

@@ -240,7 +240,8 @@ impl Rig {
     pub fn finding(device: ID3D12Device, mode: Compare) -> Self {
         let card = CardShared::with_mode(&device, WINDOW, mode).expect("card");
         assert_eq!(card.pass.is_some(), mode == Compare::Diff, "the compare pass is made");
-        assert_eq!(card.pieces.is_some(), mode == Compare::Pieces, "the pieces pass is made");
+        assert!(card.pieces.is_some(), "the pieces pass is made (large writes use it in every mode)");
+        assert_eq!(card.all_pieces, mode == Compare::Pieces);
         Self::with_card(device, card, &[AT, ALIAS])
     }
 
@@ -467,8 +468,12 @@ void main(uint3 t : SV_DispatchThreadID) {
 /// outside it; the title stores next to them while it runs. Writes compared on the card
 /// (`diff`), hashed by pieces or copied out.
 fn sparse_landing(device: ID3D12Device, mode: Compare) -> (Vec<u8>, Vec<u8>, CardCounters) {
+    sparse_landing_on(&Rig::finding(device, mode))
+}
+
+/// [`sparse_landing`] on `rig`.
+fn sparse_landing_on(rig: &Rig) -> (Vec<u8>, Vec<u8>, CardCounters) {
     const STRIDE: u32 = 401;
-    let rig = Rig::finding(device, mode);
     let k = kernel(&rig.device, SPARSE);
     let start = words(0x5151, (SEC_BYTES / 4) as usize);
     rig.title_write(0, &start);
@@ -542,6 +547,26 @@ fn device_landing_hashed_by_pieces_matches_the_copies_out() {
     // Both changed, neither held before: each comes back with its baseline.
     assert_eq!(n.pieces_read, 2 * pieces::META + 4 * TILE);
     assert_eq!(n.compared, 0);
+}
+
+/// A large write is hashed by pieces whatever the mode, in batches when it has more
+/// pieces than one pass takes (here: a write of one tile or more is large, and a batch is
+/// one piece, so the sparse case's two tiles are two batches with a run of changes
+/// across their edge): the bytes the copies out land, and only the pieces come back.
+#[test]
+fn device_a_large_write_is_hashed_by_pieces_in_batches_whatever_the_mode() {
+    let Some(device) = device() else { return };
+    let (copied, want, n) = sparse_landing(device.clone(), Compare::Copy);
+    assert!(copied == want, "copied out: the bytes that landed");
+    assert_eq!(n.pieces_hashed, 0, "a small write is copied out");
+    for mode in [Compare::Copy, Compare::Diff, Compare::Pieces] {
+        let rig = Rig::finding(device.clone(), mode);
+        rig.card.set_large(TILE, 1);
+        let (pieced, want, n) = sparse_landing_on(&rig);
+        assert!(pieced == want, "{mode:?}, large: the bytes that landed");
+        assert_eq!((n.pieces_hashed, n.pieces_changed, n.compared, n.unlanded), (2, 2, 0, 0), "{mode:?}");
+        assert_eq!(n.read_back, 2 * pieces::META + 4 * TILE, "{mode:?}: the pieces alone, not the copies out");
+    }
 }
 
 /// The landing case with a label, hashed by pieces: the same bytes land; the write lies

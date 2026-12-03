@@ -59,6 +59,13 @@
 //! above. The bytes before come from the CPU's memory of the tile when the card's hash
 //! matches it, else from a copy on the card made by the same pass (never across the bus
 //! unless the tile changed). Takes precedence over `VCSTORE_CARD_DIFF`.
+//!
+//! **Large writes always go by pieces** ([`pieces::large`]): a submission that may write
+//! 16 MiB or more through one range, or more in all than is copied out, is hashed by
+//! pieces whatever the switches say, in batches of [`pieces::MAX`] pieces, up to
+//! [`pieces::MOST`]. A program's buffer is declared whole (it may store anywhere in it)
+//! and can be hundreds of MiB of which a submission changes little: copied out twice it
+//! would not fit, and nothing of the submission would land.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +95,9 @@ pub const TILES_PER_HEAP: u32 = 1024;
 const WAIT: Duration = Duration::from_secs(10);
 /// Readback buffers kept for reuse.
 const POOL: usize = 32;
+/// Bytes of baselines, and of records, kept for reuse (a large write's are hundreds of
+/// MiB each).
+const POOL_BYTES: u64 = 2 << 30;
 /// Bytes of a view buffer: a buffer view's bytes must end within 4 GiB of its resource's
 /// start (the runtime checks views in 32 bits; the debug layer removes the device for one
 /// past it, and without it the card would read elsewhere).
@@ -173,8 +183,14 @@ enum Back {
     Copy(Readback),
     /// Compared on the card ([`diff`]).
     Diff(Diffed),
-    /// Hashed by 64 KiB pieces on the card ([`pieces`]).
-    Pieces(Pieced),
+    /// Hashed by 64 KiB pieces on the card ([`pieces`]), in batches whose pieces follow
+    /// one another in the window ([`pieces::Layout::batches`]).
+    Pieces(Vec<Pieced>),
+}
+
+/// The findings of a plan's batches, once every one was read.
+fn views(batches: &[Pieced]) -> Option<pieces::Views<'_>> {
+    batches.iter().map(Pieced::view).collect::<Option<Vec<_>>>().map(pieces::Views)
 }
 
 /// A submission hashed by pieces on the card.
@@ -368,8 +384,16 @@ pub struct CardShared {
     compared: AtomicU64,
     /// The pass that compares writes on the card, with `VCSTORE_CARD_DIFF`.
     pass: Option<Pass>,
-    /// The pass that hashes writes by pieces on the card, with `VCSTORE_CARD_PIECES`.
+    /// The pass that hashes writes by pieces on the card: for large writes
+    /// ([`pieces::large`]), and for every write with `VCSTORE_CARD_PIECES`.
     pieces: Option<Pass>,
+    /// Every write is hashed by pieces (`VCSTORE_CARD_PIECES`).
+    all_pieces: bool,
+    /// A write of this many bytes or more makes its submission a large one
+    /// ([`pieces::LARGE`]), and the pieces of one batch ([`pieces::MAX`]): lowered by
+    /// tests, whose writes are small.
+    large_from: AtomicU64,
+    batch: AtomicU64,
     pieces_hashed: AtomicU64,
     pieces_changed: AtomicU64,
     pieces_read: AtomicU64,
@@ -505,9 +529,19 @@ impl CardShared {
             pass: (mode == Compare::Diff)
                 .then(|| make_pass(device, "card compare", diff::SHADER, "VCSTORE_CARD_DIFF: writes are compared on the card; only what changed is brought back"))
                 .flatten(),
-            pieces: (mode == Compare::Pieces)
-                .then(|| make_pass(device, "card pieces", pieces::SHADER, "VCSTORE_CARD_PIECES: writes are hashed by 64 KiB pieces on the card; only changed pieces are brought back"))
-                .flatten(),
+            pieces: make_pass(
+                device,
+                "card pieces",
+                pieces::SHADER,
+                if mode == Compare::Pieces {
+                    "VCSTORE_CARD_PIECES: writes are hashed by 64 KiB pieces on the card; only changed pieces are brought back"
+                } else {
+                    "large writes are hashed by 64 KiB pieces on the card; only changed pieces are brought back"
+                },
+            ),
+            all_pieces: mode == Compare::Pieces,
+            large_from: AtomicU64::new(pieces::LARGE),
+            batch: AtomicU64::new(pieces::MAX as u64),
             pieces_hashed: AtomicU64::new(0),
             pieces_changed: AtomicU64::new(0),
             pieces_read: AtomicU64::new(0),
@@ -712,6 +746,14 @@ impl CardShared {
         out
     }
 
+    /// For tests: writes of `from` bytes or more are large, and a batch holds `batch`
+    /// pieces.
+    #[cfg(test)]
+    pub(crate) fn set_large(&self, from: u64, batch: usize) {
+        self.large_from.store(from, Ordering::Relaxed);
+        self.batch.store(batch as u64, Ordering::Relaxed);
+    }
+
     /// A readback buffer of at least `size` bytes.
     fn readback(&self, st: &mut State, size: u64) -> Option<Readback> {
         if let Some(i) = st.pool.iter().position(|r| r.size >= size) {
@@ -727,10 +769,11 @@ impl CardShared {
 
     /// A card buffer of at least `size` bytes, for a baseline ([`diff`]).
     fn baseline(&self, st: &mut State, size: u64) -> Option<Baseline> {
-        if let Some(i) = st.bases.iter().position(|b| b.size >= size) {
+        // The smallest that fits: a small write does not take a large one's buffer.
+        if let Some(i) = (0..st.bases.len()).filter(|&i| st.bases[i].size >= size).min_by_key(|&i| st.bases[i].size) {
             return Some(st.bases.swap_remove(i));
         }
-        let size = size.next_power_of_two().max(TILE);
+        let size = pieces::rounded(size);
         let buffer = buffer(&self.device, size, D3D12_HEAP_TYPE_DEFAULT).ok()?;
         Some(Baseline { buffer, size })
     }
@@ -738,10 +781,10 @@ impl CardShared {
     /// A buffer in CPU memory the card writes, of at least `size` bytes, mapped: for
     /// records ([`diff`]).
     fn records_buffer(&self, st: &mut State, size: u64) -> Option<Shared> {
-        if let Some(i) = st.records.iter().position(|r| r.size >= size) {
+        if let Some(i) = (0..st.records.len()).filter(|&i| st.records[i].size >= size).min_by_key(|&i| st.records[i].size) {
             return Some(st.records.swap_remove(i));
         }
-        let size = size.next_power_of_two().max(TILE);
+        let size = pieces::rounded(size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -789,11 +832,23 @@ impl CardShared {
         }
     }
 
+    /// Gives a plan's buffers back for reuse, within what is kept ([`POOL`],
+    /// [`POOL_BYTES`]).
+    fn keep(st: &mut State, base: Baseline, records: Shared) {
+        if st.bases.len() < POOL && st.bases.iter().map(|b| b.size).sum::<u64>() + base.size <= POOL_BYTES {
+            st.bases.push(base);
+        }
+        if st.records.len() < POOL && st.records.iter().map(|r| r.size).sum::<u64>() + records.size <= POOL_BYTES {
+            st.records.push(records);
+        }
+    }
+
     /// [`CardSpace::record_before`] of a plan to hash by pieces on the card: takes its
     /// buffers, writes the hashes of the bytes the CPU holds for its pieces, and records
-    /// the pass before. On a copy queue's list (no compute there), with too many pieces or
-    /// without the buffers, it is copied out instead, its readback taken now. Whether the
-    /// pass was recorded here.
+    /// the pass before, one batch of at most [`pieces::MAX`] pieces after another. On a
+    /// copy queue's list (no compute there), with more than [`pieces::MOST`] pieces or
+    /// without the buffers, it is copied out instead if that fits, its readback taken now
+    /// (else it is not brought back). Whether the pass was recorded here.
     fn begin_pieces(&self, list: &ID3D12GraphicsCommandList, seq: u64) -> bool {
         let mut st = lock(&self.state);
         let Some(mut plan) = st.plans.remove(&seq) else { return true };
@@ -804,42 +859,52 @@ impl CardShared {
         plan.wants_pieces = false;
         // SAFETY: a list of ours.
         let compute = unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_COPY;
-        let layout = pieces::Layout::new(plan.targets.iter().flat_map(|t| t.pieces.iter().map(|&(_, n, off)| (off, n))));
-        let bufs = match &self.pieces {
-            Some(pass) if compute && !layout.is_empty() && layout.len() <= pieces::MAX => {
+        let batch = self.batch.load(Ordering::Relaxed) as usize;
+        let layouts = pieces::Layout::batches(plan.targets.iter().flat_map(|t| t.pieces.iter().map(|&(_, n, off)| (off, n))), batch);
+        let count: usize = layouts.iter().map(pieces::Layout::len).sum();
+        let mut bufs: Vec<(Baseline, Shared)> = Vec::with_capacity(layouts.len());
+        if self.pieces.is_some() && compute && count > 0 && count <= pieces::MOST {
+            for layout in &layouts {
                 match (self.baseline(&mut st, layout.base_bytes()), self.records_buffer(&mut st, layout.room())) {
-                    (Some(b), Some(r)) => Some((pass, b, r)),
+                    (Some(b), Some(r)) => bufs.push((b, r)),
                     (b, r) => {
+                        // Without every batch's buffers, none is hashed.
                         st.bases.extend(b);
                         st.records.extend(r);
-                        None
+                        for (b, r) in bufs.drain(..) {
+                            Self::keep(&mut st, b, r);
+                        }
+                        break;
                     }
                 }
             }
-            _ => None,
-        };
-        let recorded = if let Some((pass, base, results)) = bufs {
+        }
+        let recorded = if let (Some(pass), false) = (&self.pieces, bufs.is_empty()) {
             st.stamp += 1;
             let stamp = st.stamp;
-            let (mut known, mut hashes) = (Vec::with_capacity(layout.len()), Vec::with_capacity(layout.len()));
-            for off in &layout.tiles {
-                let k = st.known.get_mut(off).map(|k| {
-                    k.used = stamp;
-                    (Arc::clone(&k.bytes), k.hash)
-                });
-                known.push(k.as_ref().map(|k| Arc::clone(&k.0)));
-                hashes.push(k.map(|k| k.1));
+            let mut batches = Vec::with_capacity(layouts.len());
+            for (layout, (base, results)) in layouts.into_iter().zip(bufs) {
+                let (mut known, mut hashes) = (Vec::with_capacity(layout.len()), Vec::with_capacity(layout.len()));
+                for off in &layout.tiles {
+                    let k = st.known.get_mut(off).map(|k| {
+                        k.used = stamp;
+                        (Arc::clone(&k.bytes), k.hash)
+                    });
+                    known.push(k.as_ref().map(|k| Arc::clone(&k.0)));
+                    hashes.push(k.map(|k| k.1));
+                }
+                // SAFETY: the results are mapped, at least `room` bytes; the card reads them
+                // only once this list's call has run.
+                let meta = unsafe { std::slice::from_raw_parts_mut(results.mapped, layout.data_at() as usize) };
+                pieces::write_meta(meta, &layout, &hashes);
+                self.pieces_pass(list, pass, &layout, &base, &results, 0);
+                self.pieces_hashed.fetch_add(layout.len() as u64, Ordering::Relaxed);
+                batches.push(Pieced { base, results, layout, known, states: None });
             }
-            // SAFETY: the results are mapped, at least `room` bytes; the card reads them
-            // only once this list's call has run.
-            let meta = unsafe { std::slice::from_raw_parts_mut(results.mapped, layout.data_at() as usize) };
-            pieces::write_meta(meta, &layout, &hashes);
-            self.pieces_pass(list, pass, &layout, &base, &results, 0);
-            self.pieces_hashed.fetch_add(layout.len() as u64, Ordering::Relaxed);
-            plan.back = Some(Back::Pieces(Pieced { base, results, layout, known, states: None }));
+            plan.back = Some(Back::Pieces(batches));
             true
         } else {
-            plan.back = self.readback(&mut st, plan.half * 2).map(Back::Copy);
+            plan.back = if plan.half <= MAX_COPIED_OUT { self.readback(&mut st, plan.half * 2).map(Back::Copy) } else { None };
             if plan.back.is_none() {
                 self.not_brought_back(&mut st, &mut plan);
             }
@@ -874,9 +939,11 @@ impl CardShared {
     /// was one.
     fn record_pieces(&self, list: &ID3D12GraphicsCommandList, seq: u64) -> bool {
         let st = lock(&self.state);
-        let Some(Some(Back::Pieces(p))) = st.plans.get(&seq).map(|p| p.back.as_ref()) else { return false };
+        let Some(Some(Back::Pieces(batches))) = st.plans.get(&seq).map(|p| p.back.as_ref()) else { return false };
         let Some(pass) = self.pieces.as_ref() else { return false };
-        self.pieces_pass(list, pass, &p.layout, &p.base, &p.results, 1);
+        for p in batches {
+            self.pieces_pass(list, pass, &p.layout, &p.base, &p.results, 1);
+        }
         true
     }
 
@@ -884,21 +951,23 @@ impl CardShared {
     /// what came back, and remembers the changed pieces' bytes for the next submissions.
     fn read_pieces(&self, st: &mut State, seq: u64) {
         let t = Instant::now();
-        let Some(Back::Pieces(p)) = st.plans.get_mut(&seq).and_then(|p| p.back.as_mut()) else { return };
-        if p.states.is_some() {
-            return;
+        let Some(Back::Pieces(batches)) = st.plans.get_mut(&seq).and_then(|p| p.back.as_mut()) else { return };
+        let mut fresh: Vec<(u64, [u32; 4], Arc<[u8]>)> = Vec::new();
+        let mut bytes = 0;
+        for p in batches.iter_mut().filter(|p| p.states.is_none()) {
+            // SAFETY: as in `Pieced::view`.
+            let results = unsafe { std::slice::from_raw_parts(p.results.mapped.cast_const(), p.results.size as usize) };
+            let states = pieces::decode(results, &p.layout);
+            bytes += pieces::read_bytes(&states);
+            fresh.extend(
+                states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.changed)
+                    .map(|(i, s)| (p.layout.tiles[i], s.after, Arc::from(pieces::slot(results, &p.layout, i, 0)))),
+            );
+            p.states = Some(states);
         }
-        // SAFETY: as in `Pieced::view`.
-        let results = unsafe { std::slice::from_raw_parts(p.results.mapped.cast_const(), p.results.size as usize) };
-        let states = pieces::decode(results, &p.layout);
-        let bytes = pieces::read_bytes(&states);
-        let fresh: Vec<(u64, [u32; 4], Arc<[u8]>)> = states
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.changed)
-            .map(|(i, s)| (p.layout.tiles[i], s.after, Arc::from(pieces::slot(results, &p.layout, i, 0))))
-            .collect();
-        p.states = Some(states);
         self.pieces_changed.fetch_add(fresh.len() as u64, Ordering::Relaxed);
         self.pieces_read.fetch_add(bytes, Ordering::Relaxed);
         self.read_back.fetch_add(bytes, Ordering::Relaxed);
@@ -1779,8 +1848,10 @@ impl CardMemory for D3d12Card {
         let any = targets.iter().any(|t| !t.pieces.is_empty());
         let fits = half <= MAX_COPIED_OUT;
         // Compared or hashed on the card: its buffers are taken when its copies before are
-        // recorded.
-        let wants_pieces = any && fits && c.pieces.is_some();
+        // recorded. A large write is hashed by pieces whatever the mode (it need not fit
+        // what is copied out).
+        let large = pieces::large(sub.writes.iter().map(|w| w.span.len()), c.large_from.load(Ordering::Relaxed), MAX_COPIED_OUT);
+        let wants_pieces = any && c.pieces.is_some() && (c.all_pieces || large);
         let wants_diff = any && fits && !wants_pieces && c.pass.is_some();
         let back = if any && fits && !wants_diff && !wants_pieces { c.readback(&mut st, half * 2) } else { None };
         let mut plan = Plan { targets, labels: sub.labels.clone(), back: back.map(Back::Copy), half, done: None, wants_diff, wants_pieces, unlanded: false };
@@ -1828,7 +1899,7 @@ impl CardMemory for D3d12Card {
                     diff::fill(chunks, records, rel, out);
                 }
                 Some(Back::Pieces(p)) => {
-                    let view = p.view().ok_or(MemError::Card("the card's pieces were not read"))?;
+                    let view = views(p).ok_or(MemError::Card("the card's pieces were not read"))?;
                     for &(within, n, off) in &t.pieces {
                         let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
                         if let Some(part) = piece.intersect(from.span) {
@@ -1900,7 +1971,7 @@ impl CardMemory for D3d12Card {
                 out = diff::runs(chunks, rel).into_iter().map(|s| Span::new(base + s.start, base + s.end)).collect();
             }
             Some(Back::Pieces(p)) => {
-                let view = p.view().ok_or(MemError::Card("the card's pieces were not read"))?;
+                let view = views(p).ok_or(MemError::Card("the card's pieces were not read"))?;
                 for &(within, n, off) in &t.pieces {
                     let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
                     let Some(part) = piece.intersect(from.span) else { continue };
@@ -1928,7 +1999,13 @@ impl CardMemory for D3d12Card {
 
     fn read_back_is_whole(&self) -> bool {
         // Compared or hashed on the card, only the changed bytes are brought back.
-        self.0.pass.is_none() && self.0.pieces.is_none()
+        self.0.pass.is_none() && !self.0.all_pieces
+    }
+
+    fn read_back_whole_for(&self, fence: Fence) -> bool {
+        // By submission: a large write is hashed by pieces whatever the mode, and one on a
+        // copy queue's list is copied out whatever the mode.
+        !matches!(lock(&self.0.state).plans.get(&fence.0).and_then(|p| p.back.as_ref()), Some(Back::Diff(_) | Back::Pieces(_)))
     }
 
     fn same_as(&mut self, fence: Fence, from: PhysSpan, title: &[u8]) -> Option<Vec<Span>> {
@@ -1941,7 +2018,7 @@ impl CardMemory for D3d12Card {
         let ntargets = plan.targets.len();
         let base = plan.targets[ti].phys.span.start;
         if let Some(Back::Pieces(p)) = &plan.back {
-            let view = p.view()?;
+            let view = views(p)?;
             let t = &plan.targets[ti];
             let mut out: Vec<Span> = Vec::new();
             for &(within, n, off) in &t.pieces {
@@ -1973,12 +2050,10 @@ impl CardMemory for D3d12Card {
         let mut st = lock(&self.0.state);
         match st.plans.remove(&fence.0).and_then(|p| p.back) {
             Some(Back::Copy(back)) if st.pool.len() < POOL => st.pool.push(back),
-            Some(Back::Diff(Diffed { base, records, .. }) | Back::Pieces(Pieced { base, results: records, .. })) => {
-                if st.bases.len() < POOL {
-                    st.bases.push(base);
-                }
-                if st.records.len() < POOL {
-                    st.records.push(records);
+            Some(Back::Diff(Diffed { base, records, .. })) => CardShared::keep(&mut st, base, records),
+            Some(Back::Pieces(batches)) => {
+                for Pieced { base, results, .. } in batches {
+                    CardShared::keep(&mut st, base, results);
                 }
             }
             _ => {}
