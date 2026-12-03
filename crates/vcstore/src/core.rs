@@ -465,6 +465,10 @@ impl FrameThread {
                                 "landings: bytes landed at their own retire under a later write, and bytes left out because an earlier landing had brought them (whole run)"
                             );
                         }
+                        let cut = crate::plug::views_cut();
+                        if cut > 0 {
+                            tracing::info!(cut, "table entries' buffer views taken as read only in part (larger than a work is taken to read; whole run)");
+                        }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
                             tracing::info!("{clamps}");

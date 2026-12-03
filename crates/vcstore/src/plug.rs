@@ -246,6 +246,31 @@ fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
     table_buffers_from(handle, TABLE_SLOTS)
 }
 
+/// Buffer views of table entries taken as read for less than they show (past
+/// [`TABLE_VIEW_BYTES`]): what a program reads of them further on is not brought to the
+/// card for it. Counted, and the first of each address said.
+static VIEWS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Table buffer views taken as read only in part, over the run.
+pub fn views_cut() -> u64 {
+    VIEWS_CUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn view_cut(address: u64, bytes: u64) {
+    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    VIEWS_CUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.len() < 64 && !said.contains(&address) {
+        said.push(address);
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            mib = bytes >> 20,
+            read_mib = TABLE_VIEW_BYTES >> 20,
+            "a table entry's buffer view is larger than what a work is taken to read of it: the rest is not copied to the card for the work (the first time for this address)"
+        );
+    }
+}
+
 /// [`table_buffers`] of `slots` slots from `handle`.
 fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
     use vcs_mem::TitleMemory;
@@ -264,6 +289,9 @@ fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
             Ok(vcs_desc::View::Buffer(b)) if b.address != 0 => {
                 use vcs_gpu_front::Objects;
                 let (_, r) = vcs_device::layer().registry.resource_at(b.address)?;
+                if b.bytes().min(r.span.end.saturating_sub(b.address)) > TABLE_VIEW_BYTES {
+                    view_cut(b.address, b.bytes());
+                }
                 let end = (b.address + b.bytes().clamp(1, TABLE_VIEW_BYTES)).min(r.span.end);
                 (end > b.address).then(|| vcs_mem::Span::new(b.address, end))
             }
