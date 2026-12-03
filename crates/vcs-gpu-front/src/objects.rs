@@ -59,6 +59,13 @@ pub trait Objects: Send + Sync + 'static {
     /// signature `root`, as the descriptor heap holds them now. Their use is what the
     /// root signature's ranges say.
     fn table(&self, root: Option<RootSigId>, bind: Bind, slot: u32, handle: u64) -> Vec<TableView>;
+    /// The title memory `mem` maps without a gap from `addr` on, `most` bytes at most
+    /// (empty where nothing is mapped): the reach of a view no resource holds, which the
+    /// title points into memory of its own. `None` when nothing keeps an address space.
+    fn mapped_run(&self, addr: u64, most: u64) -> Option<Span> {
+        let _ = (addr, most);
+        None
+    }
 }
 
 /// Objects declared by a test.
@@ -67,6 +74,8 @@ pub struct FakeObjects {
     resources: RwLock<BTreeMap<ResourceId, ResourceInfo>>,
     signatures: RwLock<HashMap<SignatureId, Signature>>,
     tables: RwLock<HashMap<(u32, u64), Vec<TableView>>>,
+    /// Title memory mapped outside any resource, if a test declares some.
+    mapped: RwLock<Vec<Span>>,
 }
 
 impl FakeObjects {
@@ -120,6 +129,12 @@ impl FakeObjects {
         write(&self.tables).insert((slot, handle), views);
         self
     }
+
+    /// Title memory mapped at `span`, holding no resource.
+    pub fn mapped(&self, span: Span) -> &Self {
+        write(&self.mapped).push(span);
+        self
+    }
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -151,5 +166,18 @@ impl Objects for FakeObjects {
             .get(&(slot, handle))
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn mapped_run(&self, addr: u64, most: u64) -> Option<Span> {
+        let mapped = read(&self.mapped);
+        let limit = addr.saturating_add(most);
+        let mut end = addr;
+        while end < limit {
+            let Some(s) = mapped.iter().find(|s| s.start <= end && end < s.end) else {
+                break;
+            };
+            end = s.end;
+        }
+        Some(Span::new(addr, end.min(limit)))
     }
 }

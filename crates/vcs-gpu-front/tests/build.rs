@@ -802,3 +802,41 @@ fn null_root_views_name_no_memory() {
     assert!(m.reads.contains(&span(0x30_0000, 0x800)));
     assert!(m.reads.contains(&span(0x70_0000, 0x4000)));
 }
+
+/// A root view the title points into memory of its own, holding no resource, reaches as
+/// far as `mem` maps title memory from its address (cut at the first gap), not a 64 KiB
+/// guess: a read-only one names that much as read, a read-write one as read and written
+/// unnamed. Before, the work named 64 KiB, and the card's bound (no resource: none) left
+/// the work skipped. Where nothing is mapped it is still the guess.
+#[test]
+fn root_views_outside_resources_reach_what_mem_maps() {
+    let o = objects();
+    o.mapped(span(0x900_0000, 0x10_0000)).mapped(span(0x910_0000, 0x10_0000)).mapped(span(0x930_0000, 0x1000));
+    let mut calls = graphics_state();
+    calls.push(Call::SetRoot { bind: Bind::Graphics, slot: 1, value: RootValue::Uav(0x908_0000) });
+    calls.push(Call::SetRoot { bind: Bind::Graphics, slot: 3, value: RootValue::Srv(0x900_0040) });
+    calls.push(Call::SetRoot { bind: Bind::Graphics, slot: 4, value: RootValue::Srv(0xA00_0000) });
+    calls.push(draw_indexed());
+    let built = build(&stream_of(&calls), &o);
+    let (w, _) = &works(&built.list)[0];
+    let m = &w.memory;
+    // Two mapped parts that touch make one run; the gap at 0x920_0000 ends it.
+    assert!(m.reads.contains(&Span::new(0x900_0040, 0x920_0000)), "{:?}", m.reads);
+    assert!(m.reads.contains(&Span::new(0x908_0000, 0x920_0000)), "{:?}", m.reads);
+    assert!(m.unnamed.contains(&Span::new(0x908_0000, 0x920_0000)), "{:?}", m.unnamed);
+    assert!(m.reads.contains(&span(0xA00_0000, 0x1_0000)), "unmapped: the guess, {:?}", m.reads);
+    assert_eq!(built.counters.mapped_reach, 2);
+    assert_eq!(built.counters.unknown_reach, 1);
+}
+
+/// [`view_end`]: a resource's end first; with none, the end of `mem`'s run from the
+/// address, at most `MAPPED_VIEW_MOST` past it; nothing where neither knows the address.
+#[test]
+fn a_view_ends_at_its_resource_else_at_what_mem_maps() {
+    use vcs_gpu_front::build::{MAPPED_VIEW_MOST, ViewEnd, view_end};
+    let o = objects();
+    o.mapped(span(0x1_0000_0000, 3 << 30));
+    assert_eq!(view_end(&o, 0x30_0000), Some(ViewEnd::Resource(0x30_1000)), "resource 3 of `objects()`");
+    assert_eq!(view_end(&o, 0x1_0000_0000), Some(ViewEnd::Mapped(0x1_0000_0000 + MAPPED_VIEW_MOST)), "capped");
+    assert_eq!(view_end(&o, 0x2_0000_0000), None);
+}

@@ -256,6 +256,25 @@ Runs `20261203-191451` (300 s, 4.3 / 0.2 / 0.2 fps), `20261203-192017` (600 s, 2
 0.2 / 0.1) and `20261203-193447` (1,200 s, 1.5 / 0.2 / 0.1); last calls at the end of
 each run.
 
+### Root views outside a title resource (2026-12-03, #169)
+
+Root SRVs and UAVs are bound as one-view tables. A root view whose address no title
+resource holds was skipped with its work; it now reaches the memory `mem` maps without a
+gap from its address (2 GiB at most). Two boots on the RTX 3090 Ti / i9-12900KS with
+`VCSTORE_MESH_INDIRECT=1` and A pressed every 20 s, both reaching the world after the
+intro, compared at the same point (about 5 min in):
+
+| | Before (`20261203-202745`, at 314 s) | After (`20261203-213220`, at 257 s) |
+|---|---|---|
+| Works recorded | 607,870 | 357,166 |
+| Works skipped | 199,046 (24.7 %) | 827 (0.2 %) |
+| of them, a root view in no title resource | 197,251 | 0 |
+| of them, title memory mapped at a root view's address | (new reason) | 0 |
+
+No device loss and no pipeline failure in either. The second boot was closed at 268 s
+(4.9 / 0.2 / 0.1 fps over the run; the first ran 1,200 s, 1.6 / 0.3 / 0.2, so the
+averages are not comparable).
+
 The report now keeps the arguments of three quiet methods, by distinct set (64 sets at
 most). In a 420 s boot reaching the world (run `20261203-215726`, mesh dispatches on,
 3.4 / 0.3 / 0.2 fps):

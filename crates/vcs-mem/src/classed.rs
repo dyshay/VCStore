@@ -2413,6 +2413,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Some(self.space.mapped(span).into_iter().map(|(va, _)| va).collect())
     }
 
+    fn mapped_run(&self, at: Addr, most: u64) -> Option<Span> {
+        Some(self.space.mapped_run(at, most))
+    }
+
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
         // A part `mem` does not map: it cannot learn writes there.
         self.space.resolve(within).ok()?;

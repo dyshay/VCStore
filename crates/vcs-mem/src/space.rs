@@ -260,6 +260,22 @@ impl AddressSpace {
             .collect()
     }
 
+    /// The bytes mapped without a gap from `at` on, `most` at most; empty when `at` is
+    /// not mapped. One lookup per view, stopping at the first gap, so a long run of
+    /// small views costs only what it covers.
+    #[must_use]
+    pub fn mapped_run(&self, at: Addr, most: u64) -> Span {
+        let limit = at.saturating_add(most);
+        let mut end = at;
+        while end < limit {
+            let Some((va, _)) = self.views.get(end) else {
+                break;
+            };
+            end = va.end;
+        }
+        Span::new(at, end.min(limit))
+    }
+
     /// Where every byte of `span` lives, in address order, or the first unmapped part.
     pub fn resolve(&self, span: Span) -> Result<Vec<(Span, PhysSpan)>, MemError> {
         if let Some(&gap) = self.views.gaps(span).first() {

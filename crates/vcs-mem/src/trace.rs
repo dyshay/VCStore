@@ -1108,6 +1108,9 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
         self.inner.mapped_parts(span)
     }
+    fn mapped_run(&self, at: crate::Addr, most: u64) -> Option<Span> {
+        self.inner.mapped_run(at, most)
+    }
 }
 
 #[cfg(test)]

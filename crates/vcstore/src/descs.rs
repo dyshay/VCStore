@@ -842,18 +842,24 @@ impl DescRun {
     /// read-write view if `uav`, from the 16 bytes below `address` if `biased`; its hold
     /// is pushed to `held`.
     ///
+    /// The view reaches to the end of the title resource holding `address`; with none
+    /// (the title points the view into memory of its own), as far as `mem` maps title
+    /// memory from `address` without a gap, the reach the front declared for the work
+    /// (`vcs_gpu_front::build`'s `reach`), so the card reads zeros past what `mem`
+    /// brought to it.
+    ///
     /// # Errors
-    /// If no title resource holds `address`, an unbiased view does not start on 16 bytes
-    /// (a raw view's rule), or the ring has no room.
+    /// If `mem` does not map `address` and no title resource holds it, an unbiased view
+    /// does not start on 16 bytes (a raw view's rule), or the ring has no room.
     pub fn root_table(&self, uav: bool, address: u64, biased: bool, held: &mut Vec<u64>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, Skip> {
         let at = if biased { address & !15 } else { address };
         if !at.is_multiple_of(16) {
             return Err(Skip::Unsupported("a one-view table for a root view not on 16 bytes"));
         }
-        let Some((_, info)) = vcs_device::layer().registry.resource_at(address) else {
-            return Err(Skip::Missing("a title resource holding a root view's address"));
+        let Some(end) = vcs_gpu_front::build::view_end(&*vcs_device::layer().registry, address).map(vcs_gpu_front::build::ViewEnd::end) else {
+            return Err(Skip::Missing("title memory mapped at a root view's address"));
         };
-        let bytes = info.span.end.saturating_sub(at).min(u64::from(u32::MAX) & !15) as u32;
+        let bytes = end.saturating_sub(at).min(u64::from(u32::MAX) & !15) as u32;
         let view = vcs_desc::View::Buffer(vcs_desc::BufferView {
             address: at,
             stride: 0,

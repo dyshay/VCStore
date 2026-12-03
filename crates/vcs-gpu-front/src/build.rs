@@ -34,6 +34,44 @@ use crate::work::{self, Footprint, Work};
 /// Bytes a constant buffer view reaches at most (the host's limit, and the console's).
 pub const CBV_MAX: u64 = 64 * 1024;
 
+/// Bytes a root view no resource holds reaches at most, as far as `mem` maps title
+/// memory from its address: a view of that many bytes fits in the card's view buffer
+/// its start falls in, wherever it starts (`vcs_gpu_back::card`).
+pub const MAPPED_VIEW_MOST: u64 = 2 << 30;
+#[cfg(windows)]
+const _: () = assert!(MAPPED_VIEW_MOST <= vcs_gpu_back::card::VIEW_BYTES - vcs_gpu_back::card::VIEW_STEP);
+
+/// Where a view at an address ends ([`view_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewEnd {
+    /// The end of the title resource holding the address.
+    Resource(u64),
+    /// No resource holds it: the end of the title memory `mem` maps from the address
+    /// without a gap, [`MAPPED_VIEW_MOST`] bytes at most.
+    Mapped(u64),
+}
+
+impl ViewEnd {
+    #[must_use]
+    pub const fn end(self) -> u64 {
+        match self {
+            Self::Resource(e) | Self::Mapped(e) => e,
+        }
+    }
+}
+
+/// Where a view at `addr` ends: its resource's end, or, where the title points it into
+/// memory of its own, the end of what `mem` maps from `addr` on. `None` if neither (a
+/// resource is not known and `mem` maps nothing there). The front declares a work's root
+/// views to this end, and the one-view tables of root views are bound by it, so the card
+/// reads zeros, not stale bytes, past what `mem` was asked for.
+pub fn view_end(objects: &(impl Objects + ?Sized), addr: u64) -> Option<ViewEnd> {
+    if let Some((_, info)) = objects.resource_at(addr) {
+        return Some(ViewEnd::Resource(info.span.end));
+    }
+    objects.mapped_run(addr, MAPPED_VIEW_MOST).filter(|r| !r.is_empty()).map(|r| ViewEnd::Mapped(r.end))
+}
+
 /// What one list's building found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -63,8 +101,12 @@ pub struct Counters {
     pub bad_waits: u32,
     /// Indirect executions whose signature is unknown or that the host cannot express.
     pub refused_indirect: u32,
-    /// Views whose resource is not known: their reach is a guess ([`CBV_MAX`] bytes).
+    /// Views whose resource is not known and whose address `mem` does not map: their
+    /// reach is a guess ([`CBV_MAX`] bytes).
     pub unknown_reach: u32,
+    /// Views no resource holds, reaching as far as `mem` maps title memory from their
+    /// address ([`MAPPED_VIEW_MOST`] at most).
+    pub mapped_reach: u32,
     /// Bytes reached by unnamed writes.
     pub unnamed_bytes: u64,
     /// Root views at address 0 (a null view: the shader reads zeros and its writes go
@@ -760,13 +802,18 @@ impl Builder<'_> {
         true
     }
 
-    /// Bytes a view at `addr` may reach: to its resource's end, or a guess.
+    /// Bytes a view at `addr` may reach: [`view_end`]'s, else a guess.
     fn reach(&mut self, addr: u64) -> u64 {
-        if let Some((_, info)) = self.objects.resource_at(addr) {
-            info.span.end - addr
-        } else {
-            self.counters.unknown_reach += 1;
-            CBV_MAX
+        match view_end(self.objects, addr) {
+            Some(ViewEnd::Resource(end)) => end - addr,
+            Some(ViewEnd::Mapped(end)) => {
+                self.counters.mapped_reach += 1;
+                end - addr
+            }
+            None => {
+                self.counters.unknown_reach += 1;
+                CBV_MAX
+            }
         }
     }
 }
