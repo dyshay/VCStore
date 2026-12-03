@@ -326,7 +326,7 @@ fn count_watch(queries: u64, blocks: u64) {
 }
 
 /// Since the last [`take_stage_counts`].
-static STAGE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static STAGE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Since the last call (the run's 5-second line): bytes staged for the card; bytes of
 /// retired card writes held fresh because the card did not change them
@@ -334,9 +334,11 @@ static STAGE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::At
 /// writes made stale whole there (what the card changed was not known, or an earlier
 /// write was still in flight over them); and bytes made stale block by block at a use
 /// with no look at what was written: in blocks copied at every use, and in blocks with
-/// neither write-watch nor a guard.
+/// neither write-watch nor a guard. Then, with [`Config::check_every`] too: the bytes
+/// kept fresh that were compared with the card's copy at their retire, and those that
+/// differed ([`ClassMem::check_kept`]).
 #[must_use]
-pub fn take_stage_counts() -> [u64; 5] {
+pub fn take_stage_counts() -> [u64; 7] {
     std::array::from_fn(|i| STAGE[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -846,7 +848,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// card's copy after the submission's copy out ([`MechStats::kept_differing_card`]).
     /// The first ranges of each kind are logged. Left out: bytes a write in flight covers,
     /// bytes left on the card, bytes a staging in flight holds (its copy may not have
-    /// run), and everything past [`KEPT_CHECK_BYTES`] per retire. A card whose read-back
+    /// run), and everything past [`KEPT_CHECK_BYTES`] per retire. Compared at the retires
+    /// of submissions whose fence is a multiple of [`Config::check_every`] only. A card whose read-back
     /// is not whole cannot tell the two kinds apart: all count as the title's.
     fn check_kept(&mut self, fence: Fence, piece: PhysSpan) {
         let Some(m) = self.fresh.get(&piece.backing) else { return };
@@ -873,7 +876,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for &k in &kept {
             by.insert(k, fence);
         }
-        if !self.title.carries_bytes() {
+        // A read of the card's copy now waits for the card: at one retire in
+        // `check_every`, as the periodic check, so a checked run still reaches its scene.
+        if !self.title.carries_bytes() || !fence.0.is_multiple_of(self.cfg.check_every) {
             return;
         }
         let views = self.space.views_of(piece);
@@ -899,6 +904,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     continue;
                 }
                 self.stats.kept_checked += part.len();
+                count_stage(5, part.len());
                 if title == now {
                     continue;
                 }
@@ -914,6 +920,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 }
                 self.stats.kept_differing_title += of_title;
                 self.stats.kept_differing_card += of_card;
+                count_stage(6, of_title + of_card);
                 said += 1;
                 if said <= 8 {
                     let off = part.start + first.unwrap_or(0) as u64;

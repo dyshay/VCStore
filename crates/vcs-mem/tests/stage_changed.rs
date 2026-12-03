@@ -272,7 +272,7 @@ fn a_write_the_card_could_not_bring_back_keeps_nothing_fresh() {
 /// submission's copy out counts as the card's.
 #[test]
 fn bytes_kept_fresh_that_differ_are_put_on_the_side_that_changed() {
-    let cfg = Config { check_every: 1 << 40, ..ON };
+    let cfg = Config { check_every: 1, ..ON };
     let quiet = s(BUF.start + 3 * P, BUF.start + 3 * P + 0x200);
     // Nothing unseen: nothing differs.
     let (mut m, mut o) = pair(cfg, true);
