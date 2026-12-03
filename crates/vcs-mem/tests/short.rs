@@ -5,12 +5,13 @@
 #![allow(clippy::many_single_char_names)]
 
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use vcs_mem::{
     Attrs, Backing, CardMemory, CardSubmission, ClassMem, Config, FakeCard, FakeOs, Fence,
-    GpuAccess, LandSource, Mem, MemError, PAGE_64K, PhysSpan, Protection, SharedMem,
-    SharedTitle, Span, Staging, Submission, Told,
+    GpuAccess, Guard, Guards, LandSource, Mem, MemError, PAGE_64K, PhysSpan, Protection, SharedMem,
+    SharedTitle, Span, Staging, Submission, TitleMemory, TitleRead, Told,
 };
 
 const P: u64 = PAGE_64K;
@@ -39,7 +40,24 @@ type Classes = ClassMem<SharedTitle, FakeCard, FakeOs>;
 /// section 2 filled with seed 9, not mapped.
 fn classes() -> (Classes, SharedTitle) {
     let title = SharedTitle::default();
-    let mut m = ClassMem::new(title.clone(), FakeCard::default(), FakeOs::default(), Config::default());
+    let m = ClassMem::new(title.clone(), FakeCard::default(), FakeOs::default(), Config::default());
+    laid_out(m, &title)
+}
+
+/// [`classes`] over a title side that fails its reads when told to.
+fn flaky() -> (ClassMem<Flaky, FakeCard, FakeOs>, SharedTitle, Arc<AtomicBool>) {
+    let title = SharedTitle::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let side = Flaky {
+        title: title.clone(),
+        fail: Arc::clone(&fail),
+    };
+    let m = ClassMem::new(side, FakeCard::default(), FakeOs::default(), Config::default());
+    let (m, title) = laid_out(m, &title);
+    (m, title, fail)
+}
+
+fn laid_out<T: TitleMemory>(mut m: ClassMem<T, FakeCard, FakeOs>, title: &SharedTitle) -> (ClassMem<T, FakeCard, FakeOs>, SharedTitle) {
     let span = Span::new(BASE, BASE + 8 * P);
     m.reserve(span).unwrap();
     m.section_created(1, 8 * P).unwrap();
@@ -49,7 +67,163 @@ fn classes() -> (Classes, SharedTitle) {
     let mut t = title.clone();
     vcs_mem::card::FakeTitleSide::fill(&mut t, sec(1, 0, 8 * P), 7);
     vcs_mem::card::FakeTitleSide::fill(&mut t, sec(2, 0, 8 * P), 9);
-    (m, title)
+    (m, title.clone())
+}
+
+/// A title side whose reads fail while `fail` is set (an address the title unmapped from
+/// the OS before `mem` heard of it).
+#[derive(Clone)]
+struct Flaky {
+    title: SharedTitle,
+    fail: Arc<AtomicBool>,
+}
+
+impl Flaky {
+    fn read_now(&self, at: u64, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(MemError::Unmapped(Span::new(at, at + out.len() as u64)));
+        }
+        self.title.load(phys, out);
+        Ok(())
+    }
+}
+
+impl TitleMemory for Flaky {
+    fn read(&mut self, at: u64, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.read_now(at, phys, out)
+    }
+    fn write(&mut self, _at: u64, phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
+        self.title.store(phys, bytes);
+        Ok(())
+    }
+    fn shared_reader(&self) -> Option<Arc<dyn TitleRead>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl TitleRead for Flaky {
+    fn read(&self, at: u64, phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
+        self.read_now(at, phys, out)
+    }
+}
+
+fn reads(fence: u64, r: Span) -> Submission {
+    Submission {
+        fence: Fence(fence),
+        reads: vec![r],
+        ..Submission::default()
+    }
+}
+
+fn card_bytes<T: TitleMemory>(m: &ClassMem<T, FakeCard, FakeOs>, phys: PhysSpan) -> Vec<u8> {
+    let mut b = vec![0; phys.span.len() as usize];
+    m.card().pages.read(phys, &mut b);
+    b
+}
+
+/// A copy that fails outside the lock: the submission is made again under it, and the
+/// card gets the title's bytes.
+#[test]
+fn a_copy_failing_outside_is_made_again() {
+    let (mut m, _title, fail) = flaky();
+    let x = Span::new(BASE, BASE + P);
+    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    fail.store(true, Ordering::Relaxed);
+    out.run();
+    fail.store(false, Ordering::Relaxed);
+    m.submit_end(out).unwrap();
+    assert_eq!(m.stats().short_submits_redone, 1);
+    assert_eq!(card_bytes(&m, sec(1, 0, P)), pattern_of(7, sec(1, 0, P)));
+}
+
+/// A copy that fails under the lock leaves nothing fresh (the card never got the bytes),
+/// so the next submission copies them.
+#[test]
+fn a_failed_copy_leaves_nothing_fresh() {
+    let (mut m, _title, fail) = flaky();
+    let x = Span::new(BASE, BASE + P);
+    fail.store(true, Ordering::Relaxed);
+    assert!(m.submit(&reads(1, x)).is_err());
+    assert!(!m.is_fresh(sec(1, 0, P)), "marked fresh with no staging");
+    fail.store(false, Ordering::Relaxed);
+    m.submit(&reads(1, x)).unwrap();
+    assert_eq!(card_bytes(&m, sec(1, 0, P)), pattern_of(7, sec(1, 0, P)));
+}
+
+/// Unmapped and mapped back to the same pages between the decision and the end: made
+/// again all the same (the copy may have read the address while it showed nothing).
+#[test]
+fn a_submission_unmapped_and_mapped_back_is_made_again() {
+    let (mut m, _title) = classes();
+    let x = Span::new(BASE, BASE + P);
+    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    m.unmap(x).unwrap();
+    m.map_view(x, 1, 0, Protection::READ_WRITE).unwrap();
+    out.run();
+    m.submit_end(out).unwrap();
+    assert_eq!(m.stats().short_submits_redone, 1);
+    assert_eq!(card_bytes(&m, sec(1, 0, P)), pattern_of(7, sec(1, 0, P)));
+}
+
+/// A lock taken over the span between the decision and the end refuses the submission,
+/// as one over a locked range is, and leaves nothing fresh; after the unlock it goes.
+#[test]
+fn a_lock_taken_in_the_submit_window_refuses_it() {
+    let (mut m, _title) = classes();
+    let x = Span::new(BASE, BASE + P);
+    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    let lock = m.lock(x).unwrap();
+    out.run();
+    assert!(matches!(m.submit_end(out), Err(MemError::Locked(_))));
+    assert!(!m.is_fresh(sec(1, 0, P)));
+    m.unlock(lock).unwrap();
+    m.submit(&reads(1, x)).unwrap();
+    assert_eq!(card_bytes(&m, sec(1, 0, P)), pattern_of(7, sec(1, 0, P)));
+}
+
+/// A submission begun, then another made whole before it ended: the first one's end is
+/// refused, and what it marked fresh is not.
+#[test]
+fn a_begun_submission_overtaken_is_refused_at_its_end() {
+    let (mut m, _title) = classes();
+    let x = Span::new(BASE, BASE + P);
+    let y = Span::new(BASE + 2 * P, BASE + 3 * P);
+    let mut out = m.submit_begin(&reads(1, x), &[]).unwrap().expect("bytes to copy");
+    out.run();
+    m.submit(&reads(2, y)).unwrap();
+    assert!(m.submit_end(out).is_err());
+    assert!(!m.is_fresh(sec(1, 0, P)));
+    assert!(matches!(m.submit(&reads(1, x)), Err(MemError::FenceOrder { .. })));
+}
+
+/// A settle, a retire or a lock and unlock between the fetch and the end: the landing
+/// happens once, under the lock, and the end lands nothing stale.
+#[test]
+fn settle_retire_and_unlock_between_fetch_and_end() {
+    let x = Span::new(BASE, BASE + P);
+    for case in 0..3 {
+        let (mut m, title) = classes();
+        m.submit(&writes(1, x)).unwrap();
+        let mut out = m.land_begin(Fence(1)).unwrap().expect("a write to fetch");
+        out.fetch();
+        match case {
+            0 => m.settle(x).unwrap(),
+            1 => m.retire_one(Fence(1)).unwrap(),
+            _ => {
+                let lock = m.lock(x).unwrap();
+                m.land_end(out).unwrap();
+                assert_eq!(title_bytes(&title, sec(1, 0, P)), pattern_of(7, sec(1, 0, P)), "held back by the lock");
+                m.unlock(lock).unwrap();
+                m.settle(x).unwrap();
+                assert_eq!(title_bytes(&title, sec(1, 0, P)), pattern_of(1, sec(1, 0, P)));
+                continue;
+            }
+        }
+        m.land_end(out).unwrap();
+        m.settle(x).unwrap();
+        assert_eq!(title_bytes(&title, sec(1, 0, P)), pattern_of(1, sec(1, 0, P)), "case {case}");
+        assert_eq!(m.stats().short_land_hits, 0, "case {case}: landed before the end");
+    }
 }
 
 fn writes(fence: u64, w: Span) -> Submission {
@@ -255,10 +429,46 @@ impl CardMemory for Card {
     }
 }
 
+/// The OS in RAM, shared with the test's CPU writer (guards and write-watch as `mem` sets
+/// and asks them, and the writes the writer makes).
+#[derive(Clone, Default)]
+struct Os(Arc<Mutex<FakeOs>>);
+
+impl Os {
+    fn get(&self) -> std::sync::MutexGuard<'_, FakeOs> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Guards for Os {
+    fn set_guard(&mut self, va: Span, guard: Guard) {
+        self.get().set_guard(va, guard);
+    }
+    fn forget(&mut self, va: Span) {
+        self.get().forget(va);
+    }
+    fn start_watch(&mut self, va: Span) -> bool {
+        self.get().start_watch(va)
+    }
+    fn stop_watch(&mut self, va: Span) {
+        self.get().stop_watch(va);
+    }
+    fn take_written(&mut self, va: Span) -> Vec<Span> {
+        self.get().take_written(va)
+    }
+}
+
+/// Where the private allocation lies (watched by the OS: its writes are learnt by
+/// write-watch), after the section's 8 blocks.
+const PRIVATE: u64 = BASE + 0x100_0000;
+
 /// The submitting thread, the lander and a CPU writer at once, through the shared front:
 /// at the end, every byte the card holds of what a last submission reads is the title's
 /// (what `mem` held fresh was), each range the card wrote holds its last writer's bytes
-/// (landing order), and each range the CPU wrote its last write. Short holds off, then on.
+/// (landing order), and each range the CPU wrote its last write. The CPU writer stores as
+/// a title thread does: a store into a block `mem` guards faults first (the fault handler
+/// asks `mem`), a store into watched memory is seen by write-watch, and some are kernel
+/// writes `mem` is told of after. Short holds off, then on.
 #[test]
 fn submitter_lander_and_cpu_writer_at_once_end_as_the_reference() {
     for short in [false, true] {
@@ -268,23 +478,41 @@ fn submitter_lander_and_cpu_writer_at_once_end_as_the_reference() {
     }
 }
 
+/// A block the CPU writer writes: its address and where its bytes live.
+fn cpu_block(i: u64) -> (Span, PhysSpan) {
+    if i < 2 {
+        // Section blocks 4 and 5: no write-watch, guarded by `mem` once quiet.
+        let at = BASE + (4 + i) * P;
+        (Span::new(at, at + P), sec(1, (4 + i) * P, (5 + i) * P))
+    } else {
+        // The private allocation's blocks: watched.
+        let at = PRIVATE + (i - 2) * P;
+        let phys = PhysSpan::new(Backing::Private(1), Span::new((i - 2) * P, (i - 1) * P));
+        (Span::new(at, at + P), phys)
+    }
+}
+
 fn run_concurrently(short: bool, round: u64) {
     const N: u64 = 300;
     let title = SharedTitle::default();
     let card = Card::default();
-    let mut m = ClassMem::new(title.clone(), card.clone(), FakeOs::default(), Config::default());
+    let os = Os::default();
+    let mut m = ClassMem::new(title.clone(), card.clone(), os.clone(), Config::quiet(4));
     let span = Span::new(BASE, BASE + 8 * P);
     m.reserve(span).unwrap();
     m.section_created(1, 8 * P).unwrap();
     m.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
     m.set_attrs(span, rw()).unwrap();
+    let private = Span::new(PRIVATE, PRIVATE + 2 * P);
+    m.reserve(private).unwrap();
+    m.allocate(private, rw()).unwrap();
     let shared = SharedMem::new(Box::new(m));
     shared.set_short_holds(short);
-    // Blocks 0-3 the card writes, 4-7 the CPU writes; every submission reads 4-7 and one
-    // of 0-3, and writes another of 0-3.
+    // Blocks 0-3 of the section the card writes; the CPU writes blocks 4-5 and the
+    // private allocation. Every submission reads all the CPU's and one of the card's
+    // blocks, and writes another of the card's.
     let block = |i: u64| Span::new(BASE + i * P, BASE + (i + 1) * P);
     let gpu_block = |f: u64| (f + round) % 4;
-    let cpu = block(4).start..block(8).start;
 
     let (to_lander, lander_rx) = mpsc::channel::<u64>();
     let lander = {
@@ -295,30 +523,53 @@ fn run_concurrently(short: bool, round: u64) {
             }
         })
     };
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let writer = {
-        let (s, t, stop) = (Arc::clone(&shared), title.clone(), Arc::clone(&stop));
+        let (s, t, os, stop) = (Arc::clone(&shared), title.clone(), os.clone(), Arc::clone(&stop));
         std::thread::spawn(move || {
             let mut last = [0u64; 4];
             let mut k = 1000;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) {
                 k += 1;
-                let i = (k % 4) as usize;
-                let phys = sec(1, (4 + i as u64) * P, (5 + i as u64) * P);
-                t.store(phys, &pattern_of(k, phys));
-                s.tell(Told::KernelWrote(Span::new(BASE + phys.span.start, BASE + phys.span.end)));
-                last[i] = k;
+                let i = k % 4;
+                let (va, phys) = cpu_block(i);
+                let bytes = pattern_of(k, phys);
+                if k % 3 == 0 {
+                    // A kernel write: bytes first, `mem` told after.
+                    t.store(phys, &bytes);
+                    s.tell(Told::KernelWrote(va));
+                } else {
+                    // A CPU store: while a guard refuses it, the fault handler asks `mem`
+                    // (which opens the block); the store itself and its write-watch note
+                    // happen with no guard change in between, as on the OS.
+                    loop {
+                        let o = os.get();
+                        if let Some(at) = o.blocked(va, true) {
+                            drop(o);
+                            s.fault_now(at, true);
+                            continue;
+                        }
+                        t.store(phys, &bytes);
+                        drop(o);
+                        os.get().wrote(va);
+                        break;
+                    }
+                }
+                last[i as usize] = k;
                 std::thread::yield_now();
             }
             last
         })
     };
     let mut last_gpu = [0u64; 4];
+    let cpu: Vec<Span> = (0..4).map(|i| cpu_block(i).0).collect();
     for f in 1..=N {
         let w = gpu_block(f);
+        let mut r = cpu.clone();
+        r.push(block((w + 1) % 4));
         let sub = Submission {
             fence: Fence(f),
-            reads: vec![Span::new(cpu.start, cpu.end), block((w + 1) % 4)],
+            reads: r,
             writes: vec![block(w)],
             labels: Vec::new(),
         };
@@ -328,7 +579,7 @@ fn run_concurrently(short: bool, round: u64) {
     }
     drop(to_lander);
     lander.join().unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     let last_cpu = writer.join().unwrap();
 
     // The reference: each range holds its last writer's bytes, once what the card holds
@@ -342,21 +593,26 @@ fn run_concurrently(short: bool, round: u64) {
         if k == 0 {
             continue;
         }
-        let phys = sec(1, (4 + i as u64) * P, (5 + i as u64) * P);
+        let phys = cpu_block(i as u64).1;
         assert_eq!(title_bytes(&title, phys), pattern_of(k, phys), "short {short}: CPU block {i}");
     }
     // A last submission reading everything: the card's copy must then be the title's.
+    let mut all_reads = cpu;
+    all_reads.push(Span::new(BASE, BASE + 4 * P));
     let all = Submission {
         fence: Fence(N + 1),
-        reads: vec![span],
+        reads: all_reads,
         ..Submission::default()
     };
     shared.submit(&all, &[]).unwrap();
     shared.retire_one(Fence(N + 1)).unwrap();
-    let mut on_card = vec![0; 8 * P as usize];
-    card.get().pages.read(sec(1, 0, 8 * P), &mut on_card);
-    assert!(
-        on_card == title_bytes(&title, sec(1, 0, 8 * P)),
-        "short {short}, round {round}: the card's copy differs from the title's"
-    );
+    for i in 0..8 {
+        let phys = if i < 4 { sec(1, i * P, (i + 1) * P) } else { cpu_block(i - 4).1 };
+        let mut on_card = vec![0; P as usize];
+        card.get().pages.read(phys, &mut on_card);
+        assert!(
+            on_card == title_bytes(&title, phys),
+            "short {short}, round {round}: block {i}: the card's copy differs from the title's"
+        );
+    }
 }

@@ -472,6 +472,63 @@ fn device_a_copy_queue_submission_is_copied_out_with_the_compare_on() {
     assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
 }
 
+/// The lander's source of a passed submission (`VCSTORE_MEM_SHORT_HOLDS`) answers as the
+/// card does, from any thread; released while another thread reads it, it answers no more
+/// (never another submission's bytes), and its readback still goes back to the pool.
+#[test]
+#[allow(clippy::many_single_char_names, reason = "as the other device tests: kernel, source and target addresses")]
+fn device_a_landing_source_reads_outside_and_lets_go() {
+    let Some(device) = device() else { return };
+    let rig = Rig::new(device);
+    let k = kernel(&rig.device, KERNEL);
+    rig.title_write(0, &words(0xabc, 256));
+    let d = 0x1_0040;
+    rig.title_write(d, &words(0x111, 256));
+    let used = MemUse {
+        reads: vec![Span::new(AT, AT + 1024)],
+        writes: vec![Span::new(AT + d, AT + d + 1024)],
+        ..MemUse::default()
+    };
+    let (s, t) = (rig.card.gpu_address(AT).unwrap(), rig.card.gpu_address(AT + d).unwrap());
+    let target = sec(d, d + 1024);
+    let mut reader = None;
+    let mut want = Vec::new();
+    rig.segment(1, &used, &[], |rec| dispatch(rec, &k, 1, 256, s, t), || {
+        let mut card = D3d12Card(Arc::clone(&rig.card));
+        let source = card.land_source(Fence(1)).expect("a source");
+        assert_eq!(source.changed(target).unwrap(), card.changed(Fence(1), target).unwrap());
+        assert!(!source.changed(target).unwrap().is_empty(), "the dispatch changed every other dword");
+        let (mut a, mut b) = (vec![0; 1024], vec![0; 1024]);
+        source.read_back(target, &mut a).unwrap();
+        card.read_back(Fence(1), target, &mut b).unwrap();
+        assert_eq!(a, b);
+        want = b;
+        // Read on another thread, on and on, while the landing releases it.
+        let w = want.clone();
+        reader = Some(std::thread::spawn(move || {
+            let (mut ok, mut gone) = (0, 0);
+            for _ in 0..20_000 {
+                let mut out = vec![0; 1024];
+                match source.read_back(target, &mut out) {
+                    Ok(()) => {
+                        assert_eq!(out, w, "only this submission's bytes");
+                        ok += 1;
+                    }
+                    Err(_) => gone += 1,
+                }
+            }
+            (ok, gone, source)
+        }));
+    });
+    let (ok, gone, source) = reader.unwrap().join().unwrap();
+    assert_eq!(ok + gone, 20_000);
+    let mut out = vec![0; 1024];
+    assert!(source.read_back(target, &mut out).is_err(), "released: answers no more");
+    assert!(!lock(&rig.card.state).pool.is_empty(), "the readback went back to the pool");
+    assert!(!want.is_empty());
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
+
 /// The run's window: a reserved buffer of 255 GiB is made, and nothing is mapped.
 #[test]
 fn device_takes_the_whole_title_window() {

@@ -207,7 +207,12 @@ pub struct SharedMem {
 fn short_holds_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VCSTORE_MEM_SHORT_HOLDS").is_ok_and(|v| v == "1");
+        let asked = std::env::var("VCSTORE_MEM_SHORT_HOLDS").ok();
+        // Set at all (`0` too, the A/B's other half): holds counted by holder.
+        if asked.is_some() {
+            holds::by_holder();
+        }
+        let on = asked.is_some_and(|v| v == "1");
         if on {
             tracing::info!("mem: short holds of its lock, copies and read-backs outside it (VCSTORE_MEM_SHORT_HOLDS)");
         }
@@ -264,13 +269,21 @@ impl Drop for Held<'_> {
 pub mod holds {
     use std::panic::Location;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
     static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
     static WHERE: Mutex<Option<&'static Location<'static>>> = Mutex::new(None);
     static BY: Mutex<Vec<Holder>> = Mutex::new(Vec::new());
+    /// Holds are counted by holder ([`take_holders`]): on with short holds (a global
+    /// mutex a hold), so the measured path pays for it and the default path does not.
+    static BY_HOLDER: AtomicBool = AtomicBool::new(false);
+
+    /// Counts holds by holder from now on.
+    pub fn by_holder() {
+        BY_HOLDER.store(true, Ordering::Relaxed);
+    }
 
     /// One place in our code that took the core, since the last [`take_holders`].
     #[derive(Clone, Copy, Debug)]
@@ -294,6 +307,9 @@ pub mod holds {
         TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
         if ns > LONGEST_NS.load(Ordering::Relaxed) && LONGEST_NS.fetch_max(ns, Ordering::Relaxed) < ns {
             *WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+        }
+        if !BY_HOLDER.load(Ordering::Relaxed) {
+            return;
         }
         let mut by = BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let i = if let Some(i) = by.iter().position(|h| std::ptr::eq(h.at, at)) {
@@ -405,6 +421,9 @@ impl SharedMem {
     /// Turns short holds on or off (tests; a run reads `VCSTORE_MEM_SHORT_HOLDS`).
     pub fn set_short_holds(&self, on: bool) {
         self.short.store(on, Ordering::Relaxed);
+        if on {
+            holds::by_holder();
+        }
     }
 
     /// [`Mem::retire_one`], from the lander. With short holds: the core taken to begin the

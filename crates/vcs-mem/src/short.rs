@@ -10,7 +10,9 @@
 //!    `land_passed` would land now, in its order, each of its writes' spans the
 //!    submission still holds in flight, with the card's [`LandSource`] for it.
 //! 2. **Fetch, unlocked** ([`LandOut::fetch`]): for each span, the runs the card changed
-//!    ([`LandSource::changed`]) and one read-back over them ([`LandSource::read_back`]).
+//!    ([`LandSource::changed`]) and one read-back over them ([`LandSource::read_back`]),
+//!    except for spans the begin expects left on the card whole (class G, lazy S), and
+//!    past [`FETCH_MOST`] bytes a landing.
 //! 3. **End, locked.** `land_passed` runs as it always did, deciding everything again on
 //!    the state now; only its questions to the card are answered from the fetch when it
 //!    holds the span asked about (else the card is asked, under the lock, as before).
@@ -51,13 +53,18 @@
 //!    write in flight, no pending landing. One submission is begun at a time.
 //! 2. **Copy, unlocked** ([`CopyOut::run`]): the pieces' title bytes into the
 //!    submission's own staging, through the title side's [`TitleRead`].
-//! 3. **End, locked.** If the address space changed since the begin (a mapping, an
-//!    unmapping, a free, a lock: a generation counter) and the submission's spans do not
-//!    resolve to the same pieces, or a read failed, the begun submission is undone (the
-//!    pieces marked fresh are made stale again, the staging dropped) and the whole
-//!    submission is made again under the lock, as before. Else the staging is handed to
-//!    the card, then the submission executes and is published (writes in flight,
-//!    pending landing, its fence the last submitted): fences stay strictly increasing.
+//! 3. **End, locked.** If the address space changed at all since the begin (any mapping,
+//!    unmapping, free, allocation, pages freed or section gone: a generation counter), or
+//!    a read failed, the begun submission is undone (the pieces marked fresh are made
+//!    stale again, the staging dropped) and the whole submission is made again under the
+//!    lock, as before; its blocks are not counted as used twice. Even spans that resolve
+//!    to the same pieces again are made again: the address may have shown other pages
+//!    while it was read, and the card must be shown the views again. If only a lock was
+//!    taken (a second counter), the submission is refused as one over a locked range is.
+//!    Else the fence is checked to be after the last one submitted, the staging is handed
+//!    to the card, then the submission executes and is published (writes in flight,
+//!    pending landing, its fence the last submitted). Every failure there makes the
+//!    decision's fresh pieces stale again.
 //!
 //! Invariants:
 //!
@@ -85,8 +92,14 @@ use crate::span::{Addr, Backing, PhysSpan, Span};
 pub(crate) struct LandJob {
     pub fence: Fence,
     pub piece: PhysSpan,
+    /// Its bytes are wanted too (false: the begin expects all of it left on the card).
+    pub read: bool,
     pub source: Arc<dyn LandSource>,
 }
+
+/// Bytes one landing reads back outside the lock at most; past them, the end reads under
+/// the lock as before (a retire can land many passed submissions at once).
+pub const FETCH_MOST: u64 = 64 << 20;
 
 /// What the card answered for one [`LandJob`].
 #[derive(Debug)]
@@ -117,7 +130,9 @@ impl LandOut {
                 continue;
             };
             let bytes = match (changed.first(), changed.last()) {
-                (Some(first), Some(last)) => {
+                (Some(first), Some(last))
+                    if job.read && self.bytes + (last.end - first.start) <= FETCH_MOST =>
+                {
                     let hull = Span::new(first.start, last.end);
                     let mut buf = self.buffer(hull.len() as usize);
                     if job

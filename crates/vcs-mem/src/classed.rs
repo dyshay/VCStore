@@ -283,8 +283,11 @@ type Wanted = Vec<(Backing, Vec<(Span, Via)>)>;
 #[derive(Debug)]
 struct Prepared {
     fence: Fence,
-    /// [`ClassMem::map_gen`] when it was decided.
+    /// [`ClassMem::map_gen`] and [`ClassMem::lock_gen`] when it was decided, and the
+    /// blocks it brought up to date.
     map_gen: u64,
+    lock_gen: u64,
+    synced: Vec<Key>,
     sub: Submission,
     unnamed: Vec<Span>,
     resolved: Resolved,
@@ -354,6 +357,10 @@ pub struct MechStats {
     pub short_lands: u64,
     pub short_land_hits: u64,
     pub short_land_misses: u64,
+    /// Bytes the landings read back outside the lock, and of those, bytes a landing then
+    /// wrote from them (the rest was left on the card, or changed meanwhile).
+    pub short_fetched_bytes: u64,
+    pub short_fetched_landed: u64,
     /// Bytes our own code read from the card's copy.
     pub card_reads: u64,
     /// Bytes in stagings of submissions still in flight.
@@ -436,9 +443,11 @@ pub struct ClassMem<T, C, O> {
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
-    /// Bumped by every change of the address space or of the locks: a submission begun
-    /// before a change checks its spans again at its end ([`crate::short`]).
+    /// Bumped by every change of the address space: a submission begun before one is made
+    /// again whole at its end ([`crate::short`]).
     map_gen: u64,
+    /// Bumped by every lock taken: a submission begun before one checks its locks again.
+    lock_gen: u64,
     /// A submission begun and not ended ([`crate::short`]).
     prepared: Option<Prepared>,
     /// The read-backs fetched outside the lock, while a landing ends ([`crate::short`]).
@@ -493,6 +502,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             check_due: false,
             check_cursor: 0,
             map_gen: 0,
+            lock_gen: 0,
             prepared: None,
             fetched: None,
             #[cfg(test)]
@@ -1309,15 +1319,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let Some(source) = self.card.land_source(sub.fence) else {
                 continue;
             };
-            for &target in &sub.targets[..sub.writes] {
+            for (i, &target) in sub.targets[..sub.writes].iter().enumerate() {
                 let Some(m) = self.in_flight.get(&target.backing) else {
                     continue;
                 };
                 for (span, f) in m.overlapping(target.span) {
                     if f == sub.fence {
+                        let piece = PhysSpan::new(target.backing, span);
                         jobs.push(LandJob {
                             fence: sub.fence,
-                            piece: PhysSpan::new(target.backing, span),
+                            piece,
+                            // What stays on the card needs only what changed, not its bytes.
+                            read: !self.stays_on_card(piece, i < sub.named),
                             source: Arc::clone(&source),
                         });
                     }
@@ -1325,6 +1338,26 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         jobs
+    }
+
+    /// Whether every byte of `piece`, written by the card (`named`: a write the graph
+    /// named), is left on the card rather than landed, as
+    /// [`land_or_leave_parts`](Self::land_or_leave_parts) decides now: class G, or S of a
+    /// named write in the cold machine with [`Config::lazy_s`]. A guess for the fetch only:
+    /// the end decides again.
+    fn stays_on_card(&self, piece: PhysSpan, named: bool) -> bool {
+        let mut at = piece.span.start;
+        for (p, rec) in self.ranges.book().records(piece) {
+            if p.span.start > at {
+                return false;
+            }
+            let stays = rec.class == Class::G || (named && rec.class == Class::S && self.lazy_s_in(p));
+            if !stays {
+                return false;
+            }
+            at = at.max(p.span.end);
+        }
+        at >= piece.span.end
     }
 
     /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
@@ -1495,6 +1528,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         // The read-back fetched outside the lock when it holds these runs, else the card's.
         let fetched = self.fetched.as_mut().and_then(|m| m.take_bytes(fence, over));
         let (owned, from, slot) = if let Some((i, bytes, from)) = fetched {
+            self.stats.short_fetched_landed += parts.iter().map(|p| p.len()).sum::<u64>();
             (bytes, from, Some(i))
         } else {
             let mut buf = self.buffers.take(len);
@@ -2010,7 +2044,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn lock(&mut self, span: Span) -> Result<LockId, MemError> {
-        self.map_gen += 1;
+        self.lock_gen += 1;
         let phys = self
             .space
             .mapped(span)
@@ -2131,7 +2165,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn submit_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
-        let p = self.submit_decide(sub, unnamed)?;
+        self.submit_made(sub, unnamed, &[])
+    }
+
+    /// The whole submission under the lock; `synced` as for
+    /// [`submit_decide`](Self::submit_decide).
+    fn submit_made(&mut self, sub: &Submission, unnamed: &[Span], synced: &[Key]) -> Result<(), MemError> {
+        let p = self.submit_decide(sub, unnamed, synced)?;
         let mut staging = Staging::reusing(sub.fence, self.buffers.take(0));
         let mut took = Vec::with_capacity(p.copies.len());
         for &(at, piece) in &p.copies {
@@ -2197,7 +2237,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Everything of a submission up to its copies: its checks, the blocks' writes learnt,
     /// and the pieces to copy, marked fresh now ([`crate::short`], the begin). Nothing is
     /// published.
-    fn submit_decide(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<Prepared, MemError> {
+    /// `synced`: blocks a decision of this same submission already brought up to date
+    /// (it is made again): not counted as a use twice.
+    fn submit_decide(&mut self, sub: &Submission, unnamed: &[Span], synced: &[Key]) -> Result<Prepared, MemError> {
+        // One begun at a time: one never ended goes nowhere, so nothing it copied is fresh.
+        if let Some(old) = self.prepared.take() {
+            self.unmark(&old.copies);
+        }
         if sub.fence <= self.submitted {
             return Err(MemError::FenceOrder {
                 last: self.submitted,
@@ -2242,8 +2288,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        for key in keys {
-            self.sync_block(key);
+        for &key in &keys {
+            if synced.binary_search(&key).is_err() {
+                self.sync_block(key);
+            }
         }
         // ...then what to copy: what is not fresh, into a staging this submission owns.
         // Due every `check_every` submissions; taken by the first from there that reads or
@@ -2267,6 +2315,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(Prepared {
             fence: sub.fence,
             map_gen: self.map_gen,
+            lock_gen: self.lock_gen,
+            synced: keys,
             sub: sub.clone(),
             unnamed: unnamed.to_vec(),
             resolved,
@@ -2289,11 +2339,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             Some(r) if self.title.carries_bytes() => r,
             _ => return self.submit_inner(sub, unnamed).map(|()| None),
         };
-        // One begun at a time: one never ended goes nowhere, so nothing it copied is fresh.
-        if let Some(old) = self.prepared.take() {
-            self.unmark(&old.copies);
-        }
-        let p = self.submit_decide(sub, unnamed)?;
+        let p = self.submit_decide(sub, unnamed, &[])?;
         let staging = Staging::reusing(sub.fence, self.buffers.take(0));
         if p.copies.is_empty() {
             return self.submit_publish(p, staging, &[]).map(|()| None);
@@ -2321,16 +2367,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 return Err(MemError::Card("a submission ended that was not begun"));
             }
         };
-        let same = out.failed.is_none()
-            && (p.map_gen == self.map_gen
-                || self
-                    .resolve_sub(&p.sub, &p.unnamed)
-                    .is_ok_and(|r| r == p.resolved && self.refuse_locked(&r).is_ok()));
-        if !same {
+        // Any change of a mapping since the decision: made again whole (an address may have
+        // shown other pages while it was read, even if it shows the same ones now, and the
+        // card must be shown the views again). A lock taken meanwhile: refused as a
+        // submission over a locked range is.
+        if out.failed.is_some() || p.map_gen != self.map_gen {
             self.stats.short_submits_redone += 1;
             self.unmark(&p.copies);
             self.buffers.give(out.staging.into_bytes());
-            return self.submit_inner(&p.sub, &p.unnamed);
+            let synced = p.synced;
+            return self.submit_made(&p.sub, &p.unnamed, &synced);
+        }
+        if p.lock_gen != self.lock_gen
+            && let Err(e) = self.refuse_locked(&p.resolved)
+        {
+            self.unmark(&p.copies);
+            self.buffers.give(out.staging.into_bytes());
+            return Err(e);
         }
         self.submit_publish(p, out.staging, &out.took)
     }
@@ -2404,6 +2457,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             fence,
             ..Submission::default()
         };
+        // Fences strictly increase, whatever happened since the decision.
+        if fence <= self.submitted {
+            self.unmark(&copies);
+            self.buffers.give(staging.into_bytes());
+            return Err(MemError::FenceOrder {
+                last: self.submitted,
+                got: fence,
+            });
+        }
         for (&(_, piece), &ns) in copies.iter().zip(took) {
             self.ranges.book_mut().note_copy_in(piece, ns);
             self.stats.bytes_in += piece.span.len();
@@ -2415,7 +2477,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.buffers.give(staging.into_bytes());
         } else {
             let staging = Arc::new(staging);
-            self.card.upload_staged(&staging)?;
+            if let Err(e) = self.card.upload_staged(&staging) {
+                // Not on the card: what the decision marked fresh is not.
+                self.unmark(&copies);
+                return Err(e);
+            }
             if let Some(queue) = self.queue {
                 for (to, _) in staging.slices() {
                     self.copies
@@ -2438,7 +2504,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             writes: writes.iter().map(|w| w.1).collect(),
             labels: labels.clone(),
         };
-        self.card.execute(&card_sub)?;
+        if let Err(e) = self.card.execute(&card_sub) {
+            // The card may not run its copies: nothing it staged is held fresh.
+            self.unmark(&copies);
+            return Err(e);
+        }
 
         let targets: Vec<PhysSpan> = card_sub
             .writes
@@ -2696,7 +2766,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// [`Mem::land_end`]: lands what passed, as [`retire_one`](Mem::retire_one) does, its
     /// questions to the card answered from `out` where it holds them.
     fn land_end_inner(&mut self, out: LandOut) -> Result<(), MemError> {
-        let LandOut { spare, fetched, .. } = out;
+        let LandOut { spare, fetched, bytes, .. } = out;
+        self.stats.short_fetched_bytes += bytes;
         for b in spare {
             self.buffers.give(b);
         }

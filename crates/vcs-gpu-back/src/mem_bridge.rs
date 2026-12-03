@@ -204,6 +204,9 @@ pub struct MemOver<M> {
     second: Mutex<(std::time::Instant, vcs_mem::landing::Totals)>,
     /// Ranges `mem` does not map that were cut out of submissions, each said once.
     gaps_said: Mutex<std::collections::HashSet<(u64, u64)>>,
+    /// The shared front `mem` is a handle of, if it is one: the lander goes to it
+    /// directly with short holds (`VCSTORE_MEM_SHORT_HOLDS`), past this bridge's lock.
+    front: Option<Arc<vcs_mem::SharedMem>>,
 }
 
 /// Ranges cut out of submissions where `mem` maps nothing, and their bytes, since the last
@@ -283,6 +286,7 @@ fn cut_out(spans: &mut Vec<Span>, gap: Span) -> u64 {
 impl<M: Mem + Send + 'static> MemOver<M> {
     pub fn new(mem: M, taken: Taken) -> Self {
         Self {
+            front: mem.shared_front(),
             mem: Mutex::new(mem),
             taken,
             errors: AtomicU64::new(0),
@@ -525,21 +529,29 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
-        // With short holds of a shared `mem` (`VCSTORE_MEM_SHORT_HOLDS`), the retire runs
-        // without this bridge's own lock: the submitting thread takes it for each
-        // submission, and must not wait for the card's read-back done outside `mem`'s.
-        let front = self.mem().shared_front().filter(|f| f.short_holds());
-        let retired = match &front {
-            Some(f) => f.retire_one(Fence(seq)),
-            None => self.mem().retire_one(Fence(seq)),
-        };
-        if let Err(e) = retired {
-            self.refused("a retire", &e);
-        }
-        let mut mem = self.mem();
-        if !performed_on_pass(labels) {
+        // With short holds of a shared `mem` (`VCSTORE_MEM_SHORT_HOLDS`), the lander goes
+        // to the shared front without this bridge's own lock: the submitting thread holds
+        // that lock through each submission, its copy outside `mem`'s lock included.
+        if let Some(front) = self.front.as_ref().filter(|f| f.short_holds()) {
+            if let Err(e) = front.retire_one(Fence(seq)) {
+                self.refused("a retire", &e);
+            }
+            if performed_on_pass(labels) {
+                self.perform_labels(&mut front.handle(), labels, clock);
+            }
             return;
         }
+        let mut mem = self.mem();
+        if let Err(e) = mem.retire_one(Fence(seq)) {
+            self.refused("a retire", &e);
+        }
+        if performed_on_pass(labels) {
+            self.perform_labels(&mut *mem, labels, clock);
+        }
+    }
+
+    /// Performs labels whose value depends on memory or a clock, in order.
+    fn perform_labels(&self, mem: &mut dyn Mem, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         for l in labels {
             let r = mem.update_label(l.addr, l.width.bytes() as u8, &mut |v| {
                 crate::labels::perform(l, v, clock)
@@ -712,6 +724,49 @@ mod tests {
         bridge.passed(3, &[], &|_| 0);
         bridge.passed(4, &[], &|_| 0);
         assert_eq!(bridge.errors(), 2, "no retire refused");
+    }
+
+    /// The run's wiring with short holds (`VCSTORE_MEM_SHORT_HOLDS`): the classes behind
+    /// the shared front, the bridge over a handle. The lander goes to the front past the
+    /// bridge's lock, even while the submitting thread holds that lock: what the card
+    /// wrote lands, labels performed late are performed, nothing is refused.
+    #[test]
+    fn with_short_holds_the_lander_passes_the_bridges_lock() {
+        use vcs_mem::{SharedMem, SharedTitle};
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let title = SharedTitle::default();
+        let mem = mapped(ClassMem::new(title.clone(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let shared = SharedMem::new(Box::new(mem));
+        shared.set_short_holds(true);
+        let bridge = Arc::new(MemOver::new(shared.handle(), taken));
+        let w = Span::new(BASE, BASE + 0x1000);
+        let writes = MemUse {
+            reads: vec![Span::new(BASE + 0x2000, BASE + 0x3000)],
+            writes: vec![w],
+            ..MemUse::default()
+        };
+        let _ = bridge.submit(1, &writes, &[]);
+        let add = WriteLabel { op: LabelOp::Add, ..WriteLabel::set(BASE + 0x8000, Width::W64, 5) };
+        let _ = bridge.submit(2, &MemUse::default(), &[add]);
+        // The submitting thread holds the bridge's lock while the lander retires.
+        let held = bridge.mem();
+        let b = Arc::clone(&bridge);
+        std::thread::spawn(move || {
+            b.passed(1, &[], &|_| 0);
+            b.passed(2, &[add], &|_| 0);
+        })
+        .join()
+        .unwrap();
+        drop(held);
+        assert_eq!(bridge.errors(), 0);
+        shared.handle().settle(w).unwrap();
+        let mut got = vec![0; 0x1000];
+        title.load(vcs_mem::PhysSpan::new(vcs_mem::Backing::Section(1), Span::new(0, 0x1000)), &mut got);
+        let want: Vec<u8> = (0..0x1000).map(|o| vcs_mem::card::pattern(1, vcs_mem::Backing::Section(1), o)).collect();
+        assert_eq!(got, want, "the card's write landed");
+        let mut v = [0u8; 8];
+        title.load(vcs_mem::PhysSpan::new(vcs_mem::Backing::Section(1), Span::new(0x8000, 0x8008)), &mut v);
+        assert_eq!(u64::from_le_bytes(v), 5, "the add performed on the 0 there");
     }
 
     /// A submission naming more unmapped ranges than the safety net retries (here six)
