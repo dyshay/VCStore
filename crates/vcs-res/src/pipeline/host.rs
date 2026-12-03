@@ -27,6 +27,9 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
+    /// The console's depth-stencil options turn the depth bounds test off
+    /// (`DepthBoundsDisable`); settled into `depth_bounds` once the stream is read.
+    pub(super) depth_bounds_off: bool,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
@@ -56,6 +59,7 @@ impl Clone for GraphicsState {
             rasterizer: self.rasterizer,
             depth: self.depth,
             depth_bounds: self.depth_bounds,
+            depth_bounds_off: self.depth_bounds_off,
             inputs,
             names,
             strip_cut: self.strip_cut,
@@ -109,6 +113,7 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
+            depth_bounds_off: false,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -286,6 +291,10 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::format::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
+                // The console's depth-stencil options: its second word turns the depth
+                // bounds test off. The rest (per-face masks and references, colour
+                // writes on depth failure) the host's description has no room for.
+                26 => self.depth_bounds_off = data.add(4).cast::<i32>().read_unaligned() != 0,
                 // Depth-stencil 2: the front face's masks stand for both
                 // faces (the host's description has one pair).
                 100 => {
@@ -389,6 +398,15 @@ impl GraphicsState {
     pub(super) fn apply_stream_defaults(&mut self, has_depth_stencil: bool) {
         if !has_depth_stencil && self.depth_format == DXGI_FORMAT_UNKNOWN {
             self.depth.DepthEnable = false.into();
+        }
+        self.settle_depth_bounds();
+    }
+
+    /// The depth bounds test is on where a depth-stencil description enables
+    /// it and the console's depth-stencil options do not turn it off.
+    pub(super) fn settle_depth_bounds(&mut self) {
+        if self.depth_bounds_off {
+            self.depth_bounds = false;
         }
     }
 
@@ -2371,6 +2389,49 @@ mod tests {
         // SAFETY: a whole kind-15 subobject.
         unsafe { g.read(15, std::ptr::from_ref(&sub).cast()) };
         g
+    }
+
+    /// The depth bounds test is on where a depth-stencil 1 description enables
+    /// it, part of the key (`describe`) so a pipeline with it never shares a
+    /// library entry with one without; the console's depth-stencil options
+    /// (subobject 26, second word) turn it off, before or after the description.
+    #[test]
+    fn depth_bounds_enable_is_part_of_the_key_and_options_turn_it_off() {
+        #[repr(C, align(8))]
+        struct OptionsSub(u32, [i32; 4], [u8; 6]);
+        let depth1 = |bounds: bool| {
+            Depth1Sub(
+                21,
+                D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: true.into(), DepthBoundsTestEnable: bounds.into(), ..Default::default() },
+            )
+        };
+        let state = |subs: &[(u32, *const u8)]| {
+            let mut g = GraphicsState::default();
+            for &(kind, at) in subs {
+                // SAFETY: whole subobjects of their kinds.
+                unsafe { g.read(kind, at) };
+            }
+            g.apply_stream_defaults(true);
+            g
+        };
+        let (on, off) = (depth1(true), depth1(false));
+        let disable = OptionsSub(26, [0, 1, 0, 0], [0; 6]);
+        let keep = OptionsSub(26, [1, 0, 0, 0], [0; 6]);
+        let with = state(&[(21, std::ptr::from_ref(&on).cast())]);
+        let without = state(&[(21, std::ptr::from_ref(&off).cast())]);
+        assert!(with.depth_bounds && with.depth1().DepthBoundsTestEnable.as_bool());
+        assert!(!without.depth_bounds);
+        assert_ne!(with.describe(), without.describe(), "the enable bit is in the key");
+        let kept = state(&[(26, std::ptr::from_ref(&keep).cast()), (21, std::ptr::from_ref(&on).cast())]);
+        assert!(kept.depth_bounds, "options without DepthBoundsDisable leave it on");
+        for subs in [
+            [(26, std::ptr::from_ref(&disable).cast()), (21, std::ptr::from_ref(&on).cast())],
+            [(21, std::ptr::from_ref(&on).cast()), (26, std::ptr::from_ref(&disable).cast())],
+        ] {
+            let g = state(&subs);
+            assert!(!g.depth_bounds);
+            assert_eq!(g.describe(), without.describe());
+        }
     }
 
     /// Unused `RTFormats` slots past `NumRenderTargets` must be cleared to
