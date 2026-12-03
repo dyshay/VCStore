@@ -1,11 +1,10 @@
-# Tests and lints every pull request and push to main on Windows (CPU only: tests that need
+# Tests and lints every pull request on Windows (not pushes to main: every change reaches
+# main through a pull request that already ran this) (CPU only: tests that need
 # a graphics device are gated on VCSTORE_TEST_DEVICE and are run on maintainers' machines).
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
