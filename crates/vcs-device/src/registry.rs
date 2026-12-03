@@ -301,6 +301,11 @@ impl Objects for Registry {
     fn table(&self, _: Option<RootSigId>, _: Bind, _: u32, _: u64) -> Vec<TableView> {
         Vec::new()
     }
+
+    /// Asked of the run's `mem` (the HLE's seam); `None` with no `mem` installed.
+    fn mapped_run(&self, addr: u64, most: u64) -> Option<Span> {
+        vcs_hle::seam::mem::with(|m| m.mapped_run(addr, most)).flatten()
+    }
 }
 
 #[cfg(test)]

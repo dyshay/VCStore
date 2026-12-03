@@ -527,4 +527,12 @@ pub trait Mem {
         let _ = span;
         None
     }
+
+    /// The bytes mapped without a gap from `at` on, `most` at most (empty when `at` is
+    /// not mapped): how far a view reaches that the title points into memory holding no
+    /// resource the device layer knows. `None` when this `mem` keeps no address space.
+    fn mapped_run(&self, at: Addr, most: u64) -> Option<Span> {
+        let _ = (at, most);
+        None
+    }
 }

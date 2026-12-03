@@ -362,6 +362,10 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         Some(self.space.mapped(span).into_iter().map(|(va, _)| va).collect())
     }
 
+    fn mapped_run(&self, at: Addr, most: u64) -> Option<Span> {
+        Some(self.space.mapped_run(at, most))
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
     }
@@ -974,6 +978,18 @@ mod tests {
         assert_eq!(m.mapped_parts(s(A + 0x100, A + 0x1_0100)), Some(vec![s(A + 0x100, A + 0x1_0000)]));
         assert_eq!(m.mapped_parts(s(A + 0x1_0000, A + 0x1_0100)), Some(vec![]));
         assert_eq!(m.maps(s(A, A + 0x1_0000)), Some(true));
+    }
+
+    /// The mapped run from an address goes on across views that touch, stops at the
+    /// first gap, is cut to its cap, and is empty where nothing is mapped.
+    #[test]
+    fn the_mapped_run_stops_at_the_first_gap() {
+        let mut m = two_views();
+        m.map_view(s(A + 0x1_0000, A + 0x2_0000), SEC, 0, Protection::READ).unwrap();
+        assert_eq!(m.mapped_run(A + 0x100, 1 << 30), Some(s(A + 0x100, A + 0x2_0000)), "across two views that touch");
+        assert_eq!(m.mapped_run(A + 0x100, 0x80), Some(s(A + 0x100, A + 0x180)), "cut to its cap");
+        assert_eq!(m.mapped_run(B, 1 << 30), Some(s(B, B + 0x1_0000)), "to the gap after B's view");
+        assert_eq!(m.mapped_run(A + 0x2_0000, 1 << 30), Some(s(A + 0x2_0000, A + 0x2_0000)), "nothing mapped there");
     }
 
     #[test]

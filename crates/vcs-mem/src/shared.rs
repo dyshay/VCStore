@@ -526,6 +526,9 @@ impl Mem for SharedHandle {
     fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
         self.0.with(|m| m.mapped_parts(span))
     }
+    fn mapped_run(&self, at: crate::Addr, most: u64) -> Option<Span> {
+        self.0.with(|m| m.mapped_run(at, most))
+    }
 }
 
 #[cfg(test)]
