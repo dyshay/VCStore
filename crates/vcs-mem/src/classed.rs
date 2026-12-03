@@ -684,10 +684,28 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if !self.on_card_parts(block_phys(key)).is_empty() {
             return Guard::NoAccess;
         }
+        // The kernel is writing there (a file read into title memory): it cannot take our
+        // faults, and a read that finds its buffer read-only fails. No guard until the
+        // write ends, whatever the block's phase becomes meanwhile (a submission that
+        // uses the block would guard it again).
+        if self.under_kernel_write(key) {
+            return Guard::Open;
+        }
         match b.phase {
             Phase::Open => Guard::Open,
             Phase::Guarded | Phase::Armed | Phase::Cold => Guard::ReadOnly,
         }
+    }
+
+    /// Whether a kernel write begun and not ended ([`Mem::kernel_write_begin`]) covers
+    /// bytes of the block, through any view of it.
+    fn under_kernel_write(&self, key: Key) -> bool {
+        !self.kernel.is_empty()
+            && self
+                .space
+                .views_of(block_phys(key))
+                .iter()
+                .any(|(va, _)| self.kernel.values().any(|k| k.overlaps(*va)))
     }
 
     /// The parts of `phys` left on the card.
@@ -2109,6 +2127,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         for (_, phys) in self.space.mapped(span) {
             self.drop_in_flight(phys);
             self.stale(phys);
+            // The guards a use of the blocks meanwhile would have set are set now.
+            for key in keys_of(phys) {
+                self.apply_guard(key);
+            }
         }
         Ok(())
     }
@@ -3088,6 +3110,46 @@ mod tests {
         // The same in one place only.
         assert_eq!(not_landed_already(&changed, &landed, |x| x == s(16, 20)), [s(0, 8), s(20, 32), s(40, 48)]);
         assert_eq!(not_landed_already(&changed, &[], |_| true), changed);
+    }
+
+    /// A kernel write (a file read into title memory) cannot take our faults: its pages
+    /// stay writable from its begin to its end, also when a submission uses the block
+    /// meanwhile, which would guard it again (the read then failed on a read-only
+    /// buffer, and the title's load with it). The guard is set when the write ends, and
+    /// what the kernel wrote is copied at the next use.
+    #[test]
+    fn a_block_under_a_kernel_write_stays_open_through_a_submission() {
+        let mut m = FakeClassMem::fake(Config::quiet(1));
+        m.os_mut().can_watch = false;
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        let read = |m: &mut FakeClassMem, fence| {
+            m.submit(&Submission {
+                fence: Fence(fence),
+                reads: vec![buf],
+                ..Submission::default()
+            })
+            .unwrap();
+            m.retire(Fence(fence)).unwrap();
+        };
+        read(&mut m, 1);
+        read(&mut m, 2);
+        assert_eq!(m.os_mut().guard_at(buf.start), Guard::ReadOnly, "guarded once used");
+        let write = m.kernel_write_begin(buf).unwrap();
+        assert_eq!(m.os_mut().guard_at(buf.start), Guard::Open, "opened for the kernel");
+        read(&mut m, 3);
+        assert_eq!(m.os_mut().guard_at(buf.start), Guard::Open, "still open: the kernel is writing");
+        let before = m.stats().bytes_in;
+        m.kernel_fill(buf, 300).unwrap();
+        assert_eq!(m.stats().kernel_refused, 0, "the kernel's write is not refused");
+        m.kernel_write_end(write).unwrap();
+        assert_eq!(m.os_mut().guard_at(buf.start), Guard::ReadOnly, "guarded again once it ended");
+        read(&mut m, 4);
+        assert!(m.stats().bytes_in > before, "what the kernel wrote is copied at the next use");
     }
 
     /// As above, on a card that reads back only the bytes it changed (the device's card
