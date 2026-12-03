@@ -54,6 +54,13 @@
 //! not stays emulated. A line that cannot be written faults in our code as it would at
 //! `clzero` on the console.
 //!
+//! **SSE4a places.** `EXTRQ` and `INSERTQ` (four to seven bytes) have no short equivalent
+//! either: the first five bytes become a `jmp rel32` to an SSE2 sequence of ours that computes
+//! the same result ([`sse4a_sequence`]), then runs the instructions the jump covered after it,
+//! moved with the `x86_len` decoder, and jumps back ([`patch_sse4a_once`]). The same
+//! one-store rule applies; a place where the jump would cross a quadword, or would cover a
+//! branch or an instruction the decoder does not move, stays emulated.
+//!
 //! The page is made writable for the store and given its protection back, and the processor's
 //! instruction cache is flushed for the bytes. Another thread that fetched the old bytes
 //! before the store faults on them once more: [`was_patched`] tells the handler to let it
@@ -77,12 +84,19 @@ pub(crate) enum Outcome {
     Wait,
     /// A clearing loop, now a jump to our loop.
     ClzeroLoop,
-    /// No form that fits: a lone `CLZERO`, an SSE4a instruction, a wait with a prefix.
+    /// An SSE4a instruction, now a jump to our SSE2 sequence.
+    Sse4a,
+    /// No form that fits: a lone `CLZERO`, a wait with a prefix.
     NoShortForm,
-    /// A clearing loop whose first five bytes cross an aligned quadword.
+    /// A place whose jump's five bytes would cross an aligned quadword.
     CrossesQuadword,
-    /// A clearing loop with no free memory for our loop within `rel32` reach.
+    /// No free memory for our code within `rel32` reach, or a moved `RIP`-relative operand
+    /// out of reach from there.
     NoRoomInReach,
+    /// An instruction the jump covers is a branch, a call, or a return before its end.
+    NeighbourBranch,
+    /// An instruction the jump covers could not be decoded or is not moved (see `x86_len`).
+    NeighbourUnknown,
     /// The page could not be made writable.
     NotWritable,
     /// The bytes were not the instruction's, or changed while being rewritten.
@@ -90,27 +104,33 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Outcome; 7] = [
+    const ALL: [Outcome; 10] = [
         Outcome::Wait,
         Outcome::ClzeroLoop,
+        Outcome::Sse4a,
         Outcome::NoShortForm,
         Outcome::CrossesQuadword,
         Outcome::NoRoomInReach,
+        Outcome::NeighbourBranch,
+        Outcome::NeighbourUnknown,
         Outcome::NotWritable,
         Outcome::BytesChanged,
     ];
 
     fn patched(self) -> bool {
-        matches!(self, Outcome::Wait | Outcome::ClzeroLoop)
+        matches!(self, Outcome::Wait | Outcome::ClzeroLoop | Outcome::Sse4a)
     }
 
     fn name(self) -> &'static str {
         match self {
             Outcome::Wait => "wait",
             Outcome::ClzeroLoop => "clzero_loop",
+            Outcome::Sse4a => "sse4a",
             Outcome::NoShortForm => "no_short_form",
             Outcome::CrossesQuadword => "crosses_quadword",
             Outcome::NoRoomInReach => "no_room_in_reach",
+            Outcome::NeighbourBranch => "neighbour_branch",
+            Outcome::NeighbourUnknown => "neighbour_unknown",
             Outcome::NotWritable => "not_writable",
             Outcome::BytesChanged => "bytes_changed",
         }
@@ -121,7 +141,7 @@ impl Outcome {
 static SITES: LazyLock<Mutex<HashMap<u64, Outcome>>> = LazyLock::new(Default::default);
 
 /// Places by [`Outcome`] (in [`Outcome::ALL`]'s order), since the start.
-static COUNTS: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+static COUNTS: [AtomicU32; Outcome::ALL.len()] = [const { AtomicU32::new(0) }; Outcome::ALL.len()];
 
 fn sites() -> std::sync::MutexGuard<'static, HashMap<u64, Outcome>> {
     SITES.lock().unwrap_or_else(|e| e.into_inner())
@@ -227,7 +247,7 @@ pub(crate) fn was_patched(at: u64, now: [Option<u8>; 3]) -> bool {
             now,
             [Some(0xf3), Some(0x90), Some(0x90)] | [Some(0x0f), Some(0x1f), Some(_)]
         ),
-        Outcome::ClzeroLoop => now[0] == Some(0xe9),
+        Outcome::ClzeroLoop | Outcome::Sse4a => now[0] == Some(0xe9),
         _ => false,
     }
 }
@@ -289,16 +309,21 @@ pub(crate) unsafe fn patch(at: u64, mwaitx: bool) -> Result<Patched, Outcome> {
 /// Bytes our loop for one clearing loop takes in a block (84, rounded up).
 const LOOP_STUB: usize = 96;
 
+/// Bytes our code for one SSE4a place takes in a block, at most: the sequence (up to 153
+/// bytes, `INSERTQ` with fields in a register and registers above `xmm7`), one moved
+/// instruction (up to 15) and the jump back, rounded up.
+const SSE4A_STUB: usize = 192;
+
 /// Blocks of code memory handed out by `code_place::near`: start, bytes used.
 static BLOCKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// [`LOOP_STUB`] bytes of code memory from which a jump reaches `back` and to which one from
-/// `at` reaches.
-fn stub_room(at: usize, back: usize) -> Option<usize> {
+/// `size` bytes of code memory from which a jump reaches `back` and to which one from `at`
+/// reaches.
+fn stub_room(at: usize, back: usize, size: usize) -> Option<usize> {
     use crate::code_place::{STUBS_LEN, jump, near};
     let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
     let fits = |&(start, used): &(usize, usize)| {
-        used + LOOP_STUB <= STUBS_LEN
+        used + size <= STUBS_LEN
             && jump(at, start).is_some()
             && jump(start + STUBS_LEN, back).is_some()
     };
@@ -311,7 +336,7 @@ fn stub_room(at: usize, back: usize) -> Option<usize> {
     };
     let (start, used) = &mut blocks[i];
     let to = *start + *used;
-    *used += LOOP_STUB;
+    *used += size;
     Some(to)
 }
 
@@ -368,17 +393,30 @@ unsafe fn patch_clzero_loop(at: u64, code: &[u8], clzero_len: usize) -> Result<u
         return Err(Outcome::CrossesQuadword);
     }
     let a = at as usize;
-    let to = stub_room(a, a + code.len()).ok_or(Outcome::NoRoomInReach)?;
+    let to = stub_room(a, a + code.len(), LOOP_STUB).ok_or(Outcome::NoRoomInReach)?;
     let stub = loop_stub(code, clzero_len, a, to).ok_or(Outcome::NoRoomInReach)?;
-    let jump = crate::code_place::jump(a, to).ok_or(Outcome::NoRoomInReach)?;
+    // SAFETY: the caller's code; ours at `to`.
+    unsafe { place_and_jump(at, &code[..5], &stub, to) }.map(|()| to)
+}
+
+/// Copies `stub` to `to` (our code memory, which nothing runs yet), then turns the five bytes
+/// at `at`, which must still be `old`, into a `jmp rel32` to it with one atomic store of
+/// their aligned quadword (`at & 7 <= 3`).
+///
+/// # Safety
+/// `at..at + 5` is code of this process, readable; `to..to + stub.len()` is ours, from
+/// [`stub_room`].
+unsafe fn place_and_jump(at: u64, old: &[u8], stub: &[u8], to: usize) -> Result<(), Outcome> {
+    debug_assert!(at & 7 <= 3 && old.len() == 5);
+    let jump = crate::code_place::jump(at as usize, to).ok_or(Outcome::NoRoomInReach)?;
     // SAFETY: our own code memory (read, write, execute), which nothing runs yet.
     unsafe {
         std::ptr::copy_nonoverlapping(stub.as_ptr(), to as *mut u8, stub.len());
         FlushInstructionCache(GetCurrentProcess(), to as *const _, stub.len());
     }
-    let mut old = 0u32;
+    let mut prot = 0u32;
     // SAFETY: changes the protection of the five bytes' page only (inside one quadword).
-    if unsafe { VirtualProtect(at as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    if unsafe { VirtualProtect(at as *const _, 5, PAGE_EXECUTE_READWRITE, &mut prot) } == 0 {
         return Err(Outcome::NotWritable);
     }
     let shift = (at & 7) * 8;
@@ -387,20 +425,259 @@ unsafe fn patch_clzero_loop(at: u64, code: &[u8], clzero_len: usize) -> Result<u
     // SAFETY: the aligned quadword holding the five bytes, writable now.
     let word = unsafe { AtomicU64::from_ptr((at & !7) as *mut u64) };
     let now = word.load(Ordering::Acquire);
-    let result = if now & mask != five(code) {
+    let result = if now & mask != five(old) {
         Err(Outcome::BytesChanged)
     } else {
-        word.compare_exchange(now, now & !mask | five(&jump), Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| to)
-            .map_err(|_| Outcome::BytesChanged)
+        word.compare_exchange(
+            now,
+            now & !mask | five(&jump),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map(|_| ())
+        .map_err(|_| Outcome::BytesChanged)
     };
     let mut was = 0u32;
     // SAFETY: gives the page the protection it had; flushes our own code's bytes.
     unsafe {
-        VirtualProtect(at as *const _, 5, old, &mut was);
+        VirtualProtect(at as *const _, 5, prot, &mut was);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, 5);
     }
     result
+}
+
+/// An SSE4a instruction (APM vol. 4, "EXTRQ", "INSERTQ"), registers by number. `len` and
+/// `idx` are the immediates as encoded (bits 5:0 are used; a length of 0 means 64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sse4a {
+    /// `EXTRQ xmm{dst}, len, idx`.
+    ExtrqImm { dst: u8, len: u8, idx: u8 },
+    /// `EXTRQ xmm{dst}, xmm{src}`: length in `src[5:0]`, index in `src[13:8]`.
+    ExtrqReg { dst: u8, src: u8 },
+    /// `INSERTQ xmm{dst}, xmm{src}, len, idx`.
+    InsertqImm { dst: u8, src: u8, len: u8, idx: u8 },
+    /// `INSERTQ xmm{dst}, xmm{src}`: length in `src[69:64]`, index in `src[77:72]`.
+    InsertqReg { dst: u8, src: u8 },
+}
+
+/// Emits legacy-SSE instructions with XMM register operands (`66`/`F2`/`F3`, REX, `0F`).
+struct Sse(Vec<u8>);
+
+impl Sse {
+    /// `prefix [REX] 0F op ModRM(11, reg, rm)`.
+    fn rr(&mut self, prefix: u8, op: u8, reg: u8, rm: u8) -> &mut Self {
+        self.0.push(prefix);
+        let rex = 0x40 | (reg & 8) >> 1 | (rm & 8) >> 3;
+        if rex != 0x40 {
+            self.0.push(rex);
+        }
+        self.0.extend([0x0f, op, 0xc0 | (reg & 7) << 3 | rm & 7]);
+        self
+    }
+    /// `movdqa x, y`.
+    fn mov(&mut self, x: u8, y: u8) -> &mut Self {
+        self.rr(0x66, 0x6f, x, y)
+    }
+    /// `psllq x, n` (`left`) or `psrlq x, n`, for 0 < n < 64; nothing for n = 0.
+    fn shift(&mut self, left: bool, x: u8, n: u8) -> &mut Self {
+        if n != 0 {
+            self.rr(0x66, 0x73, if left { 6 } else { 2 }, x);
+            self.0.push(n);
+        }
+        self
+    }
+    /// `x &= (1 << l) - 1` for a length `l` of 1 to 63 (0 means 64: nothing to do).
+    fn low_bits(&mut self, x: u8, l: u8) -> &mut Self {
+        self.shift(true, x, (64 - l) & 63)
+            .shift(false, x, (64 - l) & 63)
+    }
+    /// `psllq x, y` (`left`) or `psrlq x, y`: by the count in `y`'s low quadword.
+    fn shift_by(&mut self, left: bool, x: u8, y: u8) -> &mut Self {
+        self.rr(0x66, if left { 0xf3 } else { 0xd3 }, x, y)
+    }
+    /// `x = (x >> at) & 63`: the six bits of `x` at bit `at` (`psllq` then `psrlq`), how the
+    /// register forms' length and index are taken.
+    fn six_bits_at(&mut self, x: u8, at: u8) -> &mut Self {
+        self.shift(true, x, 58 - at).shift(false, x, 58)
+    }
+    /// `x = (64 - y) & 63` from `y` holding a length 0..=63: the shift count that keeps the
+    /// field's bits (0 for a length of 0, which means 64).
+    fn keep_count(&mut self, x: u8, y: u8) -> &mut Self {
+        self.rr(0x66, 0xef, x, x) // pxor x, x
+            .rr(0x66, 0xfb, x, y) // psubq x, y
+            .six_bits_at(x, 0)
+    }
+}
+
+/// The registers our sequence for `form` uses as scratch: the first four of `xmm0`–`xmm7`
+/// that are not its operands.
+fn scratch(form: Sse4a) -> [u8; 4] {
+    let (a, b) = match form {
+        Sse4a::ExtrqImm { dst, .. } => (dst, dst),
+        Sse4a::ExtrqReg { dst, src }
+        | Sse4a::InsertqImm { dst, src, .. }
+        | Sse4a::InsertqReg { dst, src } => (dst, src),
+    };
+    let mut out = [0u8; 4];
+    let mut free = (0..8).filter(|&r| r != a && r != b);
+    for r in &mut out {
+        *r = free.next().expect("six registers free");
+    }
+    out
+}
+
+/// The SSE2 sequence that does what `form` does: the destination's low quadword becomes the
+/// instruction's result and its high quadword is kept (as [`console_insn`]'s emulation does:
+/// the manual leaves it undefined); every other register, the flags and the memory above
+/// `rsp` are left as they were. Scratch registers are saved in the 64 bytes below `rsp`
+/// (Windows x64 code keeps nothing there) and given back.
+///
+/// The result is built in a scratch register and merged with `movsd dst, t` (`F2 0F 10`,
+/// register form: moves the low quadword and keeps the high one). Field masks come from shift
+/// pairs: `(x << (64 - l)) >> (64 - l)` keeps the low `l` bits, and a count of 0 keeps all
+/// 64 (length 0). `psllq`/`psrlq` shift in zeroes and drop what passes bit 63, as the
+/// emulation does when `idx + len > 64` (left undefined by the manual).
+///
+/// [`console_insn`]: crate::console_insn
+pub(crate) fn sse4a_sequence(form: Sse4a) -> Vec<u8> {
+    let [t, c, k, f] = scratch(form);
+    let saved: &[u8] = match form {
+        Sse4a::ExtrqImm { .. } => &[t],
+        Sse4a::InsertqImm { .. } => &[t, k],
+        Sse4a::ExtrqReg { .. } => &[t, c, k],
+        Sse4a::InsertqReg { .. } => &[t, c, k, f],
+    };
+    let mut e = Sse(vec![0x48, 0x8d, 0x64, 0x24, 0xc0]); // lea rsp, [rsp - 64]
+    for (i, &r) in saved.iter().enumerate() {
+        e.0.extend([0xf3, 0x0f, 0x7f, 0x44 | r << 3, 0x24, 16 * i as u8]); // movdqu [rsp+16i], r
+    }
+    match form {
+        Sse4a::ExtrqImm { dst, len, idx } => {
+            e.mov(t, dst)
+                .shift(false, t, idx & 63)
+                .low_bits(t, len & 63);
+        }
+        Sse4a::InsertqImm { dst, src, len, idx } => {
+            let (l, i) = (len & 63, idx & 63);
+            // t = (src & field) << idx; k = field << idx
+            e.mov(t, src).low_bits(t, l).shift(true, t, i);
+            e.rr(0x66, 0x76, k, k).low_bits(k, l).shift(true, k, i); // pcmpeqd k, k
+            e.rr(0x66, 0xdf, k, dst).rr(0x66, 0xeb, t, k); // pandn k, dst ; por t, k
+        }
+        Sse4a::ExtrqReg { dst, src } => {
+            e.mov(c, src).six_bits_at(c, 8); // c = idx
+            e.mov(t, dst).shift_by(false, t, c); // t = dst >> idx
+            e.mov(k, src).six_bits_at(k, 0); // k = len
+            e.keep_count(c, k)
+                .shift_by(true, t, c)
+                .shift_by(false, t, c);
+        }
+        Sse4a::InsertqReg { dst, src } => {
+            e.rr(0x66, 0x70, f, src).0.push(0xee); // pshufd f, src, 0xee: f.low = src.high
+            e.mov(c, f).six_bits_at(c, 8); // c = idx
+            e.six_bits_at(f, 0); // f = len
+            e.keep_count(k, f); // k = keep count
+            e.mov(t, src)
+                .shift_by(true, t, k)
+                .shift_by(false, t, k)
+                .shift_by(true, t, c);
+            e.rr(0x66, 0x76, f, f)
+                .shift_by(true, f, k)
+                .shift_by(false, f, k); // f = field
+            e.shift_by(true, f, c); // f = field << idx
+            e.rr(0x66, 0xdf, f, dst).rr(0x66, 0xeb, t, f); // pandn f, dst ; por t, f
+        }
+    }
+    let dst = match form {
+        Sse4a::ExtrqImm { dst, .. }
+        | Sse4a::ExtrqReg { dst, .. }
+        | Sse4a::InsertqImm { dst, .. }
+        | Sse4a::InsertqReg { dst, .. } => dst,
+    };
+    e.rr(0xf2, 0x10, dst, t); // movsd dst, t
+    for (i, &r) in saved.iter().enumerate() {
+        e.0.extend([0xf3, 0x0f, 0x6f, 0x44 | r << 3, 0x24, 16 * i as u8]); // movdqu r, [rsp+16i]
+    }
+    e.0.extend([0x48, 0x8d, 0x64, 0x24, 0x40]); // lea rsp, [rsp + 64]
+    e.0
+}
+
+/// Rewrites the SSE4a instruction `form` at `at` once per place; logs it. `code`: the bytes
+/// readable from `at` (the instruction takes `len` of them, the rest are the instructions a
+/// five-byte jump would cover). Returns whether the place is a jump to our code now: the
+/// thread may then run it again.
+///
+/// What goes there: a `jmp rel32` to [`sse4a_sequence`], followed by the instructions the
+/// jump's five bytes cover after the SSE4a one, moved (`x86_len::relocate`: `RIP`-relative
+/// operands keep their targets; a branch, a call or a return before the end is not moved),
+/// then a jump back to the first instruction the five bytes do not touch. Leftover bytes of
+/// the last moved instruction stay where they were, never run.
+///
+/// Nothing runs between the instruction and its next neighbour on a host that traps on it:
+/// each thread that faults here waits for this rewrite (under the places' lock) and then runs
+/// the place again, as the jump. Only code that jumps into the covered neighbours from
+/// elsewhere would land inside the jump; compilers do not put a branch target right behind
+/// an instruction of four bytes or less often, and longer forms move nothing.
+pub(crate) fn patch_sse4a_once(at: u64, form: Sse4a, code: &[u8], len: usize) -> bool {
+    let mut sites = sites();
+    if let Some(&o) = sites.get(&at) {
+        // SAFETY: the faulting instruction's first byte, readable.
+        return o.patched() && unsafe { (at as *const u8).read_volatile() } == 0xe9;
+    }
+    if !is_code(at) {
+        return false;
+    }
+    // SAFETY: the faulting instruction's own bytes and those after it, readable.
+    let result = unsafe { patch_sse4a(at, form, code, len) };
+    record(&mut sites, at, result.err().unwrap_or(Outcome::Sse4a));
+    drop(sites);
+    let place = crate::crash::locate(at as usize);
+    match result {
+        Ok(to) => tracing::info!("SSE4a place patched: {form:?} at {place} now runs at {to:#x}"),
+        Err(why) => tracing::warn!("SSE4a place not patched: {form:?} at {place}: {why:?}"),
+    }
+    result.is_ok()
+}
+
+/// See [`patch_sse4a_once`]; returns where our code is.
+///
+/// # Safety
+/// `at..at + code.len()` is code of this process, readable.
+unsafe fn patch_sse4a(at: u64, form: Sse4a, code: &[u8], len: usize) -> Result<usize, Outcome> {
+    use crate::x86_len::{Flow, NotMoved, decode, relocate};
+    if at & 7 > 3 {
+        return Err(Outcome::CrossesQuadword);
+    }
+    // The neighbours the jump covers.
+    let mut cover = len;
+    while cover < 5 {
+        let rest = &code[cover.min(code.len())..];
+        let insn = decode(|i| rest.get(i).copied()).ok_or(Outcome::NeighbourUnknown)?;
+        // One of ours (MONITORX, MWAITX, CLZERO) would fault again in our code.
+        if crate::console_insn::is_emulated(&rest[..insn.len]) {
+            return Err(Outcome::NeighbourUnknown);
+        }
+        if insn.flow == Flow::Branch || (insn.flow == Flow::Return && cover + insn.len < 5) {
+            return Err(Outcome::NeighbourBranch);
+        }
+        cover += insn.len;
+    }
+    let a = at as usize;
+    let to = stub_room(a, a + cover, SSE4A_STUB).ok_or(Outcome::NoRoomInReach)?;
+    let mut stub = sse4a_sequence(form);
+    let moved = relocate(&code[len..cover], a + len, to + stub.len()).map_err(|e| match e {
+        NotMoved::Unknown => Outcome::NeighbourUnknown,
+        NotMoved::Branch => Outcome::NeighbourBranch,
+        NotMoved::OutOfReach => Outcome::NoRoomInReach,
+    })?;
+    stub.extend(moved);
+    let back = crate::code_place::jump(to + stub.len(), a + cover).ok_or(Outcome::NoRoomInReach)?;
+    stub.extend(back);
+    if stub.len() > SSE4A_STUB {
+        return Err(Outcome::NoRoomInReach);
+    }
+    // SAFETY: the caller's code; ours at `to`.
+    unsafe { place_and_jump(at, &code[..5], &stub, to) }.map(|()| to)
 }
 
 #[cfg(test)]
@@ -542,5 +819,41 @@ mod tests {
         let other = CodePage::new(32, &[0x90, 0x90, 0x90]);
         assert!(!patch_once(other.at(32), true));
         assert!(!was_patched(other.at(32), now(&other)));
+    }
+
+    /// Our code for every form and register pair, with the longest moved instruction and the
+    /// jump back, fits the room taken for it.
+    #[test]
+    fn sse4a_code_fits_its_room() {
+        let mut longest = 0;
+        for d in 0..16 {
+            for s in 0..16 {
+                for form in [
+                    Sse4a::ExtrqImm {
+                        dst: d,
+                        len: 5,
+                        idx: 7,
+                    },
+                    Sse4a::ExtrqReg { dst: d, src: s },
+                    Sse4a::InsertqImm {
+                        dst: d,
+                        src: s,
+                        len: 5,
+                        idx: 7,
+                    },
+                    Sse4a::InsertqReg { dst: d, src: s },
+                ] {
+                    let code = sse4a_sequence(form);
+                    let ops = if matches!(form, Sse4a::ExtrqImm { .. }) {
+                        [d, d]
+                    } else {
+                        [d, s]
+                    };
+                    assert!(!scratch(form).iter().any(|r| ops.contains(r)), "{form:?}");
+                    longest = longest.max(code.len());
+                }
+            }
+        }
+        assert!(longest + 15 + 5 <= SSE4A_STUB, "{longest}");
     }
 }

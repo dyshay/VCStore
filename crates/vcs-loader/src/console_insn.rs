@@ -28,8 +28,8 @@
 //! | `MONITORX` | `0F 01 FA` | vol. 3, ch. 3 "MONITORX" | arms a per-thread monitor on the line at rAX ([`monitor_wait`]) |
 //! | `MWAITX`   | `0F 01 FB` | vol. 3, ch. 3 "MWAITX"   | waits for the line to change, the timer, or an early end ([`monitor_wait`]) |
 //! | `CLZERO`   | `0F 01 FC` | vol. 3, ch. 3 "CLZERO"   | zeroes the 64-byte line at rAX; a whole clearing loop in one exception ([`ClzeroLoop`]) |
-//! | `EXTRQ`    | `66 0F 78 /0 ib ib`, `66 0F 79 /r` | vol. 4, "EXTRQ" | exact |
-//! | `INSERTQ`  | `F2 0F 78 /r ib ib`, `F2 0F 79 /r` | vol. 4, "INSERTQ" | exact |
+//! | `EXTRQ`    | `66 0F 78 /0 ib ib`, `66 0F 79 /r` | vol. 4, "EXTRQ" | exact; the place becomes a jump to SSE2 code ([`site_patch`]) |
+//! | `INSERTQ`  | `F2 0F 78 /r ib ib`, `F2 0F 79 /r` | vol. 4, "INSERTQ" | exact; the place becomes a jump to SSE2 code ([`site_patch`]) |
 //!
 //! Anything else (including `RDPRU`, `MCOMMIT`, which is `F3 0F 01 FA`, and any VEX/XOP
 //! encoding) is declined, and the handler goes on to its other paths. None of these
@@ -101,6 +101,22 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
             site_patch::patch_once(context.Rip, true);
         }
         Insn::Clzero { addr32: false } => {}
+        Insn::Extrq { .. } | Insn::Insertq { .. } => {
+            // The place becomes a jump to an SSE2 sequence of ours (see `site_patch`), and the
+            // thread runs it again, as the jump.
+            let mut bytes = [0u8; WINDOW];
+            let mut readable = 0;
+            while readable < WINDOW
+                && let Some(b) = code.byte(readable)
+            {
+                bytes[readable] = b;
+                readable += 1;
+            }
+            let form = sse4a_form(decoded.insn).expect("an SSE4a instruction");
+            if site_patch::patch_sse4a_once(context.Rip, form, &bytes[..readable], decoded.len) {
+                return EMULATED;
+            }
+        }
         _ => site_patch::no_short_form(context.Rip),
     }
     if decoded.insn == (Insn::Clzero { addr32: false }) && context.EFlags & TRAP_FLAG == 0 {
@@ -281,6 +297,37 @@ fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Decoded> {
         _ => return None,
     };
     Some(Decoded { insn, len: at })
+}
+
+/// `insn` as `site_patch` rewrites it, if it is an SSE4a instruction.
+fn sse4a_form(insn: Insn) -> Option<site_patch::Sse4a> {
+    use site_patch::Sse4a;
+    Some(match insn {
+        Insn::Extrq {
+            dst,
+            fields: Fields::Imm { len, idx },
+        } => Sse4a::ExtrqImm { dst, len, idx },
+        Insn::Extrq {
+            dst,
+            fields: Fields::Reg { src },
+        } => Sse4a::ExtrqReg { dst, src },
+        Insn::Insertq {
+            dst,
+            src,
+            fields: Fields::Imm { len, idx },
+        } => Sse4a::InsertqImm { dst, src, len, idx },
+        Insn::Insertq {
+            dst,
+            src,
+            fields: Fields::Reg { .. },
+        } => Sse4a::InsertqReg { dst, src },
+        _ => return None,
+    })
+}
+
+/// Whether `code` starts with an instruction this module emulates.
+pub(crate) fn is_emulated(code: &[u8]) -> bool {
+    decode(|i| code.get(i).copied()).is_some()
 }
 
 /// Carries `insn` out on `context`. Returns `false`, with `context` and memory untouched, when
@@ -2032,5 +2079,359 @@ mod tests {
         // SAFETY: our page.
         assert_eq!(unsafe { *(page as *const u8) }, 0x0f, "left as it was");
         assert!(site_patch::summary().contains("crosses_quadword"));
+    }
+
+    // ---- SSE4a places (#135) ----
+
+    /// The bytes of an SSE4a instruction: `kind` 0 `extrq imm`, 1 `extrq reg`, 2 `insertq
+    /// imm`, 3 `insertq reg`, on `xmm{d}` and `xmm{s}` (`s` unused by `extrq imm`).
+    fn sse4a_bytes(kind: u8, d: u8, s: u8, len: u8, idx: u8) -> Vec<u8> {
+        let (reg, rm) = if kind == 0 { (0, d) } else { (d, s) };
+        let mut code = vec![if kind < 2 { 0x66 } else { 0xf2 }];
+        let rex = 0x40 | (reg & 8) >> 1 | (rm & 8) >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.extend([0x0f, if kind.is_multiple_of(2) { 0x78 } else { 0x79 }]);
+        code.push(0xc0 | (reg & 7) << 3 | rm & 7);
+        if kind.is_multiple_of(2) {
+            code.extend([len, idx]);
+        }
+        code
+    }
+
+    /// Offsets in a [`Block`] the harness reads and writes.
+    const X_IN: u32 = 0;
+    const X_OUT: u32 = 0x100;
+    const FLAGS_IN: u32 = 0x200;
+    const FLAGS_OUT: u32 = 0x208;
+    const RSP_IN: u32 = 0x210;
+    const RSP_OUT: u32 = 0x218;
+    const RAX_OUT: u32 = 0x220;
+    const G_IN: u32 = 0x228;
+    const G_OUT: u32 = 0x250;
+    /// rdx, r8–r11: registers loaded before the place and stored after it.
+    const GPRS: [u8; 5] = [2, 8, 9, 10, 11];
+
+    #[repr(C, align(16))]
+    struct Block([u64; 0x80]);
+
+    impl Block {
+        fn at(&self, off: u32) -> u64 {
+            self.0[off as usize / 8]
+        }
+        fn set(&mut self, off: u32, v: u64) {
+            self.0[off as usize / 8] = v;
+        }
+    }
+
+    /// `movdqu` between `xmm{x}` and `[rcx + disp]` (or `[rsp + disp]`).
+    fn movdqu(code: &mut Vec<u8>, store: bool, x: u8, rsp: bool, disp: u32) {
+        code.push(0xf3);
+        if x >= 8 {
+            code.push(0x44);
+        }
+        code.extend([0x0f, if store { 0x7f } else { 0x6f }]);
+        if rsp {
+            code.extend([0x84 | (x & 7) << 3, 0x24]);
+        } else {
+            code.push(0x81 | (x & 7) << 3);
+        }
+        code.extend(disp.to_le_bytes());
+    }
+
+    /// `mov` between a 64-bit register and `[rcx + disp]`.
+    fn mov_gpr(code: &mut Vec<u8>, store: bool, r: u8, disp: u32) {
+        code.extend([
+            0x48 | (r & 8) >> 1,
+            if store { 0x89 } else { 0x8b },
+            0x81 | (r & 7) << 3,
+        ]);
+        code.extend(disp.to_le_bytes());
+    }
+
+    /// `extern "C" fn(*mut Block)`: loads xmm0–15, rdx, r8–r11 and the flags from the block,
+    /// runs `site` (placed at an offset `align` mod 8), and stores them back, with rsp before
+    /// and after and rax. Returns the code and the site's offset.
+    fn harness(site: &[u8], align: usize) -> (Vec<u8>, usize) {
+        let mut c = vec![0x48, 0x81, 0xec, 0xa8, 0, 0, 0]; // sub rsp, 0xa8
+        for i in 0..10u8 {
+            movdqu(&mut c, true, 6 + i, true, 16 * u32::from(i));
+        }
+        for i in 0..16u8 {
+            movdqu(&mut c, false, i, false, X_IN + 16 * u32::from(i));
+        }
+        for (j, &r) in GPRS.iter().enumerate() {
+            mov_gpr(&mut c, false, r, G_IN + 8 * j as u32);
+        }
+        c.extend([0xff, 0xb1]); // push qword [rcx + FLAGS_IN] ; popfq
+        c.extend(FLAGS_IN.to_le_bytes());
+        c.push(0x9d);
+        mov_gpr(&mut c, true, 4, RSP_IN);
+        while c.len() % 8 != align {
+            c.push(0x90);
+        }
+        let at = c.len();
+        c.extend(site);
+        mov_gpr(&mut c, true, 4, RSP_OUT);
+        c.extend([0x9c, 0x8f, 0x81]); // pushfq ; pop qword [rcx + FLAGS_OUT]
+        c.extend(FLAGS_OUT.to_le_bytes());
+        mov_gpr(&mut c, true, 0, RAX_OUT);
+        for (j, &r) in GPRS.iter().enumerate() {
+            mov_gpr(&mut c, true, r, G_OUT + 8 * j as u32);
+        }
+        for i in 0..16u8 {
+            movdqu(&mut c, true, i, false, X_OUT + 16 * u32::from(i));
+        }
+        for i in 0..10u8 {
+            movdqu(&mut c, false, 6 + i, true, 16 * u32::from(i));
+        }
+        c.extend([0x48, 0x81, 0xc4, 0xa8, 0, 0, 0, 0xc3]); // add rsp, 0xa8 ; ret
+        (c, at)
+    }
+
+    /// `lea rax, [rip + 0x1234]`, put after the SSE4a instruction: moved with it when the
+    /// instruction is shorter than the jump, so its displacement must be moved right.
+    const LEA_RAX: [u8; 7] = [0x48, 0x8d, 0x05, 0x34, 0x12, 0, 0];
+
+    /// Random inputs for the harness; for the register forms, the source's fields are made
+    /// valid half the time (random bits elsewhere test that only bits 5:0 and 13:8 count).
+    fn random_block(rng: &mut Rng, kind: u8, s: u8) -> Block {
+        let mut b = Block([0; 0x80]);
+        for i in 0..32 {
+            b.0[i] = rng.next();
+        }
+        if kind % 2 == 1 && rng.next() & 1 == 0 {
+            let len = rng.next() % 64;
+            let n = if len == 0 { 64 } else { len };
+            let idx = rng.next() % (65 - n);
+            let word = usize::from(s) * 2 + usize::from(kind == 3);
+            b.0[word] = b.0[word] & !0x3f3f | idx << 8 | len;
+        }
+        b.set(FLAGS_IN, 0x202 | rng.next() & u64::from(CMP_FLAGS));
+        for j in 0..GPRS.len() {
+            b.set(G_IN + 8 * j as u32, rng.next());
+        }
+        b
+    }
+
+    /// What the emulation leaves in xmm0–15 for `site` from the block's inputs.
+    fn emulated(site: &[u8], b: &Block) -> Vec<(u64, u64)> {
+        let mut c = context();
+        for i in 0..16 {
+            xmm(&mut c)[i] = reg(b.0[2 * i], b.0[2 * i + 1]);
+        }
+        let d = decode_bytes(site).expect("an SSE4a instruction");
+        assert!(execute(d.insn, &mut c));
+        xmm(&mut c).iter().map(|x| (x.Low, x.High as u64)).collect()
+    }
+
+    /// Checks one run of the harness against the emulation.
+    fn check_run(b: &Block, before: &Block, sse4a: &[u8], rax: u64, what: &str) {
+        let want = emulated(sse4a, before);
+        for (i, &(lo, hi)) in want.iter().enumerate() {
+            let off = (X_OUT / 8) as usize + 2 * i;
+            assert_eq!((b.0[off], b.0[off + 1]), (lo, hi), "{what}: xmm{i}");
+        }
+        let flags = u64::from(CMP_FLAGS) | 0x400;
+        assert_eq!(
+            b.at(FLAGS_OUT) & flags,
+            before.at(FLAGS_IN) & flags,
+            "{what}: flags"
+        );
+        assert_eq!(b.at(RSP_OUT), b.at(RSP_IN), "{what}: rsp");
+        assert_eq!(b.at(RAX_OUT), rax, "{what}: rax");
+        for j in 0..GPRS.len() as u32 {
+            assert_eq!(
+                b.at(G_OUT + 8 * j),
+                before.at(G_IN + 8 * j),
+                "{what}: gpr {j}"
+            );
+        }
+    }
+
+    /// Issue #135: each SSE4a place, rewritten at its first hit, then run as code: every form,
+    /// random registers, fields and inputs, against the emulation (all sixteen registers, both
+    /// quadwords), with the flags, rsp and other registers kept, and the `lea` moved with
+    /// the short forms still reaching its target.
+    #[test]
+    fn sse4a_places_run_our_code_as_the_emulation_would() {
+        let mut rng = Rng(0x135);
+        for kind in 0..4u8 {
+            for site_no in 0..24 {
+                let r = rng.next();
+                let (d, s) = ((r & 15) as u8, (r >> 4 & 15) as u8);
+                let (len, idx) = ((r >> 8) as u8, (r >> 16) as u8);
+                let insn = sse4a_bytes(kind, d, s, len, idx);
+                let mut site = insn.clone();
+                site.extend(LEA_RAX);
+                let (code, off) = harness(&site, (r >> 24) as usize % 4);
+                let page = code_page(&[(0, &code)]);
+                let at = page + off as u64;
+                let what = format!("{insn:02x?} at {:#x}", at & 7);
+                // The first hit: rewritten, nothing done; the thread runs the place again.
+                let mut c = context();
+                c.Rip = at;
+                xmm(&mut c)[usize::from(d)] = reg(1, 2);
+                assert_eq!(emulate(&mut c), EMULATED, "{what}");
+                assert_eq!(c.Rip, at, "{what}");
+                assert_eq!(xmm(&mut c)[usize::from(d)].Low, 1, "{what}: nothing done");
+                assert_eq!(
+                    site_patch::outcome(at),
+                    Some(site_patch::Outcome::Sse4a),
+                    "{what}"
+                );
+                // SAFETY: our page.
+                assert_eq!(unsafe { *(at as *const u8) }, 0xe9, "{what}: a jump");
+                // SAFETY: the harness, a function of the C calling convention.
+                let f: extern "C" fn(*mut Block) =
+                    unsafe { std::mem::transmute(page as *const ()) };
+                let rax = at + site.len() as u64 + 0x1234;
+                for run in 0..32 {
+                    let before = random_block(&mut rng, kind, s);
+                    let mut b = Block(before.0);
+                    f(&mut b);
+                    check_run(&b, &before, &insn, rax, &format!("{what} #{site_no}.{run}"));
+                }
+            }
+        }
+        assert!(site_patch::summary().contains("sse4a"));
+    }
+
+    /// Places that cannot be rewritten stay emulated, with their reason counted; the
+    /// emulation path still gives the instruction's result each time it is taken.
+    #[test]
+    fn sse4a_places_that_cannot_be_rewritten_stay_emulated() {
+        use site_patch::Outcome;
+        let short = sse4a_bytes(1, 0, 1, 0, 0); // extrq xmm0, xmm1: four bytes
+        let cases: [(usize, Vec<u8>, Outcome); 5] = [
+            (5, [&short[..], &LEA_RAX].concat(), Outcome::CrossesQuadword),
+            (
+                0,
+                [&short[..], &[0x74, 0x00]].concat(),
+                Outcome::NeighbourBranch,
+            ),
+            (
+                0,
+                [&short[..], &[0xe8, 0, 0, 0, 0]].concat(),
+                Outcome::NeighbourBranch,
+            ),
+            (
+                0,
+                [&short[..], &[0x62, 0xf1, 0x7c, 0x48, 0x28, 0xc1]].concat(),
+                Outcome::NeighbourUnknown,
+            ),
+            (
+                0,
+                [&short[..], &[0x0f, 0x01, 0xfc]].concat(),
+                Outcome::NeighbourUnknown,
+            ),
+        ];
+        let mut rng = Rng(0x0e);
+        for (off, code, why) in cases {
+            let page = code_page(&[(off, &code)]);
+            let at = page + off as u64;
+            for hit in 0..3 {
+                let mut c = context();
+                for i in 0..16 {
+                    xmm(&mut c)[i] = reg(rng.next(), rng.next());
+                }
+                xmm(&mut c)[1].Low = 4 << 8 | 12; // index 4, length 12
+                let want = extrq(xmm(&mut c)[0].Low, 12, 4);
+                c.Rip = at;
+                assert_eq!(emulate(&mut c), EMULATED, "{why:?} hit {hit}");
+                assert_eq!(c.Rip, at + 4, "{why:?}: stepped over");
+                assert_eq!(xmm(&mut c)[0].Low, want, "{why:?}");
+            }
+            assert_eq!(site_patch::outcome(at), Some(why));
+            // SAFETY: our page.
+            let now = unsafe { std::slice::from_raw_parts(at as *const u8, code.len()) };
+            assert_eq!(now, &code[..], "{why:?}: left as it was");
+        }
+        // A return that ends the five bytes is moved: the place is rewritten.
+        let page = code_page(&[(0, &[&short[..], &[0xc3]].concat())]);
+        let mut c = context();
+        c.Rip = page;
+        assert_eq!(emulate(&mut c), EMULATED);
+        assert_eq!(
+            (c.Rip, site_patch::outcome(page)),
+            (page, Some(Outcome::Sse4a))
+        );
+        let s = site_patch::summary();
+        for name in ["crosses_quadword", "neighbour_branch", "neighbour_unknown"] {
+            assert!(s.contains(name), "{s}");
+        }
+    }
+
+    static SSE4A_TRAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static SSE4A_PAGES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "system" fn count_and_emulate_sse4a(
+        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: the system passes valid exception pointers.
+        unsafe {
+            let context = &mut *(*info).ContextRecord;
+            let page = context.Rip & !(PAGE - 1);
+            if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION
+                || !SSE4A_PAGES.lock().unwrap().contains(&page)
+            {
+                return NOT_EMULATED;
+            }
+            SSE4A_TRAPS.fetch_add(1, Ordering::Relaxed);
+            emulate(context)
+        }
+    }
+
+    /// On a host without SSE4a, real traps: a place that can be rewritten traps once, then
+    /// runs as our code; one that cannot traps at every call and is emulated each time. Both
+    /// give the emulation's results. (An AMD host runs the instructions itself: nothing to
+    /// count; the tests above drive the handler instead.)
+    #[test]
+    fn sse4a_places_trap_once_on_a_host_without_sse4a() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        if std::arch::is_x86_feature_detected!("sse4a") {
+            return;
+        }
+        let insn = sse4a_bytes(3, 2, 9, 0, 0); // insertq xmm2, xmm9
+        let site = [&insn[..], &LEA_RAX].concat();
+        let mut rng = Rng(0x4a);
+        // SAFETY: our handler, removed below.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(count_and_emulate_sse4a)) };
+        assert!(!handler.is_null());
+        for (align, traps_after_first) in [(1, 0), (6, 1)] {
+            let (code, off) = harness(&site, align);
+            let page = code_page(&[(0, &code)]);
+            SSE4A_PAGES.lock().unwrap().push(page);
+            // SAFETY: the harness, a function of the C calling convention.
+            let f: extern "C" fn(*mut Block) = unsafe { std::mem::transmute(page as *const ()) };
+            let rax = page + (off + site.len()) as u64 + 0x1234;
+            for call in 0..4 {
+                let before = random_block(&mut rng, 3, 9);
+                let mut b = Block(before.0);
+                SSE4A_TRAPS.store(0, Ordering::Relaxed);
+                f(&mut b);
+                let want = if call == 0 { 1 } else { traps_after_first };
+                assert_eq!(
+                    SSE4A_TRAPS.load(Ordering::Relaxed),
+                    want,
+                    "align {align} call {call}"
+                );
+                check_run(
+                    &b,
+                    &before,
+                    &insn,
+                    rax,
+                    &format!("align {align} call {call}"),
+                );
+            }
+        }
+        // SAFETY: ours, added above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
     }
 }

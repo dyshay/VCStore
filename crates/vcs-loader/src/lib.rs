@@ -48,6 +48,8 @@ mod site_patch;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
+mod x86_len;
+#[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;
