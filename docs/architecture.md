@@ -115,7 +115,7 @@ New in VCStore.
 
 - Runs the work graph on direct, compute and copy queues with a fence per submission
 - Enhanced barriers (legacy fallback), lifted to the direct queue when a queue cannot make them
-- `vcs-mem`'s staged uploads before the segments that read them (each segment's spans sorted and merged before `mem` takes them; a staging larger than the 64 MiB upload ring streams through it in calls of their own)
+- `vcs-mem`'s staged uploads before the segments that read them, all on one upload queue that takes no title wait, in the order `mem` staged them; the segment's queue waits on the card for its copies, so what `mem` holds fresh is on the card for every queue after it (each segment's spans sorted and merged before `mem` takes them; a staging larger than the 64 MiB upload ring streams through it in calls of their own)
 - Labels and title memory landed when their own queue passes them (no deadlock when an earlier queue waits for the CPU)
 - Set-bits, clear-bits and add labels performed on the value in title memory through `vcs-mem` (any mode) and timestamps read from the host's GPU clock as they pass
 - Host copies of the title's textures the card writes (render targets, depth, unordered access; back buffers among them), made when the title creates them, castable to every colour format of their size where the card allows it, as the console views them (a depth buffer's copy is a depth buffer alone; a use the host refuses for a format is left out and logged)

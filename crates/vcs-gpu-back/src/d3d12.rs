@@ -10,8 +10,8 @@
 //! - **Barriers**: enhanced (`ID3D12GraphicsCommandList7::Barrier`) when
 //!   `D3D12_OPTIONS12` says the runtime has them (the Agility SDK level the program
 //!   ships), legacy `ResourceBarrier` otherwise.
-//! - **Uploads**: a staging's slices are copied into an upload ring
-//!   ([`crate::ring`]) and from there into the card's copy of title memory, located by
+//! - **Uploads** (on the backend's one upload queue): a staging's slices are copied into
+//!   an upload ring ([`crate::ring`]) and from there into the card's copy of title memory, located by
 //!   [`CardSpace`] (`mem`'s card side, [`crate::card`]; until it is installed, uploads
 //!   are refused). The card side also maps title memory before a submission's uploads,
 //!   and copies out what a submission writes before and after it, in lists of their own.

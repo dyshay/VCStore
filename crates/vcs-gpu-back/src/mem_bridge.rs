@@ -2,9 +2,9 @@
 //!
 //! The backend tells `mem` of each submission when it goes to the card, which is after
 //! its waits are met (`vcs_mem::Submission`'s rule), and gets back the stagings to copy
-//! to the card before it: `mem`'s C→G copies, which the backend records on the
-//! segment's own queue ahead of the segment. Once a submission's own queue has passed it
-//! ([`crate::timeline`]), the [`Lander`](crate::Lander) tells `mem`, which lands what it
+//! to the card before it: `mem`'s C→G copies, which the backend runs on its one upload
+//! queue, in the order `mem` staged them, and the segment's queue waits for on the card.
+//! Once a submission's own queue has passed it ([`crate::timeline`]), the [`Lander`](crate::Lander) tells `mem`, which lands what it
 //! wrote, data before labels, and performs its labels whose value depends on memory or a
 //! clock ([`crate::labels`]).
 

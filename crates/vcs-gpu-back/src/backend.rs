@@ -220,6 +220,9 @@ pub struct Backend<H: Host, B: MemBridge> {
     last_error: Option<String>,
     /// Told when an epoch begins ([`Queues::epoch`]).
     on_epoch: Option<Box<dyn Fn() + Send + Sync>>,
+    /// The host queue every staging's copies run on (made on first use;
+    /// [`upload`](Self::upload)), and its kind.
+    uploads: Option<(HostQueueId, HostKind)>,
 }
 
 impl<H: Host, B: MemBridge> Backend<H, B> {
@@ -243,6 +246,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
             counters: BackendCounters::default(),
             last_error: None,
             on_epoch: None,
+            uploads: None,
         }
     }
 
@@ -484,12 +488,45 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         self.counters.lifted_barriers += lifted.len() as u64;
     }
 
-    /// Copies `stagings` to the card on `queue`, in calls of their own (a call's
-    /// boundary makes them visible to what follows). A staging larger than the host's
-    /// upload space streams through it: each full list is run, and the next one goes on
-    /// where it stopped. What was recorded runs even if a later piece failed, so the
-    /// upload space it holds is freed once it has run.
-    fn upload(&mut self, queue: Queue, kind: HostKind, stagings: &[Arc<Staging>]) {
+    /// The queue every staging's copies run on: one, which waits for nothing of the
+    /// title's (made on first use).
+    fn upload_queue(&mut self) -> Result<(HostQueueId, HostKind), HostError> {
+        if let Some(u) = self.uploads {
+            return Ok(u);
+        }
+        let kind = host_kind(self.model, vcs_graph::QueueKind::Copy);
+        let u = (self.host.create_queue(kind, HostPriority::Normal)?, kind);
+        self.uploads = Some(u);
+        Ok(u)
+    }
+
+    /// Copies `stagings` to the card for a submission on `queue`.
+    ///
+    /// **One upload stream.** Every staging's copies run on one host queue of their own,
+    /// which takes no title wait, in the order `mem` staged them; `queue` then waits on
+    /// the card for that queue's fence before it runs more. The copies are ordered among
+    /// themselves, whatever queue needs them, so what `mem` holds fresh is on the card
+    /// for every queue that runs after it: on the submission's own queue they ran behind
+    /// that queue's waits, and another queue reading the same bytes (fresh, so not
+    /// copied again) could run before them and read older bytes, or have newer ones
+    /// overwritten by an older copy run late. The upload queue waits only for the card's
+    /// mappings (as every queue does), which wait only for work before a queue's first
+    /// unmet wait: no cycle.
+    ///
+    /// A staging larger than the host's upload space streams through it: each full list
+    /// runs, the next one goes on where it stopped. What was recorded runs even if a
+    /// later piece failed, so the upload space it holds is freed once it has run.
+    fn upload(&mut self, queue: Queue, stagings: &[Arc<Staging>]) {
+        let (u, kind) = match self.upload_queue() {
+            Ok(u) => u,
+            Err(e) => {
+                self.note::<()>(Err(e));
+                return;
+            }
+        };
+        // The copies go into tiles mapped by now.
+        self.host.card_map(u);
+        let mut last = None;
         let Some(mut rec) = (match self.host.open(kind) {
             Ok(r) => Some(r),
             Err(e) => self.note(Err(e)),
@@ -504,16 +541,15 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
                 match self.host.upload(&mut rec, st, from) {
                     Ok(None) => break,
                     Ok(Some(at)) => {
-                        self.counters.upload_calls += 1;
                         let list = self.host.close(rec);
                         if let Some(list) = self.note(list) {
-                            self.flush(queue);
-                            self.run(queue, vec![list], &[]);
+                            last = self.run_uploads(u, list).or(last);
                         }
                         rec = match self.host.open(kind) {
                             Ok(r) => r,
                             Err(e) => {
                                 self.note::<()>(Err(e));
+                                self.wait_uploads(queue, u, last);
                                 return;
                             }
                         };
@@ -528,10 +564,28 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
         }
         let list = self.host.close(rec);
         if let Some(list) = self.note(list) {
-            self.counters.upload_calls += 1;
-            self.flush(queue);
-            self.run(queue, vec![list], &[]);
+            last = self.run_uploads(u, list).or(last);
         }
+        self.wait_uploads(queue, u, last);
+    }
+
+    /// Runs one list of copies on the upload queue: the value its fence reaches after it.
+    fn run_uploads(&mut self, u: HostQueueId, list: H::List) -> Option<u64> {
+        self.counters.upload_calls += 1;
+        self.counters.executes += 1;
+        self.counters.lists += 1;
+        let r = self.host.execute(u, vec![list]);
+        self.note(r)
+    }
+
+    /// `queue` waits on the card for the upload queue's copies up to `value`.
+    fn wait_uploads(&mut self, queue: Queue, u: HostQueueId, value: Option<u64>) {
+        let Some(value) = value else { return };
+        self.flush(queue);
+        let Ok(s) = self.state(queue) else { return };
+        let hq = s.host;
+        let r = self.host.wait(hq, self.host.queue_fence(u), value);
+        self.note(r);
     }
 
     /// A submission with no list: it stands behind the last work of `queue`.
@@ -633,7 +687,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
         }
         let reads_back = self.host.card_reads_back(seq);
         if !stagings.is_empty() {
-            self.upload(queue, kind, &stagings);
+            self.upload(queue, &stagings);
         }
         // What the submission writes, as it is before it runs: a call of its own after
         // the uploads (the copies read what they wrote).

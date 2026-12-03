@@ -326,6 +326,51 @@ fn a_label_lands_while_an_earlier_queue_waits_for_the_cpu() {
     }
 }
 
+/// One upload stream: a queue standing at a title wait does not hold the copies its next
+/// submission staged. They run at once on the upload queue (so another queue reading
+/// the same bytes, fresh in `mem`, never runs before them), and each queue waits on the
+/// card for its own.
+#[test]
+fn copies_run_on_one_upload_queue_while_their_queue_waits_for_the_title() {
+    for batch in [false, true] {
+        let mut w = world(BarrierModel::Enhanced, batch, 64);
+        let gate = FenceId(5);
+        let mut frame = Frame::new();
+        frame
+            .wait_fence(Queue::COMPUTE, gate, 1)
+            .execute(Queue::COMPUTE, &[vec![read_mem(0x10_0000, 256, &[])].into()])
+            .execute(Queue::GRAPHICS, &[vec![read_mem(0x10_0000, 256, &[])].into()]);
+        let report = w.runner.run_frame(&frame);
+        assert!(report.stuck.is_none(), "every node went to the host");
+        w.runner.queues_mut().flush_all();
+        assert_eq!(w.host.uploaded(), 2 * 64, "compute's copies are not behind its wait");
+        assert!(!w.host.idle(), "compute still waits for the CPU");
+        w.runner.queues_mut().cpu_signal(gate, 1);
+        let lander = w.runner.queues().lander();
+        assert!(lander.wait_landed(lander.last(), Duration::from_secs(5)));
+        w.check();
+        // The copies ran on a queue of their own, which both title queues waited for.
+        let backend = w.runner.queues_mut();
+        let gfx = backend.host_queue(Queue::GRAPHICS).unwrap();
+        let compute = backend.host_queue(Queue::COMPUTE).unwrap();
+        let ran = w.host.ran();
+        let uploads: Vec<_> = ran
+            .iter()
+            .map(|(q, _)| *q)
+            .filter(|&q| q != gfx && q != compute)
+            .collect();
+        assert!(!uploads.is_empty());
+        assert!(uploads.iter().all(|&q| q == uploads[0]), "one upload queue: {ran:?}");
+        let upload_fence = w.host.queue_fence(uploads[0]);
+        for q in [gfx, compute] {
+            assert!(
+                ran.iter().any(|(x, op)| *x == q && op.starts_with(&format!("wait {upload_fence:?}"))),
+                "{q:?} waits for its copies: {ran:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn one_graphics_queue_and_compute_priorities_reach_the_host() {
     use vcs_graph::{QueueDesc, QueueError, QueuePriority};
