@@ -615,6 +615,10 @@ impl Guards for WinGuards {
         }
     }
 
+    fn opened_under_guard(&mut self, at: u64) -> bool {
+        matches!(table::get(at & !(OS_PAGE - 1)), Entry::Open(_) | Entry::Opening(_))
+    }
+
     fn explain(&mut self, at: u64) -> String {
         let page = at & !(OS_PAGE - 1);
         // SAFETY: plain data, filled by the call below.

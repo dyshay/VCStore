@@ -2239,6 +2239,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         self.check_cursor = if total == 0 { 0 } else { (start + window) % total };
         let (mut checked, mut differing, mut ranges, mut failed) = (0, 0, 0, 0);
+        // Differing bytes on pages a write fault opened since this call began: the title
+        // is writing them now, the fault's note waits for the core this check holds (it
+        // reads the card for a long while), and `mem` will take them for written at its
+        // next call. Not a write it missed.
+        let mut pending = 0u64;
         let over = total - window;
         let (mut title, mut card) = (Vec::new(), Vec::new());
         for (backing, part, at) in chunks {
@@ -2255,14 +2260,34 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
             checked += part.len();
             let title = &title[..n];
-            let diff = title.iter().zip(&card).filter(|(a, b)| a != b).count() as u64;
+            let mut diff = 0u64;
+            let mut first = None;
+            let mut i = 0usize;
+            while i < n {
+                // One page of the host's protections at a time.
+                let page_end = (((at + i as u64) / OS_PAGE_BYTES + 1) * OS_PAGE_BYTES - at).min(n as u64) as usize;
+                let d = title[i..page_end].iter().zip(&card[i..page_end]).filter(|(a, b)| a != b).count() as u64;
+                if d != 0 {
+                    let key = (backing, (part.start + i as u64) / PAGE_64K);
+                    let guarded = self.blocks.get(&key).is_some_and(|b| b.guard.blocks(true));
+                    if guarded && self.os.opened_under_guard(at + i as u64) {
+                        pending += d;
+                    } else {
+                        diff += d;
+                        first = first.or_else(|| {
+                            title[i..page_end].iter().zip(&card[i..page_end]).position(|(a, b)| a != b).map(|p| i + p)
+                        });
+                    }
+                }
+                i = page_end;
+            }
             if diff == 0 {
                 continue;
             }
             differing += diff;
             ranges += 1;
             if ranges <= LOGGED {
-                let first = title.iter().zip(&card).position(|(a, b)| a != b).unwrap_or(0);
+                let first = first.unwrap_or(0);
                 let off = part.start + first as u64;
                 let key = (backing, off / PAGE_64K);
                 let one = PhysSpan::new(backing, Span::new(off, off + 1));
@@ -2306,6 +2331,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             checked,
             differing,
             ranges,
+            pending_writes = pending,
             total,
             from = start,
             over,

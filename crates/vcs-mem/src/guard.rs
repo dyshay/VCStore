@@ -67,6 +67,12 @@ pub trait Guards {
     fn explain(&mut self, _at: u64) -> String {
         String::new()
     }
+    /// Whether the page of `at` is open although a guard was put on it: a write fault
+    /// opened it, and the note of that write may still wait for `mem`. Default: no
+    /// (an OS side whose faults reach `mem` at once).
+    fn opened_under_guard(&mut self, _at: u64) -> bool {
+        false
+    }
 }
 
 /// The OS in RAM: guards and write-watch kept per address range.
