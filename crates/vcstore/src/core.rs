@@ -495,6 +495,10 @@ impl FrameThread {
                         if null_root_views > 0 {
                             tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");
                         }
+                        let null_view_addresses = vcs_gpu_front::binding::null_view_addresses();
+                        if null_view_addresses > 0 {
+                            tracing::info!(null_view_addresses, "view addresses of table entries with no buffer view in the last 5 s: 0 given");
+                        }
                         // The card's memory (local and system, budget and use) and the
                         // process's page faults: what memory pressure the run is under.
                         let local = machine.line(adapter.as_ref());

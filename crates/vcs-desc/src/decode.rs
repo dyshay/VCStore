@@ -430,6 +430,19 @@ pub fn view_words(bytes: &[u8; IMAGE_BYTES]) -> [u32; 8] {
     w
 }
 
+/// The first byte of the buffer view in a view slot's 8 dwords, for a program that
+/// takes a descriptor's address as a pointer: a buffer descriptor's first 48 bits,
+/// dword 0 and the low 16 bits of dword 1 (the stride and flags above them are not
+/// the address). `None` for a null view (no records), an image or invalid words: the
+/// slot names no buffer to point into.
+#[must_use]
+pub fn buffer_address(words: [u32; 8]) -> Option<u64> {
+    match decode_view(words) {
+        Ok(View::Buffer(b)) => Some(b.address),
+        _ => None,
+    }
+}
+
 /// How a sampler filters in one direction.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Filter {
@@ -890,5 +903,25 @@ mod tests {
         let w = view_words(&bytes);
         assert_eq!(w[0], 0x5678);
         assert_eq!(w[7], 0xAB00_0000);
+    }
+
+    /// A buffer view's address comes out of its first 48 bits, whatever stride and
+    /// flags share dword 1; a null view, an image or invalid words name no buffer.
+    #[test]
+    fn a_buffer_slot_gives_its_address() {
+        let slot = |w: [u32; 4]| [w[0], w[1], w[2], w[3], 0, 0, 0, 0];
+        let mut b = buffer();
+        b.swizzle_enable = 3;
+        let words = slot(b.encode());
+        assert_eq!(words[1] >> 16, 0x30 | 3 << 14, "stride and flags above the address");
+        assert_eq!(buffer_address(words), Some(0x0000_1234_5678_9A00));
+        // Raw words as a title writes them: address, stride 16, 64 records of a raw view.
+        assert_eq!(buffer_address([0x0040_0010, 0x0010_0002, 64, 3 << 28, 0, 0, 0, 0]), Some(0x2_0040_0010));
+        assert_eq!(buffer_address([0; 8]), None, "all zero: null");
+        assert_eq!(buffer_address(slot(BufferView { records: 0, ..buffer() }.encode())), None, "no records: null");
+        assert_eq!(buffer_address(image().encode()), None, "an image");
+        assert_eq!(buffer_address([0x1000, 0, 16, 5 << 28, 0, 0, 0, 0]), None, "type 5: invalid");
+        let past = BufferView { address: ADDRESS_LIMIT - 16, records: 2, stride: 16, ..buffer() };
+        assert_eq!(buffer_address(slot(past.encode())), None, "past the address space");
     }
 }
