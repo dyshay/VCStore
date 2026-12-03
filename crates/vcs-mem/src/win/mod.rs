@@ -13,8 +13,7 @@
 //! - [`window`]: the sections' own writable views, registered by the HLE, through which
 //!   landings into section bytes go with plain copies.
 //! - `safecopy`: a plain copy into title memory that fails instead of faulting (its
-//!   faults go to its failing exit, in [`handler`]), for landings with
-//!   `VCSTORE_BULK_LANDING=1`.
+//!   faults go to its failing exit, in [`handler`]), for landings.
 //! - [`ring`]: the last protection and table changes of ours, dumped for a page when the
 //!   handler passes a fault there on.
 

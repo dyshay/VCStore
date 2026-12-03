@@ -44,7 +44,7 @@ pub struct Totals {
     pub window_runs: u64,
     pub window_bytes: u64,
     /// Pages of title memory landed into, runs given to the title's side, runs written
-    /// there with plain stores (`VCSTORE_BULK_LANDING`), and protection changes to open
+    /// there with plain stores, and protection changes to open
     /// pages for a landing and close them again (Windows only; zeros elsewhere).
     pub pages: u64,
     pub runs: u64,

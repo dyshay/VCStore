@@ -506,7 +506,7 @@ impl FrameThread {
                         tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
                         // Landings (card bytes into title memory, under mem's lock): runs,
                         // pages and bytes written, the system calls they took, and their
-                        // time (#152; `VCSTORE_BULK_LANDING` writes runs with plain stores).
+                        // time (#152: runs are written with plain stores).
                         let landed = vcs_mem::landing::take();
                         if landed.lands > 0 {
                             tracing::info!(

@@ -161,6 +161,15 @@ not the switch's doing. The boot without the switch and a boot of main (run
 `20261203-134622`) both ended when the title crashed, at 131 s and 112 s (#132), so
 frame counts are not compared. The switch stays off until measured with A/B phases.
 
+### Landings with plain stores (2026-12-03, #152)
+
+- A landing wrote each changed run into title memory with one system call
+  (runs average about three bytes). Now each page's runs are plain stores
+  that fail instead of faulting. Heavy scene, two pairs, fixed window
+  100-230 s: 0.394 / 0.407 fps before, 0.488 / 0.492 fps after (+22 %);
+  system calls per 5 s 6.6 M -> 35 k; landing time per 5 s 2.6 s -> 1.2 s;
+  7.5 M runs written with plain stores, no crash and no device loss.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

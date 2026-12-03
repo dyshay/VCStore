@@ -17,16 +17,16 @@
 //! A landing's runs into a section the HLE keeps a window on ([`super::window`]) skip all
 //! of that: they are plain copies into the window, which shows the same physical bytes.
 //!
-//! With `VCSTORE_BULK_LANDING=1` (off by default, being measured: #152) the runs of a
-//! landing are written with plain stores that fail instead of faulting
+//! The runs of a landing are written with plain stores that fail instead of faulting
 //! ([`super::safecopy`]): a page writable as it is (no guard of ours) takes all its runs
 //! with no system call, and a page opened for the landing (a read-only guard of ours, or
 //! a page the title made read-only) takes them between its one opening and its one
 //! closing, as before. Only the runs' bytes are written either way; a store that faults
 //! (the title changed or freed the page meanwhile) leaves the rest of the page's runs to
-//! the OS's copy, which fails or succeeds as it did without the switch. Without it each
-//! run is one call of the OS's copy: a retire of a million runs of three bytes made a
-//! million system calls under `mem`'s lock.
+//! the OS's copy, which fails or succeeds as it always did. Before, each run was one call
+//! of the OS's copy: a retire of a million runs of three bytes made a million system
+//! calls under `mem`'s lock (#152; measured on an RTX 4090 in a heavy scene, system calls
+//! per 5 s went from 6.6 M to 35 k and frames from 0.40 to 0.49 a second).
 //!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
@@ -109,16 +109,14 @@ static RUNS: AtomicU64 = AtomicU64::new(0);
 static PLAIN_RUNS: AtomicU64 = AtomicU64::new(0);
 static PROTECTS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether landings write runs with plain stores (`VCSTORE_BULK_LANDING=1`, module
-/// documentation); read once. Tests set it for their own thread.
+/// Whether landings write runs with plain stores (module documentation): wherever the
+/// copy exists. Tests compare with the OS's copy alone on their own thread.
 fn bulk() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if let Some(on) = BULK_HERE.get() {
         return on;
     }
     cfg!(target_arch = "x86_64")
-        && *ON.get_or_init(|| std::env::var_os("VCSTORE_BULK_LANDING").is_some_and(|v| v != "0"))
 }
 
 /// Writes `runs`, all inside one page, in order: with plain stores while `plain` and they
@@ -163,7 +161,7 @@ thread_local! {
     static OS_WRITES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Runs written with plain stores on this thread.
     static PLAIN_RUNS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `VCSTORE_BULK_LANDING` for this thread's landings (`None`: as the variable says).
+    /// Plain stores for this thread's landings or the OS's copy alone (`None`: plain).
     static BULK_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 /// The first three as [`take_write_counts`] last took them.
@@ -397,9 +395,9 @@ impl TitleMemory for ProcessTitle {
     /// the OS (the title may have changed or freed it meanwhile: the claim does not pin a
     /// page in the OS) and is tried once more; then it is reported (the first error), and
     /// the other pages are written. The guard and the table entry are put back on every
-    /// path. Each run is written with the OS's copy, or with `VCSTORE_BULK_LANDING=1` with
-    /// plain stores that fail instead of faulting (module documentation); only the runs'
-    /// bytes are written.
+    /// path. Each run is written with plain stores that fail instead of faulting, and
+    /// where one faults with the OS's copy (module documentation); only the runs' bytes
+    /// are written.
     ///
     /// Runs into a section with a window ([`super::window`]) go through it first, with plain
     /// copies: no system call, no protection changed, no page of the title opened.
@@ -846,8 +844,8 @@ mod tests {
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }
 
-    /// Runs `f` with this thread's landings writing with plain stores or not
-    /// (`VCSTORE_BULK_LANDING`), then as the variable says.
+    /// Runs `f` with this thread's landings writing with plain stores or with the OS's
+    /// copy alone (as before #152), then with plain stores again.
     fn with_bulk<R>(on: bool, f: impl FnOnce() -> R) -> R {
         BULK_HERE.set(Some(on));
         let r = f();
@@ -978,9 +976,9 @@ mod tests {
             let runs: Vec<(Addr, PhysSpan, &[u8])> = offsets.iter().map(|&o| (base + o, phys, &value[..])).collect();
             let pages_of: Vec<u64> = (0..4).map(|k| base + k * OS_PAGE).collect();
             let after = last_seq(&pages_of);
-            let (os_before, plain_before) = (os_writes_here(), PLAIN_RUNS_HERE.get());
+            let (os_before, plain_before) = (OS_WRITES_HERE.get(), PLAIN_RUNS_HERE.get());
             with_bulk(true, || ProcessTitle.write_runs(&runs)).unwrap();
-            assert_eq!(os_writes_here() - os_before, 0, "no copy by the OS (guarded {guarded})");
+            assert_eq!(OS_WRITES_HERE.get() - os_before, 0, "no copy by the OS (guarded {guarded})");
             assert_eq!(PLAIN_RUNS_HERE.get() - plain_before, 10_000);
             for &p in &pages_of {
                 let (claims, protects) = if guarded { (1, 2) } else { (0, 0) };
@@ -1114,8 +1112,10 @@ mod tests {
         std::sync::Arc::new(TestWindow { base, committed, calls: AtomicU64::new(0), on_call: None })
     }
 
+    /// Runs written through the title's view on this thread: the OS's copies and the runs
+    /// written with plain stores.
     fn os_writes_here() -> u64 {
-        OS_WRITES_HERE.get()
+        OS_WRITES_HERE.get() + PLAIN_RUNS_HERE.get()
     }
 
     /// `n` offsets spread over `len` bytes, and a byte none of them is.
@@ -1183,12 +1183,12 @@ mod tests {
         // No window.
         let before = os_writes_here();
         ProcessTitle.write_runs(&[run(0x10), run(OS_PAGE + 0x10)]).unwrap();
-        assert_eq!(os_writes_here() - before, 2, "both by the OS's copy");
+        assert_eq!(os_writes_here() - before, 2, "both through the title's view");
         // A window over the first page only: the second page's run goes the old way.
         super::super::window::register(ID, test_window(window, OS_PAGE));
         let before = os_writes_here();
         ProcessTitle.write_runs(&[run(0x20), run(OS_PAGE + 0x20)]).unwrap();
-        assert_eq!(os_writes_here() - before, 1, "only the uncommitted part by the OS's copy");
+        assert_eq!(os_writes_here() - before, 1, "only the uncommitted part through the title's view");
         super::super::window::forget(ID);
         for o in [0x10, OS_PAGE + 0x10, 0x20, OS_PAGE + 0x20] {
             assert_eq!(read_back(title + o, 2), value, "run at {o:#x}");

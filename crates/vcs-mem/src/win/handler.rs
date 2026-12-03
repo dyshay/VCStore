@@ -2,7 +2,7 @@
 //! of mapping changes.
 //!
 //! First, a fault inside `mem`'s own plain copy into title memory
-//! ([`super::safecopy`], a landing with `VCSTORE_BULK_LANDING=1`) goes to the copy's
+//! ([`super::safecopy`], a landing's) goes to the copy's
 //! failing exit, whatever the page is: the landing then writes the rest the old way.
 //!
 //! On an access violation at an address:
