@@ -27,7 +27,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes; Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
-| Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps |
+| Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps; a check asks `mem` once (+5.6 % fps) |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
 | Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats and a translator-versioned host-pipeline cache |
 | Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation |
@@ -51,6 +51,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
   indirect records the normalise pass cuts): a boot with the 5-second line's count of
   cut records and the picture they fill.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
+- Descriptor heap hooks: learn the title's stores into descriptor memory so the heap is never read back (#161).
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
 - A world-loading boot with pipelines loaded from the library: images sampled as when made
   (no posterized light), and which pipelines are still made on a warm boot (6 in the opening).

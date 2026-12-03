@@ -182,6 +182,17 @@ were left out per 5 minutes. The questions to `mem` cost about 15.5 s per 5 minu
 (`ask_ns`), more than the 11 s of reads left: `mem` asks write-watch block by block. The
 skip is the default; its switch is gone.
 
+### Descriptor checks ask `mem` once (2026-12-03, #158)
+
+The frames thread waited on `mem`'s lock inside the descriptor check: once per heap
+the system does not watch, once per image view made, and once per sweep of the view
+copies (about 22 % of the thread in a heavy scene). Now a check takes the lock once
+before its work and once for the image views it is about to place, and keeps the
+answers for the rest of the check. Two A/B pairs on an RTX 4090, heavy scene, window
+100 to 230 s: 0.488 and 0.496 fps before, 0.504 and 0.535 fps after (+5.6 % on
+average, faster in both pairs); no crash, no device loss. The batch is the default;
+its switch is gone. The `desc` line counts it (`batch: ...`, check time `ask`).
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

@@ -55,17 +55,13 @@
 //!   submission has passed ([`DescRun::table_offset`]). Every slot holds the default
 //!   sampler until the title's words take it.
 //!
-//! - **Batched questions to `mem`** (`VCSTORE_DESC_BATCH=1`, off by default; being
-//!   measured): `mem`'s lock is the one the title's frames wait on, and a check asked it
-//!   once per heap the system does not watch, once per image view made (whether `mem`
-//!   maps its bytes) and once per sweep of the view copies. With the switch, a check
-//!   takes the lock once before its work for the written parts of every such heap and
-//!   the sweep's spans ([`WatchedHeaps::prefetch`]), and once more for every image view
-//!   about to be placed in a direct slot (`vcs_desc::Host::will_place`); their answers
-//!   are kept for the rest of the check ([`MapsMemo`]), so no view is made under the
-//!   lock. A question the batch did not foresee is asked as before. The same slots are
-//!   read and the same host views made; only when `mem` is asked changes (a mapping
-//!   that changes during a check is seen at the next one).
+//! - **Batched questions to `mem`**: `mem`'s lock is the one the title's frames wait
+//!   on. A check takes it once before its work, for the written parts of every heap the
+//!   system does not watch and the view copies' sweep ([`WatchedHeaps::prefetch`]), and
+//!   once more for the image views about to be placed in direct slots
+//!   (`vcs_desc::Host::will_place`); the answers are kept for the rest of the check
+//!   ([`MapsMemo`]), so no view is made under the lock. A question the batch did not
+//!   foresee is asked alone. A mapping that changes during a check is seen at the next.
 //!
 //! **Not yet:** descriptor tables bound by pipelines with no translation's binding (every
 //! title pipeline is translated).
@@ -149,17 +145,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `VCSTORE_DESC_BATCH=1`: a check's questions to `mem` batched (module documentation).
-/// Off by default; being measured.
-fn batch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_DESC_BATCH").is_some_and(|v| v == "1"))
-}
-
 /// Spans asked of `mem` under one hold of its lock, at most (a hold is kept short).
 const BATCH_SPANS: usize = 1024;
 
-/// What the batched questions did (`VCSTORE_DESC_BATCH`), for the line.
+/// What the batched questions did, for the line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BatchCounters {
     /// Holds of `mem`'s lock taken for a batch.
@@ -178,7 +167,7 @@ struct BatchCounters {
     misses: u64,
 }
 
-/// Whether `mem` maps each span, asked once for a check (`VCSTORE_DESC_BATCH`): filled
+/// Whether `mem` maps each span, asked once for a check: filled
 /// before the check's views are made, kept while the check runs, emptied after it.
 /// Outside a check (tables made while a list is recorded) it answers nothing.
 #[derive(Default)]
@@ -286,7 +275,7 @@ struct WatchedHeaps {
     by_os: HashSet<u64>,
     /// Heaps it does not, with whether `mem` last said their writes (false: read whole).
     unwatched: HashMap<u64, Option<bool>>,
-    /// Written parts of unwatched heaps asked before the check (`VCSTORE_DESC_BATCH`), by
+    /// Written parts of unwatched heaps asked before the check, by
     /// base: the span asked and the parts to read; given at the next ask of that heap.
     prefetched: HashMap<u64, (Span, Vec<Span>)>,
     /// What the batches did, for the line.
@@ -468,10 +457,9 @@ pub struct DescRun {
     written_slots: std::sync::atomic::AtomicU64,
     /// Which submissions are checked ([`crate::desc_gate`]).
     gate: CheckGate,
-    /// `mem`'s answers kept for a check, and what asks them at once
-    /// (`VCSTORE_DESC_BATCH`; `prepare` is `None` without it).
+    /// `mem`'s answers kept for a check, and what asks them at once.
     memo: Arc<MapsMemo>,
-    prepare: Option<Arc<Prepare>>,
+    prepare: Arc<Prepare>,
 }
 
 
@@ -525,8 +513,8 @@ impl DescRun {
             let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
             // A view of bytes `mem` does not map (a stale or unused slot's words) gets no
             // copy, counted: its slot reads null. Its bytes could never be read, and each
-            // such copy was tried again and again. During a check with
-            // `VCSTORE_DESC_BATCH=1`, answered from the check's batch.
+            // such copy was tried again and again. During a check, answered from the
+            // check's batch.
             if let Some(span) = image_span(view)
                 && answers.maps(span, || maps.with(|m| m.maps(span))) == Some(false)
             {
@@ -585,11 +573,11 @@ impl DescRun {
             vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
         });
         // The image views a check is about to place: whether `mem` maps each, asked at
-        // once (`VCSTORE_DESC_BATCH`). Views of a title texture are made from its copy, so
+        // once. Views of a title texture are made from its copy, so
         // their bytes are not asked of.
-        let prepare: Option<Arc<Prepare>> = batch_on().then(|| {
+        let prepare: Arc<Prepare> = {
             let (memo, mem) = (Arc::clone(&memo), Arc::clone(&mem));
-            let prepare: Arc<Prepare> = Arc::new(move |views: &[vcs_desc::View]| {
+            Arc::new(move |views: &[vcs_desc::View]| {
                 let registry = &vcs_device::layer().registry;
                 let spans: Vec<Span> = views
                     .iter()
@@ -605,12 +593,8 @@ impl DescRun {
                 if !spans.is_empty() {
                     memo.fill(&spans, |chunk| mem.with(|m| chunk.iter().map(|&s| m.maps(s)).collect()));
                 }
-            });
-            prepare
-        });
-        if batch_on() {
-            tracing::info!("desc: a check's questions to mem batched (VCSTORE_DESC_BATCH=1)");
-        }
+            })
+        };
         let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
         let layout = heaps.views;
         let mut dhost =
@@ -962,25 +946,21 @@ impl DescRun {
             *self.direct.write().unwrap_or_else(PoisonError::into_inner) =
                 direct.map(|(b, _, n)| (b, n.min(self.layout.direct()), n));
         }
-        // `VCSTORE_DESC_BATCH`: the written parts of the heaps the system does not watch
-        // and the view copies' sweep, asked of `mem` under one hold of its lock; the
-        // answers about mappings are kept for the check.
-        let batch = self.prepare.is_some();
+        // The written parts of the heaps the system does not watch and the view copies'
+        // sweep, asked of `mem` under one hold of its lock; the answers about mappings
+        // are kept for the check.
         let split = Split::default();
-        let mut sweep_answer = None;
-        if batch {
-            self.memo.set_active(true);
-            let heaps: Vec<Span> = inner
-                .heaps
-                .iter()
-                .map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * vcs_desc::heap::VIEW_SLOT_BYTES))
-                .chain(inner.sampler_heaps.iter().map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * SAMPLER_SLOT_BYTES)))
-                .collect();
-            let sweep = self.host.views_sweep_spans();
-            let title = &mut inner.title;
-            let gone = split.time(crate::desc_time::ASK, || title.prefetch(&heaps, sweep.as_deref()));
-            sweep_answer = sweep.zip(gone);
-        }
+        self.memo.set_active(true);
+        let heaps: Vec<Span> = inner
+            .heaps
+            .iter()
+            .map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * vcs_desc::heap::VIEW_SLOT_BYTES))
+            .chain(inner.sampler_heaps.iter().map(|(&b, &(_, n))| Span::new(b, b + u64::from(n) * SAMPLER_SLOT_BYTES)))
+            .collect();
+        let sweep = self.host.views_sweep_spans();
+        let title = &mut inner.title;
+        let gone = split.time(crate::desc_time::ASK, || title.prefetch(&heaps, sweep.as_deref()));
+        let mut sweep_answer = sweep.zip(gone);
         // Textures added or removed since the last check: direct slots naming their bytes
         // are made again, with the new generation (`DescHeap::resource_moved`).
         let marking = Instant::now();
@@ -1029,12 +1009,10 @@ impl DescRun {
         inner.heap.begin_frame(inner.checks);
         inner.heap.check_at_submission(
             &mut TimedMem { mem: &mut inner.title, split: &split },
-            &mut TimedHost { host: &mut inner.host, split: &split, prepare: self.prepare.as_deref() },
+            &mut TimedHost { host: &mut inner.host, split: &split, prepare: Some(&*self.prepare) },
         );
         inner.samplers.check_at_submission(&mut inner.title, &mut inner.host);
-        if batch {
-            self.memo.set_active(false);
-        }
+        self.memo.set_active(false);
         let took = start.elapsed();
         inner.busy += took;
         inner.times.add(&split, moved, took);
@@ -1167,11 +1145,8 @@ impl DescRun {
             + &self.batch_line(&inner)
     }
 
-    /// The batched questions' part of the line (`VCSTORE_DESC_BATCH`; empty without).
+    /// The batched questions' part of the line.
     fn batch_line(&self, inner: &Inner) -> String {
-        if self.prepare.is_none() {
-            return String::new();
-        }
         let (h, m) = (inner.title.batch, self.memo.counters());
         format!(
             "; batch: mem locks {} (before the check {}, image views {}), heaps answered {} (asked again {}), sweeps answered {} (asked again {}), image views asked {}, answers kept {}, asked alone {}",
@@ -1300,7 +1275,7 @@ mod tests {
         }
     }
 
-    /// The batch (`VCSTORE_DESC_BATCH`) gives `desc` the same parts to read as asking
+    /// The batch gives `desc` the same parts to read as asking
     /// heap by heap: two `mem`s told the same random writes into a view heap and a
     /// sampler heap the system does not watch, one asked in batches (some asked again
     /// with another span, some not asked between two batches), the other heap by heap.

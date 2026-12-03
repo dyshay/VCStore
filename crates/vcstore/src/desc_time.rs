@@ -5,7 +5,7 @@
 //! asks for writes (`written`, with `mem`'s lock where the system does not watch the
 //! heap) and reads (`read`), and the host's view calls (`make`, `generation`, which looks
 //! the resource up, `copy`, `null`). The rest is the check's own work (decoding, the view
-//! cache). With `VCSTORE_DESC_BATCH=1` (`crate::descs`), `ask` is the time of the
+//! cache). `ask` (`crate::descs`) is the time of the
 //! check's batched questions to `mem` (its lock included): the written parts of the heaps
 //! it does not watch and the view copies' sweep asked together before the check, and
 //! whether `mem` maps the image views about to be placed. Two clock reads per call:
