@@ -237,8 +237,11 @@ const TABLE_SLOTS: u64 = 32;
 /// The most slots of one table read for a work's buffer views (a bound on the read of
 /// title memory per work; tables are far shorter).
 const TABLE_SLOTS_MOST: u32 = 4096;
-/// Bytes of a buffer view taken as read at most.
+/// Bytes of a buffer view of the whole heap taken as read at most ([`heap_spans`]).
 const TABLE_VIEW_BYTES: u64 = 16 << 20;
+/// Bytes of a written view no title resource holds taken at most: a host view shows no
+/// more ([`written_view`]).
+const ADDRESS_VIEW_MOST: u64 = 4 << 30;
 
 /// The title memory the buffer views of the descriptor table at `handle` show, as the
 /// title's heap holds them now (read from title memory: the table may have been written
@@ -295,17 +298,32 @@ fn buffer_view_at(at: u64) -> Option<(u64, u64)> {
 }
 
 /// A buffer view of `bytes` at `address` a program writes through, as it is declared:
-/// within the title resource that holds its address (`resource`), its first
-/// [`TABLE_VIEW_BYTES`]; none of it when no resource holds it.
-fn written_view(address: u64, bytes: u64, resource: Option<vcs_mem::Span>) -> TableWrite {
-    match resource {
-        Some(r) => {
-            let view = bytes.max(1).min(r.end.saturating_sub(address));
-            let end = address + view.min(TABLE_VIEW_BYTES);
-            TableWrite { span: (end > address).then(|| vcs_mem::Span::new(address, end)), view, by_address: false }
-        }
-        None => TableWrite { span: None, view: bytes, by_address: true },
+/// whole, because the program may store anywhere in it and a store that is not declared
+/// never lands in title memory (the card side brings back only the 64 KiB pieces that
+/// changed of a large write: `vcs_gpu_back::card`).
+///
+/// - Within the title resource that holds its address (`resource`): to the view's end,
+///   or the resource's if the view's record count runs past it.
+/// - In no title resource (a view the title made over memory it placed no resource the
+///   registry knows at): by its address range, as far as `mem` maps it without a gap
+///   from `address` (`mapped`: the mapped parts of a span, in order; asked only then),
+///   and [`ADDRESS_VIEW_MOST`] at most. What lies past a gap is not the view's: a
+///   descriptor's record count may run past what the title mapped for it.
+fn written_view(address: u64, bytes: u64, resource: Option<vcs_mem::Span>, mapped: &mut dyn FnMut(vcs_mem::Span) -> Vec<vcs_mem::Span>) -> TableWrite {
+    if let Some(r) = resource {
+        let end = address.saturating_add(bytes.max(1)).min(r.end);
+        return TableWrite { span: (end > address).then(|| vcs_mem::Span::new(address, end)), view: end.saturating_sub(address), by_address: false };
     }
+    let view = bytes.min(ADDRESS_VIEW_MOST);
+    let want = vcs_mem::Span::new(address, address.saturating_add(view));
+    let mut end = address;
+    for p in mapped(want) {
+        if p.start > end {
+            break;
+        }
+        end = end.max(p.end.min(want.end));
+    }
+    TableWrite { span: (end > address).then(|| vcs_mem::Span::new(address, end)), view, by_address: true }
 }
 
 /// The title memory of the buffer views `list` (address, bytes) as a work may read it:
@@ -384,7 +402,9 @@ impl HostObjects for TitleObjects {
         use vcs_gpu_front::Objects;
         let (address, bytes) = buffer_view_at(at)?;
         let resource = vcs_device::layer().registry.resource_at(address).map(|(_, r)| r.span);
-        Some(written_view(address, bytes, resource))
+        // A `mem` that keeps no address space refuses nothing as unmapped.
+        let mut mapped = |s| self.mem.as_ref().and_then(|m| m.with(|m| m.mapped_parts(s))).unwrap_or_else(|| vec![s]);
+        Some(written_view(address, bytes, resource, &mut mapped))
     }
 
     fn writable(&self, at: u64) {
@@ -559,20 +579,45 @@ mod tests {
         assert_eq!(vcs_gpu_front::d3d12::OWN_SAMPLERS, vcs_desc::HOST_SAMPLERS);
     }
 
-    /// What is declared of a view a program writes through: its first 16 MiB within its
-    /// resource, and nothing of a view no resource holds; the rest is counted as left out.
+    /// A view a program writes through is declared whole: one of 174 MiB to its end (it
+    /// was cut at 16 MiB, and what the card wrote past that never landed), one whose
+    /// record count runs past its resource to the resource's end.
     #[test]
-    fn a_written_view_is_declared_in_part_and_the_rest_counted() {
+    fn a_written_view_is_declared_whole() {
         use vcs_mem::Span;
-        let r = Span::new(0x1000_0000, 0x1000_0000 + (64 << 20));
-        let small = super::written_view(r.start + 0x100, 0x1000, Some(r));
+        let r = Span::new(0x1000_0000, 0x1000_0000 + (200 << 20));
+        let mut never = |_| -> Vec<Span> { panic!("mem is asked only for a view in no resource") };
+        let small = super::written_view(r.start + 0x100, 0x1000, Some(r), &mut never);
         assert_eq!((small.span, small.undeclared()), (Some(Span::new(r.start + 0x100, r.start + 0x1100)), 0));
-        // Larger than is taken: cut, 24 MiB left out.
-        let large = super::written_view(r.start, 40 << 20, Some(r));
-        assert_eq!((large.span, large.view, large.undeclared()), (Some(Span::new(r.start, r.start + (16 << 20))), 40 << 20, 24 << 20));
-        // In no resource: not taken at all.
-        let lone = super::written_view(0x7000_0000, 0x2000, None);
-        assert_eq!((lone.span, lone.by_address, lone.undeclared()), (None, true, 0x2000));
+        let large = super::written_view(r.start + 0x1_0000, 174 << 20, Some(r), &mut never);
+        assert_eq!(large.span, Some(Span::new(r.start + 0x1_0000, r.start + 0x1_0000 + (174 << 20))));
+        assert_eq!((large.view, large.undeclared(), large.by_address), (174 << 20, 0, false));
+        let past = super::written_view(r.end - 0x800, 0x1000, Some(r), &mut never);
+        assert_eq!((past.span, past.undeclared()), (Some(Span::new(r.end - 0x800, r.end)), 0));
+    }
+
+    /// A written view in no title resource is declared by its address range (it was not
+    /// taken at all): what `mem` maps from its address on, up to the first gap; none of
+    /// it when its address is not title memory, which is counted as left out.
+    #[test]
+    fn a_written_view_in_no_resource_is_declared_by_its_address_range() {
+        use vcs_mem::Span;
+        // `mem` maps two runs, with a gap between them.
+        let runs = [Span::new(0x7000_0000, 0x7000_3000), Span::new(0x7000_3000, 0x7000_5000), Span::new(0x7000_8000, 0x7001_0000)];
+        let mut mapped = |s: Span| -> Vec<Span> { runs.iter().filter_map(|r| r.intersect(s)).collect() };
+        // Within what is mapped: all of it, across two mappings that touch.
+        let whole = super::written_view(0x7000_1000, 0x3800, None, &mut mapped);
+        assert_eq!((whole.span, whole.by_address, whole.undeclared()), (Some(Span::new(0x7000_1000, 0x7000_4800)), true, 0));
+        // Its record count runs over a gap: up to the gap.
+        let cut = super::written_view(0x7000_1000, 0x1_0000, None, &mut mapped);
+        assert_eq!((cut.span, cut.undeclared()), (Some(Span::new(0x7000_1000, 0x7000_5000)), 0x1_0000 - 0x4000));
+        // Not title memory at its address: nothing to declare.
+        let lone = super::written_view(0x7000_6000, 0x4000, None, &mut mapped);
+        assert_eq!((lone.span, lone.by_address, lone.undeclared()), (None, true, 0x4000));
+        // A descriptor of no sensible length names no more than a host view shows.
+        let mut all = |s: Span| vec![s];
+        let huge = super::written_view(0x7000_0000, u64::MAX, None, &mut all);
+        assert_eq!(huge.span.map(vcs_mem::Span::len), Some(super::ADDRESS_VIEW_MOST));
     }
 
     /// What a work that picks buffers from the whole heap is taken to read: each buffer
