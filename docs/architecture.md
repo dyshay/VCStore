@@ -163,7 +163,7 @@ New in VCStore.
 - List calls go to `vcs-gpu-front`'s stream; lists executed before their close go as open lists with their kickoffs and close.
 - Texture-region copies (the console's form with copy flags, which its plain one calls): a texture side as its subresource, a placed side at its title address with the bytes its rows cover; the host copies between its textures and the card's copy of title memory, and skips (with the reason) a side it keeps no texture for, a footprint at the console's 256-byte placement where D3D12 asks 512, or a region D3D12 would refuse.
 - Not yet: unordered-access counters, descriptor tables, counted occlusion and per-query timestamps, texture-region copies into or out of textures the card only reads, bundles.
-- A method not written or an interface not answered to is logged once (with its name when a local names file, kept outside the repository, gives it), counted, and listed with its count at the end of the run, however it ends.
+- A method not written or an interface not answered to is logged once (with its name when a local names file, kept outside the repository, gives it), counted, and listed with its count at the end of the run, however it ends. Methods answered quietly (success, nothing done: markers, hints, shading rates) are counted too and listed after them. Each method's line gives its first and last call, in seconds from the run's start (#173).
 - Tested on the CPU.
 
 ## Descriptors (`vcs-desc`)

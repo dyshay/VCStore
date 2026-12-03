@@ -121,7 +121,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[2] = allocator_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = allocator_reset as *const (); // 0x40 Reset
-    f[9] = object::ignore as *const (); // 0x48 SetAllocatorCallbackX
+    f[9] = object::quiet_table::<ALLOCATOR>()[9]; // 0x48 SetAllocatorCallbackX
     Table(f)
 };
 const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
@@ -911,7 +911,7 @@ const fn list_table() -> [*const (); 160] {
     let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
     let mut i = 0;
     while i < QUIET.len() {
-        f[QUIET[i] / 8] = object::ignore as *const ();
+        f[QUIET[i] / 8] = object::quiet_table::<LIST>()[QUIET[i] / 8];
         i += 1;
     }
     f[0] = query as *const ();
@@ -999,11 +999,12 @@ const fn dma_table() -> [*const (); 160] {
     f[0x88 / 8] = end_query as *const ();
     f[0x90 / 8] = resolve_queries as *const ();
     // Markers and events.
-    f[0x98 / 8] = object::ignore as *const ();
-    f[0xa0 / 8] = object::ignore as *const ();
-    f[0xa8 / 8] = object::ignore as *const ();
-    f[0xb0 / 8] = object::ignore as *const ();
-    f[0xb8 / 8] = object::ignore as *const ();
+    let quiet = object::quiet_table::<{ object::DMA_LIST }>();
+    f[0x98 / 8] = quiet[0x98 / 8];
+    f[0xa0 / 8] = quiet[0xa0 / 8];
+    f[0xa8 / 8] = quiet[0xa8 / 8];
+    f[0xb0 / 8] = quiet[0xb0 / 8];
+    f[0xb8 / 8] = quiet[0xb8 / 8];
     f[0xc0 / 8] = copy_memory as *const ();
     f[0xc8 / 8] = fill32 as *const ();
     f[0xd0 / 8] = write64 as *const ();
@@ -1031,7 +1032,7 @@ mod tests {
     #[test]
     fn shading_rates_are_answered() {
         for offset in [0x3f0, 0x400] {
-            assert_eq!(FUNCTIONS.0[offset / 8], object::ignore as *const (), "{offset:#x}");
+            assert_eq!(FUNCTIONS.0[offset / 8], object::quiet_table::<LIST>()[offset / 8], "{offset:#x}");
         }
     }
 

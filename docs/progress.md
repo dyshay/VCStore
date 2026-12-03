@@ -233,6 +233,29 @@ frames are not compared. A copy into a texture the card only reads lands in its 
 copy, not in title memory: the copy stays until the title writes those bytes and a fill
 reads them again (#156).
 
+### Methods we don't answer, and those we answer quietly (2026-12-03, #173)
+
+The end-of-run report gives each method's first and last call, and lists the methods
+answered quietly (success, nothing done) after those refused. Three boots on the RTX
+3090 Ti / i9-12900KS: two of the opening (300 s and 600 s) and one of 1,200 s with A
+pressed every 20 s, which reaches the world after the intro (its picture is still far
+from right). In all three every call is answered. Seven methods are answered quietly,
+each from the first seconds to the end; in the 1,200 s boot:
+
+| Object | Method | Calls | First call (s) |
+|---|---|---|---|
+| command list | 0x100 | 150,393 | 3.0 |
+| command list | 0x230 | 77,424 | 3.5 |
+| command allocator | 0x48 | 48,423 | 3.0 |
+| command list | 0x470 | 46,700 | 3.5 |
+| command list | 0x258 | 34,022 | 3.5 |
+| command list | 0x3f0 (shading rate) | 33,458 | 3.5 |
+| command list | 0x328 | 4,122 | 54.6 |
+
+Runs `20261203-191451` (300 s, 4.3 / 0.2 / 0.2 fps), `20261203-192017` (600 s, 2.0 /
+0.2 / 0.1) and `20261203-193447` (1,200 s, 1.5 / 0.2 / 0.1); last calls at the end of
+each run.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

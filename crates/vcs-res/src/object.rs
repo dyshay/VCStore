@@ -503,9 +503,48 @@ pub fn method_name(kind: usize, slot: usize) -> Option<&'static str> {
 
 const MAX_SLOTS: usize = 160;
 
+/// One count per slot of every kind.
+type Counts = [[AtomicU64; MAX_SLOTS]; KINDS.len()];
+
+const fn counts() -> Counts {
+    [const { [const { AtomicU64::new(0) }; MAX_SLOTS] }; KINDS.len()]
+}
+
 /// Calls to each unwritten slot; the first is logged.
-static CALLS: [[AtomicU64; MAX_SLOTS]; KINDS.len()] =
-    [const { [const { AtomicU64::new(0) }; MAX_SLOTS] }; KINDS.len()];
+static CALLS: Counts = counts();
+
+/// When each unwritten slot was first and last called: milliseconds since
+/// [`start_clock`], plus one (0: never).
+static FIRST: Counts = counts();
+static LAST: Counts = counts();
+
+/// Calls to each slot answered quietly ([`quiet`]), and when (as [`FIRST`]).
+static QUIET_CALLS: Counts = counts();
+static QUIET_FIRST: Counts = counts();
+static QUIET_LAST: Counts = counts();
+
+/// The time the census of unanswered calls counts from.
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Starts the clock of [`unanswered`]'s first and last calls (the run's start);
+/// without it the clock starts at the first call counted.
+pub fn start_clock() {
+    START.get_or_init(std::time::Instant::now);
+}
+
+/// Counts a call to slot `[kind][slot]` of `calls`, and notes its time in `first` (if
+/// the first) and `last`. Returns the calls before it.
+fn note(calls: &Counts, first: &Counts, last: &Counts, kind: usize, slot: usize) -> u64 {
+    let ms = u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX - 1)
+        + 1;
+    let before = calls[kind][slot].fetch_add(1, Ordering::Relaxed);
+    if before == 0 {
+        first[kind][slot].store(ms, Ordering::Relaxed);
+    }
+    last[kind][slot].fetch_max(ms, Ordering::Relaxed);
+    before
+}
 
 /// The four registers a win64 method call carries its first arguments in,
 /// as hex. A report of an unexpected slot can then tell a call passing an
@@ -530,7 +569,7 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
     third: usize,
     fourth: usize,
 ) -> HRESULT {
-    if CALLS[KIND][SLOT].fetch_add(1, Ordering::Relaxed) == 0 {
+    if note(&CALLS, &FIRST, &LAST, KIND, SLOT) == 0 {
         let args = argument_text([this as usize, second, third, fourth]);
         tracing::warn!(
             object = KINDS[KIND],
@@ -544,7 +583,8 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
     E_NOTIMPL
 }
 
-/// A call the title made that we do not answer yet, and how often it came.
+/// A call the title made that we do not answer yet, or answer quietly, and how often
+/// and when it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unanswered {
     /// The kind of object it was made on.
@@ -552,49 +592,87 @@ pub struct Unanswered {
     /// The method (its table offset and name) or the interface (its id and name).
     pub what: String,
     pub calls: u64,
+    /// The first and the last call, in milliseconds since [`start_clock`] (methods
+    /// only; an interface asked for has no times).
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+    /// Answered with success and nothing done ([`quiet`]), not refused.
+    pub quiet: bool,
 }
 
-/// Every call not answered so far: methods not written and interfaces not answered
-/// to, the most frequent first.
-#[must_use]
-pub fn unanswered() -> Vec<Unanswered> {
-    let mut all = Vec::new();
-    for (kind, slots) in CALLS.iter().enumerate() {
-        for (slot, calls) in slots.iter().enumerate() {
-            let calls = calls.load(Ordering::Relaxed);
-            if calls > 0 {
+/// The method slots of `calls` that were called, with their times.
+fn called(calls: &Counts, first: &Counts, last: &Counts, quiet: bool, all: &mut Vec<Unanswered>) {
+    let at = |t: &AtomicU64| t.load(Ordering::Relaxed).checked_sub(1);
+    for (kind, slots) in calls.iter().enumerate() {
+        for (slot, n) in slots.iter().enumerate() {
+            let n = n.load(Ordering::Relaxed);
+            if n > 0 {
                 let what = match method_name(kind, slot) {
                     Some(name) => format!("method {:#x} {name}", slot * 8),
                     None => format!("method {:#x}", slot * 8),
                 };
-                all.push(Unanswered { object: KINDS[kind], what, calls });
+                all.push(Unanswered {
+                    object: KINDS[kind],
+                    what,
+                    calls: n,
+                    first_ms: at(&first[kind][slot]),
+                    last_ms: at(&last[kind][slot]),
+                    quiet,
+                });
             }
         }
     }
+}
+
+/// Every call not answered so far (methods not written and interfaces not answered
+/// to), then every call answered quietly; each the most frequent first.
+#[must_use]
+pub fn unanswered() -> Vec<Unanswered> {
+    let mut all = Vec::new();
+    called(&CALLS, &FIRST, &LAST, false, &mut all);
     let unknown = UNKNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (&(kind, id), &calls) in unknown.iter() {
         let what = match interface_name(&id) {
             Some(name) => format!("interface {} {name}", guid_text(&id)),
             None => format!("interface {}", guid_text(&id)),
         };
-        all.push(Unanswered { object: KINDS[kind], what, calls });
+        all.push(Unanswered { object: KINDS[kind], what, calls, first_ms: None, last_ms: None, quiet: false });
     }
+    called(&QUIET_CALLS, &QUIET_FIRST, &QUIET_LAST, true, &mut all);
     all.sort_by(|a, b| {
-        b.calls.cmp(&a.calls).then_with(|| a.object.cmp(b.object)).then_with(|| a.what.cmp(&b.what))
+        a.quiet
+            .cmp(&b.quiet)
+            .then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.object.cmp(b.object))
+            .then_with(|| a.what.cmp(&b.what))
     });
     all
 }
 
-/// Logs [`unanswered`], one line per call, at the end of a run.
+/// Seconds, to the tenth, of a time in milliseconds; "-" for none.
+fn seconds(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "-".to_owned(), |ms| format!("{}.{}", ms / 1000, ms % 1000 / 100))
+}
+
+/// Logs [`unanswered`], one line per call, at the end of a run: first the calls not
+/// answered, then those answered quietly, each with its first and last call (seconds
+/// since the run's start).
 pub fn log_unanswered() {
     let all = unanswered();
-    if all.is_empty() {
+    let (quiet, refused): (Vec<_>, Vec<_>) = all.into_iter().partition(|u| u.quiet);
+    if refused.is_empty() {
         tracing::info!("graphics objects: every call the title made was answered");
-        return;
+    } else {
+        tracing::warn!(kinds = refused.len(), "graphics objects: calls not answered during the run");
+        for u in refused {
+            tracing::warn!(object = u.object, what = %u.what, calls = u.calls, first_s = %seconds(u.first_ms), last_s = %seconds(u.last_ms), "not answered");
+        }
     }
-    tracing::warn!(kinds = all.len(), "graphics objects: calls not answered during the run");
-    for u in all {
-        tracing::warn!(object = u.object, what = %u.what, calls = u.calls, "not answered");
+    if !quiet.is_empty() {
+        tracing::info!(kinds = quiet.len(), "graphics objects: calls answered quietly (success, nothing done) during the run");
+        for u in quiet {
+            tracing::info!(object = u.object, what = %u.what, calls = u.calls, first_s = %seconds(u.first_ms), last_s = %seconds(u.last_ms), "answered quietly");
+        }
     }
 }
 
@@ -631,13 +709,33 @@ pub fn caller(up: u32) -> String {
     String::new()
 }
 
-/// Accepts and ignores (debug-only settings).
-pub extern "system" fn ignore() -> HRESULT {
+/// Accepts and ignores (markers, hints, debug-only settings): slot `SLOT` of a `KIND`
+/// object. Every call is counted for [`unanswered`], as answered quietly.
+pub extern "system" fn quiet<const KIND: usize, const SLOT: usize>() -> HRESULT {
+    note(&QUIET_CALLS, &QUIET_FIRST, &QUIET_LAST, KIND, SLOT);
     S_OK
 }
 
 macro_rules! missing {
     ($kind:ident; $($slot:literal)*) => { [$(missing::<$kind, $slot> as *const ()),*] };
+}
+
+macro_rules! quiet {
+    ($kind:ident; $($slot:literal)*) => { [$(quiet::<$kind, $slot> as *const ()),*] };
+}
+
+/// The [`quiet`] answer of every slot of a `KIND` object, by slot: a table picks the
+/// ones it answers quietly.
+pub const fn quiet_table<const KIND: usize>() -> [*const (); MAX_SLOTS] {
+    quiet!(KIND;
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+        32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
+        61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89
+        90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113
+        114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135
+        136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157
+        158 159
+    )
 }
 
 /// A table of `N` slots that log and fail; callers fill in what they have.
@@ -887,6 +985,36 @@ mod tests {
         assert_eq!(interface.map(|u| u.calls), Some(3), "{all:?}");
         let pos = |what: &str| all.iter().position(|u| u.what == what);
         assert!(pos(&text) < pos("method 0x30"), "the most frequent first");
+    }
+
+    /// A method answered quietly is counted on every call, with its first and last
+    /// call, and the summary gives it after every call refused, however often it came.
+    #[test]
+    fn quiet_answers_are_counted_with_their_times() {
+        const SLOT: usize = 0x48 / 8;
+        start_clock();
+        let q: extern "system" fn() -> HRESULT = quiet::<COMMAND_SIGNATURE, SLOT>;
+        assert_eq!(quiet_table::<COMMAND_SIGNATURE>()[SLOT], q as *const ());
+        for _ in 0..5 {
+            assert_eq!(q(), S_OK);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(q(), S_OK);
+        let refused = missing::<COMMAND_SIGNATURE, { 0x50 / 8 }>;
+        assert_eq!(refused(std::ptr::null(), 0, 0, 0), E_NOTIMPL);
+        let all = unanswered();
+        let quiet = all.iter().find(|u| u.object == "command signature" && u.what == "method 0x48");
+        let quiet = quiet.unwrap_or_else(|| panic!("{all:?}"));
+        assert!(quiet.quiet);
+        assert_eq!(quiet.calls, 6);
+        let (first, last) = (quiet.first_ms.unwrap(), quiet.last_ms.unwrap());
+        assert!(last >= first + 5, "{first} {last}");
+        let refused = all.iter().position(|u| u.what == "method 0x50").unwrap();
+        let quiet = all.iter().position(|u| u.what == "method 0x48").unwrap();
+        assert!(refused < quiet, "refused calls first: {all:?}");
+        assert!(!all[refused].quiet && all[refused].first_ms.is_some());
+        assert_eq!(seconds(Some(12_345)), "12.3");
+        assert_eq!(seconds(None), "-");
     }
 
     #[test]

@@ -315,7 +315,7 @@ fn table() -> &'static Table<160> {
             (0x238, resource::create_raw_uav as *const ()),
             (0x3f8, resource::create_committed3 as *const ()),
             (0x428, resource::create_at_address as *const ()),
-            (0x228, object::ignore as *const ()),
+            (0x228, object::quiet::<{ object::DEVICE }, { 0x228 / 8 }> as *const ()),
             (0x08, object::add_ref as *const ()),
         ];
         for (offset, method) in ours {

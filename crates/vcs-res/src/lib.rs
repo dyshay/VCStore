@@ -83,7 +83,7 @@ pub fn device_methods() -> [(usize, *const ()); 15] {
         (0x1f0, pipeline::create_compute_x as *const ()),
         (0x218, pipeline::deserialize_compute as *const ()),
         (0x2b0, pipeline::create_stream as *const ()),
-        (0x228, object::ignore as *const ()),
+        (0x228, object::quiet::<{ object::DEVICE }, { 0x228 / 8 }> as *const ()),
     ]
 }
 

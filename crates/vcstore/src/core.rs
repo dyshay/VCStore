@@ -799,7 +799,9 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     choose_console(run.series_s);
     tracing::info!("console {}", vcs_hle::console::current().name());
     // However the run ends (the title exits or crashes, or the window closes), the log
-    // ends with every graphics call left unanswered, with counts.
+    // ends with every graphics call left unanswered or answered quietly, with counts
+    // and the first and last call (seconds from here).
+    vcs_res::object::start_clock();
     vcs_hle::modules::kernel::at_exit(vcs_res::object::log_unanswered);
 
     // The device first: `mem`'s card is on it.
