@@ -18,6 +18,9 @@ jobs:
         with:
           script: |
             const issue = context.payload.issue;
+            // Maintainers' own issues are labelled by hand when opened: no rules, no
+            // 'needs triage' left behind on them.
+            if (['OWNER', 'MEMBER', 'COLLABORATOR'].includes(issue.author_association)) return;
             const text = `${issue.title}\n${issue.body || ''}`.toLowerCase();
             const has = new Set(issue.labels.map(l => l.name));
 
