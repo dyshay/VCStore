@@ -841,6 +841,138 @@ fn garbage_indirect_dispatches_run_nothing_and_are_counted() {
     }
 }
 
+/// A program in the translated shaders' binding scheme that reads its group id: user
+/// data (`b0`) is the group offset (X, Y, Z), the title's root read-write view at slot 1
+/// is `u0`. Group `i` (its id plus the offset) sets bit `i` of a bitmap from byte 16 and
+/// counts itself at byte 0; a group off the X axis counts at byte 4.
+const GROUPS_CS: &str = r#"
+cbuffer U : register(b0) { uint3 offset; };
+RWByteAddressBuffer o : register(u0);
+[RootSignature("RootConstants(num32BitConstants=3, b0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID) {
+    uint3 i = g + offset;
+    o.InterlockedOr(16 + (i.x / 32) * 4, 1u << (i.x % 32));
+    o.InterlockedAdd(0, 1);
+    if (i.y != 0 || i.z != 0) o.InterlockedAdd(4, 1);
+}
+"#;
+
+/// Groups of the dispatches past the host's 65,535 per dimension (a title's indirect
+/// dispatch was seen with this many in X).
+const MANY_GROUPS: u32 = 115_200;
+
+/// [`Objects`] whose pipeline runs [`GROUPS_CS`], with the binding of a translated one
+/// (`translated`) or as a pipeline of the host's own.
+fn groups_objects(device: &ID3D12Device, memory: &ID3D12Resource, translated: bool) -> Objects {
+    use crate::binding::{RootView, StageBinding, UserWord, ViewKind, ViewUse, Word};
+    let code = compile(GROUPS_CS, "main", "cs_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).expect("root");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        let p: ID3D12PipelineState = device.CreateComputePipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    let binding = crate::binding::Binding {
+        stages: vec![StageBinding {
+            user: Some((0, 3)),
+            words: (0..3u8).map(|a| UserWord { index: u32::from(a), slot: 0, dword: u32::from(a), word: Word::GroupOffset { axis: a } }).collect(),
+            views: vec![RootView { slot: 1, param: 1, kind: ViewKind::Uav, table: false, biased: false, use_: ViewUse::Title }],
+            ..StageBinding::default()
+        }],
+        rects: false,
+        mesh: false,
+        whole_heap: false,
+        by_address: false,
+        name: String::new(),
+    };
+    Objects {
+        memory: memory.clone(),
+        root: Some(root),
+        pipeline: Some(pipeline),
+        binding: translated.then(|| std::sync::Arc::new(binding)),
+    }
+}
+
+/// The compute state of a [`GROUPS_CS`] dispatch: its root view at `BASE + 0x200`.
+fn groups_state() -> State {
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Compute, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Uav(BASE + 0x200) },
+    ] {
+        state.apply(&c);
+    }
+    state
+}
+
+/// What [`GROUPS_CS`] wrote at `BASE + 0x200`: groups run, groups off the X axis, and
+/// the groups below `n` whose bit is not set.
+fn groups_run(rig: &Rig, memory: &ID3D12Resource, n: u32) -> (u32, u32, Vec<u32>) {
+    let b = rig.read_buffer(memory, 0x200, 16 + u64::from(n.div_ceil(32)) * 4);
+    let w = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+    let missing = (0..n).filter(|&i| w(4 + i as usize / 32) & (1 << (i % 32)) == 0).collect();
+    (w(0), w(1), missing)
+}
+
+/// A direct dispatch of 115,200 groups in X runs every group once: as two dispatches
+/// (65,535 and 49,665 groups), the second told it starts at group 65,535. Under a
+/// pipeline of the host's own (its programs' group ids are not known) it is skipped.
+#[test]
+fn a_dispatch_past_65535_groups_runs_every_group() {
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let op = Call::Dispatch { x: MANY_GROUPS, y: 1, z: 1 };
+    let own = D3d12Commands::new(groups_objects(&device, &memory, false));
+    let mut refused = None;
+    rig.run(|r| refused = own.record(&rig.host, r, &work(Some(Bind::Compute), groups_state(), op.clone()), &[], &mut Vec::new()).err());
+    assert_eq!(refused, Some(TOO_MANY_GROUPS));
+    let commands = D3d12Commands::new(groups_objects(&device, &memory, true));
+    rig.run(|r| commands.record(&rig.host, r, &work(Some(Bind::Compute), groups_state(), op.clone()), &[], &mut Vec::new()).expect("recorded"));
+    let (run, stray, missing) = groups_run(&rig, &memory, MANY_GROUPS);
+    assert_eq!(missing, [0u32; 0], "every group ran");
+    assert_eq!((run, stray), (MANY_GROUPS, 0), "each group once, on the X axis");
+}
+
+/// An indirect dispatch whose record names 115,200 groups in X runs every group once: the
+/// normalise pass zeroes the record and cuts it into two dispatches, which run after the
+/// execution with their group offsets set by a command signature of their own. The card
+/// counts the record cut, not zeroed.
+#[test]
+fn an_indirect_dispatch_past_65535_groups_runs_every_group() {
+    use crate::indirect::{Argument, CUT_WORD, Signature};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let id = SignatureId(17);
+    let commands = D3d12Commands::new(WithSignatures {
+        objects: groups_objects(&device, &memory, true),
+        device: device.clone(),
+        console: [(id, Signature { stride: 16, args: vec![Argument::DispatchX] })].into(),
+        host: crate::indirect::HostSignatures::default(),
+        cpu: None,
+    });
+    put_on_card(&rig, &memory, 0x100, &[MANY_GROUPS, 1, 1, 0]);
+    let before = card_clamps();
+    let w = work(Some(Bind::Compute), groups_state(), Call::ExecuteIndirect { signature: id, max: 1, args: BASE + 0x100, count: None });
+    rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    let (run, stray, missing) = groups_run(&rig, &memory, MANY_GROUPS);
+    assert_eq!(missing, [0u32; 0], "every group ran");
+    assert_eq!((run, stray), (MANY_GROUPS, 0), "each group once, on the X axis");
+    let after = card_clamps();
+    if crate::indirect::clamps().card.is_some() {
+        assert_eq!(after[CUT_WORD] - before[CUT_WORD], 1, "the record counted as cut");
+        assert_eq!(after[2], before[2], "not as zeroed");
+    }
+}
+
 /// Indirect indexed draws: a count past the bound index buffer is cut to the indices it
 /// holds from the first index (the triangle still draws), and garbage counts draw nothing,
 /// with no hang. The card counts each reason.

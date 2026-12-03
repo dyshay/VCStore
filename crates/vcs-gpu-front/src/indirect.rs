@@ -27,11 +27,18 @@
 //! indirect execution runs, a small compute pass copies its records into a buffer of the
 //! list's own and bounds each record's work ([`normalise_record`], `d3d12`'s
 //! `NORMALISE`); the execution reads that copy. The bounds:
-//! - a dispatch with a dimension past 65,535 groups (the console's own limit: such a
-//!   record is outside what the console runs, and the host does not run it either) or
-//!   more than [`DISPATCH_GROUPS_MAX`] groups in all (seconds of work: the device would be
-//!   removed) runs nothing (its counts zeroed; a count of 0 runs nothing, as on the
-//!   console);
+//! - a dispatch with a dimension past 65,535 groups runs as several host dispatches when
+//!   its program takes a group offset (every translated compute program does;
+//!   [`split_dispatch`]): the API documents 65,535 as the most, but the console's command
+//!   processor takes a record's 32-bit counts as they are and runs them, while the host
+//!   runs at most 65,535 per dimension. The record itself is zeroed, and the pieces run
+//!   just after the execution, from a second command signature that sets the group
+//!   offset ([`dispatch_chunks`], up to [`SPLIT_MAX`] per execution; `d3d12`'s
+//!   `NORMALISE`), counted ([`CUT_WORD`]). Under a program of the host's own, or past
+//!   that room, such a record runs nothing, as before;
+//! - a dispatch of more than [`DISPATCH_GROUPS_MAX`] groups in all (seconds of work: the
+//!   device would be removed) runs nothing (its counts zeroed; a count of 0 runs nothing,
+//!   as on the console);
 //! - an indexed draw draws at most the indices its bound index buffer holds from its
 //!   first index (the host reads zeros past the buffer; a record set by the title names
 //!   the bound buffer), and a draw of more than [`DRAW_MAX`] vertices or indices times
@@ -724,6 +731,48 @@ pub fn direct_mesh(op: &crate::stream::Call, on: bool) -> Result<u32, crate::Ski
     Ok(x)
 }
 
+/// Groups one host dispatch runs at most along each dimension.
+pub const GROUPS_PER_DIMENSION: u32 = 65_535;
+
+/// The dispatches the host runs for one of `groups` (the console's counts, each up to
+/// 2^32 - 1): the groups cut into blocks of at most [`GROUPS_PER_DIMENSION`] along each
+/// dimension, X fastest, each with the group it starts at (the offset its programs add to
+/// their group id, `vcs_shader::emit::USER_GROUP_OFFSET`) and its counts. One block (no
+/// offset) for a dispatch the host runs as it is; none when a count is 0.
+pub fn dispatch_chunks(groups: [u32; 3]) -> impl Iterator<Item = ([u32; 3], [u32; 3])> {
+    let n = groups.map(|g| u64::from(g.div_ceil(GROUPS_PER_DIMENSION)));
+    (0..n[0] * n[1] * n[2]).map(move |k| {
+        let at = [k % n[0], k / n[0] % n[1], k / (n[0] * n[1])];
+        let offset: [u32; 3] = std::array::from_fn(|d| at[d] as u32 * GROUPS_PER_DIMENSION);
+        let counts = std::array::from_fn(|d| (groups[d] - offset[d]).min(GROUPS_PER_DIMENSION));
+        (offset, counts)
+    })
+}
+
+/// Cut dispatches the normalise pass keeps room for per indirect execution whose program
+/// takes a group offset: a record past [`GROUPS_PER_DIMENSION`] in some dimension runs as
+/// up to this many dispatches (X alone: up to 2,097,120 groups).
+pub const SPLIT_MAX: u32 = 32;
+
+/// What the normalise pass makes of an indirect dispatch record of `groups` whose program
+/// takes a group offset, with `room` cut dispatches left in its execution (the CPU model
+/// of `d3d12`'s `NORMALISE`): the dispatches that run in its place
+/// ([`dispatch_chunks`]; the record itself then runs nothing), or `None` when the record
+/// is left to [`normalise_record`]: it fits the host, a count is 0, it is past
+/// [`DISPATCH_GROUPS_MAX`] groups in all, or it needs more than `room` dispatches.
+#[must_use]
+pub fn split_dispatch(groups: [u32; 3], room: u32) -> Option<Vec<([u32; 3], [u32; 3])>> {
+    let [x, y, z] = groups;
+    if groups.iter().all(|&g| g <= GROUPS_PER_DIMENSION) || groups.contains(&0) {
+        return None;
+    }
+    if u128::from(x) * u128::from(y) * u128::from(z) > u128::from(DISPATCH_GROUPS_MAX) {
+        return None;
+    }
+    let n: u32 = groups.iter().map(|g| g.div_ceil(GROUPS_PER_DIMENSION)).product();
+    (n <= room).then(|| dispatch_chunks(groups).collect())
+}
+
 /// The most thread groups an indirect dispatch runs in all (each dimension at most
 /// [`MESH_X_MAX`]); past it, nothing runs. Seconds of work for the smallest groups: no
 /// frame runs it, and the device would be removed. (A bound of 2^24 zeroed records a run
@@ -765,8 +814,13 @@ pub const CLAMP_REASONS: [&str; 6] = [
 
 /// Words of the normalise pass's counter: a count per reason ([`CLAMP_REASONS`]), then
 /// the last dispatch it zeroed (three counts) and the last draw (count, instances), as
-/// the record held them.
-pub const CLAMP_WORDS: usize = 11;
+/// the record held them, then the records it cut into several dispatches
+/// ([`CUT_WORD`]).
+pub const CLAMP_WORDS: usize = 12;
+
+/// The word of the normalise pass's counter that counts the dispatch records it cut
+/// into several dispatches ([`split_dispatch`]).
+pub const CUT_WORD: usize = 11;
 
 /// The CPU model of the normalise pass (`d3d12`'s `NORMALISE`) on one record's work
 /// words `w` (a draw's, an indexed draw's, a dispatch's or a mesh dispatch's, from its
@@ -839,6 +893,9 @@ impl std::fmt::Display for Clamps {
         }
         if c[4] > 0 {
             write!(f, "; last draw zeroed {:?}", [c[9], c[10]])?;
+        }
+        if c[CUT_WORD] > 0 {
+            write!(f, "; dispatches past 65,535 groups cut into several: {}", c[CUT_WORD])?;
         }
         Ok(())
     }
@@ -939,6 +996,44 @@ mod tests {
         let s = sig(32, vec![Argument::Constant { root: 0, offset: 0, count: 2 }, Argument::DrawIndexed]);
         assert_eq!(s.record_bytes(), Some(28));
         assert_eq!(s.work(), Some(WorkKind::DrawIndexed));
+    }
+
+    /// A dispatch past the host's 65,535 groups per dimension runs as blocks of at most
+    /// 65,535 each way, X fastest, each told the group it starts at; together they run
+    /// every group once.
+    #[test]
+    fn a_dispatch_past_the_host_groups_runs_as_pieces_that_cover_it() {
+        assert_eq!(dispatch_chunks([7, 2, 3]).collect::<Vec<_>>(), [([0; 3], [7, 2, 3])], "one piece when it fits");
+        assert_eq!(dispatch_chunks([0, 5, 5]).count(), 0, "a count of 0 runs nothing");
+        assert_eq!(
+            dispatch_chunks([115_200, 1, 1]).collect::<Vec<_>>(),
+            [([0, 0, 0], [65_535, 1, 1]), ([65_535, 0, 0], [49_665, 1, 1])]
+        );
+        let pieces: Vec<_> = dispatch_chunks([70_000, 3, 65_536]).collect();
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces[1], ([65_535, 0, 0], [4_465, 3, 65_535]));
+        assert_eq!(pieces[3], ([65_535, 0, 65_535], [4_465, 3, 1]));
+        let groups: u64 = pieces.iter().map(|(_, n)| n.iter().map(|&g| u64::from(g)).product::<u64>()).sum();
+        assert_eq!(groups, 70_000 * 3 * 65_536);
+        assert!(pieces.iter().all(|(_, n)| n.iter().all(|&g| (1..=GROUPS_PER_DIMENSION).contains(&g))));
+        let full = dispatch_chunks([u32::MAX, 1, 1]).last().expect("pieces");
+        assert_eq!(full, ([65_536 * 65_535, 0, 0], [65_535, 1, 1]), "32-bit counts, no overflow");
+    }
+
+    /// The normalise pass's model for a record whose program takes a group offset: cut
+    /// when past a dimension and within the room and the bound on groups; else left to
+    /// the bounds of [`normalise_record`].
+    #[test]
+    fn indirect_dispatches_past_a_dimension_are_cut_within_their_room() {
+        let cut = split_dispatch([115_200, 1, 1], SPLIT_MAX).expect("cut");
+        assert_eq!(cut, dispatch_chunks([115_200, 1, 1]).collect::<Vec<_>>());
+        assert_eq!(split_dispatch([65_535, 65_535, 1], SPLIT_MAX), None, "fits the host: runs as it is");
+        assert_eq!(split_dispatch([115_200, 0, 1], SPLIT_MAX), None, "runs nothing anyway");
+        assert_eq!(split_dispatch([115_200, 1, 1], 1), None, "two pieces, room for one");
+        assert_eq!(split_dispatch([1 << 21, 1, 1], SPLIT_MAX), None, "33 pieces");
+        assert!(split_dispatch([65_535 * 32, 1, 1], SPLIT_MAX).is_some(), "32 pieces");
+        assert_eq!(split_dispatch([0xdead_beef, 0xdead_beef, 0xdead_beef], SPLIT_MAX), None, "past 2^28 groups");
+        assert_eq!(split_dispatch([70_000, 4_000, 1], SPLIT_MAX), None, "past 2^28 groups");
     }
 
     #[test]
@@ -1067,7 +1162,7 @@ mod tests {
 
     #[test]
     fn the_clamp_line_says_what_the_card_counted() {
-        let c = Clamps { records: 9, passes: 2, card: Some([1, 0, 3, 0, 0, 0, 70_000, 1, 1, 0, 0]) };
+        let c = Clamps { records: 9, passes: 2, card: Some([1, 0, 3, 0, 0, 0, 70_000, 1, 1, 0, 0, 0]) };
         assert_eq!(
             c.to_string(),
             "indirect records bounded on the card 9 in 2 passes; mesh X past 65,535 zeroed: 1; \

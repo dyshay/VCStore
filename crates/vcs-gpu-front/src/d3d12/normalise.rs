@@ -37,8 +37,14 @@ use crate::encode::Skip;
 /// `kind`, `elements` indices in the bound index buffer (`0xFFFFFFFF`: not known). Each
 /// record changed is counted at the word of its reason in `counts`
 /// ([`crate::indirect::CLAMP_REASONS`]), and the last dispatch and draw zeroed are kept
-/// after them ([`crate::indirect::CLAMP_WORDS`]). A job is eight words: source offset, records,
-/// stride, destination offset, work offset, record bytes, kind, elements.
+/// after them ([`crate::indirect::CLAMP_WORDS`]). A dispatch job with room for cut
+/// dispatches (`room` > 0) cuts a record past 65,535 groups in a dimension as
+/// [`crate::indirect::split_dispatch`] does: it takes slots from the count at `cut` in
+/// `dst` (zeroed first) and writes each piece at `cut + 16 + 24 * slot` as the group
+/// offset then the three counts; pieces past the room are written as nothing (offset and
+/// counts 0) and the record is then zeroed as before. A job is twelve words: source
+/// offset, records, stride, destination offset, work offset, record bytes, kind,
+/// elements, cut, room, and two unused.
 pub const NORMALISE: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), UAV(u0), UAV(u1), SRV(t0), UAV(u2)"
 cbuffer N : register(b0) { uint jobs; uint first; };
@@ -52,10 +58,15 @@ static const uint DRAW_MAX = 1u << 30;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
-    if (g.x >= jobs) return;
-    uint job = (first + g.x) * 32;
+    bool live = g.x < jobs;
+    uint job = (first + (live ? g.x : 0)) * 48;
     uint4 a = table.Load4(job);
     uint4 b = table.Load4(job + 16);
+    uint4 c = table.Load4(job + 32);
+    // The cut dispatches' count starts at 0 before any record takes slots.
+    if (live && c.y != 0 && t.x == 0) dst.Store(c.x, 0);
+    DeviceMemoryBarrierWithGroupSync();
+    if (!live) return;
     for (uint r = t.x; r < a.y; r += 64) {
         uint s = a.x + r * a.z;
         uint d = a.w + r * a.z;
@@ -68,14 +79,31 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
             if (past) counts.InterlockedAdd(0, 1);
             if (m.y != 1 || m.z != 1) counts.InterlockedAdd(4, 1);
         } else if (b.z == 1) {
-            // A dispatch: each dimension and the product bounded (x * y fits 32 bits once
-            // both are at most 65,535).
+            // A dispatch: each dimension and the product bounded (x * y is computed only
+            // once x is at most DISPATCH_MAX / y).
             bool dim = m.x > DIM_MAX || m.y > DIM_MAX || m.z > DIM_MAX;
-            bool many = !dim && m.z != 0 && m.x * m.y > DISPATCH_MAX / m.z;
+            bool many = m.y != 0 && m.z != 0 && (m.x > DISPATCH_MAX / m.y || m.x * m.y > DISPATCH_MAX / m.z);
+            bool cut = false;
+            if (dim && !many && c.y != 0 && m.x != 0 && m.y != 0 && m.z != 0) {
+                uint3 n = (m - 1) / DIM_MAX + 1;
+                uint total = n.x * n.y * n.z;
+                uint at;
+                dst.InterlockedAdd(c.x, total, at);
+                cut = at + total <= c.y;
+                for (uint k = 0; k < total && at + k < c.y; k++) {
+                    uint3 o = uint3(k % n.x, k / n.x % n.y, k / (n.x * n.y)) * DIM_MAX;
+                    uint p = c.x + 16 + (at + k) * 24;
+                    dst.Store3(p, cut ? o : uint3(0, 0, 0));
+                    dst.Store3(p + 12, cut ? min(m - o, DIM_MAX) : uint3(0, 0, 0));
+                }
+                if (cut) counts.InterlockedAdd(44, 1);
+            }
             if (dim || many) {
                 dst.Store3(d + b.x, uint3(0, 0, 0));
-                counts.InterlockedAdd(dim ? 8 : 12, 1);
-                counts.Store3(24, m);
+                if (!cut) {
+                    counts.InterlockedAdd(dim ? 8 : 12, 1);
+                    counts.Store3(24, m);
+                }
             }
         } else {
             // A draw (count, instances, first) or an indexed draw (count, instances,
@@ -104,7 +132,12 @@ void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
 use crate::indirect::CLAMP_WORDS;
 
 /// Bytes of one job.
-const JOB: u64 = 32;
+const JOB: u64 = 48;
+/// Bytes of the cut dispatches' area of a member that may cut its records: the count
+/// (padded to 16 bytes), then [`crate::indirect::SPLIT_MAX`] pieces of six words (group
+/// offset, counts), and 16 bytes the execution that reads the counts alone (12 bytes in)
+/// may count as read past the last piece.
+pub const CUT_BYTES: u64 = 16 + 24 * crate::indirect::SPLIT_MAX as u64 + 16;
 /// Bytes of a scratch or job-table buffer, unless one pass needs more.
 const CHUNK: u64 = 64 << 10;
 /// Groups of one dispatch at most.
@@ -128,6 +161,9 @@ pub struct Member {
     /// Indices in the index buffer bound for it, from the buffer's start (`u32::MAX`:
     /// not known).
     pub elements: u32,
+    /// A dispatch whose program takes a group offset: a record past 65,535 groups in a
+    /// dimension is cut into pieces ([`CUT_BYTES`] after its records).
+    pub split: bool,
 }
 
 impl Member {
@@ -137,9 +173,15 @@ impl Member {
         u64::from(self.records.saturating_sub(1)) * u64::from(self.stride) + u64::from(self.bytes)
     }
 
+    /// Where its cut dispatches' area starts after its copied records (16-byte aligned).
+    #[must_use]
+    pub fn cut_at(&self) -> u64 {
+        (u64::from(self.records) * u64::from(self.stride)).next_multiple_of(16)
+    }
+
     /// Bytes its copy takes in the scratch buffer (16-byte aligned).
     fn scratch(&self) -> u64 {
-        (u64::from(self.records) * u64::from(self.stride)).next_multiple_of(16)
+        self.cut_at() + if self.split { CUT_BYTES } else { 0 }
     }
 }
 
@@ -384,7 +426,8 @@ impl Normaliser {
                 _ => dispatches.push((va & !3, j as u32, 1)),
             }
             let src_base = dispatches.last().expect("pushed").0;
-            let job: [u32; 8] = [(va - src_base) as u32, m.records, m.stride, dst as u32, m.work, m.bytes, m.kind, m.elements];
+            let (cut, room) = if m.split { ((dst + m.cut_at()) as u32, crate::indirect::SPLIT_MAX) } else { (0, 0) };
+            let job: [u32; 12] = [(va - src_base) as u32, m.records, m.stride, dst as u32, m.work, m.bytes, m.kind, m.elements, cut, room, 0, 0];
             // SAFETY: the job table's mapped bytes, taken for this pass above; the card
             // reads them only once the list runs.
             unsafe {

@@ -43,6 +43,9 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 - Measure the directory of title memory by address and the heap's table of strides in a boot; then read the fault notes back.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
+- Dispatches past 65,535 groups in a dimension now run as several (direct ones, and
+  indirect records the normalise pass cuts): a boot with the 5-second line's count of
+  cut records and the picture they fill.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
 - Indirect execution on the host (command signatures are made; every record is bounded on the card before it runs): a boot that shows the 3D scene with no device hang, the clamp counts by reason, and the signatures refused by reason. Mesh dispatches (indirect ones made safe by a pass on the card, direct ones): a census boot, then one with `VCSTORE_MESH_INDIRECT=1`.

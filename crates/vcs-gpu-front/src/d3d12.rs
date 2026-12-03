@@ -459,7 +459,27 @@ pub struct D3d12Commands<O> {
     /// Whether mesh dispatches run (`None`: `VCSTORE_MESH_INDIRECT` says).
     mesh: Option<bool>,
     composition: compose::Composition,
+    /// The command signatures of cut indirect dispatches ([`Cut`]), by root signature
+    /// (its address, kept alive here), user-data parameter and first offset dword.
+    cut_signatures: Mutex<Vec<CutSignature>>,
 }
+
+/// How a dispatch past the host's groups per dimension runs as several
+/// ([`crate::indirect::dispatch_chunks`]): its programs read no group id, or read it with
+/// the offset at these dwords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    Plain,
+    Offset(binding::GroupOffset),
+}
+
+/// A command signature of cut indirect dispatches: (root signature, its address,
+/// parameter, first dword) and the signature. Records are the group offset then the
+/// counts (24 bytes); a signature with no offset reads the counts alone, from 12 bytes in.
+type CutSignature = (Option<ID3D12RootSignature>, usize, u32, u32, ID3D12CommandSignature);
+
+/// The reason a dispatch past the host's groups per dimension is skipped.
+const TOO_MANY_GROUPS: Skip = Skip::Unsupported("more groups in one dimension than the host runs, under a program that takes no group offset");
 
 impl<O: HostObjects> D3d12Commands<O> {
     pub const fn new(objects: O) -> Self {
@@ -471,7 +491,77 @@ impl<O: HostObjects> D3d12Commands<O> {
             normaliser: OnceLock::new(),
             mesh: None,
             composition: compose::Composition::new(),
+            cut_signatures: Mutex::new(Vec::new()),
         }
+    }
+
+    /// How a dispatch under `state`'s compute pipeline runs when the host must cut it
+    /// ([`Cut`]); `None` when it cannot be cut exactly: a pipeline of the host's own (its
+    /// programs' group ids are not known), or one whose programs read their group id
+    /// with no offset to give.
+    fn cut(&self, state: &State) -> Option<(ID3D12RootSignature, Cut)> {
+        let p = self.objects.pipeline(state.pipeline?).ok()?;
+        let (root, b) = p.root?;
+        if b.mesh {
+            return None;
+        }
+        match b.group_ids() {
+            binding::GroupIds::Unread => Some((root, Cut::Plain)),
+            binding::GroupIds::Offset(o) => Some((root, Cut::Offset(o))),
+            binding::GroupIds::Fixed => None,
+        }
+    }
+
+    /// [`Self::cut`] for an indirect execution of `console` (bound for compute): only a
+    /// dispatch signature that sets nothing else, whose offset dwords one argument sets.
+    fn indirect_cut(&self, bind: Option<Bind>, state: &State, console: &crate::indirect::Signature) -> Option<(ID3D12RootSignature, Cut)> {
+        if bind != Some(Bind::Compute) || console.work() != Some(crate::indirect::WorkKind::Dispatch) {
+            return None;
+        }
+        let (args, _) = console.host_for(false).ok()?;
+        if args != [crate::indirect::HostArgument::Dispatch] {
+            return None;
+        }
+        let (root, cut) = self.cut(state)?;
+        match cut {
+            Cut::Offset(o) if o.consecutive().is_none() => None,
+            c => Some((root, c)),
+        }
+    }
+
+    /// The command signature of cut indirect dispatches under `root` ([`CutSignature`]),
+    /// made the first time; with the bytes to skip in each record.
+    fn cut_signature(&self, device: &ID3D12Device, root: &ID3D12RootSignature, cut: Cut) -> Result<(ID3D12CommandSignature, u64), Skip> {
+        use crate::indirect::HostArgument;
+        let (key, param, first) = match cut {
+            Cut::Plain => (0, 0, 0),
+            Cut::Offset(o) => (root.as_raw() as usize, o.param, o.consecutive().ok_or(TOO_MANY_GROUPS)?),
+        };
+        let mut made = self.cut_signatures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((.., sig)) = made.iter().find(|(_, k, p, f, _)| (*k, *p, *f) == (key, param, first)) {
+            return Ok((sig.clone(), if key == 0 { 12 } else { 0 }));
+        }
+        let (args, with) = match cut {
+            Cut::Plain => (vec![HostArgument::Dispatch], None),
+            Cut::Offset(_) => (vec![HostArgument::Constant { root: param, offset: first, count: 3 }, HostArgument::Dispatch], Some(root)),
+        };
+        let descs: Vec<_> = args.iter().map(|&a| host_argument(a)).collect();
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 24,
+            NumArgumentDescs: descs.len() as u32,
+            pArgumentDescs: descs.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut out: Option<ID3D12CommandSignature> = None;
+        // SAFETY: a description whose arguments outlive the call; the root signature is
+        // the one its executions run under.
+        unsafe { device.CreateCommandSignature(&raw const desc, with, &raw mut out) }.map_err(|e| {
+            tracing::error!(error = %e, "no command signature for cut indirect dispatches");
+            Skip::Unsupported("a command signature for cut indirect dispatches")
+        })?;
+        let sig = out.ok_or(Skip::Unsupported("a command signature for cut indirect dispatches"))?;
+        made.push((with.cloned(), key, param, first, sig.clone()));
+        Ok((sig, if key == 0 { 12 } else { 0 }))
     }
 
     /// Mesh dispatches run, or not, whatever `VCSTORE_MESH_INDIRECT` says (tests).
@@ -1101,10 +1191,10 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                 continue;
             };
             let member = match work.op {
-                Call::ExecuteIndirect { signature, max, args, .. } => o
-                    .command_signature(signature)
-                    .ok()
-                    .and_then(|(_, c)| member(*index, &c, max, args, &work.state)),
+                Call::ExecuteIndirect { signature, max, args, .. } => o.command_signature(signature).ok().and_then(|(_, c)| {
+                    let split = self.indirect_cut(work.bind, &work.state, &c).is_some();
+                    member(*index, &c, max, args, &work.state, split)
+                }),
                 _ => None,
             };
             let records = member.as_ref().and_then(|m| vcs_mem::Span::at(m.args, m.span()));
@@ -1144,8 +1234,9 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
 }
 
 /// The normalise pass's view of an indirect execution of `console` (`max` records from
-/// `args`, under `state`), when its record has its work at a known place.
-fn member(index: usize, console: &crate::indirect::Signature, max: u32, args: u64, state: &State) -> Option<normalise::Member> {
+/// `args`, under `state`), when its record has its work at a known place; `split`: its
+/// dispatches past the host's groups per dimension are cut ([`Cut`]).
+fn member(index: usize, console: &crate::indirect::Signature, max: u32, args: u64, state: &State, split: bool) -> Option<normalise::Member> {
     use crate::indirect::{Argument, WorkKind};
     let work = console.work()?;
     // The indices of the bound index buffer, unless a record sets its own.
@@ -1166,6 +1257,7 @@ fn member(index: usize, console: &crate::indirect::Signature, max: u32, args: u6
         work: console.work_offset()?,
         kind: crate::indirect::job_kind(work),
         elements,
+        split,
     })
 }
 
@@ -1255,13 +1347,35 @@ impl<O: HostObjects> D3d12Commands<O> {
         let shaders = rec.kind != HostKind::Copy;
         match work.op {
             Call::Dispatch { x, y, z } | Call::DispatchX { x, y, z, .. } => {
-                if [x, y, z].iter().any(|&n| n > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
-                    return Err(Skip::Unsupported("more groups in one dimension than the host runs"));
-                }
+                // Past the host's groups in a dimension, the dispatch runs as several, each
+                // told the group it starts at.
+                let cut = if [x, y, z].iter().any(|&n| n > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
+                    Some(self.cut(state).ok_or(TOO_MANY_GROUPS)?.1)
+                } else {
+                    None
+                };
                 self.roots(list, state, Bind::Compute, false, held)?;
                 mark(list, &work.op);
-                // SAFETY: an open list with its compute state set just now.
-                unsafe { list.Dispatch(x, y, z) };
+                match cut {
+                    // SAFETY: an open list with its compute state set just now.
+                    None => unsafe { list.Dispatch(x, y, z) },
+                    Some(cut) => {
+                        let offset = |at: [u32; 3]| {
+                            if let Cut::Offset(o) = cut {
+                                for (d, &w) in o.words.iter().enumerate() {
+                                    // SAFETY: an open list; a dword of the stage's user data.
+                                    unsafe { list.SetComputeRoot32BitConstant(o.param, at[d], w) };
+                                }
+                            }
+                        };
+                        for (at, n) in crate::indirect::dispatch_chunks([x, y, z]) {
+                            offset(at);
+                            // SAFETY: as above, with the piece's offset set.
+                            unsafe { list.Dispatch(n[0], n[1], n[2]) };
+                        }
+                        offset([0; 3]);
+                    }
+                }
             }
             Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => {
                 let x = crate::indirect::direct_mesh(&work.op, self.mesh())?;
@@ -1313,7 +1427,8 @@ impl<O: HostObjects> D3d12Commands<O> {
                 o.locate(args, span).ok_or(Skip::Missing("indirect arguments on the card"))?;
                 // The records as a normalise pass copied them, bounded on the card.
                 let index = crate::encode::recording_index();
-                let member = member(index.unwrap_or(0), &console, max, args, state).ok_or(Skip::Unsupported("an indirect signature of unknown layout"))?;
+                let cut = self.indirect_cut(work.bind, state, &console);
+                let member = member(index.unwrap_or(0), &console, max, args, state, cut.is_some()).ok_or(Skip::Unsupported("an indirect signature of unknown layout"))?;
                 let (a, a_off) = self.normaliser(host)?.records(host, rec, o, index, &member)?;
                 let c = match count {
                     Some(c) => Some(o.locate(c, 4).ok_or(Skip::Missing("indirect count on the card"))?),
@@ -1335,6 +1450,15 @@ impl<O: HostObjects> D3d12Commands<O> {
                     Some(Bind::Compute) => {
                         self.roots(list, state, Bind::Compute, false, held)?;
                         run();
+                        if let Some((root, cut)) = cut {
+                            // The records the pass cut, as several dispatches each, after the
+                            // execution (`normalise::NORMALISE`): as many as its count says.
+                            let (sig, skip) = self.cut_signature(host.device(), &root, cut)?;
+                            let area = a_off + member.cut_at();
+                            // SAFETY: an open list under `root`; the scratch buffer is alive
+                            // until the list has run, in the indirect-argument state.
+                            unsafe { list.ExecuteIndirect(&sig, crate::indirect::SPLIT_MAX, &a, area + 16 + skip, &a, area) };
+                        }
                     }
                     Some(Bind::Graphics) if kind == Some(crate::indirect::WorkKind::DispatchMesh) => {
                         self.graphics(host, list, state, Inputs::Mesh, held, run)?;
