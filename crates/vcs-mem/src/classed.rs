@@ -270,6 +270,10 @@ pub struct MechStats {
     pub submissions: u64,
     /// Bytes copied to the card.
     pub bytes_in: u64,
+    /// Fresh bytes not taken as on the card: their copy, made for a submission on
+    /// another queue, had not passed ([`Mem::submit_on`]). Copied again unless a card
+    /// write in flight or the card's own copy holds them.
+    pub bytes_in_other_queue: u64,
     /// Bytes landed from the card.
     pub bytes_out: u64,
     /// Bytes not copied in because a GPU write was in flight over them.
@@ -370,6 +374,12 @@ pub struct ClassMem<T, C, O> {
     on_card: HashMap<Backing, RangeMap<()>>,
     /// Stagings of submissions in flight, in fence order.
     staged: VecDeque<Arc<Staging>>,
+    /// Bytes a staging still in flight copies, with its submission and that submission's
+    /// queue ([`Mem::submit_on`]); cleared as each staging's fence passes. Fresh bytes
+    /// whose copy is still waiting on another queue are not on the card yet for this one.
+    copies: HashMap<Backing, RangeMap<Copied>>,
+    /// The queue of the submission being taken ([`Mem::submit_on`]).
+    queue: Option<u32>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
     /// Addresses each [`Watcher`] was given by [`written_for`](Self::written_for) and that
@@ -387,6 +397,15 @@ pub struct ClassMem<T, C, O> {
     #[cfg(test)]
     skip_once_more: bool,
 }
+
+/// A copy in flight: the submission that stages it and the queue it runs on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Copied {
+    fence: Fence,
+    queue: u32,
+}
+
+impl Piece for Copied {}
 
 /// The address a physical piece was reached through (for the copy in).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -424,6 +443,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             blocks: BTreeMap::new(),
             on_card: HashMap::new(),
             staged: VecDeque::new(),
+            copies: HashMap::new(),
+            queue: None,
             watched: HashSet::new(),
             seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
@@ -546,6 +567,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     fn remapped(&mut self, span: Span) {
         for s in &mut self.seen {
             s.remove(span);
+        }
+    }
+
+    /// `st`'s copies have run: no longer waiting on their queue.
+    fn copied(&mut self, st: &Staging) {
+        if self.copies.is_empty() {
+            return;
+        }
+        for (to, _) in st.slices() {
+            if let Some(m) = self.copies.get_mut(&to.backing) {
+                m.retain(to.span, |_, c| c.fence != st.fence);
+                if m.is_empty() {
+                    self.copies.remove(&to.backing);
+                }
+            }
         }
     }
 
@@ -1090,8 +1126,30 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         self.stats.kept_on_card += in_flight;
         skip.extend(self.on_card_parts(phys));
+        // Fresh, except where that is a copy still waiting on another queue: two queues are
+        // not ordered, so this submission may run before that copy has (it copies them
+        // again, on its own queue).
+        let mut elsewhere: Vec<Span> = match (self.queue, self.copies.get(&phys.backing)) {
+            (Some(q), Some(m)) => m
+                .overlapping(phys.span)
+                .into_iter()
+                .filter(|(_, c)| c.queue != q)
+                .map(|(s, _)| s)
+                .collect(),
+            _ => Vec::new(),
+        };
         if let Some(m) = self.fresh.get(&phys.backing) {
-            skip.extend(m.overlapping(phys.span).into_iter().map(|(s, ())| s));
+            let fresh = m.overlapping(phys.span).into_iter().map(|(s, ())| s);
+            if elsewhere.is_empty() {
+                skip.extend(fresh);
+            } else {
+                for f in fresh {
+                    let still = crate::span::uncovered(f, &mut elsewhere);
+                    let held: u64 = still.iter().map(|s| s.len()).sum();
+                    self.stats.bytes_in_other_queue += f.len() - held;
+                    skip.extend(still);
+                }
+            }
         }
         for part in crate::span::uncovered(phys.span, &mut skip) {
             let piece = PhysSpan::new(phys.backing, part);
@@ -1651,6 +1709,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.submit_with_unnamed(sub, unnamed)
     }
 
+    fn submit_on(
+        &mut self,
+        queue: Option<u32>,
+        sub: &Submission,
+        unnamed: &[Span],
+    ) -> Result<(), MemError> {
+        self.queue = queue;
+        let r = self.submit_inner(sub, unnamed);
+        self.queue = None;
+        r
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
     }
@@ -2057,6 +2127,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         } else {
             let staging = Arc::new(staging);
             self.card.upload_staged(&staging)?;
+            if let Some(queue) = self.queue {
+                let copied = Copied {
+                    fence: sub.fence,
+                    queue,
+                };
+                for (to, _) in staging.slices() {
+                    self.copies.entry(to.backing).or_default().insert(to.span, copied);
+                }
+            }
             self.stats.staged_live += staging.len() as u64;
             self.staged.push_back(staging);
             self.stats.staged_peak = self.stats.staged_peak.max(self.stats.staged_live);
@@ -2290,6 +2369,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         {
             if let Some(st) = self.staged.pop_front() {
                 self.stats.staged_live -= st.len() as u64;
+                self.copied(&st);
                 // Kept for a later staging once no one else holds it.
                 if let Ok(st) = Arc::try_unwrap(st) {
                     self.buffers.give(st.into_bytes());
@@ -2320,6 +2400,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         });
         // Kept for a later staging once no one else holds them.
         for st in gone {
+            self.copied(&st);
             if let Ok(st) = Arc::try_unwrap(st) {
                 self.buffers.give(st.into_bytes());
             }
@@ -2582,6 +2663,53 @@ mod tests {
         assert_eq!(a, classes_after(merged));
         assert_eq!(a[0], Some(Class::G), "the block the CPU left alone");
         assert_ne!(a[4], Some(Class::G), "the block the CPU just wrote");
+    }
+
+    /// Each submission's copies run on its own queue, and two queues are not ordered: bytes
+    /// fresh by a copy another queue has not run yet are not on the card for this queue's
+    /// submission, which copies them again. A copy on its own queue, or one that passed,
+    /// is enough; a `mem` told no queue copies as before.
+    #[test]
+    fn bytes_another_queues_copy_still_carries_are_copied_again() {
+        let mut m = FakeClassMem::fake(Config::default());
+        let all = s(0x10 * P, 0x11 * P);
+        m.reserve(all).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+        m.set_attrs(
+            all,
+            Attrs {
+                gpu: GpuAccess::Read,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        m.cpu_write(s(0x10 * P, 0x10 * P + 0x100), 1).unwrap();
+        let read = |f: u64| Submission {
+            fence: Fence(f),
+            reads: vec![all],
+            ..Submission::default()
+        };
+        let copied = |m: &mut FakeClassMem, q: Option<u32>, f: u64| {
+            let before = m.stats().bytes_in;
+            m.submit_on(q, &read(f), &[]).unwrap();
+            m.stats().bytes_in - before
+        };
+        assert_eq!(copied(&mut m, Some(0), 1), P, "first use: copied on queue 0");
+        assert_eq!(copied(&mut m, Some(0), 2), 0, "queue 0 runs its own copy first");
+        assert_eq!(copied(&mut m, Some(1), 3), P, "queue 1 may run before queue 0's copy");
+        assert_eq!(m.stats().bytes_in_other_queue, P);
+        assert_eq!(copied(&mut m, Some(1), 4), 0, "queue 1's own copy is ahead of it");
+        // Queue 0's copy passed; queue 1's (fence 3) has not: queue 0 copies again.
+        m.retire_one(Fence(1)).unwrap();
+        m.retire_one(Fence(2)).unwrap();
+        assert_eq!(copied(&mut m, Some(0), 5), P);
+        // Every copy passed: fresh is on the card for every queue.
+        m.retire(Fence(5)).unwrap();
+        assert_eq!(copied(&mut m, Some(1), 6), 0);
+        assert_eq!(copied(&mut m, Some(2), 7), 0);
+        assert_eq!(copied(&mut m, None, 8), 0);
+        assert!(m.copies.is_empty(), "no copy left in flight");
     }
 
     /// `check_every`: a write `mem` saw is staged and checks clean; a write it missed

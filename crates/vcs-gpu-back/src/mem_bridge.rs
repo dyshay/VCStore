@@ -16,6 +16,17 @@ use vcs_mem::{
     CardMemory, CardSubmission, Fence, Label, Mem, MemError, PhysSpan, Span, Staging, Submission,
 };
 
+/// A number for `mem` naming the queue a submission runs on ([`Mem::submit_on`]): its
+/// copies run there, unordered with other queues'.
+fn queue_number(q: vcs_graph::Queue) -> u32 {
+    let kind = match q.kind {
+        vcs_graph::QueueKind::Graphics => 0,
+        vcs_graph::QueueKind::Compute => 1,
+        vcs_graph::QueueKind::Copy => 2,
+    };
+    (kind << 8) | u32::from(q.index)
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -359,7 +370,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             }
         }
         loop {
-            let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
+            let e = match mem.submit_on(memory.queue.map(queue_number), &sub, &unnamed) {
                 Ok(()) => break,
                 Err(e) => e,
             };
@@ -582,6 +593,51 @@ mod tests {
         bridge.passed(3, &[], &|_| 0);
         assert_eq!(bridge.errors(), 0);
         assert_eq!(bridge.mem().stats().unnamed_bytes, 0x1000);
+    }
+
+    /// The bridge tells `mem` each submission's queue: what one queue's submission copied
+    /// is copied again for another queue's until that copy has passed (the two queues are
+    /// not ordered), and not again on the same queue.
+    #[test]
+    fn a_read_on_another_queue_is_staged_again_until_the_first_copy_passed() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mut mem = ClassMem::new(
+            FakeTitle::default(),
+            tap,
+            FakeOs::default(),
+            vcs_mem::Config::default(),
+        );
+        let span = Span::new(0x10_0000, 0x11_0000);
+        mem.reserve(span).unwrap();
+        mem.section_created(1, 0x1_0000).unwrap();
+        mem.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
+        mem.set_attrs(
+            span,
+            Attrs {
+                gpu: GpuAccess::Read,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        let bridge = MemOver::new(mem, taken);
+        let on = |queue| MemUse {
+            reads: vec![Span::new(0x10_0000, 0x10_0100)],
+            queue: Some(queue),
+            ..MemUse::default()
+        };
+        let compute = vcs_graph::Queue {
+            kind: vcs_graph::QueueKind::Compute,
+            index: 0,
+        };
+        assert!(!bridge.submit(1, &on(vcs_graph::Queue::GRAPHICS), &[]).is_empty());
+        assert!(bridge.submit(2, &on(vcs_graph::Queue::GRAPHICS), &[]).is_empty());
+        assert!(!bridge.submit(3, &on(compute), &[]).is_empty(), "graphics' copy may not have run");
+        for seq in 1..=3 {
+            bridge.passed(seq, &[], &|_| 0);
+        }
+        assert!(bridge.submit(4, &on(compute), &[]).is_empty());
+        assert!(bridge.submit(5, &on(vcs_graph::Queue::GRAPHICS), &[]).is_empty());
+        assert_eq!(bridge.errors(), 0);
     }
 
     /// With the device's card, "always copy"'s uploads (one range at a time) reach the

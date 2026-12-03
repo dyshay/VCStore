@@ -424,6 +424,22 @@ pub trait Mem {
         all.writes.extend_from_slice(unnamed);
         self.submit(&all)
     }
+    /// [`submit_unnamed_writes`](Mem::submit_unnamed_writes) for a submission that runs on
+    /// the card's queue `queue` (any number naming it; `None`: not said).
+    ///
+    /// Each submission's copies run on its own queue, ahead of it, and two queues are not
+    /// ordered: bytes another queue's submission copied are on the card only once that
+    /// copy has run, which may be after this submission. By default the queue is not
+    /// used.
+    fn submit_on(
+        &mut self,
+        queue: Option<u32>,
+        submission: &Submission,
+        unnamed: &[Span],
+    ) -> Result<(), MemError> {
+        let _ = queue;
+        self.submit_unnamed_writes(submission, unnamed)
+    }
     /// The card passed `fence` and everything before it (one queue): land what
     /// submissions up to it wrote, data before labels (a title that sees a label may read
     /// the data it guards).
