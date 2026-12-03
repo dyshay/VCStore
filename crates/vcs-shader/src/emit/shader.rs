@@ -159,6 +159,16 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets at a compute
+/// dispatch: what it adds to the group id the host gives along dimension
+/// `dword` (0: X, 1: Y, 2: Z) for the program to see the console's. The
+/// console's command processor takes 32-bit group counts from an indirect
+/// record; the host runs at most 65,535 groups per dimension in one dispatch,
+/// so a larger one runs as several, each told where it starts (0 when it is
+/// not cut). Asked for by every compute program that reads its group id, all
+/// three dwords together and in order (consecutive user-data dwords, which an
+/// indirect command signature sets with one argument).
+pub const USER_GROUP_OFFSET: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

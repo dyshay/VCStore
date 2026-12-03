@@ -45,6 +45,10 @@ pub enum Word {
     ViewBias,
     /// Anything else the parameter does not give (a root view read as data): 0.
     Zero,
+    /// What a compute dispatch adds to the host's group id along dimension `axis` (0:
+    /// X, 1: Y, 2: Z): 0, except while the encoder runs one dispatch as several
+    /// ([`crate::indirect::dispatch_chunks`]).
+    GroupOffset { axis: u8 },
     /// A value this encoder cannot give yet: the work is skipped with this reason.
     Unsupported(&'static str),
 }
@@ -197,6 +201,60 @@ pub struct Binding {
     pub name: String,
 }
 
+/// Where a compute stage takes its group offset ([`Word::GroupOffset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupOffset {
+    /// The host root parameter of the stage's user data.
+    pub param: u32,
+    /// The user-data dword of each axis (X, Y, Z).
+    pub words: [u32; 3],
+}
+
+impl GroupOffset {
+    /// The dword of X when the three are consecutive (one root-constant argument of a
+    /// command signature sets them).
+    #[must_use]
+    pub const fn consecutive(&self) -> Option<u32> {
+        let [x, y, z] = self.words;
+        if y == x + 1 && z == x + 2 { Some(x) } else { None }
+    }
+}
+
+/// How a pipeline's programs see their group id, for a dispatch the host runs as several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupIds {
+    /// No program reads it: the pieces need no offset.
+    Unread,
+    /// Read, with the offset at these dwords.
+    Offset(GroupOffset),
+    /// Read with no offset to give (an axis missing, or no user data): not cut.
+    Fixed,
+}
+
+impl Binding {
+    /// How its programs see their group id ([`GroupIds`]).
+    #[must_use]
+    pub fn group_ids(&self) -> GroupIds {
+        for stage in &self.stages {
+            let mut words = [None; 3];
+            for w in &stage.words {
+                if let Word::GroupOffset { axis } = w.word
+                    && let Some(at) = words.get_mut(usize::from(axis))
+                {
+                    *at = Some(w.index);
+                }
+            }
+            if words.iter().any(Option::is_some) {
+                return match (stage.user, words) {
+                    (Some((param, _)), [Some(x), Some(y), Some(z)]) => GroupIds::Offset(GroupOffset { param, words: [x, y, z] }),
+                    _ => GroupIds::Fixed,
+                };
+            }
+        }
+        GroupIds::Unread
+    }
+}
+
 /// What the user data needs that only the host knows.
 pub trait Values {
     /// The byte offset of descriptor table `handle` in the host's view heap, for programs
@@ -240,7 +298,7 @@ pub fn user_values(stage: &StageBinding, args: &BTreeMap<u32, RootValue>, host: 
                 Some(a) => (host.gpu_address(a)? & 15) as u32,
                 None => 0,
             },
-            Word::Zero => 0,
+            Word::Zero | Word::GroupOffset { .. } => 0,
             Word::Unsupported(what) => return Err(Skip::Unsupported(what)),
         };
         if let Some(slot) = out.get_mut(w.index as usize) {
@@ -288,6 +346,30 @@ mod tests {
 
     fn word(index: u32, slot: u32, dword: u32, word: Word) -> UserWord {
         UserWord { index, slot, dword, word }
+    }
+
+    /// The group offset reads 0 in the user data (a dispatch the host runs whole), and a
+    /// pipeline says where it takes it: nowhere when no program reads its group id, not
+    /// at all when an axis is missing.
+    #[test]
+    fn the_group_offset_is_zero_and_found_by_axis() {
+        let offset = |axes: &[u8]| StageBinding {
+            user: Some((3, 8)),
+            words: std::iter::once(word(0, 0, 0, Word::Constant))
+                .chain(axes.iter().map(|&a| word(5 + u32::from(a), 0, u32::from(a), Word::GroupOffset { axis: a })))
+                .collect(),
+            ..StageBinding::default()
+        };
+        let pipeline = |stage| Binding { stages: vec![stage], rects: false, mesh: false, whole_heap: false, by_address: false, name: String::new() };
+        let args = BTreeMap::from([(0, RootValue::Constants { offset: 0, values: vec![4] })]);
+        assert_eq!(user_values(&offset(&[0, 1, 2]), &args, &Host), Ok(vec![4, 0, 0, 0, 0, 0, 0, 0]));
+        let found = pipeline(offset(&[2, 0, 1])).group_ids();
+        assert_eq!(found, GroupIds::Offset(GroupOffset { param: 3, words: [5, 6, 7] }));
+        let GroupIds::Offset(o) = found else { unreachable!() };
+        assert_eq!(o.consecutive(), Some(5));
+        assert_eq!(GroupOffset { param: 3, words: [5, 7, 6] }.consecutive(), None);
+        assert_eq!(pipeline(offset(&[])).group_ids(), GroupIds::Unread);
+        assert_eq!(pipeline(offset(&[0, 1])).group_ids(), GroupIds::Fixed);
     }
 
     #[test]

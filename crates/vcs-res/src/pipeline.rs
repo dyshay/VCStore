@@ -651,6 +651,9 @@ pub enum WordKind {
     /// The view heap slot of the null view before the views of the host's copies of
     /// title memory by address (`vcs_shader::emit::USER_MEMORY_BASE`).
     MemoryBase,
+    /// What a compute dispatch adds to the host's group id along dimension `axis`
+    /// (`vcs_shader::emit::USER_GROUP_OFFSET`): 0 unless a dispatch is cut.
+    GroupOffset { axis: u8 },
     /// A host value the caller must make and cannot yet: what.
     Host(&'static str),
 }
@@ -670,8 +673,8 @@ pub struct LayoutWord {
 fn word_kind(u: &vcs_shader::emit::UserData) -> WordKind {
     use vcs_shader::RootType;
     use vcs_shader::emit::{
-        USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
-        USER_VIEW_BIAS,
+        USER_DISPATCH_THREADS_X, USER_GROUP_OFFSET, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS,
+        USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     };
     match u.root {
         RootType::Constants => WordKind::Constant,
@@ -682,6 +685,7 @@ fn word_kind(u: &vcs_shader::emit::UserData) -> WordKind {
         RootType::Other(k) if k == USER_ROOT_ADDRESS + 1 => WordKind::RootAddress { high: true },
         RootType::Other(k) if k == USER_VIEW_BIAS => WordKind::ViewBias,
         RootType::Other(k) if k == USER_MEMORY_BASE => WordKind::MemoryBase,
+        RootType::Other(k) if k == USER_GROUP_OFFSET => WordKind::GroupOffset { axis: u.dword.min(2) as u8 },
         RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
             WordKind::Host("the address of a view in a descriptor table")
         }

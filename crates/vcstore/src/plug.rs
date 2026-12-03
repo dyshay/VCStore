@@ -167,6 +167,7 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
             WordKind::ViewBias => Word::ViewBias,
             WordKind::Zero => Word::Zero,
             WordKind::MemoryBase => memory.map_or(Word::Unsupported(vcs_res::OWN_MEMORY_DIRECTORY), |m| Word::Fixed(m.base)),
+            WordKind::GroupOffset { axis } => Word::GroupOffset { axis },
             WordKind::Host(what) => Word::Unsupported(what),
         },
     };

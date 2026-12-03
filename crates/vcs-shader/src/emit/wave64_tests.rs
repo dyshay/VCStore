@@ -914,6 +914,69 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
     }
 }
 
+/// A compute program that reads its group id sees the console's: the host's plus the
+/// group offset of its dispatch (three consecutive user-data dwords, X, Y, Z), so that a
+/// dispatch of more groups than the host runs at once can run as several. Each group
+/// stores its id at its own dword.
+#[test]
+fn a_program_reading_its_group_id_adds_the_dispatch_offset() {
+    let mut native = cross_half_uav_order_program(0, 0, false);
+    let words = [
+        0x7E02_0205, // v_mov_b32 v1, s5 (GroupId.x)
+        0x7E06_0205, // v_mov_b32 v3, s5
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3 (byte offset = group id * 4)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xE070_1000,
+        0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
+        S_ENDPGM,
+    ];
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let offsets: Vec<_> = shader
+        .user_data
+        .iter()
+        .filter(|u| u.root == RootType::Other(super::USER_GROUP_OFFSET))
+        .map(|u| (u.dword, u.index))
+        .collect();
+    assert_eq!(offsets.len(), 3, "the three axes: {offsets:?}");
+    let x = offsets.iter().find(|o| o.0 == 0).expect("X").1;
+    assert_eq!(
+        offsets.iter().map(|o| (o.0, o.1 - x)).collect::<Vec<_>>(),
+        [(0, 0), (1, 1), (2, 2)],
+        "consecutive dwords, in axis order"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    for offset in [0u32, 1000] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[x as usize] = offset;
+        // Y and Z offsets are not read by this program's stores but are given.
+        constants[x as usize + 1] = 7;
+        constants[x as usize + 2] = 9;
+        let result = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(constants))],
+                views: &[View::RawUav(1100)],
+                samplers: &[],
+                groups: [4, 1, 1],
+            })
+            .unwrap();
+        for (i, &word) in result[0].iter().enumerate() {
+            let i = i as u32;
+            let want = if (offset..offset + 4).contains(&i) { i } else { 0 };
+            assert_eq!(word, want, "offset {offset}, dword {i}");
+        }
+    }
+}
+
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.
 fn lowered_with_wave(
     native: &NativeProgram,

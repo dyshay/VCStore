@@ -2528,7 +2528,7 @@ impl<'a> Lower<'a> {
             let original = self.s.entry;
             let width = self.s.threads.expect("compute thread count")[0];
             let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
-            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            let Val::I32(group) = self.group_id(0) else {
                 unreachable!()
             };
             let Val::I32(thread) = self.thread_id(0) else {
@@ -2846,7 +2846,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => return self.group_id(c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
@@ -2963,6 +2963,23 @@ impl<'a> Lower<'a> {
     }
 
     /// A component of a compute thread or group id, read in the entry block.
+    /// Group id component `c` as the console numbers it: in a compute program, the
+    /// host's plus the dispatch's group offset ([`super::USER_GROUP_OFFSET`]: a dispatch
+    /// of more groups than the host runs at once runs as several). The three offset
+    /// dwords are asked for together, so they are consecutive.
+    fn group_id(&mut self, c: u8) -> Val {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, c) else {
+            unreachable!()
+        };
+        if self.x.native.stage != HwStage::Cs {
+            return Val::I32(g);
+        }
+        let offsets: [V; 3] = std::array::from_fn(|d| {
+            self.host_word(RootType::Other(super::shader::USER_GROUP_OFFSET), 0, d as u32)
+        });
+        Val::I32(self.s.m.bin(self.s.entry, Bin::Add, g, offsets[usize::from(c)]))
+    }
+
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
