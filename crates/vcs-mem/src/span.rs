@@ -100,6 +100,40 @@ pub fn merged(spans: &[Span]) -> Vec<Span> {
     out
 }
 
+/// The parts of `span` that no span of `cover` holds, in order. `cover` is sorted in
+/// place; its spans may overlap, touch or reach past `span`.
+///
+/// The same answer as inserting every span of `cover` into a [`RangeMap`] and asking
+/// for its gaps, without building the map: a submission's copy asks this once per range
+/// it reads, against thousands of pieces kept on the card, in flight or fresh.
+///
+/// [`RangeMap`]: crate::range_map::RangeMap
+#[must_use]
+pub fn uncovered(span: Span, cover: &mut [Span]) -> Vec<Span> {
+    cover.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = span.start;
+    for c in cover.iter() {
+        if c.is_empty() || c.end <= at {
+            continue;
+        }
+        if c.start >= span.end {
+            break;
+        }
+        if c.start > at {
+            out.push(Span::new(at, c.start));
+        }
+        at = c.end;
+        if at >= span.end {
+            break;
+        }
+    }
+    if at < span.end {
+        out.push(Span::new(at, span.end));
+    }
+    out
+}
+
 /// The console's physical page: titles allocate and map memory by 64 KiB pages.
 pub const PAGE_64K: u64 = 0x1_0000;
 
@@ -192,6 +226,38 @@ mod tests {
                     m.iter().any(|x| x.contains(one))
                 );
             }
+        }
+    }
+    #[test]
+    fn uncovered_parts_are_the_range_maps_gaps() {
+        let s = Span::new;
+        assert_eq!(uncovered(s(0, 100), &mut []), vec![s(0, 100)]);
+        assert_eq!(
+            uncovered(s(10, 100), &mut [s(50, 60), s(0, 20), s(55, 70), s(70, 80), s(90, 200)]),
+            vec![s(20, 50), s(80, 90)]
+        );
+        assert!(uncovered(s(10, 20), &mut [s(0, 30)]).is_empty());
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..500 {
+            let a = next() % 256;
+            let span = s(a, a + next() % 300);
+            let mut cover: Vec<Span> = (0..next() % 30)
+                .map(|_| {
+                    let a = next() % 600;
+                    s(a, a + next() % 64)
+                })
+                .collect();
+            let mut map: crate::range_map::RangeMap<()> = crate::range_map::RangeMap::new();
+            for &c in &cover {
+                map.insert(c, ());
+            }
+            assert_eq!(uncovered(span, &mut cover), map.gaps(span), "{span:?} {cover:?}");
         }
     }
 }

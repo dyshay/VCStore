@@ -1077,24 +1077,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
     /// a GPU write in flight.
     fn copy_in(&mut self, va: Addr, phys: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
-        let mut skip: RangeMap<()> = RangeMap::new();
+        // What not to copy: in flight, kept on the card, fresh. Its gaps by one sorted
+        // sweep (`uncovered`), not a map built piece by piece: the pieces are thousands
+        // for a range a whole heap's works read.
+        let mut skip: Vec<Span> = Vec::new();
         let mut in_flight = 0;
         if let Some(m) = self.in_flight.get(&phys.backing) {
             for (s, _) in m.overlapping(phys.span) {
                 in_flight += s.len();
-                skip.insert(s, ());
+                skip.push(s);
             }
         }
         self.stats.kept_on_card += in_flight;
-        for s in self.on_card_parts(phys) {
-            skip.insert(s, ());
-        }
+        skip.extend(self.on_card_parts(phys));
         if let Some(m) = self.fresh.get(&phys.backing) {
-            for (s, ()) in m.overlapping(phys.span) {
-                skip.insert(s, ());
-            }
+            skip.extend(m.overlapping(phys.span).into_iter().map(|(s, ())| s));
         }
-        for part in skip.gaps(phys.span) {
+        for part in crate::span::uncovered(phys.span, &mut skip) {
             let piece = PhysSpan::new(phys.backing, part);
             let at = va + (part.start - phys.span.start);
             let t = Instant::now();
