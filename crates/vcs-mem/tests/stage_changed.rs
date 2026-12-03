@@ -265,6 +265,38 @@ fn a_write_the_card_could_not_bring_back_keeps_nothing_fresh() {
     assert_eq!(on_read, off_read);
 }
 
+/// The diagnostic ([`Config::check_every`] with the switch): bytes kept fresh at a retire
+/// are compared with the card's copy then, and a difference is put on the side that made
+/// it. A store into title memory `mem` is not told of (no fault, no write-watch, no
+/// kernel write) counts as the title's; a store into the card's copy after the
+/// submission's copy out counts as the card's.
+#[test]
+fn bytes_kept_fresh_that_differ_are_put_on_the_side_that_changed() {
+    let cfg = Config { check_every: 1 << 40, ..ON };
+    let quiet = s(BUF.start + 3 * P, BUF.start + 3 * P + 0x200);
+    // Nothing unseen: nothing differs.
+    let (mut m, mut o) = pair(cfg, true);
+    submit(&mut m, &mut o, &use_(&[BUF], &[BUF], 1));
+    retire(&mut m, &mut o, 1);
+    let st = m.stats();
+    assert_eq!((st.kept_checked, st.kept_differing_title, st.kept_differing_card), (HALF, 0, 0));
+    // The title's side, unseen.
+    let (mut m, _) = pair(cfg, true);
+    let phys = m.space().resolve(quiet).unwrap()[0].1;
+    m.submit(&use_(&[BUF], &[BUF], 1)).unwrap();
+    m.phys_write(phys, 77);
+    m.retire(Fence(1)).unwrap();
+    let st = m.stats();
+    assert!(st.kept_differing_title > 0x100 && st.kept_differing_card == 0, "{st:?}");
+    // The card's side, after the submission's copy out.
+    let (mut m, _) = pair(cfg, true);
+    m.submit(&use_(&[BUF], &[BUF], 1)).unwrap();
+    m.card_mut().pages.fill(phys, 78);
+    m.retire(Fence(1)).unwrap();
+    let st = m.stats();
+    assert!(st.kept_differing_card > 0x100 && st.kept_differing_title == 0, "{st:?}");
+}
+
 // --- Random runs ----------------------------------------------------------------------------
 
 /// A small generator (no dependency).
@@ -520,5 +552,7 @@ fn the_cards_copy_equals_the_titles_where_it_is_held_fresh() {
         let (a, b) = (on.stats(), off.stats());
         assert!(a.checks > 0);
         assert_eq!(a.check_differing_bytes, b.check_differing_bytes, "seed {seed} {world:?}");
+        assert!(a.kept_checked > 0 || a.kept_fresh == 0);
+        assert_eq!((a.kept_differing_title, a.kept_differing_card), (0, 0), "seed {seed} {world:?}");
     }
 }
