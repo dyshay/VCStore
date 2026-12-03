@@ -74,6 +74,8 @@ Taken from VIctory (GPL-3.0); the source of each file is named in its header.
 
 Every write into title memory goes through `vcs-mem`, with the console's memory types as class hints (command buffers, write-combined GPU-read-only, GPU-uncached fence memory) and caching fixed at reservation. Kernel writes into memory `mem` does not map (the title image's own data, the host's heap) are skipped, not refused. Graphics addresses as the console gives them: the 32-bit window at 2-4 GB (1-4 GB with the legacy flag), the rest above 4 GB up to the page tables' end (159 GB by default).
 
+The title's memory figures (`XMemGetWorkingSetStatistics`, `GlobalMemoryStatusEx`) are its own memory against the console's budget in the advanced configuration (Series X 13,312 MiB, 10 GiB of it GPU-optimal; Series S 8,572 MiB, 8,032 MiB GPU-optimal), less what it handed the system: what it committed through XMem, its physical pages, `XMemAlloc`'s heap blocks and its images, each in the bandwidth class its flags ask for (graphics memory GPU-optimal by default), standard memory past its range spilling into GPU-optimal memory. Our own memory (the card's copies, the host driver's) is not counted. Not yet counted: the title's own `VirtualAlloc`, its Win32 heaps and its thread stacks.
+
 DirectStorage (`dstorage.rs`) unpacks BCPack with tables read from the user's own file (`VCSTORE_BCPACK_TABLES`, else `%LOCALAPPDATA%\vcstore\local\bcpack-tables.bin`), never shipped; without one, BCPack requests fail. Every 5 s, while the title has reads in flight or pending, the log has a `dstorage in the last 5 s` line: reads enqueued, finished, failed and still pending, MiB, and the inflates and unpacks with their total and longest time.
 
 ## Shader translator (RDNA2 to DXIL) (`vcs-shader`)

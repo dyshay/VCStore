@@ -95,19 +95,34 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
         .map(|e| e.path.clone())
 }
 
+/// The `SizeOfImage` of a title image mapped at `base`.
+fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
+    // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
+/// The bases of every title image we know of (the main image and the
+/// title DLLs we mapped, staged ones too), once each.
+pub fn title_image_bases() -> Vec<usize> {
+    let mut bases: Vec<usize> = {
+        let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        paths.iter().map(|e| e.base).chain(main_image()).collect()
+    };
+    bases.sort_unstable();
+    bases.dedup();
+    bases
+}
+
 /// The title image (main image or a title DLL we mapped) that `address`
 /// lies in, by each image's `SizeOfImage`. The host loader does not know
 /// these images, so it cannot answer this itself.
 pub fn image_containing(address: usize) -> Option<usize> {
     let me = std::thread::current().id();
-    let size = |base: usize| -> usize {
-        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
-        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
-        unsafe {
-            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
-            ((nt + 0x50) as *const u32).read_unaligned() as usize
-        }
-    };
+    let size = image_size;
     let bases: Vec<usize> = {
         let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
         paths

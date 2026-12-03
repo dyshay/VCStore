@@ -23,16 +23,14 @@ impl Console {
         }
     }
 
-    /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration; Series S has one range, counted as standard
-    /// (7,776 MiB, the published console-mode figure).
-    // shortcut: later system updates gave Series S titles more (amount not
-    // published here); the title sizes nothing from this figure
-    // (it goes by the device type), so update it if a title does.
+    /// Title memory in bytes: (GPU-optimal, standard), in the advanced
+    /// configuration, which gives the title the most: Series X 10 GiB and
+    /// 3 GiB (13,312 MiB), Series S 8,032 MiB and 540 MiB (8,572 MiB, its
+    /// figure since the system update of March 2024).
     pub const fn title_memory(self) -> (usize, usize) {
         match self {
-            Console::SeriesX => (10 * GIB, 7 * GIB / 2),
-            Console::SeriesS => (0, 7_776 << 20),
+            Console::SeriesX => (10 * GIB, 3 * GIB),
+            Console::SeriesS => (8_032 << 20, 540 << 20),
         }
     }
 

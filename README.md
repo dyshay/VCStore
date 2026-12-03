@@ -43,6 +43,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 - Measure the read-only textures' check on its worker in a longer boot.
 - A boot with the title's own samplers (filters, addressing, anisotropy, LOD, border) in place of the default one: presents/s, and the `samplers:` counts.
 - Verify stencil-plane clears in a debug-layer loading run.
+- A boot with the title's own memory figures (#138): the `the title asks how much memory it uses` line, its use against its 13,312 MiB beside our process's commit.
 - Measure the directory of title memory by address and the heap's table of strides in a boot; then read the fault notes back.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
