@@ -275,6 +275,17 @@ No device loss and no pipeline failure in either. The second boot was closed at 
 (4.9 / 0.2 / 0.1 fps over the run; the first ran 1,200 s, 1.6 / 0.3 / 0.2, so the
 averages are not comparable).
 
+The report now keeps the arguments of three quiet methods, by distinct set (64 sets at
+most). In a 420 s boot reaching the world (run `20261203-215726`, mesh dispatches on,
+3.4 / 0.3 / 0.2 fps):
+
+- Heap selection (0x100): 36,615 calls, one set: the same two heaps every time.
+- Sample mask (0x470): 12,226 calls, four masks: all ones 9,660, upper 16 bits 1,177,
+  lower 16 bits 1,162, none 227. The 1,404 that clear the first sample turn the draws
+  after them off on single-sample targets; the host draws them.
+- Allocator callback (0x48): 11,308 calls, 11 sets of (function, context) from two
+  functions; the host never calls them.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

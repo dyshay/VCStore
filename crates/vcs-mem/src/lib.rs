@@ -79,10 +79,11 @@
 //! - **GPU-only remaps**: the console can change the GPU's page mappings from a queue,
 //!   leaving the CPU's as they are, so the GPU and the CPU may see different pages at one
 //!   address. [`AddressSpace`] is the CPU's view; a GPU view changed in queue order is
-//!   needed before titles that do this can be replayed.
+//!   needed before titles that do this can be replayed. `vcs-gpu-front`'s `events`
+//!   census counts whether a title does it (#175).
 //! - **Labels inside a segment, top-of-pipe writes and clock values**: a label is a
 //!   segment's last write here; values the GPU fills with a timestamp need no landing of
-//!   a title value but must still land.
+//!   a title value but must still land. Counted by the same census.
 //! - **The upload heap and labels landed early**: the upload heap only for ranges the
 //!   census proves unaliased and never CPU-read; label→fence is cut from A.
 //! - **Soft and lazy views** (`use_soft_views`, `use_lazy_views`, `SoftViews`,

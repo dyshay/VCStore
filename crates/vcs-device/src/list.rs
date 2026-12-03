@@ -115,13 +115,21 @@ extern "system" fn allocator_reset(this: This) -> HRESULT {
     S_OK
 }
 
+/// `SetAllocatorCallbackX` (0x48): answered quietly; its two arguments are kept, so the
+/// run's report says whether the title ever registers a callback (a non-zero function)
+/// it may rely on being called.
+extern "system" fn allocator_callback(_: This, function: u64, context: u64) -> HRESULT {
+    object::quiet_with(ALLOCATOR, 0x48 / 8, &[function, context]);
+    S_OK
+}
+
 static ALLOCATOR_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
     f[0] = allocator_query as *const ();
     f[2] = allocator_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = allocator_reset as *const (); // 0x40 Reset
-    f[9] = object::quiet_table::<ALLOCATOR>()[9]; // 0x48 SetAllocatorCallbackX
+    f[9] = allocator_callback as *const (); // 0x48 SetAllocatorCallbackX
     Table(f)
 };
 const _: () = assert!(object::slots(&ALLOCATOR_FUNCTIONS) >= object::console_slots::ALLOCATOR);
@@ -485,9 +493,9 @@ extern "system" fn begin_query(_: This, heap: This, kind: u32, index: u32) {
     crate::query::begin_or_end(heap, kind, index);
 }
 
-/// `EndQuery(heap, type, index)`: nothing for the host yet ([`crate::query`]).
+/// `EndQuery(heap, type, index)`: nothing for the host yet, counted ([`crate::query::end`]).
 extern "system" fn end_query(_: This, heap: This, kind: u32, index: u32) {
-    crate::query::begin_or_end(heap, kind, index);
+    crate::query::end(heap, kind, index);
 }
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: the results as the
@@ -908,10 +916,34 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// Methods with nothing for the host to do: markers, events, hints, debug and
 /// performance state, sample masks, shading rates (not applied yet; 0x3f0 and 0x400 are
 /// the shading rate and its image, as `VIctory` infers them from the title's calls).
-const QUIET: [usize; 24] = [
-    0x58, 0x100, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x258, 0x2a0, 0x300, 0x308, 0x310,
-    0x318, 0x328, 0x330, 0x338, 0x340, 0x348, 0x3f0, 0x400, 0x470,
+const QUIET: [usize; 22] = [
+    0x58, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x258, 0x2a0, 0x300, 0x308, 0x310, 0x318,
+    0x328, 0x330, 0x338, 0x340, 0x348, 0x3f0, 0x400,
 ];
+
+/// The most heaps a heap selection is read for ([`set_heaps`]).
+const HEAPS_READ: u32 = 4;
+
+/// `SetDescriptorHeaps(count, heaps)` (0x100): answered quietly, as the title's tables
+/// name their heap by address. The heaps it names are kept (not where its array lies),
+/// so the run's report says whether the title ever switches heaps.
+extern "system" fn set_heaps(_: This, count: u32, heaps: *const u64) -> HRESULT {
+    let mut args = vec![u64::from(count)];
+    if !heaps.is_null() && count <= HEAPS_READ {
+        // SAFETY: the title's array of `count` heap pointers, as the method takes it.
+        args.extend((0..count as usize).map(|i| unsafe { heaps.add(i).read_unaligned() }));
+    }
+    object::quiet_with(LIST, 0x100 / 8, &args);
+    S_OK
+}
+
+/// The sample mask set as list state (0x470): answered quietly (the host takes the mask
+/// with the pipeline); each mask is kept, so the run's report says whether the title
+/// ever sets one other than all ones.
+extern "system" fn sample_mask(_: This, mask: u32) -> HRESULT {
+    object::quiet_with(LIST, 0x470 / 8, &[u64::from(mask)]);
+    S_OK
+}
 
 const fn list_table() -> [*const (); 160] {
     let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
@@ -920,6 +952,8 @@ const fn list_table() -> [*const (); 160] {
         f[QUIET[i] / 8] = object::quiet_table::<LIST>()[QUIET[i] / 8];
         i += 1;
     }
+    f[0x100 / 8] = set_heaps as *const ();
+    f[0x470 / 8] = sample_mask as *const ();
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[0x38 / 8] = object::parent_device as *const ();
@@ -1041,6 +1075,27 @@ mod tests {
         for offset in [0x3f0, 0x400] {
             assert_eq!(FUNCTIONS.0[offset / 8], object::quiet_table::<LIST>()[offset / 8], "{offset:#x}");
         }
+    }
+
+    /// A heap selection keeps the heaps it names, not where the title's array of them
+    /// lies; a sample mask keeps its mask. Both write nothing to the stream.
+    #[test]
+    fn heap_selections_and_sample_masks_keep_their_arguments() {
+        let l = new_list(0);
+        let first = [0x1111_0000u64, 0x2222_0000];
+        let second = [0x1111_0000u64, 0x2222_0000];
+        call::<extern "system" fn(This, u32, *const u64) -> HRESULT>(l, 0x100)(l, 2, first.as_ptr());
+        call::<extern "system" fn(This, u32, *const u64) -> HRESULT>(l, 0x100)(l, 2, second.as_ptr());
+        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0xffff_ffff);
+        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0x1);
+        assert!(calls_of(l).is_empty());
+        let all = object::unanswered();
+        let of = |what: &str| all.iter().find(|u| u.object == "command list" && u.what.starts_with(what)).unwrap_or_else(|| panic!("{all:?}"));
+        let heaps = of("method 0x100");
+        assert!(heaps.quiet);
+        assert!(heaps.args.contains(&(vec![2, 0x1111_0000, 0x2222_0000], 2)), "one set for two arrays: {:?}", heaps.args);
+        let masks = of("method 0x470");
+        assert!(masks.args.contains(&(vec![0xffff_ffff], 1)) && masks.args.contains(&(vec![1], 1)), "{:?}", masks.args);
     }
 
     fn calls_of(l: This) -> Vec<Call> {
