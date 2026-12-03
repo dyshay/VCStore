@@ -714,7 +714,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.remove(p);
             }
         }
-        let written = self.write_title_parts(over, &buf, parts);
+        // `buf` is the card's whole copy now.
+        let written = self.write_title_parts(None, over, &buf, parts);
         self.buffers.give(buf);
         written?;
         self.ranges.book_mut().note_copy_out_parts(phys.backing, parts, t.elapsed().as_nanos() as u64);
@@ -1462,7 +1463,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.remove(p);
             }
         }
-        let written = self.write_title_parts(fence, over, &buf, parts);
+        let written = self.write_title_parts(Some(fence), over, &buf, parts);
         self.buffers.give(buf);
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
@@ -1477,7 +1478,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// [`write_title`](Self::write_title) of the runs `parts` of `over` (`buf` holds
     /// `over`'s bytes), once per physical byte through the views that show it; the runs
     /// go to the title side together. Every run is tried; the first error is returned.
-    fn write_title_parts(&mut self, fence: Fence, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
+    fn write_title_parts(&mut self, fence: Option<Fence>, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
         let views = self.space.views_of(over);
         let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::with_capacity(parts.len());
         for (va, piece, shown) in shown_once(&views) {
@@ -1542,16 +1543,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Bytes a later write in flight or bytes left on the card cover are left out (the
     /// card's copy there is not `buf`, or will not be).
     ///
-    /// A card whose read-back is not whole (it brought back only the changed bytes: `buf`
-    /// holds nothing between the runs) is asked which bytes equal the title's instead
-    /// ([`CardMemory::same_as`]); the bytes it cannot vouch for are left out.
+    /// `fence` is the landing's submission when `buf` is its read-back (`None`: `buf` is
+    /// the card's whole copy now). A card whose read-back is not whole (it brought back
+    /// only the changed bytes: `buf` holds nothing between the runs) is asked which bytes
+    /// equal the title's instead ([`CardMemory::same_as`]); the bytes it cannot vouch for
+    /// are left out.
     ///
     /// `None` (one insert per run instead) when the sides carry no bytes, no one view
     /// shows all of `over`, the read fails, the gaps are more than [`COMPARE_GAPS`] times
     /// the runs' bytes (the read would cost more than it saves), the parts would be no
     /// fewer than the `runs` merged runs, or the read-back is not whole and the card
     /// cannot tell.
-    fn same_as_card(&mut self, fence: Fence, over: PhysSpan, buf: &[u8], landed: u64, runs: usize) -> Option<Vec<Span>> {
+    fn same_as_card(&mut self, fence: Option<Fence>, over: PhysSpan, buf: &[u8], landed: u64, runs: usize) -> Option<Vec<Span>> {
         const CHUNK: usize = 64;
         let len = over.span.len();
         if buf.len() as u64 != len || len == 0 || len - landed.min(len) > COMPARE_GAPS * landed {
@@ -1575,7 +1578,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for s in self.on_card_parts(over) {
             not.insert(s, ());
         }
-        if !self.card.read_back_is_whole() {
+        if let Some(fence) = fence.filter(|_| !self.card.read_back_is_whole()) {
             let same = self.card.same_as(fence, over, &title)?;
             let mut said: RangeMap<()> = RangeMap::new();
             for s in same {
