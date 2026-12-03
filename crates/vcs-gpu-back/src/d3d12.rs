@@ -332,8 +332,6 @@ unsafe impl Send for D3d12Host {}
 // SAFETY: as above.
 unsafe impl std::marker::Sync for D3d12Host {}
 
-/// Whether the runtime and driver take enhanced barriers.
-#[must_use]
 /// The clock the title is given for its queues: the performance counter. The device
 /// layer reports its frequency as the queues' timestamp frequency, and its reading as
 /// both halves of a clock calibration (GPU and CPU together), so a GPU clock value is a
@@ -350,6 +348,8 @@ pub fn clock_reading(_source: TimeSource) -> u64 {
     n.cast_unsigned()
 }
 
+/// Whether the runtime and driver take enhanced barriers.
+#[must_use]
 pub fn enhanced_barriers(device: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: a feature structure of its size; an older runtime returns an error.
