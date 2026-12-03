@@ -325,11 +325,14 @@ pub enum Watcher {
     Desc = 0,
     /// The back end's fills of the textures the card only reads.
     Fill = 1,
+    /// The same fills' checks before a submission, of the copies that changed lately (their
+    /// worker asks as [`Watcher::Fill`]).
+    Refill = 2,
 }
 
 impl Watcher {
     /// How many there are.
-    pub const COUNT: usize = 2;
+    pub const COUNT: usize = 3;
 }
 
 /// The title's memory, as `hle` and the work graph see it.
