@@ -334,6 +334,22 @@ unsafe impl std::marker::Sync for D3d12Host {}
 
 /// Whether the runtime and driver take enhanced barriers.
 #[must_use]
+/// The clock the title is given for its queues: the performance counter. The device
+/// layer reports its frequency as the queues' timestamp frequency, and its reading as
+/// both halves of a clock calibration (GPU and CPU together), so a GPU clock value is a
+/// reading of it, and so is a system clock value.
+///
+/// Before, a GPU clock label landed the host card's own timestamp: another frequency
+/// and another origin than the ones the title was told, so every GPU time the title
+/// measured from such values was off by a scale factor and an offset (#175).
+#[must_use]
+pub fn clock_reading(_source: TimeSource) -> u64 {
+    let mut n = 0i64;
+    // SAFETY: an out-pointer to a local; the call cannot fail on any supported Windows.
+    let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut n) };
+    n.cast_unsigned()
+}
+
 pub fn enhanced_barriers(device: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: a feature structure of its size; an older runtime returns an error.
@@ -1175,21 +1191,7 @@ impl Host for D3d12Host {
     }
 
     fn clock(&self, source: TimeSource) -> u64 {
-        // The first queue's calibration: its GPU timestamp and the performance counter
-        // read together. Every queue of the device counts at the frequency the HLE gives
-        // the title.
-        let Some(q) = read(&self.queues).first().cloned() else {
-            return 0;
-        };
-        let (mut gpu, mut cpu) = (0u64, 0u64);
-        // SAFETY: two out-pointers to locals.
-        if unsafe { q.queue.GetClockCalibration(&raw mut gpu, &raw mut cpu) }.is_err() {
-            return 0;
-        }
-        match source {
-            TimeSource::Gpu => gpu,
-            TimeSource::System => cpu,
-        }
+        clock_reading(source)
     }
 
     fn queue_fence(&self, queue: HostQueueId) -> HostFenceId {
