@@ -130,7 +130,7 @@ impl Cadence {
         }
         let next = self.next_origin();
         if next > now {
-            return Err(next - now);
+            return Err(next.saturating_sub(now));
         }
         // Late: take the latest one signalled, not each one missed.
         let latest = self.origin_at_or_before(now).unwrap_or(next).max(next);
@@ -191,6 +191,8 @@ fn nanos(n: u128) -> Duration {
 }
 
 #[cfg(test)]
+// Exact times on a fake clock: a subtraction that underflows is a failed test.
+#[allow(clippy::unchecked_time_subtraction)]
 mod tests {
     use super::*;
 

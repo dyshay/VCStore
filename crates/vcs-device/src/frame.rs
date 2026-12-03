@@ -170,9 +170,8 @@ pub extern "system" fn wait(_: This, kind: u32, timeout_ms: u32, _extra: *const 
 /// is signalled (taken), `S_FALSE` at the time-out.
 fn wait_origin(left: &dyn Fn() -> Duration) -> HRESULT {
     loop {
-        let to_origin = match cadence().origin(start().elapsed()) {
-            Ok(_) => return S_OK,
-            Err(d) => d,
+        let Err(to_origin) = cadence().origin(start().elapsed()) else {
+            return S_OK;
         };
         let rest = left();
         if rest.is_zero() {
