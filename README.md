@@ -36,32 +36,10 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 
 Each part in detail: [docs/architecture.md](docs/architecture.md).
 
-**Next:**
+**Next:** the work left is tracked in two plans, each item an issue with its dependencies:
 
-- A boot with frame pacing: presents a second on the loading screen and menu (the
-  title asks for 30), and the boot stall before the intro movie (#116) over repeated boots.
-- Measure the read-only textures' check on its worker in a longer boot.
-- A boot with the title's own samplers (filters, addressing, anisotropy, LOD, border) in place of the default one: presents/s, and the `samplers:` counts.
-- Verify stencil-plane clears in a debug-layer loading run.
-- A boot with the title's own memory figures (#138): the `the title asks how much memory it uses` line, its use against its 13,312 MiB beside our process's commit.
-- Measure the directory of title memory by address and the heap's table of strides in a boot; then read the fault notes back.
-- On the submission path: decode lists off the title's thread, copy
-  stagings with wide stores, split large segments across workers.
-- Texture-region copies (#151): copies into a texture the card only reads land in its
-  host copy only, so a fill after the title writes those bytes replaces them; land them
-  in title memory too. Then the copies still refused by format (96 in the opening), by
-  format pair.
-- Dispatches past 65,535 groups in a dimension now run as several (direct ones, and
-  indirect records the normalise pass cuts): a boot with the 5-second line's count of
-  cut records and the picture they fill.
-- Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
-- Descriptor heap hooks: learn the title's stores into descriptor memory so the heap is never read back (#161).
-- Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
-- A world-loading boot with pipelines loaded from the library: images sampled as when made
-  (no posterized light), and which pipelines are still made on a warm boot (6 in the opening).
-- Indirect execution on the host (command signatures are made; every record is bounded on the card before it runs): a boot that shows the 3D scene with no device hang, the clamp counts by reason, and the signatures refused by reason. Mesh dispatches (indirect ones made safe by a pass on the card, direct ones): a census boot, then one with `VCSTORE_MESH_INDIRECT=1`.
-- Measure `VCSTORE_CARD_DIFF` (writes compared on the card) in the opening sequence.
-- Measure `VCSTORE_CARD_PIECES` (writes hashed by 64 KiB pieces on the card; only changed pieces come back) against it and the copies out, in the opening sequence.
+- [Phase 1 — run everything the title asks, correctly](https://github.com/dyshay/VCStore/issues/176)
+- [Phase 2 — fast memory paths and work out of mem's lock](https://github.com/dyshay/VCStore/issues/167)
 
 ## Build and run
 

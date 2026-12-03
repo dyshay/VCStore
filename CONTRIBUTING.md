@@ -50,3 +50,7 @@ why.
 
 Do not report a security problem in a public issue. Use GitHub's private
 vulnerability reporting for this repository.
+
+## Known limits and next steps
+
+A pull request's known limits, follow-ups and measurements still to make go in an issue (new or existing) linked from the phase plans (#176, #167), not in the README. Say in the pull request which issue holds them.
