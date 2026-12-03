@@ -11,6 +11,9 @@ use crate::encode::{HostCommands, Skip};
 use crate::stream::Call;
 use crate::work::Work;
 
+/// [`HostCommands::kept_on_card`] as a test gives it.
+pub type KeptOnCard = fn(&Work) -> (Vec<u64>, u64);
+
 /// Logs what it is given.
 #[derive(Default)]
 pub struct FakeCommands {
@@ -22,6 +25,8 @@ pub struct FakeCommands {
     pub table_reads: Option<fn(&Work) -> Vec<vcs_mem::Span>>,
     /// What a work's programs write through its descriptor tables ([`HostCommands::table_writes`]).
     pub table_writes: Option<fn(&Work) -> Vec<vcs_mem::Span>>,
+    /// Root read-write views whose writes stay on the card ([`HostCommands::kept_on_card`]).
+    pub kept_on_card: Option<KeptOnCard>,
 }
 
 impl FakeCommands {
@@ -56,6 +61,10 @@ impl HostCommands<FakeHost> for FakeCommands {
 
     fn table_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
         self.table_writes.map_or_else(Vec::new, |f| f(work))
+    }
+
+    fn kept_on_card(&self, work: &Work) -> (Vec<u64>, u64) {
+        self.kept_on_card.map_or_else(|| (Vec::new(), 0), |f| f(work))
     }
 
     fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane]) {

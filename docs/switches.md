@@ -35,6 +35,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## The run (`vcstore`)
 
 - `VCSTORE_CAPTURE_EVERY_S` — off. Save a frame capture every N seconds into the run's `frames\`, at most 200 (`vcstore/src/capture.rs`).
+- `VCSTORE_DIRECTORY_STORES` — off. Measuring: translated stores through the directory of title memory by address note their pages; the host logs them, declares learnt pages written for later such works, and closes GPU read-only pages to stores. In the translation's key (`vcs-shader/src/emit/lower.rs`, `vcstore/src/stores.rs`, `vcs-gpu-back/src/directory.rs`).
 - `VCSTORE_MEM_CHECK_EVERY` — off. Every N submissions, read back what the card holds fresh and compare it with title memory, logging the first difference (`vcstore/src/core.rs`).
 
 ## Memory model, graph and back end

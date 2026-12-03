@@ -511,4 +511,24 @@ pub trait Mem {
         let _ = span;
         None
     }
+
+    /// The parts of `span` that are mapped, in address order (each cut to `span`);
+    /// `None` when this `mem` keeps no address space.
+    fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
+        let _ = span;
+        None
+    }
+
+    /// The attributes the title gave the range holding `at` (`Some(default)` where it
+    /// gave none); `None` when this `mem` keeps no attributes.
+    fn attrs_at(&self, at: Addr) -> Option<Attrs> {
+        let _ = at;
+        None
+    }
+
+    /// The ranges the title made GPU read-only ([`GpuAccess::Read`]), in address order;
+    /// `None` when this `mem` keeps no attributes.
+    fn gpu_read_only(&self) -> Option<Vec<Span>> {
+        None
+    }
 }

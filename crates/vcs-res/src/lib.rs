@@ -102,6 +102,48 @@ pub use pipeline::{
 #[cfg(windows)]
 pub const OWN_PAIR_MISSES: &str = "pair-meeting notes";
 
+/// The name [`LayoutView::own`] gives the directory of title memory by address (the
+/// translation's own root view `SLOT_MEMORY`), and the reason a work is skipped without
+/// one.
+pub const OWN_MEMORY_DIRECTORY: &str = "title memory by address (its directory)";
+
+/// The name [`LayoutView::own`] gives the buffer where translations note pages of title
+/// memory by address that had no copy (the translation's own root view `SLOT_FAULTS`).
+pub const OWN_MEMORY_FAULTS: &str = "fault notes";
+
+/// The name [`LayoutView::own`] gives the bitmap where translations note the pages they
+/// store to through the directory (the translation's own root view `SLOT_WRITTEN`, with
+/// `VCSTORE_DIRECTORY_STORES=1`).
+pub const OWN_MEMORY_WRITTEN: &str = "pages stored to by address";
+
+/// The name [`LayoutView::own`] gives the bitmap where translations note the pages they
+/// load from through the directory (`SLOT_READ`, with `VCSTORE_DIRECTORY_STORES=1`).
+pub const OWN_MEMORY_READ: &str = "pages read by address";
+
+/// The shape of the directory of title memory by address the host keeps for
+/// translated shaders (`vcs_shader::emit::SLOT_MEMORY`): its entries (one per 64 KiB
+/// page of title addresses, two dwords each), the read-only bit of an entry's first
+/// dword, and the dwords of the fault notes.
+pub use vcs_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, WRITTEN_WORDS, directory_stores_on};
+
+/// The name [`LayoutView::own`] gives the heap's table of strides read by programs that
+/// pick buffers from the whole view heap (the translation's own root view
+/// `SLOT_STRIDES`): such a work may read any buffer view of the heap.
+pub const OWN_STRIDES: &str = "the heap's table of strides";
+
+/// The name [`LayoutView::own`] gives the same table read by programs that pick buffers
+/// from descriptor tables (`SLOT_TABLE_STRIDES`).
+pub const OWN_TABLE_STRIDES: &str = "the heap's table of descriptor strides";
+
+// `vcs_desc::strides` keeps the table the translations read: the same shape.
+const _: () = {
+    use vcs_shader::emit as e;
+    assert!(vcs_desc::strides::STRIDE_SLOTS == e::SLOT_STRIDES_COUNT);
+    assert!(vcs_desc::strides::VIEW_STRIDE_BITS == e::VIEW_STRIDE_BITS);
+    assert!(vcs_desc::strides::VIEW_INTEGER == e::VIEW_INTEGER);
+    assert!(vcs_desc::strides::VIEW_SIGNED == e::VIEW_SIGNED);
+};
+
 /// The host address of the buffer where console wave64 programs note the meetings of
 /// their two halves that ran out (the translation's own root view `SLOT_PAIR_MISSES`);
 /// `None` without a host.

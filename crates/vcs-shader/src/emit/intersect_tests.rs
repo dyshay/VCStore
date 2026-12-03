@@ -1149,3 +1149,91 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         eprintln!("one SM 6.6 device ran the case; the other was not available");
     }
 }
+
+/// With `VCSTORE_DIRECTORY_STORES=1`, a store or an atomic through the directory notes
+/// its page in the bitmap of pages stored to (`SLOT_WRITTEN`); a load does not, and
+/// without the switch nothing does. The DXIL validates.
+#[test]
+fn stores_by_address_note_their_page_only_with_the_switch() {
+    let build = |words: &[u32], on: bool| -> HostShader {
+        let mut code_words = words.to_vec();
+        code_words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [64, 1, 1] }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        lower::DIRECTORY_STORES_HERE.set(Some(on));
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lower::DIRECTORY_STORES_HERE.set(None);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        HostShader {
+            ray_queries: Default::default(),
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        }
+    };
+    let load = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC30_8000,
+        0x047D_0002, // global_load_dword v4, v[2:3], off
+    ];
+    let store = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC70_8000,
+        0x007D_0002, // global_store_dword v[2:3], v0, off
+    ];
+    let atomic = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xDCC8_8000,
+        0x007D_0402, // global_atomic_add v[2:3], v4, off
+    ];
+    let notes = |s: &HostShader| s.root_uavs.contains(&super::SLOT_WRITTEN);
+    let reads = |s: &HostShader| s.root_uavs.contains(&super::SLOT_READ);
+    assert!(notes(&build(&store, true)), "a store notes its page");
+    assert!(notes(&build(&atomic, true)), "an atomic notes its page");
+    assert!(!notes(&build(&load, true)), "a load notes no store");
+    assert!(reads(&build(&load, true)), "a load notes its page read");
+    assert!(!reads(&build(&store, true)), "a store notes no read");
+    assert!(!notes(&build(&store, false)) && !reads(&build(&load, false)), "nothing without the switch");
+}

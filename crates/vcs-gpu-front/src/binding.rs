@@ -177,6 +177,8 @@ impl StageBinding {
 }
 
 /// Where a host pipeline takes the title's root arguments.
+// Each flag is an independent fact of the pipeline, read where it matters.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Binding {
     pub stages: Vec<StageBinding>,
@@ -185,6 +187,20 @@ pub struct Binding {
     pub rects: bool,
     /// A mesh pipeline (its draws are mesh dispatches).
     pub mesh: bool,
+    /// Its programs pick buffer views from the whole view heap by an index they compute
+    /// (they read the heap's table of strides): what every buffer view of the heap shows
+    /// is taken as read ([`crate::d3d12::HostObjects::heap_buffers`]).
+    pub whole_heap: bool,
+    /// Its programs store through the directory of title memory by address and note the
+    /// pages they reach (`VCSTORE_DIRECTORY_STORES=1`): the pages learnt so are taken as
+    /// written ([`crate::d3d12::HostObjects::directory_writes`]).
+    pub stores_by_address: bool,
+    /// Its programs load through the directory and note the pages they read
+    /// (`VCSTORE_DIRECTORY_STORES=1`): the pages learnt so, and those its root constants
+    /// name, are taken as read ([`crate::d3d12::HostObjects::directory_reads`]).
+    pub reads_by_address: bool,
+    /// Its programs reach title memory by address (they bind the directory).
+    pub by_address: bool,
     /// Its shaders, for reports (`crate::marker`).
     pub name: String,
 }

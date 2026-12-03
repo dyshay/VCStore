@@ -1390,3 +1390,28 @@ fn each_watcher_is_given_the_writes_since_its_own_last_question() {
     let desc = m.written_for(Watcher::Desc, heap);
     assert!(desc.iter().any(|w| w.start <= page.start && page.end <= w.end), "and still to desc: {desc:?}");
 }
+
+/// A page shared by a render target's bytes left on the card and bytes no view maps (an
+/// allocation smaller than a page, and the gap after it): the page is no-access for the
+/// card-only bytes, and a title write into the gap faults on it. The fault is the page's
+/// guarded block's: answered (its bytes land), never passed on. Before, `mem` answered
+/// only faults on mapped bytes, and the title died on a write into its own gap.
+#[test]
+fn a_fault_in_a_gap_beside_bytes_left_on_the_card_is_answered() {
+    let cfg = Config { lazy_s: true, ..QUIET };
+    let mut m = FakeClassMem::fake(cfg);
+    let page = 0x90 * P;
+    let target = s(page, page + 0x80);
+    let rest = s(page + 0x100, page + 0x1_0000);
+    m.allocate(target, render_target()).unwrap();
+    m.allocate(rest, render_target()).unwrap();
+    for f in 1..=30 {
+        m.submit(&Submission { fence: Fence(f), writes: vec![target], ..Submission::default() }).unwrap();
+        m.retire(Fence(f)).unwrap();
+    }
+    assert!(m.stats().left_on_card > 0, "the target's bytes are left on the card");
+    let gap = page + 0xc0;
+    assert!(m.space().mapping_at(gap).is_none(), "no view maps the gap");
+    assert_eq!(m.fault(gap, true), Ok(true), "the fault in the gap is answered");
+    assert!(m.stats().landed_on_fault > 0, "the block's bytes landed");
+}

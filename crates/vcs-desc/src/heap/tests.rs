@@ -109,6 +109,19 @@ fn layout_regions() {
     assert_eq!(l.ring().len(), 279_102);
     assert_eq!(Layout::new(10, 8), Err(LayoutError::NoRing));
     assert!(Layout::new(10, 7).is_ok());
+    assert!(l.own().is_empty());
+}
+
+#[test]
+fn own_slots_come_off_the_rings_end_and_keep_null_and_guard() {
+    let l = Layout::with_own(Layout::NVIDIA_VIEWS, Layout::DIRECT_DEFAULT, Layout::OWN_DEFAULT).unwrap();
+    assert_eq!(l.null_slot(), 999_999);
+    assert_eq!(l.guard(), 720_896);
+    assert_eq!(l.own(), 999_743..999_999);
+    assert_eq!(l.ring(), 720_897..999_743);
+    // A ring of one slot at least stays.
+    assert!(Layout::with_own(10, 4, 3).is_ok());
+    assert_eq!(Layout::with_own(10, 4, 4), Err(LayoutError::NoRing));
 }
 
 #[test]
@@ -896,4 +909,38 @@ fn a_released_view_copy_leaves_no_direct_slot_naming_it() {
     assert_eq!(w.host.at(1).flatten().map(|m| m.generation), Some(3));
     // Nothing named at an address no slot names.
     assert_eq!(w.heap.views_gone(&[0x1234_0000], &mut |_| false, &mut w.host), (0, 0));
+}
+
+/// The table of strides follows what each host slot holds: a buffer view's stride, 0 for
+/// an image or a null; the direct region's buffer views are listed with a version that
+/// moves when they change, and ring tables' slots get their words too.
+#[test]
+fn strides_and_direct_buffers_follow_the_slots() {
+    let mut w = world(32, 64);
+    w.put(2, buffer(0x9000));
+    w.put(3, image(0xA000));
+    w.check();
+    assert_eq!(w.heap.strides_mut().get(2), 16);
+    assert_eq!(w.heap.strides_mut().get(3), 0);
+    let (v1, list) = w.heap.direct_buffers();
+    assert_eq!(list.collect::<Vec<_>>(), [(0x9000, 64 * 16)]);
+    let given = w.heap.strides_mut().take();
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0].1[2], 16);
+    // Nothing changed: nothing to give, the version stays.
+    w.check();
+    assert!(w.heap.strides_mut().take().is_empty());
+    assert_eq!(w.heap.direct_buffers().0, v1);
+    // The buffer slot made null: its word goes back to 0, the list loses it.
+    w.put(2, [0; 8]);
+    w.check();
+    assert_eq!(w.heap.strides_mut().get(2), 0);
+    let (v2, list) = w.heap.direct_buffers();
+    assert_ne!(v2, v1);
+    assert_eq!(list.count(), 0);
+    // A table past the direct region: its ring slots get the words of its entries.
+    w.put(20, buffer(0xB000));
+    w.check();
+    let Ok(Bound::Ring(at)) = w.table(20, &[Usage::SrvRaw], 1) else { panic!("a ring table") };
+    assert_eq!(w.heap.strides_mut().get(at), 16);
 }

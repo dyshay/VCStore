@@ -24,6 +24,8 @@
 //! - [`ring`]: the ring's runs, freed in order by fence.
 //! - [`samplers`]: the title's samplers on the host's sampler heap (2,048): a direct
 //!   region, a guard, and tables by content; "ran out" is said, never aliased.
+//! - [`strides`]: the heap's table of strides by slot, for shaders that pick buffer views
+//!   by an index they compute.
 //! - [`host`]: the one trait behind which D3D12 sits ([`host::Host`]), and a fake.
 //! - [`d3d12`] (Windows): the heaps on a device and the probe of the view limit.
 //!
@@ -61,6 +63,7 @@ pub mod host;
 pub mod interp;
 pub mod ring;
 pub mod samplers;
+pub mod strides;
 pub mod views;
 
 #[cfg(windows)]
@@ -98,7 +101,7 @@ impl HostHeaps {
     /// If the limit leaves no room for the default direct region and a ring.
     pub fn over(limit: ViewLimit) -> Result<Self, LayoutError> {
         Ok(Self {
-            views: Layout::new(limit.views, Layout::DIRECT_DEFAULT)?,
+            views: Layout::with_own(limit.views, Layout::DIRECT_DEFAULT, Layout::OWN_DEFAULT)?,
             samplers: SamplerLayout::default(),
         })
     }

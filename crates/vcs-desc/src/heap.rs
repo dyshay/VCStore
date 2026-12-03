@@ -4,7 +4,8 @@
 //! |---|---|
 //! | **Direct** `[0, T)` | Slot `i` of the title's bound view heap at its own index `i`, for shaders that index the heap by a computed value |
 //! | **Guard** `T` | A null view: translated shaders clamp an index they compute into the whole heap to `T` |
-//! | **Ring** `(T, null)` | Tables made per submission, freed by fence ([`crate::ring`]) |
+//! | **Ring** `(T, own)` | Tables made per submission, freed by fence ([`crate::ring`]) |
+//! | **Own** `[own, views - 1)` | The host's own views, which it writes itself ([`Layout::own`]: the views of title memory by address) |
 //! | **Null** `views - 1` | A null view: translated shaders read it for any other index at or past it |
 //!
 //! At each submission [`DescHeap::check_at_submission`] reads the slots `mem` says were
@@ -51,6 +52,7 @@ use crate::decode::{IMAGE_BYTES, Invalid, View, decode_view, view_words};
 use crate::host::{Host, HostSlot, Usage};
 use crate::interp::Interpreted;
 use crate::ring::{Fence, Ring, RingError, RunId};
+use crate::strides::Strides;
 
 /// The null `slot` takes when `view`, used as `usage`, cannot be made: one of the kind
 /// its host view would have been ([`crate::views::null_dim`]).
@@ -72,6 +74,8 @@ const READ_CHUNK: u32 = 2048;
 pub struct Layout {
     views: u32,
     direct: u32,
+    /// Slots kept for the host's own views, just below the null slot.
+    own: u32,
 }
 
 /// Why a layout was refused.
@@ -89,12 +93,23 @@ impl Layout {
     /// in use was about 720,000. To be fixed by a census.
     pub const DIRECT_DEFAULT: u32 = 720_896;
 
+    /// Slots the default layouts keep for the host's own views ([`Layout::own`]): a
+    /// null view and one view per host copy of title memory reached by address (one
+    /// per GiB of a window of up to 255 GiB).
+    pub const OWN_DEFAULT: u32 = 256;
+
     /// A heap of `views` views with a direct region of `direct` slots.
     pub fn new(views: u32, direct: u32) -> Result<Self, LayoutError> {
-        if views < 3 || direct > views - 3 {
+        Self::with_own(views, direct, 0)
+    }
+
+    /// A heap of `views` views with a direct region of `direct` slots and `own` slots
+    /// kept for the host's own views, taken from the ring's end.
+    pub fn with_own(views: u32, direct: u32, own: u32) -> Result<Self, LayoutError> {
+        if views < 3 || direct > views - 3 || own > views - 3 - direct {
             return Err(LayoutError::NoRing);
         }
-        Ok(Self { views, direct })
+        Ok(Self { views, direct, own })
     }
 
     /// Views in the visible heap.
@@ -122,10 +137,17 @@ impl Layout {
         self.direct
     }
 
-    /// The ring's slots, between the guard and the null slot.
+    /// The ring's slots, between the guard and the host's own slots.
     #[must_use]
     pub const fn ring(&self) -> Range<u32> {
-        self.direct + 1..self.views - 1
+        self.direct + 1..self.views - 1 - self.own
+    }
+
+    /// The slots kept for the host's own views, which nothing here writes: right below
+    /// the null slot, so translated shaders' clamp to the null slot keeps them reachable.
+    #[must_use]
+    pub const fn own(&self) -> Range<u32> {
+        self.views - 1 - self.own..self.views - 1
     }
 }
 
@@ -290,6 +312,12 @@ pub struct DescHeap {
     writable: BTreeSet<u32>,
     /// Ring slots given out since the start (the age of a run, for reuse).
     slots_given: u64,
+    /// The table of strides by host slot ([`crate::strides`]).
+    strides: Strides,
+    /// The buffer views the direct region holds: slot to (address, bytes).
+    buffers: BTreeMap<u32, (u64, u64)>,
+    /// Moves each time `buffers` changes.
+    buffers_version: u64,
 }
 
 impl DescHeap {
@@ -334,6 +362,9 @@ impl DescHeap {
             counters: Counters::default(),
             writable: BTreeSet::new(),
             slots_given: 0,
+            strides: Strides::new(),
+            buffers: BTreeMap::new(),
+            buffers_version: 0,
         }
     }
 
@@ -545,6 +576,7 @@ impl DescHeap {
                     self.moved.remove(&i);
                     self.index_direct(i, None);
                     host.null(i);
+                    self.placed(i, None);
                     self.counters.gone += 1;
                     nulled += 1;
                 }
@@ -677,6 +709,7 @@ impl DescHeap {
                 self.place_direct(i, decode_view(*w), host);
             } else {
                 host.null(i);
+                self.placed(i, None);
                 self.counters.direct_nulls += 1;
             }
         }
@@ -692,6 +725,7 @@ impl DescHeap {
             Ok(View::Null) | Err(_) => {
                 self.index_direct(i, None);
                 host.null(i);
+                self.placed(i, None);
                 self.counters.direct_nulls += 1;
                 return;
             }
@@ -718,11 +752,45 @@ impl DescHeap {
         let key = ViewKey::of(&view, generation, usage).expect("not null");
         if let Ok(staged) = self.cache.get(&key, &view, host) {
             host.copy(i, staged);
+            self.placed(i, Some(&view));
             self.counters.direct_views += 1;
         } else {
             null_for(host, i, &view, usage);
+            self.placed(i, None);
             self.counters.no_view += 1;
         }
+    }
+
+    /// Host slot `i` now holds `view` (`None`: a null): its word in the table of strides,
+    /// and, in the direct region, the buffer views it lists.
+    fn placed(&mut self, i: u32, view: Option<&View>) {
+        self.strides.set(i, view.map_or(0, crate::strides::word));
+        if i >= self.layout.direct() {
+            return;
+        }
+        let changed = match view {
+            Some(View::Buffer(b)) => {
+                let span = (b.address, b.bytes());
+                self.buffers.insert(i, span) != Some(span)
+            }
+            _ => self.buffers.remove(&i).is_some(),
+        };
+        if changed {
+            self.buffers_version += 1;
+        }
+    }
+
+    /// The table of strides by host slot, to give its changes to the host
+    /// ([`Strides::take`]).
+    pub fn strides_mut(&mut self) -> &mut Strides {
+        &mut self.strides
+    }
+
+    /// The buffer views the direct region holds, as (address, bytes), and a version that
+    /// moves whenever they change: what a shader that picks buffers from the whole heap
+    /// may read.
+    pub fn direct_buffers(&self) -> (u64, impl Iterator<Item = (u64, u64)> + '_) {
+        (self.buffers_version, self.buffers.values().copied())
     }
 
     /// The host slots of the table at `at` in heap `heap`, one entry per `usages`, for
@@ -819,13 +887,16 @@ impl DescHeap {
             let dst = slot + k as u32;
             let (Some(entry), Some(view)) = (entry, view) else {
                 host.null(dst);
+                self.placed(dst, None);
                 continue;
             };
             let staged = self.cache.get(entry, view, host).ok();
             if let Some(staged) = staged {
                 host.copy(dst, staged);
+                self.placed(dst, Some(view));
             } else {
                 null_for(host, dst, view, entry.usage);
+                self.placed(dst, None);
                 self.counters.no_view += 1;
             }
         }

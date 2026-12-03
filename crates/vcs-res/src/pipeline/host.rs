@@ -514,17 +514,19 @@ pub(crate) fn is_ours(slot: u8, uav: bool) -> bool {
 pub(crate) fn own_name(slot: u8, uav: bool) -> Option<&'static str> {
     use vcs_shader::emit::{
         SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TABLE_STRIDES,
-        SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES,
+        SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_ADDRESSES, SLOT_WRITTEN, SLOT_READ,
     };
     Some(match (uav, slot) {
-        (true, SLOT_FAULTS) => "fault notes",
+        (true, SLOT_FAULTS) => crate::OWN_MEMORY_FAULTS,
+        (true, SLOT_WRITTEN) => crate::OWN_MEMORY_WRITTEN,
+        (true, SLOT_READ) => crate::OWN_MEMORY_READ,
         (true, SLOT_SAMPLED) => "sampled-texture notes",
         (true, SLOT_MEET) => "meeting counter",
         (true, SLOT_PAIR_MISSES) => crate::OWN_PAIR_MISSES,
-        (false, SLOT_STRIDES) => "the heap's table of strides",
-        (false, SLOT_TABLE_STRIDES) => "the heap's table of descriptor strides",
+        (false, SLOT_STRIDES) => crate::OWN_STRIDES,
+        (false, SLOT_TABLE_STRIDES) => crate::OWN_TABLE_STRIDES,
         (false, SLOT_VIEW_ADDRESSES) => "the heap's view addresses",
-        (false, SLOT_MEMORY) => "title memory by address (its directory)",
+        (false, SLOT_MEMORY) => crate::OWN_MEMORY_DIRECTORY,
         // (a hardware ray tracing structure)
         (false, s) if (SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&s) => "a ray tracing structure",
         _ => return None,

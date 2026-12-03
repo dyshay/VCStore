@@ -63,6 +63,9 @@ use crate::replay::Harness;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
+/// Bytes of a page of the host's protections (a guard covers whole pages).
+const OS_PAGE_BYTES: u64 = 0x1000;
+
 /// Settings of the mechanisms.
 ///
 /// The three switches below were measured on the replay of a recorded run
@@ -965,7 +968,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// guards do not refuse is the title's own fault.
     pub fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         let Some((va, m)) = self.space.mapping_at(at) else {
-            return Ok(false);
+            // An address no view maps, on a page a view of a guarded block shares (an
+            // allocation smaller than a page, beside the bytes it leaves out): the guard is
+            // the page's, so the fault is the blocks' on that page, answered as theirs.
+            // Passed on, the title died on its own bytes.
+            let page = at & !(OS_PAGE_BYTES - 1);
+            let mut answered = false;
+            for (va, _) in self.space.mapped(Span::new(page, page + OS_PAGE_BYTES)) {
+                if self.space.mapping_at(va.start).is_some() && self.fault(va.start, write)? {
+                    answered = true;
+                }
+            }
+            return Ok(answered);
         };
         let off = m.offset + (at - va.start);
         let key = (m.backing, off / PAGE_64K);
@@ -1918,6 +1932,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn maps(&self, span: Span) -> Option<bool> {
         Some(self.space.resolve(span).is_ok())
+    }
+
+    fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
+        Some(self.space.mapped(span).into_iter().map(|(va, _)| va).collect())
+    }
+
+    fn attrs_at(&self, at: Addr) -> Option<Attrs> {
+        Some(self.attrs.get(at).map_or_else(Attrs::default, |(_, a)| *a))
+    }
+
+    fn gpu_read_only(&self) -> Option<Vec<Span>> {
+        Some(self.attrs.pieces().filter(|(_, a)| a.gpu == crate::iface::GpuAccess::Read).map(|(s, _)| s).collect())
     }
 
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {

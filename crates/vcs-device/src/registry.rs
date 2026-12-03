@@ -138,6 +138,8 @@ pub struct Registry {
     /// ran, at most [`MOVED_KEPT`] (then [`Registry::moved_lost`] counts the rest).
     moved: RwLock<Vec<Span>>,
     moved_lost: std::sync::atomic::AtomicU64,
+    /// Resources added and removed since the start ([`Registry::generation`]).
+    changes: std::sync::atomic::AtomicU64,
 }
 
 /// Spans [`Registry::take_moved`] keeps between two calls: a run that never asks (no
@@ -187,7 +189,14 @@ impl Registry {
         if kind == ResKind::Texture {
             self.moved(span);
         }
+        self.changes.fetch_add(1, Ordering::Release);
         id
+    }
+
+    /// A number that moves whenever a resource is added or removed: what was computed
+    /// from the resources' spans holds while it stays.
+    pub fn generation(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// A texture's span changed hands (added or removed).
@@ -226,6 +235,7 @@ impl Registry {
                 self.moved(info.span);
             }
             write(&self.spans).remove(info.span, id);
+            self.changes.fetch_add(1, Ordering::Release);
         }
     }
 

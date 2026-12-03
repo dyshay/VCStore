@@ -268,6 +268,35 @@ fn what_programs_write_through_tables_reaches_mem_as_unnamed_writes() {
     assert!(submitted.iter().any(|x| x.1.unnamed.contains(&s) && x.1.reads.contains(&s)));
 }
 
+/// A program that reaches title memory by address (the structure builder) keeps on the
+/// card what it writes through its root read-write views, but for its dispatches of a
+/// structure's size, whose small buffer lands; another program's writes land.
+#[test]
+fn a_builders_root_writes_stay_on_the_card_but_its_size_outputs() {
+    use vcs_gpu_front::encode::{KEPT_ON_CARD, is_size_output, landed_unnamed};
+    let large = Span::new(0x100_0000, 0x100_0000 + KEPT_ON_CARD + 1);
+    let small = Span::new(0x200_0000, 0x200_0000 + 8);
+    let other = Span::new(0x300_0000, 0x300_0000 + (1 << 20));
+    let roots = [large.start, small.start];
+    assert_eq!(landed_unnamed(&[large, small, other], &roots, 0), vec![other], "a structure's build: none of its root writes");
+    assert_eq!(landed_unnamed(&[large, small, other], &roots, KEPT_ON_CARD), vec![small, other], "a size output: the small buffer");
+    assert_eq!(landed_unnamed(&[large], &[], 0), vec![large], "another program's land");
+    // The size output: one group, the structure's address then 1..=3 as constants.
+    assert!(is_size_output([1, 1, 1], &[&[0x1234_5000, 0x5, 1, 0]]));
+    assert!(!is_size_output([4, 1, 1], &[&[0x1234_5000, 0x5, 1, 0]]), "more than one group");
+    assert!(!is_size_output([1, 1, 1], &[&[0x1234_5000, 0x5, 7]]), "not what a size output stores");
+    assert!(!is_size_output([1, 1, 1], &[&[0x1234_5000, 0x40, 1]]), "not a title address");
+    // Through the encoder: the run's dispatch keeps its root read-write view on the card.
+    let commands = FakeCommands {
+        kept_on_card: Some(|w| if w.bind.is_some() { (vec![0x20_0000], 0) } else { (Vec::new(), 0) }),
+        ..FakeCommands::default()
+    };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    assert!(submitted.iter().all(|s| !s.1.unnamed.contains(&span(0x20_0000, 0x1000))), "kept on the card");
+}
+
 #[test]
 fn a_work_the_host_cannot_record_declares_its_reads_only() {
     let commands = FakeCommands {

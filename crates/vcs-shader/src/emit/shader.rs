@@ -66,6 +66,18 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// With `VCSTORE_DIRECTORY_STORES=1`: the root UAV `u<SLOT_WRITTEN>` in
+/// [`ROOT_CBV_SPACE`], a bitmap of [`WRITTEN_WORDS`] dwords, one bit per 64 KiB page of
+/// title addresses ([`MEMORY_PAGES`]): set by every store or atomic through the
+/// directory that reaches a copy of a page open to stores. The host reads it to learn
+/// where such stores go.
+pub const SLOT_WRITTEN: u8 = 248;
+/// With `VCSTORE_DIRECTORY_STORES=1`: the root UAV `u<SLOT_READ>`, the same bitmap as
+/// [`SLOT_WRITTEN`] for loads through the directory (whether or not the page has a copy):
+/// the host learns which pages such programs read, to send them to the card.
+pub const SLOT_READ: u8 = 247;
+/// Dwords of the [`SLOT_WRITTEN`] bitmap.
+pub const WRITTEN_WORDS: u32 = MEMORY_PAGES / 32;
 /// With `VCSTORE_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
 /// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
 /// dwords), set by every texture read or sample through a slot picked from

@@ -58,6 +58,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::core::Interface;
 
 use crate::d3d12::{CardSpace, buffer, wait_fence};
+use crate::directory::{D3d12Directory, DirectoryBinding};
+use crate::tables::{D3d12Strides, ReadOnlySource, StrideSource};
 use crate::mem_bridge::lock;
 
 /// Bytes of a tile.
@@ -228,6 +230,19 @@ pub struct CardShared {
     unlanded: AtomicU64,
     remaps_waited: AtomicU64,
     remaps_bounded: AtomicU64,
+    /// The directory of title memory by address ([`crate::directory`]), once attached.
+    directory: Mutex<Option<D3d12Directory>>,
+    /// View buffers made so far, and how many the directory was last brought up to
+    /// (`u64::MAX` once attached, until its first upload).
+    views_made: AtomicU64,
+    directory_seen: AtomicU64,
+    /// The table of strides ([`crate::tables`]), once attached.
+    strides: Mutex<Option<D3d12Strides>>,
+    /// Where the directory's pages closed to stores come from, with
+    /// `VCSTORE_DIRECTORY_STORES=1` ([`crate::directory`]).
+    read_only: Mutex<Option<Arc<dyn ReadOnlySource>>>,
+    /// The card fence value after the host tables' last upload (0: none).
+    tables_done: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; readback pointers are read only after the
@@ -321,6 +336,12 @@ impl CardShared {
             unlanded: AtomicU64::new(0),
             remaps_waited: AtomicU64::new(0),
             remaps_bounded: AtomicU64::new(0),
+            directory: Mutex::new(None),
+            views_made: AtomicU64::new(0),
+            directory_seen: AtomicU64::new(0),
+            strides: Mutex::new(None),
+            read_only: Mutex::new(None),
+            tables_done: AtomicU64::new(0),
         }))
     }
 
@@ -693,7 +714,154 @@ impl CardShared {
             st.pending.entry(va).or_insert(Some(id));
         }
         st.views.insert(k, ViewBuffer { buffer: buffer.clone() });
+        self.views_made.fetch_add(1, Ordering::Release);
         Some(buffer)
+    }
+
+    /// Makes the directory of title memory by address ([`crate::directory`]), its copies'
+    /// views in slots `own` of `heap` (the shader-visible view heap lists are opened
+    /// with), and says where shaders find it. Its entries are sent with the next
+    /// submission's mappings.
+    ///
+    /// # Errors
+    /// If `own` is too short for the window's copies, or its buffers cannot be made.
+    pub fn attach_directory(&self, heap: &ID3D12DescriptorHeap, own: std::ops::Range<u32>) -> Result<DirectoryBinding, String> {
+        let d = D3d12Directory::new(&self.device, self.window, heap, own)?;
+        let b = d.binding();
+        *lock(&self.directory) = Some(d);
+        // Different from any count: the first mapping sends copy 1.
+        self.directory_seen.store(u64::MAX, Ordering::Release);
+        Ok(b)
+    }
+
+    /// Where shaders find the directory of title memory by address, if attached.
+    #[must_use]
+    pub fn directory(&self) -> Option<DirectoryBinding> {
+        lock(&self.directory).as_ref().map(D3d12Directory::binding)
+    }
+
+    /// The directory's entry for title address `addr` as last sent (`None`: no directory).
+    #[must_use]
+    pub fn directory_entry(&self, addr: u64) -> Option<[u32; 2]> {
+        lock(&self.directory).as_ref().map(|d| d.contents().entry(addr))
+    }
+
+    /// The directory's fault notes, for tests.
+    #[cfg(test)]
+    pub(crate) fn directory_faults(&self) -> Option<ID3D12Resource> {
+        lock(&self.directory).as_ref().map(|d| d.faults().clone())
+    }
+
+    /// Whether view buffers were made since the directory was last brought up to date.
+    fn directory_due(&self) -> bool {
+        self.directory_seen.load(Ordering::Acquire) != self.views_made.load(Ordering::Acquire)
+    }
+
+    /// Brings the directory up to the view buffers made (on the card's queue, before the
+    /// signal of `next`). Whether an upload was sent.
+    fn sync_directory(&self, next: u64) -> bool {
+        let mut dir = lock(&self.directory);
+        let made = self.views_made.load(Ordering::Acquire);
+        let Some(d) = dir.as_mut() else {
+            self.directory_seen.store(made, Ordering::Release);
+            return false;
+        };
+        let views: Vec<(u64, ID3D12Resource, u64)> = {
+            let st = lock(&self.state);
+            st.views
+                .iter()
+                .map(|(k, v)| (*k, v.buffer.clone(), VIEW_BYTES.min(self.window.end.saturating_sub(self.window.start + k * VIEW_STEP))))
+                .collect()
+        };
+        self.directory_seen.store(made, Ordering::Release);
+        d.sync((&self.buffer, self.window.len()), &views, &self.queue, &self.fence, next)
+    }
+
+    /// Makes the heap's table of strides on the card, its changes taken from `source` at
+    /// each submission's mapping, and gives its host address (a root read-only view).
+    ///
+    /// # Errors
+    /// If its buffers cannot be made.
+    pub fn attach_strides(&self, source: Arc<dyn StrideSource>) -> Result<u64, String> {
+        let s = D3d12Strides::new(&self.device, source)?;
+        let at = s.address();
+        *lock(&self.strides) = Some(s);
+        Ok(at)
+    }
+
+    /// With `VCSTORE_DIRECTORY_STORES=1`: the directory's pages closed to stores follow
+    /// `source` (taken at each submission's mapping).
+    pub fn attach_read_only(&self, source: Arc<dyn ReadOnlySource>) {
+        *lock(&self.read_only) = Some(source);
+    }
+
+    /// With `VCSTORE_DIRECTORY_STORES=1`: the pages translated stores and loads were seen
+    /// to reach since the last call (page numbers of 64 KiB), from the bitmaps' last copy
+    /// out.
+    #[must_use]
+    pub fn take_noted(&self) -> (Vec<u32>, Vec<u32>) {
+        lock(&self.directory).as_mut().map(|d| d.noted(&self.fence)).unwrap_or_default()
+    }
+
+    /// Whether the address tile of `addr` shows card memory now.
+    #[must_use]
+    pub fn tile_mapped(&self, addr: u64) -> bool {
+        lock(&self.state).va.contains_key(&(addr / TILE))
+    }
+
+    /// With stores noted: the pages closed to stores brought up to date and the bitmap
+    /// copied out when due, on the card's queue before the signal of `next`. Whether
+    /// anything was sent.
+    fn send_stores(&self, next: u64, spans: Option<Vec<Span>>) -> bool {
+        if !vcs_res::directory_stores_on() {
+            return false;
+        }
+        let mut dir = lock(&self.directory);
+        let Some(d) = dir.as_mut() else { return false };
+        let closed = spans.is_some_and(|s| d.set_read_only(&s, &self.queue, &self.fence, next));
+        let copied = d.copy_noted(&self.queue, next);
+        closed || copied
+    }
+
+    /// The ranges closed to stores, if they changed (asked before the card's value is
+    /// held: `mem` may call the card).
+    fn read_only_spans(&self) -> Option<Vec<Span>> {
+        if !vcs_res::directory_stores_on() {
+            return None;
+        }
+        let source = lock(&self.read_only).clone()?;
+        source.read_only()
+    }
+
+    /// The host address of the table of strides, if attached.
+    #[must_use]
+    pub fn strides_address(&self) -> Option<u64> {
+        lock(&self.strides).as_ref().map(D3d12Strides::address)
+    }
+
+    /// The table of strides' changes since the last mapping (empty: none, or no table).
+    fn stride_changes(&self) -> Vec<(u32, Vec<u32>)> {
+        lock(&self.strides).as_ref().map(D3d12Strides::changes).unwrap_or_default()
+    }
+
+    /// Sends what the host tables need (the directory if view buffers were made, the
+    /// strides `changes`) on the card's queue before the signal of `next`. Whether
+    /// anything was sent.
+    fn send_tables(&self, next: u64, changes: &[(u32, Vec<u32>)], closed: Option<Vec<Span>>) -> bool {
+        let dir = self.directory_due() && self.sync_directory(next);
+        let stores = self.send_stores(next, closed);
+        let strides = !changes.is_empty()
+            && lock(&self.strides).as_mut().is_some_and(|s| match s.send(changes, &self.queue, &self.fence, next) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!(%e, "the table of strides was not brought up to date");
+                    false
+                }
+            });
+        if dir || strides || stores {
+            self.tables_done.fetch_max(next, Ordering::AcqRel);
+        }
+        dir || strides || stores
     }
 
     /// The buffer a copy of window bytes from `off` goes through, and the offset in it:
@@ -753,6 +921,9 @@ impl CardSpace for CardShared {
     }
 
     fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)], bounded: bool) {
+        // Asked before the card's value is held: `desc` and `mem` may call the card.
+        let changes = self.stride_changes();
+        let closed = self.read_only_spans();
         // Held over the whole call: the card queue's commands go in the order of their
         // fence values.
         let mut v = lock(&self.value);
@@ -841,6 +1012,13 @@ impl CardSpace for CardShared {
             if slow.iter().any(|(_, t)| t.is_some()) {
                 need = Some(*v);
             }
+        }
+        // The host tables (the directory of title memory by address, the heap's table of
+        // strides): their changes on the card's queue after the mappings, which every
+        // queue waits for below as for mappings.
+        if self.send_tables(*v + 1, &changes, closed) {
+            signal(&mut v);
+            need = Some(*v);
         }
         let mut st = lock(&self.state);
         // The dropped tiles' unmappings are on the card's queue: what is mapped to them
@@ -1223,4 +1401,4 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

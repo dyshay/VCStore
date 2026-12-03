@@ -32,6 +32,8 @@ mod descs;
 mod plug;
 mod runfolder;
 #[cfg(windows)]
+mod stores;
+#[cfg(windows)]
 mod title;
 mod waits;
 #[cfg(windows)]

@@ -358,6 +358,10 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         Some(self.space.resolve(span).is_ok())
     }
 
+    fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
+        Some(self.space.mapped(span).into_iter().map(|(va, _)| va).collect())
+    }
+
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
         self.space.reserve(span)
     }
@@ -953,6 +957,15 @@ mod tests {
         m.retire(Fence(2)).unwrap();
         assert_eq!(cpu_digest(&m, s(A, A + 0x100)), file);
         assert_eq!(m.stats().dropped_by_kernel, 0x100);
+    }
+
+    /// The mapped parts of a span are its views' bytes in it, in order, cut to it.
+    #[test]
+    fn mapped_parts_are_the_views_in_a_span() {
+        let m = two_views();
+        assert_eq!(m.mapped_parts(s(A + 0x100, A + 0x1_0100)), Some(vec![s(A + 0x100, A + 0x1_0000)]));
+        assert_eq!(m.mapped_parts(s(A + 0x1_0000, A + 0x1_0100)), Some(vec![]));
+        assert_eq!(m.maps(s(A, A + 0x1_0000)), Some(true));
     }
 
     #[test]

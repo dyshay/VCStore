@@ -1101,6 +1101,15 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn maps(&self, span: Span) -> Option<bool> {
         self.inner.maps(span)
     }
+    fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
+        self.inner.mapped_parts(span)
+    }
+    fn attrs_at(&self, at: Addr) -> Option<Attrs> {
+        self.inner.attrs_at(at)
+    }
+    fn gpu_read_only(&self) -> Option<Vec<Span>> {
+        self.inner.gpu_read_only()
+    }
 }
 
 #[cfg(test)]

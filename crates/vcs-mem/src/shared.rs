@@ -520,6 +520,15 @@ impl Mem for SharedHandle {
     fn maps(&self, span: Span) -> Option<bool> {
         self.0.with(|m| m.maps(span))
     }
+    fn mapped_parts(&self, span: Span) -> Option<Vec<Span>> {
+        self.0.with(|m| m.mapped_parts(span))
+    }
+    fn attrs_at(&self, at: crate::Addr) -> Option<crate::Attrs> {
+        self.0.with(|m| m.attrs_at(at))
+    }
+    fn gpu_read_only(&self) -> Option<Vec<Span>> {
+        self.0.with(|m| m.gpu_read_only())
+    }
 }
 
 #[cfg(test)]

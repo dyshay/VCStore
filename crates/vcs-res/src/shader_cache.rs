@@ -63,7 +63,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// every switch the translator's source reads (`vcs_shader::emit::switches`,
 /// found by its build script, so a new one cannot be missed) and these too,
 /// for those read outside the translator.
-const KEYED: [&str; 45] = [
+const KEYED: [&str; 46] = [
     "VCSTORE_WAVE_WIDE",
     "VCSTORE_WAVE_DEEP_SKIPS",
     "VCSTORE_WAVE_OWN_BITS",
@@ -99,6 +99,7 @@ const KEYED: [&str; 45] = [
     "VCSTORE_LDS_INIT_HOIST",
     "VCSTORE_HDR_CLAMP",
     "VCSTORE_SAMPLED_MARKS",
+    "VCSTORE_DIRECTORY_STORES",
     "VCSTORE_SAFE_SINGLE_WAVE",
     "VCSTORE_CODE_TABLE_AFTER",
     "VCSTORE_WAVE_FOLDED",
@@ -280,6 +281,7 @@ impl Settings {
         fixed.push(u8::from(vcs_shader::emit::bvh_miss()));
         fixed.push(u8::from(vcs_shader::emit::early_depth()));
         fixed.push(u8::from(vcs_shader::emit::sampled_marks_on()));
+        fixed.push(u8::from(vcs_shader::emit::directory_stores_on()));
         fixed.push(u8::from(vcs_shader::emit::bvh_no_hit()));
         fixed.push(u8::from(vcs_shader::emit::constants_raw()));
         fixed.push(u8::from(vcs_shader::emit::hw_rt_lift()));

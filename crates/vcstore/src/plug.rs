@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use vcs_gpu_back::backend::Inbox;
 use vcs_gpu_back::card::CardShared;
+use vcs_gpu_back::directory::DirectoryBinding;
 use vcs_gpu_back::d3d12::{D3d12Host, D3d12List, D3d12Rec};
 use vcs_gpu_back::pacing::Pacing;
 use vcs_gpu_back::record::EncodeWork;
@@ -93,6 +94,10 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
             card: ctx.and_then(|c| c.card.clone()),
             desc: ctx.and_then(|c| c.desc.clone()),
             device: ctx.map(|c| c.host.device().clone()),
+            mem: ctx.map(|c| Arc::clone(&c.mem)),
+            stores: ctx
+                .filter(|_| vcs_res::directory_stores_on())
+                .and_then(|c| Some(Arc::new(crate::stores::RunLearner::new(c.card.clone()?, Arc::clone(&c.mem))))),
             ..TitleObjects::default()
         };
         let e = FrontEncoder::new(D3d12Commands::new(objects));
@@ -120,6 +125,13 @@ pub struct TitleObjects {
     card: Option<Arc<CardShared>>,
     /// The title's view heaps on the host.
     desc: Option<Arc<crate::descs::DescRun>>,
+    /// The title memory of every buffer view of the direct region, cut to the resources
+    /// holding them, with the versions it was made at (`desc`'s list, the registry's).
+    heap_buffers: Mutex<Option<HeapBuffers>>,
+    /// `mem`, asked which parts of those buffers it maps.
+    mem: Option<Arc<SharedMem>>,
+    /// Where stores through the directory go, learnt (`VCSTORE_DIRECTORY_STORES=1`).
+    stores: Option<Arc<crate::stores::RunLearner>>,
     /// The host device command signatures are made on.
     device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device>,
     /// The host's command signatures, by the title's.
@@ -137,10 +149,16 @@ fn host_signature<T: Clone>(
     table.get(id, || objects.signature(id), make)
 }
 
+/// [`TitleObjects`]' heap buffers: `desc`'s version, the registry's, the spans.
+type HeapBuffers = (u64, u64, Arc<Vec<vcs_mem::Span>>);
+
 /// Where a translated pipeline takes the title's root arguments, from the resource side's
-/// layout of its root signature.
+/// layout of its root signature, with the directory of title memory by address where the
+/// card keeps one (`vcs_gpu_back::directory`; without it, works that need it are skipped).
+/// The table of strides (`vcs_gpu_back::tables`) is bound where the card keeps one, at
+/// `strides`.
 #[must_use]
-pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
+pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, strides: Option<u64>) -> Binding {
     use vcs_res::WordKind;
     let word = |w: &vcs_res::LayoutWord| UserWord {
         index: w.index,
@@ -153,6 +171,7 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
             WordKind::RootAddress { high } => Word::RootAddress { high },
             WordKind::ViewBias => Word::ViewBias,
             WordKind::Zero => Word::Zero,
+            WordKind::MemoryBase => memory.map_or(Word::Unsupported(vcs_res::OWN_MEMORY_DIRECTORY), |m| Word::Fixed(m.base)),
             WordKind::Host(what) => Word::Unsupported(what),
         },
     };
@@ -167,6 +186,11 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
             Some(vcs_res::OWN_PAIR_MISSES) => {
                 vcs_res::pair_misses_address().map_or(ViewUse::Unsupported(vcs_res::OWN_PAIR_MISSES), ViewUse::Ours)
             }
+            Some(what @ vcs_res::OWN_MEMORY_DIRECTORY) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.directory)),
+            Some(what @ vcs_res::OWN_MEMORY_FAULTS) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.faults)),
+            Some(what @ vcs_res::OWN_MEMORY_WRITTEN) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.written)),
+            Some(what @ vcs_res::OWN_MEMORY_READ) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.read)),
+            Some(what @ (vcs_res::OWN_STRIDES | vcs_res::OWN_TABLE_STRIDES)) => strides.map_or(ViewUse::Unsupported(what), ViewUse::Ours),
             Some(what) => ViewUse::Unsupported(what),
         },
     };
@@ -205,6 +229,10 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
             .collect(),
         rects: l.rects,
         mesh: l.mesh,
+        whole_heap: l.stages.iter().flat_map(|s| s.srvs.iter()).any(|v| v.own == Some(vcs_res::OWN_STRIDES)),
+        stores_by_address: l.stages.iter().flat_map(|s| s.uavs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_WRITTEN)),
+        reads_by_address: l.stages.iter().flat_map(|s| s.uavs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_READ)),
+        by_address: l.stages.iter().flat_map(|s| s.srvs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_DIRECTORY)),
         name: l.name.clone(),
     }
 }
@@ -249,7 +277,92 @@ fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
         .collect()
 }
 
+/// The title memory of the buffer views `list` (address, bytes) as a work may read it:
+/// each cut to the title resource that holds its start (none, or no bytes: left out) and
+/// to [`TABLE_VIEW_BYTES`], joined where they touch, then cut to the parts `mem` maps
+/// (`parts`: the mapped parts of a span, in order). `mem` refuses a submission that names
+/// memory it does not map, and a resource's span may hold bytes it does not map (a
+/// placed resource over part of a heap, a released allocation).
+fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::Span>, parts: &mut dyn FnMut(vcs_mem::Span) -> Vec<vcs_mem::Span>) -> Vec<vcs_mem::Span> {
+    let mut spans: Vec<vcs_mem::Span> = list
+        .iter()
+        .filter(|&&(a, bytes)| a != 0 && bytes != 0)
+        .filter_map(|&(a, bytes)| {
+            let r = resource_at(a)?;
+            let end = (a + bytes.min(TABLE_VIEW_BYTES)).min(r.end);
+            (end > a).then(|| vcs_mem::Span::new(a, end))
+        })
+        .collect();
+    spans.sort_unstable_by_key(|s| (s.start, s.end));
+    let mut joined: Vec<vcs_mem::Span> = Vec::with_capacity(spans.len());
+    for s in spans {
+        match joined.last_mut() {
+            Some(l) if s.start <= l.end => l.end = l.end.max(s.end),
+            _ => joined.push(s),
+        }
+    }
+    let mut out: Vec<vcs_mem::Span> = Vec::with_capacity(joined.len());
+    for s in joined {
+        for p in parts(s) {
+            let p = vcs_mem::Span::new(p.start.max(s.start), p.end.min(s.end));
+            if p.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(l) if l.end == p.start => l.end = p.end,
+                _ => out.push(p),
+            }
+        }
+    }
+    out
+}
+
 impl HostObjects for TitleObjects {
+    fn directory_writes(&self) -> Vec<vcs_mem::Span> {
+        self.stores.as_ref().map(|s| s.writes()).unwrap_or_default()
+    }
+
+    fn directory_reads(&self, constants: &[u32]) -> Vec<vcs_mem::Span> {
+        self.stores.as_ref().map(|s| s.reads(constants)).unwrap_or_default()
+    }
+
+    fn declared(&self, spans: &[vcs_mem::Span]) {
+        if let Some(s) = &self.stores {
+            s.declare(spans);
+        }
+    }
+
+    fn heap_buffers(&self) -> Vec<vcs_mem::Span> {
+        let Some(desc) = &self.desc else { return Vec::new() };
+        let registry = &vcs_device::layer().registry;
+        let (version, generation) = (desc.direct_buffers_version(), registry.generation());
+        let Some(mem) = &self.mem else { return Vec::new() };
+        let mut cached = self.heap_buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        // `mem`'s mappings move apart from the heap and the registry: the spans kept are
+        // asked again, under one hold of `mem`, and made again if one is no longer mapped.
+        if let Some((v, g, spans)) = cached.as_ref()
+            && (*v, *g) == (version, generation)
+            && mem.with(|m| spans.iter().all(|&s| m.maps(s) == Some(true)))
+        {
+            return spans.to_vec();
+        }
+        let (version, list) = desc.direct_buffers();
+        // One hold of `mem` for every question.
+        let spans = Arc::new(mem.with(|m| {
+            heap_spans(
+                &list,
+                |a| {
+                    use vcs_gpu_front::Objects;
+                    registry.resource_at(a).map(|(_, r)| r.span)
+                },
+                // A `mem` that keeps no address space refuses nothing as unmapped.
+                &mut |s| m.mapped_parts(s).unwrap_or_else(|| vec![s]),
+            )
+        }));
+        *cached = Some((version, generation, Arc::clone(&spans)));
+        spans.to_vec()
+    }
+
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
         table_buffers_from(at, 1).into_iter().next()
     }
@@ -283,7 +396,8 @@ impl HostObjects for TitleObjects {
         let binding = match bindings.get(&id.0) {
             Some((k, b)) if *k == key => Arc::clone(b),
             _ => {
-                let b = Arc::new(binding_of(&l));
+                let card = self.card.as_ref();
+                let b = Arc::new(binding_of(&l, card.and_then(|c| c.directory()), card.and_then(|c| c.strides_address())));
                 bindings.insert(id.0, (key, Arc::clone(&b)));
                 b
             }
@@ -420,5 +534,63 @@ mod tests {
         let guard = vcs_desc::SamplerLayout::default().guard();
         assert!(vcs_gpu_front::d3d12::OWN_SAMPLERS > guard);
         assert_eq!(vcs_gpu_front::d3d12::OWN_SAMPLERS, vcs_desc::HOST_SAMPLERS);
+    }
+
+    /// What a work that picks buffers from the whole heap is taken to read: each buffer
+    /// view cut to the resource holding it (none: left out), joined where they touch.
+    #[test]
+    fn heap_buffers_are_cut_to_their_resources_and_joined() {
+        use vcs_mem::Span;
+        let resources = [Span::new(0x1000, 0x2000), Span::new(0x2000, 0x2400), Span::new(0x8000, 0x9000)];
+        let at = |a: u64| resources.iter().copied().find(|r| (r.start..r.end).contains(&a));
+        let list = [
+            (0x1800, 0x1000), // runs past its resource: cut at 0x2000
+            (0x2000, 0x100),  // touches the first: joined
+            (0x1000, 0x10),   // inside the first
+            (0x8100, 0x100),
+            (0x5000, 0x100), // no resource: left out
+            (0, 0x100),      // a null address: left out
+        ];
+        let mut all = |s| vec![s];
+        assert_eq!(
+            super::heap_spans(&list, at, &mut all),
+            [Span::new(0x1000, 0x1010), Span::new(0x1800, 0x2100), Span::new(0x8100, 0x8200)]
+        );
+    }
+
+    /// A whole-heap work's views over memory `mem` does not map, and of no bytes, name
+    /// nothing `mem` would refuse: only mapped parts are kept, a zero-length view is
+    /// dropped (it was one byte before).
+    #[test]
+    fn heap_buffers_keep_only_what_mem_maps() {
+        use vcs_mem::Span;
+        let resource = Span::new(0x10_0000, 0x20_0000);
+        let at = |a: u64| (resource.start..resource.end).contains(&a).then_some(resource);
+        // `mem` maps the resource but for two holes (a 2-byte one, as in the run, and a
+        // 4 KiB one).
+        let holes = [Span::new(0x10_fa14, 0x10_fa16), Span::new(0x18_0000, 0x18_1000)];
+        let mapped = |s: Span| holes.iter().all(|h| h.end <= s.start || s.end <= h.start);
+        let mut parts = |s: Span| {
+            let mut out = Vec::new();
+            let mut at = s.start;
+            for h in holes.iter().filter(|h| !mapped(s) && h.start < s.end && h.end > s.start) {
+                out.push(Span::new(at, h.start.max(at)));
+                at = h.end;
+            }
+            out.push(Span::new(at, s.end));
+            out
+        };
+        let list = [
+            (0x10_0000, 0x1_0000),  // over the small hole
+            (0x10_8000, 0x10_0000), // over both, past the resource's end
+            (0x11_0000, 0),         // no bytes: dropped
+            (0x1f_fff0, 0),         // no bytes at the resource's end: dropped
+        ];
+        let spans = super::heap_spans(&list, at, &mut parts);
+        assert_eq!(
+            spans,
+            [Span::new(0x10_0000, 0x10_fa14), Span::new(0x10_fa16, 0x18_0000), Span::new(0x18_1000, 0x20_0000)]
+        );
+        assert!(spans.iter().all(|&s| mapped(s)));
     }
 }

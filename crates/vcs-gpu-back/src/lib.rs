@@ -42,6 +42,8 @@ pub mod capture;
 pub mod card;
 #[cfg(windows)]
 pub mod d3d12;
+#[cfg(windows)]
+pub mod directory;
 pub mod fake;
 pub mod host;
 pub mod labels;
@@ -52,6 +54,8 @@ pub mod present;
 pub mod record;
 #[cfg(windows)]
 pub mod removed;
+#[cfg(windows)]
+pub mod tables;
 pub mod resources;
 pub mod ring;
 pub mod timeline;

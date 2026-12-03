@@ -28,7 +28,7 @@ fn differ_finds_the_runs_that_changed() {
     assert_eq!(differ(&a, &b), vec![(3, 5), (17, 18), (39, 40)]);
 }
 
-fn device() -> Option<ID3D12Device> {
+pub(crate) fn device() -> Option<ID3D12Device> {
     let v = std::env::var("VCSTORE_TEST_DEVICE").ok()?;
     Some(create_device(v.eq_ignore_ascii_case("warp"), true).expect("a device"))
 }
@@ -783,4 +783,68 @@ fn device_a_remap_does_not_wait_past_a_fence_wait_not_met() {
         assert!(Instant::now() < end, "the queue never passed its wait");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Sets bit `page` of the bitmap at `u0`, as a translated store through the directory
+/// notes its page.
+const NOTE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer K : register(b0) { uint page; };
+RWByteAddressBuffer written : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint was;
+    written.InterlockedOr((page >> 5) * 4, 1u << (page & 31), was);
+}
+"#;
+
+/// The bitmap of pages stored to by address is copied out on the card's queue and its
+/// new bits read once (`VCSTORE_DIRECTORY_STORES=1`'s learner).
+#[test]
+fn device_pages_stored_to_by_address_are_copied_out_and_read_once() {
+    let Some(device) = device() else { return };
+    let rig = Rig::new(device);
+    let heap: ID3D12DescriptorHeap =
+        // SAFETY: plain heap creation.
+        unsafe {
+            rig.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("heap");
+    let b = rig.card.attach_directory(&heap, 8..16).expect("directory");
+    let k = kernel(&rig.device, NOTE);
+    let page = ((AT + 0x1_0000) / TILE) as u32;
+    rig.segment(1, &MemUse::default(), &[], |rec| {
+        // SAFETY: an open list; buffers of ours.
+        unsafe {
+            rec.list.SetComputeRootSignature(&k.root);
+            rec.list.SetPipelineState(&k.pso);
+            rec.list.SetComputeRoot32BitConstants(0, 1, [page].as_ptr().cast(), 0);
+            rec.list.SetComputeRootUnorderedAccessView(1, b.written);
+            rec.list.Dispatch(1, 1, 1);
+        }
+    }, || {});
+    let copy_out = || {
+        let next = {
+            let mut v = lock(&rig.card.value);
+            *v += 1;
+            *v
+        };
+        assert!(lock(&rig.card.directory).as_mut().expect("directory").copy_noted(&rig.card.queue, next), "copied out");
+        // SAFETY: the card's queue and fence.
+        unsafe { rig.card.queue.Signal(&rig.card.fence, next) }.expect("signal");
+        assert!(wait_fence(&rig.card.fence, next, Duration::from_secs(10)).expect("wait"));
+    };
+    copy_out();
+    assert_eq!(rig.card.take_noted(), (vec![page], vec![]));
+    // Read once: the next copy out (after its interval) gives nothing new.
+    std::thread::sleep(Duration::from_millis(300));
+    copy_out();
+    assert_eq!(rig.card.take_noted(), (vec![], vec![]));
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
 }

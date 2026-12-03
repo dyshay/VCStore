@@ -179,10 +179,6 @@ pub struct MemOver<M> {
     gaps_said: Mutex<std::collections::HashSet<(u64, u64)>>,
 }
 
-/// Times a submission's ranges are cut down where `mem` maps nothing, before it is given
-/// its fence and labels alone.
-const CUT_TRIES: usize = 4;
-
 /// Ranges cut out of submissions where `mem` maps nothing, and their bytes, since the last
 /// [`take_cuts`].
 static CUTS: AtomicU64 = AtomicU64::new(0);
@@ -358,7 +354,6 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 }
             }
         }
-        let mut tries = 0;
         loop {
             let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
                 Ok(()) => break,
@@ -368,10 +363,11 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             // nothing is placed at): cut out of the submission, which is given again. `mem`
             // checks every range before it changes anything, so the same fence is given
             // again whole.
-            if let MemError::Unmapped(gap) = e
-                && tries < CUT_TRIES
-            {
-                tries += 1;
+            if let MemError::Unmapped(gap) = e {
+                // Every range is cut, however many: each try cuts bytes, so it ends. (A
+                // span past `MOST_PIECES` is left whole to here; with a limit of tries a
+                // span over several holes refused its whole submission, whose writes then
+                // never landed.)
                 // Cut from the merged spans (as the backend gives them), so a range cut out
                 // of many found spans takes one try.
                 if !merge {
@@ -659,6 +655,32 @@ mod tests {
         assert!(places.iter().any(|p| p.span.end == 0x1_0000), "the mapped half staged: {places:?}");
         bridge.passed(1, &[label], &|_| 0);
         assert_eq!(bridge.mem().word(BASE + 0x8000), 0x99);
+    }
+
+    /// A span too long to be looked at piece by piece (past `MOST_PIECES`) over more
+    /// holes than the safety net used to try (four): every hole is cut, nothing refused,
+    /// the label beside it lands. Before, the submission was refused whole and its writes
+    /// never landed.
+    #[test]
+    fn a_long_span_over_many_holes_is_cut_until_it_goes() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mut mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        for k in 1..=6u64 {
+            let at = BASE + k * 0x10_0000;
+            let span = Span::new(at, at + 0x1_0000);
+            mem.reserve(span).unwrap();
+            mem.section_created(1 + k, 0x1_0000).unwrap();
+            mem.map_view(span, 1 + k, 0, Protection::READ_WRITE).unwrap();
+        }
+        let bridge = MemOver::new(mem, taken);
+        let label = WriteLabel::set(BASE + 0x8000, Width::W64, 0x77);
+        let long = Span::new(BASE, BASE + (MOST_PIECES + 1) * PIECE);
+        let used = MemUse { reads: vec![long], ..MemUse::default() };
+        let _ = bridge.submit(1, &used, &[label]);
+        assert_eq!(bridge.errors(), 0, "nothing refused");
+        assert!(bridge.cuts() >= 7, "every hole cut: {}", bridge.cuts());
+        bridge.passed(1, &[label], &|_| 0);
+        assert_eq!(bridge.mem().word(BASE + 0x8000), 0x77, "the label landed");
     }
 
     #[test]

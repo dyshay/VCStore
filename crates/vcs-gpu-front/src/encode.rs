@@ -36,6 +36,35 @@ impl std::fmt::Display for Skip {
     }
 }
 
+/// What a program that reaches title memory by address (the ray-tracing structure
+/// builder) writes through its root read-write views stays on the card, but for its
+/// dispatches of a structure's size ([`is_size_output`]), whose small buffer the title
+/// reads (at most [`KEPT_ON_CARD`] bytes): those land. As the reference does
+/// (`VIctory`'s `victory-gpu/src/memory.rs`, `BACK` and `asks_size`): there, the first
+/// whole run of the builder wrote garbage over the title's objects. Here too: landing
+/// those writes crashed the title in loading, landing none of them did not, and landing
+/// those under 256 KiB still did (boots of 2026-12-03).
+///
+/// shortcut: the title's CPU never sees a structure the builder wrote; a later work that
+/// declares reading it gets the title's bytes uploaded over the card's.
+pub const KEPT_ON_CARD: u64 = 256 << 10;
+
+/// Whether a dispatch is the builder's program of a structure's size: one thread group of
+/// one dispatch (`groups`), and root constants (`constants`, each argument's from its
+/// first dword) that start with the structure's 40-bit address and what to store (1 to
+/// 3: the compacted size and its kin).
+#[must_use]
+pub fn is_size_output(groups: [u32; 3], constants: &[&[u32]]) -> bool {
+    groups == [1, 1, 1] && constants.iter().any(|c| matches!(**c, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi)))
+}
+
+/// The unnamed writes of `unnamed` that land: all but those over a root read-write view
+/// at one of `card_only`, unless the buffer is at most `limit` bytes.
+#[must_use]
+pub fn landed_unnamed(unnamed: &[vcs_mem::Span], card_only: &[u64], limit: u64) -> Vec<vcs_mem::Span> {
+    unnamed.iter().copied().filter(|s| !(card_only.contains(&s.start) && s.len() > limit)).collect()
+}
+
 /// Records works on a host.
 pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// Records `work`, whose sub-resources are already in the states `accesses` name.
@@ -60,6 +89,32 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// descriptor-table entries its programs write through. They are unnamed writes
     /// (landed in full). Default: none.
     fn table_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
+
+    /// A recorded work declared it may write `spans` (its named and unnamed writes).
+    /// Default: nothing.
+    fn declared(&self, _spans: &[vcs_mem::Span]) {}
+
+    /// Title memory `work`'s programs were seen to store to through the directory of
+    /// title memory by address (learnt, not named): read and written unnamed, so `mem`
+    /// lands it by its difference. Default: none.
+    fn directory_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
+
+    /// The title addresses of `work`'s root read-write views whose writes stay on the card,
+    /// and the largest buffer among them whose writes land all the same (0: none): those
+    /// of a program that reaches title memory by address ([`KEPT_ON_CARD`]). Default:
+    /// none.
+    fn kept_on_card(&self, _work: &Work) -> (Vec<u64>, u64) {
+        (Vec::new(), 0)
+    }
+
+    /// Title memory `work`'s programs may load through the directory of title memory by
+    /// address (learnt, or named by its root constants): read, so it is on the card.
+    /// Default: none.
+    fn directory_reads(&self, _work: &Work) -> Vec<vcs_mem::Span> {
         Vec::new()
     }
 
@@ -278,8 +333,14 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         match recorded {
             Ok(()) => {
                 self.stats.recorded(&w.op);
+                // What it may load by address, learnt: only for a work that runs (a skipped
+                // one reads nothing, and declaring guesses changes how `mem` treats them).
+                memory.reads.extend(self.commands.directory_reads(&w));
                 memory.writes.extend_from_slice(&w.memory.writes);
-                memory.unnamed.extend_from_slice(&w.memory.unnamed);
+                // The writes over root read-write views of a program that reaches memory by
+                // address stay on the card, but for its size outputs ([`KEPT_ON_CARD`]).
+                let (card_only, limit) = self.commands.kept_on_card(&w);
+                memory.unnamed.extend(landed_unnamed(&w.memory.unnamed, &card_only, limit));
                 let written = self.commands.table_writes(&w);
                 if traced || vcs_mem::traced::hits_any(&written) {
                     tracing::info!(
@@ -291,7 +352,13 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                     );
                 }
                 memory.reads.extend_from_slice(&written);
+                self.commands.declared(&w.memory.writes);
+                self.commands.declared(&w.memory.unnamed);
+                self.commands.declared(&written);
                 memory.unnamed.extend(written);
+                let learnt = self.commands.directory_writes(&w);
+                memory.reads.extend_from_slice(&learnt);
+                memory.unnamed.extend(learnt);
             }
             Err(skip)
                 if traced

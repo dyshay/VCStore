@@ -648,6 +648,9 @@ pub enum WordKind {
     ViewBias,
     /// Nothing the slot gives: 0.
     Zero,
+    /// The view heap slot of the null view before the views of the host's copies of
+    /// title memory by address (`vcs_shader::emit::USER_MEMORY_BASE`).
+    MemoryBase,
     /// A host value the caller must make and cannot yet: what.
     Host(&'static str),
 }
@@ -678,7 +681,7 @@ fn word_kind(u: &vcs_shader::emit::UserData) -> WordKind {
         RootType::Other(k) if k == USER_ROOT_ADDRESS => WordKind::RootAddress { high: false },
         RootType::Other(k) if k == USER_ROOT_ADDRESS + 1 => WordKind::RootAddress { high: true },
         RootType::Other(k) if k == USER_VIEW_BIAS => WordKind::ViewBias,
-        RootType::Other(k) if k == USER_MEMORY_BASE => WordKind::Host("title memory by address (its directory)"),
+        RootType::Other(k) if k == USER_MEMORY_BASE => WordKind::MemoryBase,
         RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => {
             WordKind::Host("the address of a view in a descriptor table")
         }

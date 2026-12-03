@@ -424,6 +424,27 @@ impl DescRun {
         self.sampler_visible.clone()
     }
 
+    /// The buffer views the direct region holds, as (address, bytes), with the version
+    /// of that list (`vcs_desc::DescHeap::direct_buffers`).
+    #[must_use]
+    pub fn direct_buffers(&self) -> (u64, Vec<(u64, u64)>) {
+        let inner = lock(&self.inner);
+        let (v, list) = inner.heap.direct_buffers();
+        (v, list.collect())
+    }
+
+    /// The version of [`DescRun::direct_buffers`]' list.
+    #[must_use]
+    pub fn direct_buffers_version(&self) -> u64 {
+        lock(&self.inner).heap.direct_buffers().0
+    }
+
+    /// The slots of that heap kept for the host's own views (`vcs_desc::Layout::own`).
+    #[must_use]
+    pub fn own_slots(&self) -> std::ops::Range<u32> {
+        self.layout.own()
+    }
+
     /// The byte offset, in the host's view heap, of descriptor table `handle` read and
     /// written as `ask` says: in the title's order when it lies in the direct region
     /// (and, if its length is known, ends there), else a table made in the ring, whose
@@ -932,6 +953,15 @@ impl<B: MemBridge> MemBridge for DescBridge<B> {
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         self.inner.passed(seq, labels, clock);
+    }
+}
+
+/// The heap's table of strides (`vcs_desc::strides`) as the card's upload takes it.
+impl vcs_gpu_back::tables::StrideSource for DescRun {
+    fn take_strides(&self) -> Vec<(u32, Vec<u32>)> {
+        let mut inner = lock(&self.inner);
+        let strides = inner.heap.strides_mut();
+        if strides.changed() { strides.take() } else { Vec::new() }
     }
 }
 
