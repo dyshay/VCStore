@@ -468,6 +468,8 @@ pub struct D3d12Commands<O> {
     /// The command signatures of cut indirect dispatches ([`Cut`]), by root signature
     /// (its address, kept alive here), user-data parameter and first offset dword.
     cut_signatures: Mutex<Vec<CutSignature>>,
+    /// Whether the host takes depth bounds (`D3D12_OPTIONS2`), asked once.
+    depth_bounds: OnceLock<bool>,
 }
 
 /// How a dispatch past the host's groups per dimension runs as several
@@ -498,7 +500,26 @@ impl<O: HostObjects> D3d12Commands<O> {
             mesh: None,
             composition: compose::Composition::new(),
             cut_signatures: Mutex::new(Vec::new()),
+            depth_bounds: OnceLock::new(),
         }
+    }
+
+    /// Whether the host's device takes depth bounds; without them `OMSetDepthBounds` is
+    /// not called (the pipelines are then made without the test, see `vcs-res`).
+    fn depth_bounds(&self, host: &D3d12Host) -> bool {
+        *self.depth_bounds.get_or_init(|| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+            // SAFETY: the structure the feature asks for, of its own size.
+            let ok = unsafe {
+                host.device().CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    std::ptr::from_mut(&mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS2>() as u32,
+                )
+            }
+            .is_ok();
+            ok && o.DepthBoundsTestSupported.as_bool()
+        })
     }
 
     /// How a dispatch under `state`'s compute pipeline runs when the host must cut it
@@ -953,6 +974,15 @@ impl<O: HostObjects> D3d12Commands<O> {
             }
             list.OMSetStencilRef(state.stencil_ref);
             list.OMSetBlendFactor(Some(&state.blend));
+            // The bounds count only under a depth target, where every draw sets them: a
+            // draw without one leaves the list's bounds to the next that has one.
+            if depth.is_some()
+                && self.depth_bounds(host)
+                && let Ok(l1) = list.cast::<ID3D12GraphicsCommandList1>()
+            {
+                let [min, max] = state.depth_bounds;
+                l1.OMSetDepthBounds(min, max);
+            }
             list.OMSetRenderTargets(
                 colors.len() as u32,
                 (!colors.is_empty()).then_some(colors.as_ptr()),

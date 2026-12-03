@@ -154,6 +154,9 @@ pub enum Call {
     SetScissors(Vec<Scissor>),
     SetStencilRef(u32),
     SetBlendFactor([f32; 4]),
+    /// The depth bounds, min then max: the draws of a pipeline that enables the depth
+    /// bounds test pass only where the depth already stored lies within them.
+    SetDepthBounds([f32; 2]),
     Draw {
         vertices: u32,
         instances: u32,
@@ -304,6 +307,7 @@ pub mod op {
     pub const SET_SCISSORS: u16 = 9;
     pub const SET_STENCIL_REF: u16 = 10;
     pub const SET_BLEND_FACTOR: u16 = 11;
+    pub const SET_DEPTH_BOUNDS: u16 = 12;
     pub const DRAW: u16 = 20;
     pub const DRAW_INDEXED: u16 = 21;
     pub const DISPATCH: u16 = 22;
@@ -496,6 +500,10 @@ pub fn put(stream: &mut Vec<u32>, call: &Call) {
                 p.f32(*v);
             }
             op::SET_BLEND_FACTOR
+        }
+        Call::SetDepthBounds([min, max]) => {
+            p.f32(*min).f32(*max);
+            op::SET_DEPTH_BOUNDS
         }
         Call::Draw {
             vertices,
@@ -795,6 +803,7 @@ fn decode_one(code: u16, body: &[u32]) -> Result<Option<Call>, Short> {
         }
         op::SET_STENCIL_REF => Call::SetStencilRef(t.u32()?),
         op::SET_BLEND_FACTOR => Call::SetBlendFactor([t.f32()?, t.f32()?, t.f32()?, t.f32()?]),
+        op::SET_DEPTH_BOUNDS => Call::SetDepthBounds([t.f32()?, t.f32()?]),
         op::DRAW => Call::Draw {
             vertices: t.u32()?,
             instances: t.u32()?,
@@ -1017,6 +1026,7 @@ mod tests {
             }]),
             Call::SetStencilRef(3),
             Call::SetBlendFactor([0.5, 0.25, 1.0, 0.0]),
+            Call::SetDepthBounds([0.25, 0.75]),
             Call::Draw {
                 vertices: 3,
                 instances: 1,

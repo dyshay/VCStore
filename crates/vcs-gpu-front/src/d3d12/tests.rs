@@ -9,7 +9,7 @@ use vcs_gpu_back::{Host, HostKind, HostQueueId, ResKind};
 use vcs_graph::{ResourceId, Subresource};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 
 use super::*;
@@ -1235,6 +1235,132 @@ fn a_draw_fills_its_render_target() {
     let pixels = read_texture(&rig, &rt, 16, 16);
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255]);
+}
+
+/// The pipeline-state stream of [`a_draw_passes_only_within_its_depth_bounds`]: [`VS`]
+/// into one RGBA8 target over a D32 depth target, the depth test off and the depth
+/// bounds test on.
+#[repr(C)]
+struct BoundsStream {
+    root: Sub<*mut std::ffi::c_void>,
+    vs: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+/// A depth target the host's depth views accept: D32, depth-stencil only.
+fn depth_texture(device: &ID3D12Device, w: u32, h: u32) -> ID3D12Resource {
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(w),
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation.
+    unsafe {
+        device.CreateCommittedResource(&raw const props, D3D12_HEAP_FLAG_NONE, &raw const desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &raw mut out)
+    }
+    .expect("depth target");
+    out.expect("depth target")
+}
+
+/// A full-screen draw under a pipeline with the depth bounds test, over a depth target
+/// holding 0.5: with bounds that leave 0.5 out the target is untouched; with bounds that
+/// hold it, the draw fills it. The bounds are list state the draw's work carries.
+#[test]
+fn a_draw_passes_only_within_its_depth_bounds() {
+    let Some((device, _one)) = device() else { return };
+    let mut o2 = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+    // SAFETY: a query into a struct of the size given.
+    let ok = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, std::ptr::from_mut(&mut o2).cast(), size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS2>() as u32)
+    }
+    .is_ok();
+    if !ok || !o2.DepthBoundsTestSupported.as_bool() {
+        eprintln!("no depth bounds test on this device; skipped");
+        return;
+    }
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let vs = compile(VS, "vs", "vs_5_1");
+    let ps = compile(VS, "ps", "ps_5_1");
+    // SAFETY: the shader's own root signature.
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &vs) }.expect("root");
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let raster = D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() };
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let depth = D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: false.into(), DepthBoundsTestEnable: true.into(), ..Default::default() };
+    let mut stream = BoundsStream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, bytecode(&vs)),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(&ps)),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<BoundsStream>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+    };
+    let d2: ID3D12Device2 = device.cast().expect("device 2");
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    let pipeline: ID3D12PipelineState = unsafe { d2.CreatePipelineState(&raw const desc) }.expect("pipeline");
+    let commands = D3d12Commands::new(Objects { memory, root: Some(root), pipeline: Some(pipeline), binding: None });
+    let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
+    let ds = depth_texture(&device, 16, 16);
+    rig.host.register(ResourceId(3), &rt, ResKind::Texture);
+    rig.host.register(ResourceId(4), &ds, ResKind::Texture);
+    let view = TargetView { sub: Subresource::new(3, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    let dview = TargetView { sub: Subresource::new(4, 0), format: 0 };
+    let rec = |w: Work| rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+    rec(work(None, State::default(), Call::ClearTarget { view, color: [0.0; 4] }));
+    rec(work(None, State::default(), Call::ClearDepth { view: dview, flags: crate::stream::CLEAR_DEPTH, depth: 0.5, stencil: 0 }));
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Graphics, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot {
+            bind: Bind::Graphics,
+            slot: 0,
+            value: RootValue::Constants { offset: 0, values: [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits).to_vec() },
+        },
+        Call::SetTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32),
+        Call::SetTargets { colors: vec![view], depth: Some(DepthView { view: dview, read_only: false }) },
+        Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+        Call::SetDepthBounds([0.6, 1.0]),
+    ] {
+        state.apply(&c);
+    }
+    let draw = Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 };
+    rec(work(Some(Bind::Graphics), state.clone(), draw.clone()));
+    let pixels = read_texture(&rig, &rt, 16, 16);
+    assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 0, 0, 0], "a depth of 0.5 outside [0.6, 1] is not drawn");
+    state.apply(&Call::SetDepthBounds([0.4, 0.6]));
+    rec(work(Some(Bind::Graphics), state, draw));
+    let pixels = read_texture(&rig, &rt, 16, 16);
+    assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255], "a depth of 0.5 inside [0.4, 0.6] is drawn");
 }
 
 const CBV_TO_UAV: &str = r#"
