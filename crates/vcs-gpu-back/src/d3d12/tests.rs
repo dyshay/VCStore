@@ -448,17 +448,24 @@ fn device_presents_on_a_window() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
-/// Timestamp labels read the host's clocks: the GPU timestamp counter moves forward, and
-/// a high-priority compute queue is made as one.
+/// Timestamp labels read the clock the title is given (the performance counter, between
+/// two readings of it taken around them), and it moves; a high-priority compute queue is
+/// made as one.
 #[test]
 fn device_clocks_move_and_queue_priorities_are_kept() {
     let Some(device) = device() else { return };
     let host = D3d12Host::new(&device, false).expect("host");
-    assert_eq!(host.clock(vcs_graph::TimeSource::Gpu), 0, "no queue yet: no reading");
+    let qpc = || {
+        let mut n = 0i64;
+        // SAFETY: an out-pointer to a local.
+        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut n) };
+        n.cast_unsigned()
+    };
     let q = host
         .create_queue(HostKind::Compute, crate::HostPriority::High)
         .expect("queue");
     assert_eq!(host.queue_priority(q), crate::HostPriority::High);
+    let before = qpc();
     let (g0, s0) = (
         host.clock(vcs_graph::TimeSource::Gpu),
         host.clock(vcs_graph::TimeSource::System),
@@ -468,7 +475,11 @@ fn device_clocks_move_and_queue_priorities_are_kept() {
         host.clock(vcs_graph::TimeSource::Gpu),
         host.clock(vcs_graph::TimeSource::System),
     );
+    let after = qpc();
     assert!(g1 > g0 && s1 > s0, "gpu {g0} -> {g1}, system {s0} -> {s1}");
+    for v in [g0, s0, g1, s1] {
+        assert!((before..=after).contains(&v), "{v} not on the title's clock ({before}..={after})");
+    }
 }
 
 /// A cleared output, presented with a capture asked for, reads back as that colour in the

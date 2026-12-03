@@ -97,9 +97,10 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<HostQueueId, HostError>;
     /// The priority a queue was made with.
     fn queue_priority(&self, queue: HostQueueId) -> HostPriority;
-    /// A reading of `source` now: the GPU's timestamp counter (at the frequency the
-    /// host reports for its queues, which the HLE gives the title) or the system clock.
-    /// Timestamp labels take it when their queue passes them.
+    /// A reading of `source` now, on the clock the title is given for its queues (on
+    /// Direct3D 12 the performance counter, `d3d12::clock_reading`): the GPU's
+    /// timestamp counter or the system clock. Timestamp labels take it when their queue
+    /// passes them.
     fn clock(&self, source: TimeSource) -> u64;
     /// The kind of a queue.
     fn queue_kind(&self, queue: HostQueueId) -> HostKind;

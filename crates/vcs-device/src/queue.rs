@@ -275,11 +275,10 @@ extern "system" fn wait_x(this: This, f: This, value: u64, _top: *const u8) -> H
 }
 
 /// The host's performance counter stands for the GPU clock.
+/// The queues' clock: the one GPU and system clock labels land
+/// (`vcs_gpu_back::d3d12::clock_reading`), so the title's calibration and its labels agree.
 fn counter() -> u64 {
-    let mut n = 0i64;
-    // SAFETY: an out-parameter.
-    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&raw mut n) };
-    n as u64
+    vcs_gpu_back::d3d12::clock_reading(vcs_graph::TimeSource::Gpu)
 }
 
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -522,6 +521,25 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::QUEUE)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clock GPU and system clock labels land is the one the title is told about: a
+    /// label's reading falls between two calibrations' GPU halves, which count at the
+    /// queues' timestamp frequency (#175).
+    #[test]
+    fn clock_labels_land_on_the_clock_the_title_calibrates() {
+        let (mut g0, mut c0, mut g1, mut c1, mut f) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        assert_eq!(timestamp_frequency(std::ptr::null(), &raw mut f), S_OK);
+        assert_eq!(clock_calibration(std::ptr::null(), &raw mut g0, &raw mut c0), S_OK);
+        let gpu = vcs_gpu_back::d3d12::clock_reading(vcs_graph::TimeSource::Gpu);
+        let system = vcs_gpu_back::d3d12::clock_reading(vcs_graph::TimeSource::System);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(clock_calibration(std::ptr::null(), &raw mut g1, &raw mut c1), S_OK);
+        assert!((g0..=g1).contains(&gpu), "a GPU clock label {gpu} outside {g0}..={g1}");
+        assert!((c0..=c1).contains(&system), "a system clock label {system} outside {c0}..={c1}");
+        // 20 ms at the reported frequency, give or take the sleep's slack.
+        let ms = (g1 - g0) * 1000 / f;
+        assert!((15..2000).contains(&ms), "{ms} ms on the queues' clock for a 20 ms sleep");
+    }
 
     #[test]
     fn queues_take_their_graph_queue_and_read_their_type() {
