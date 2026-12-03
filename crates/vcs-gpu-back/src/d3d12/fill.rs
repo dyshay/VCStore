@@ -27,6 +27,15 @@
 //! within a few submissions when the submitting thread hashed [`REFRESH_BYTES`] of them
 //! per submission: in both, a change is seen eventually, not before a given submission.
 //!
+//! **Unwritten copies** (`VCSTORE_FILL_SKIP_UNWRITTEN=1`, off by default, being measured):
+//! before reading the hot copies and those the worker handed over, the submitting thread
+//! asks `mem` which of their bytes were written since it last asked ([`WrittenSpans`], its
+//! own record, apart from the worker's). A copy whose last read followed such a question,
+//! whose bytes then hashed as its last fill, and on none of whose bytes a write was given
+//! since (by this answer or an earlier one, kept in a log: copies may share bytes, and a
+//! write is given once per address) is not read nor hashed again: it counts as checked
+//! unchanged. The card holds what it held; only the read is left out.
+//!
 //! **Hash** ([`digest`]): eight independent multiply-rotate lanes over 64-byte blocks,
 //! folded at the end. Each step is a bijection of its lane for a given word, and the fold
 //! is a bijection of each lane for the others, so bytes that differ in a single 8-byte
@@ -75,6 +84,24 @@ pub fn written_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_WRITTEN").is_some_and(|v| v == "1"))
 }
+
+/// What `mem` says of title spans (first byte, end), for the submitting thread's checks
+/// (`vcs_mem::Watcher::Refill`): for each, the parts written since the last question that
+/// covered them, or `None` when `mem` cannot say (all of it counts as written).
+pub type WrittenSpans = dyn Fn(&[(u64, u64)]) -> Vec<Option<Vec<(u64, u64)>>> + Send + std::marker::Sync;
+
+/// `VCSTORE_FILL_SKIP_UNWRITTEN=1` (off by default; a path being measured): the submitting
+/// thread does not read again a hot or handed-over copy `mem` says is unwritten since its
+/// last read, which matched its last fill ([`WrittenSpans`], installed by the program).
+#[must_use]
+pub fn skip_unwritten_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_SKIP_UNWRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// Written spans kept for [`WrittenSpans`]' checks: past this, the oldest go, and copies
+/// asked before them are read again.
+pub const WRITTEN_LOG: usize = 16_384;
 
 /// `VCSTORE_FILL_HASH_MBPS=<n>` (unset by default; a path being measured): the worker
 /// hashes at most `n` MB of title bytes a second, copies a draw's table named lately first,
@@ -213,6 +240,17 @@ pub struct FillCounters {
     pub unwritten_bytes: u64,
     pub capped: u64,
     pub capped_bytes: u64,
+    /// The submitting thread's reads of title bytes (first fills, checks, probes found
+    /// written; not the probes' words): bytes, and the time of the reads and their hashes.
+    pub read_bytes: u64,
+    pub read_ns: u64,
+    /// Checks of hot or handed-over copies left out, and their bytes: `mem` saw no write
+    /// since a read that matched their fill (`VCSTORE_FILL_SKIP_UNWRITTEN`); the copies
+    /// asked of `mem`, and the time of the questions.
+    pub skipped_unwritten: u64,
+    pub skipped_unwritten_bytes: u64,
+    pub asked: u64,
+    pub ask_ns: u64,
 }
 
 fn ns_of(d: Duration) -> u64 {
@@ -255,6 +293,9 @@ struct Entry {
     zero: bool,
     /// Its place among the copies made (`State::order`), for [`State::zeros`].
     seq: u64,
+    /// The question to `mem` ([`WrittenSpans`], by its number) its last read followed, and
+    /// that read's hash: unwritten since and equal to its fill's, it is not read again.
+    asked: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -299,6 +340,15 @@ struct State {
     /// Byte buffers of reads done with, used again (a video's planes are read at every
     /// submission: a fresh zeroed allocation each time faults its pages in again).
     pool: Vec<Vec<u8>>,
+    /// What `mem` says was written, for the submitting thread ([`WrittenSpans`]), when the
+    /// program installed it.
+    refill_written: Option<Arc<WrittenSpans>>,
+    /// The questions asked of it so far (the last one's number), the spans given written
+    /// with the question's number, and the number of the last question whose spans left
+    /// the log (copies asked before it cannot rely on the log).
+    ask_no: u64,
+    written_log: std::collections::VecDeque<(u64, u64, u64)>,
+    log_floor: u64,
 }
 
 /// Buffers kept for reads ([`State::pool`]).
@@ -471,9 +521,11 @@ impl State {
     }
 }
 
-/// The textures the card only reads, and their host copies (module documentation).
+/// The textures the card only reads, and their host copies (module documentation); the
+/// second lock keeps fills one at a time (a fill asks `mem` outside the state's lock, then
+/// reads: another fill between the two would see its question half answered).
 #[derive(Default)]
-pub struct ReadOnly(Arc<Mutex<State>>);
+pub struct ReadOnly(Arc<Mutex<State>>, Mutex<()>);
 
 // SAFETY: D3D12 objects are free-threaded; the state is used under its mutex.
 unsafe impl Send for ReadOnly {}
@@ -601,7 +653,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None, zero: false, seq: 0 });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None, zero: false, seq: 0, asked: None });
     }
 
     /// The title released `id`.
@@ -620,6 +672,12 @@ impl ReadOnly {
     /// (`VCSTORE_FILL_WRITTEN`).
     pub fn set_written(&self, written: Arc<Written>) {
         lock(&self.0).written = Some(written);
+    }
+
+    /// `mem`'s record of the spans written, for the submitting thread's checks
+    /// (`VCSTORE_FILL_SKIP_UNWRITTEN`, [`WrittenSpans`]).
+    pub fn set_refill_written(&self, written: Arc<WrittenSpans>) {
+        lock(&self.0).refill_written = Some(written);
     }
 
     /// Draws' tables named copies `ids` now: hashed first under the cap
@@ -729,6 +787,10 @@ impl ReadOnly {
     }
 
     fn fill_locked(&self, host: &D3d12Host, queue: HostQueueId) {
+        let _one = lock(&self.1);
+        // Asked before the state's lock is taken (each answer holds `mem`'s lock), and
+        // before the reads it spares.
+        let asked = if skip_unwritten_on() { ask(&self.0) } else { None };
         let mut st = lock(&self.0);
         st.uploads.retain(|(_, f, v)| {
             // SAFETY: a fence of ours.
@@ -738,123 +800,8 @@ impl ReadOnly {
         if let Some(r) = st.ring.as_mut() {
             r.ring.free(|f| host.completed(f));
         }
-        // First fills, then a turn of the change check.
-        let mut todo: Vec<(ResourceId, Texture, Vec<u8>, u64, bool)> = Vec::new();
-        let mut budget = FILL_BYTES;
-        // Copies never tried, then those whose wait is over; one that fails waits longer.
         let now = Instant::now();
-        let mut first: Vec<(ResourceId, Option<Duration>)> = std::mem::take(&mut st.fresh).into_iter().map(|id| (id, None)).collect();
-        first.extend(st.retries.due(now).into_iter().map(|(id, w)| (id, Some(w))));
-        let mut left = first.into_iter();
-        for (id, last) in left.by_ref() {
-            if !st.entries.get(&id).is_some_and(|e| !e.skip && e.digest.is_none()) {
-                continue;
-            }
-            match read(&mut st, id) {
-                Some((t, bytes, d)) => {
-                    budget = budget.saturating_sub(bytes.len() as u64);
-                    todo.push((id, t, bytes, d, false));
-                }
-                None if st.entries.get(&id).is_some_and(|e| !e.skip) => st.retries.failed(id, now, last),
-                None => {}
-            }
-            if budget == 0 {
-                break;
-            }
-        }
-        // Past the budget: the next submission's.
-        let rest: Vec<(ResourceId, Option<Duration>)> = left.collect();
-        for (id, last) in rest {
-            match last {
-                None => st.fresh.push(id),
-                Some(w) => {
-                    st.retries.0.insert(id, (now, w));
-                }
-            }
-        }
-        st.counters.retry_waiting = st.retries.len() as u64;
-        // The hot ones, every time.
-        let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
-        for id in hot {
-            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else {
-                st.hot.remove(&id);
-                continue;
-            };
-            if todo.iter().any(|t| t.0 == id) {
-                continue;
-            }
-            if let Some((t, bytes, d)) = read(&mut st, id) {
-                st.counters.checked += 1;
-                st.counters.checked_bytes += bytes.len() as u64;
-                st.counters.changed += u64::from(d != old);
-                if d == old {
-                    give_buffer(&mut st.pool, bytes);
-                    let left = st.hot.get_mut(&id).map_or(0, |n| {
-                        *n = n.saturating_sub(1);
-                        *n
-                    });
-                    if left == 0 {
-                        st.hot.remove(&id);
-                    }
-                } else {
-                    st.hot.insert(id, HOT);
-                    todo.push((id, t, bytes, d, true));
-                }
-            }
-        }
-        // What the worker found changed: read again now, filled again if still changed
-        // (dropped if a fill since made its comparison stale).
-        let found = std::mem::take(&mut st.found);
-        for (id, fill_no) in found {
-            let Some(old) = st.entries.get(&id).filter(|e| !e.on_card && e.fill_no == fill_no).and_then(|e| e.digest) else {
-                st.counters.worker_stale += 1;
-                continue;
-            };
-            if todo.iter().any(|t| t.0 == id) {
-                continue;
-            }
-            if let Some((t, bytes, d)) = read(&mut st, id) {
-                st.counters.checked += 1;
-                st.counters.checked_bytes += bytes.len() as u64;
-                st.counters.changed += u64::from(d != old);
-                if d == old {
-                    give_buffer(&mut st.pool, bytes);
-                } else {
-                    st.hot.insert(id, HOT);
-                    todo.push((id, t, bytes, d, true));
-                }
-            }
-        }
-        // Copies last filled all zero: a few words each; one written is read whole and
-        // filled again, and is hot from then on. Probed whatever `mem` says was written
-        // (`VCSTORE_FILL_WRITTEN` steers the worker only): a write `mem` does not see (a
-        // decoder's) is still found, at the first submission after the next present.
-        // Probed before every submission, they took a sixth of the submitting thread; once
-        // a frame, a movie's frames showed no zeros (measured). Hot copies are read whole
-        // above already.
-        let probing = Instant::now();
-        let round = st.probe_round();
-        let zeros = if round && !st.zeros.is_empty() {
-            let filling: std::collections::HashSet<ResourceId> = todo.iter().map(|t| t.0).collect();
-            to_probe(&st, &filling)
-        } else {
-            Vec::new()
-        };
-        let mut written = Vec::new();
-        for (id, address, bytes) in zeros {
-            st.counters.probes += 1;
-            if probe(address, bytes, &title_read) {
-                written.push(id);
-            }
-        }
-        st.counters.probe_ns = st.counters.probe_ns.saturating_add(ns_of(probing.elapsed()));
-        for id in written {
-            st.counters.probe_found += 1;
-            if let Some((t, bytes, d)) = read(&mut st, id) {
-                st.hot.insert(id, HOT);
-                todo.push((id, t, bytes, d, true));
-            }
-        }
+        let todo = gather(&mut st, now, &title_read, asked.as_ref());
         if todo.is_empty() {
             return;
         }
@@ -902,25 +849,7 @@ impl ReadOnly {
                             st.counters.own_buffers += 1;
                         }
                     }
-                    if let Some(e) = st.entries.get_mut(&id) {
-                        e.digest = Some(d);
-                        e.bytes = len;
-                        e.fill_no += 1;
-                        e.filled = Some((std::time::Instant::now(), queue));
-                    }
-                    st.set_zero(id, zero);
-                    st.counters.fills += 1;
-                    st.counters.bytes += len;
-                    if is_view(id) {
-                        if again {
-                            st.counters.view_refills += 1;
-                            st.counters.view_refill_bytes += len;
-                        } else {
-                            st.counters.view_bytes += len;
-                        }
-                    }
-                    st.counters.refills += u64::from(again);
-                    st.counters.zero_fills += u64::from(zero);
+                    filled(&mut st, id, d, len, zero, again, queue);
                     // The first fill of a large copy (a frame, a screen) is said, to follow
                     // what a run shows.
                     if !again && len >= 1 << 20 {
@@ -954,6 +883,304 @@ impl ReadOnly {
             }
         }
     }
+}
+
+/// A copy to fill: its layout, its title bytes, their hash, and whether it was filled
+/// before.
+type Todo = (ResourceId, Texture, Vec<u8>, u64, bool);
+
+/// Copy `id` was filled on `queue` from `len` bytes hashing `d` (all zero or not), again
+/// or for the first time: its record and the counters.
+fn filled(st: &mut State, id: ResourceId, d: u64, len: u64, zero: bool, again: bool, queue: HostQueueId) {
+    if let Some(e) = st.entries.get_mut(&id) {
+        e.digest = Some(d);
+        e.bytes = len;
+        e.fill_no += 1;
+        e.filled = Some((std::time::Instant::now(), queue));
+    }
+    st.set_zero(id, zero);
+    st.counters.fills += 1;
+    st.counters.bytes += len;
+    if is_view(id) {
+        if again {
+            st.counters.view_refills += 1;
+            st.counters.view_refill_bytes += len;
+        } else {
+            st.counters.view_bytes += len;
+        }
+    }
+    st.counters.refills += u64::from(again);
+    st.counters.zero_fills += u64::from(zero);
+}
+
+/// A question to `mem` before a fill ([`ask`]): the copies asked of, the spans given
+/// written, and the time it took.
+struct Asked {
+    ids: Vec<ResourceId>,
+    written: Vec<(u64, u64)>,
+    ns: u64,
+}
+
+/// What a fill takes from [`Asked`] ([`answered`]): the question's number, the copies
+/// asked of, and those unwritten since a read that matched their fill.
+#[derive(Default)]
+struct Answer {
+    no: u64,
+    ids: std::collections::HashSet<ResourceId>,
+    unwritten: std::collections::HashSet<ResourceId>,
+}
+
+/// The copies a fill checks by reading them (hot, or handed over by the worker): filled,
+/// not written on the card; their address and bytes.
+fn to_check(st: &State) -> Vec<(ResourceId, u64, u64)> {
+    let mut ids: Vec<ResourceId> = st.hot.keys().copied().chain(st.found.iter().map(|f| f.0)).collect();
+    ids.sort_unstable_by_key(|id| id.0);
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| st.entries.get(&id).filter(|e| !e.on_card && e.digest.is_some() && e.bytes > 0).map(|e| (id, e.desc.address, e.bytes)))
+        .collect()
+}
+
+/// Spans sorted, those that overlap or touch made one.
+fn merge(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.retain(|s| s.0 < s.1);
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        match out.last_mut() {
+            Some(l) if s <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Asks `mem` ([`WrittenSpans`]) what was written of the copies the fill will check, each
+/// byte once (copies may share bytes); `None` when nothing is installed or to check.
+fn ask(state: &Mutex<State>) -> Option<Asked> {
+    let (w, checks) = {
+        let st = lock(state);
+        (st.refill_written.clone()?, to_check(&st))
+    };
+    if checks.is_empty() {
+        return None;
+    }
+    Some(ask_with(&*w, checks))
+}
+
+fn ask_with(w: &WrittenSpans, checks: Vec<(ResourceId, u64, u64)>) -> Asked {
+    let start = Instant::now();
+    let spans = merge(checks.iter().map(|c| (c.1, c.1.saturating_add(c.2))).collect());
+    let mut written = Vec::new();
+    // A few hundred at a time (each answer holds `mem`'s lock).
+    for chunk in spans.chunks(256) {
+        let mut answer = w(chunk);
+        answer.resize(chunk.len(), None);
+        for (span, a) in chunk.iter().zip(answer) {
+            match a {
+                Some(parts) => written.extend(parts),
+                None => written.push(*span),
+            }
+        }
+    }
+    Asked { ids: checks.into_iter().map(|c| c.0).collect(), written: merge(written), ns: ns_of(start.elapsed()) }
+}
+
+/// Takes `mem`'s answer in: its written spans logged under a new question's number, the
+/// copies asked of that are unwritten since a read that matched their fill (their record
+/// moved to this question), the others' records dropped (a read now records it again).
+fn answered(st: &mut State, asked: &Asked) -> Answer {
+    st.ask_no += 1;
+    let no = st.ask_no;
+    st.counters.asked += asked.ids.len() as u64;
+    st.counters.ask_ns = st.counters.ask_ns.saturating_add(asked.ns);
+    for &(s, e) in &asked.written {
+        st.written_log.push_back((no, s, e));
+    }
+    while st.written_log.len() > WRITTEN_LOG {
+        if let Some((k, _, _)) = st.written_log.pop_front() {
+            st.log_floor = st.log_floor.max(k);
+        }
+    }
+    let mut out = Answer { no, ..Answer::default() };
+    for &id in &asked.ids {
+        let Some(e) = st.entries.get(&id) else { continue };
+        let (lo, hi) = (e.desc.address, e.desc.address.saturating_add(e.bytes));
+        let clean = e.asked.is_some_and(|(k, d)| {
+            if k < st.log_floor || e.digest != Some(d) {
+                return false;
+            }
+            // The spans given since question `k` (the log is in question order).
+            let from = st.written_log.partition_point(|r| r.0 <= k);
+            !st.written_log.range(from..).any(|&(_, s, x)| s < hi && lo < x)
+        });
+        out.ids.insert(id);
+        if let Some(e) = st.entries.get_mut(&id) {
+            e.asked = if clean { e.asked.map(|(_, d)| (no, d)) } else { None };
+        }
+        if clean {
+            out.unwritten.insert(id);
+        }
+    }
+    out
+}
+
+/// A check of copy `id` left out: `mem` saw no write since a read that matched its fill.
+fn skipped(st: &mut State, id: ResourceId) {
+    let bytes = st.entries.get(&id).map_or(0, |e| e.bytes);
+    st.counters.skipped_unwritten += 1;
+    st.counters.skipped_unwritten_bytes += bytes;
+}
+
+/// A hot copy checked unchanged: one check fewer before it leaves the hot set.
+fn cooled(st: &mut State, id: ResourceId) {
+    let left = st.hot.get_mut(&id).map_or(0, |n| {
+        *n = n.saturating_sub(1);
+        *n
+    });
+    if left == 0 {
+        st.hot.remove(&id);
+    }
+}
+
+/// Copy `id`, asked of in this fill, read now and hashing `d`: recorded with the question.
+fn read_after(st: &mut State, answer: &Answer, id: ResourceId, d: u64) {
+    if answer.ids.contains(&id)
+        && let Some(e) = st.entries.get_mut(&id)
+    {
+        e.asked = Some((answer.no, d));
+    }
+}
+
+/// The copies to fill before a submission at `now` (module documentation), their title
+/// bytes read with `title`: first fills (within [`FILL_BYTES`]), then the hot copies and
+/// those the worker handed over whose bytes changed, then those last filled all zero that
+/// a probe finds written. `asked`: `mem`'s answer for the checks
+/// (`VCSTORE_FILL_SKIP_UNWRITTEN`).
+fn gather(st: &mut State, now: Instant, title: &dyn Fn(u64, &mut [u8]) -> bool, asked: Option<&Asked>) -> Vec<Todo> {
+    let answer = asked.map(|a| answered(st, a)).unwrap_or_default();
+    let mut todo: Vec<Todo> = Vec::new();
+    let mut budget = FILL_BYTES;
+    // Copies never tried, then those whose wait is over; one that fails waits longer.
+    let mut first: Vec<(ResourceId, Option<Duration>)> = std::mem::take(&mut st.fresh).into_iter().map(|id| (id, None)).collect();
+    first.extend(st.retries.due(now).into_iter().map(|(id, w)| (id, Some(w))));
+    let mut left = first.into_iter();
+    for (id, last) in left.by_ref() {
+        if !st.entries.get(&id).is_some_and(|e| !e.skip && e.digest.is_none()) {
+            continue;
+        }
+        match read(st, id, title) {
+            Some((t, bytes, d)) => {
+                budget = budget.saturating_sub(bytes.len() as u64);
+                todo.push((id, t, bytes, d, false));
+            }
+            None if st.entries.get(&id).is_some_and(|e| !e.skip) => st.retries.failed(id, now, last),
+            None => {}
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    // Past the budget: the next submission's.
+    let rest: Vec<(ResourceId, Option<Duration>)> = left.collect();
+    for (id, last) in rest {
+        match last {
+            None => st.fresh.push(id),
+            Some(w) => {
+                st.retries.0.insert(id, (now, w));
+            }
+        }
+    }
+    st.counters.retry_waiting = st.retries.len() as u64;
+    // The hot ones, every time (those `mem` says are unwritten count as unchanged).
+    let hot: Vec<ResourceId> = st.hot.keys().copied().collect();
+    for id in hot {
+        let Some(old) = st.entries.get(&id).filter(|e| !e.on_card).and_then(|e| e.digest) else {
+            st.hot.remove(&id);
+            continue;
+        };
+        if todo.iter().any(|t| t.0 == id) {
+            continue;
+        }
+        if answer.unwritten.contains(&id) {
+            skipped(st, id);
+            cooled(st, id);
+            continue;
+        }
+        if let Some((t, bytes, d)) = read(st, id, title) {
+            read_after(st, &answer, id, d);
+            st.counters.checked += 1;
+            st.counters.checked_bytes += bytes.len() as u64;
+            st.counters.changed += u64::from(d != old);
+            if d == old {
+                give_buffer(&mut st.pool, bytes);
+                cooled(st, id);
+            } else {
+                st.hot.insert(id, HOT);
+                todo.push((id, t, bytes, d, true));
+            }
+        }
+    }
+    // What the worker found changed: read again now, filled again if still changed
+    // (dropped if a fill since made its comparison stale, or `mem` saw no write since a
+    // read here that matched the fill: the worker read the bytes before it).
+    let found = std::mem::take(&mut st.found);
+    for (id, fill_no) in found {
+        let Some(old) = st.entries.get(&id).filter(|e| !e.on_card && e.fill_no == fill_no).and_then(|e| e.digest) else {
+            st.counters.worker_stale += 1;
+            continue;
+        };
+        if todo.iter().any(|t| t.0 == id) {
+            continue;
+        }
+        if answer.unwritten.contains(&id) {
+            skipped(st, id);
+            continue;
+        }
+        if let Some((t, bytes, d)) = read(st, id, title) {
+            read_after(st, &answer, id, d);
+            st.counters.checked += 1;
+            st.counters.checked_bytes += bytes.len() as u64;
+            st.counters.changed += u64::from(d != old);
+            if d == old {
+                give_buffer(&mut st.pool, bytes);
+            } else {
+                st.hot.insert(id, HOT);
+                todo.push((id, t, bytes, d, true));
+            }
+        }
+    }
+    // Copies last filled all zero: a few words each; one written is read whole and
+    // filled again, and is hot from then on. Probed whatever `mem` says was written
+    // (`VCSTORE_FILL_WRITTEN` steers the worker only): a write `mem` does not see (a
+    // decoder's) is still found, at the first submission after the next present.
+    // Probed before every submission, they took a sixth of the submitting thread; once
+    // a frame, a movie's frames showed no zeros (measured). Hot copies are read whole
+    // above already.
+    let probing = Instant::now();
+    let round = st.probe_round();
+    let zeros = if round && !st.zeros.is_empty() {
+        let filling: std::collections::HashSet<ResourceId> = todo.iter().map(|t| t.0).collect();
+        to_probe(st, &filling)
+    } else {
+        Vec::new()
+    };
+    let mut written = Vec::new();
+    for (id, address, bytes) in zeros {
+        st.counters.probes += 1;
+        if probe(address, bytes, title) {
+            written.push(id);
+        }
+    }
+    st.counters.probe_ns = st.counters.probe_ns.saturating_add(ns_of(probing.elapsed()));
+    for id in written {
+        st.counters.probe_found += 1;
+        if let Some((t, bytes, d)) = read(st, id, title) {
+            st.hot.insert(id, HOT);
+            todo.push((id, t, bytes, d, true));
+        }
+    }
+    todo
 }
 
 /// The copies to probe ([`probe`]): last filled all zero, not hot, not written on the
@@ -1116,10 +1343,10 @@ fn check(jobs: &[Job], buf: &mut Vec<u8>, read: &dyn Fn(u64, &mut [u8]) -> bool)
     (found, checked, bytes)
 }
 
-/// Texture `id`'s layout, its title bytes and their hash; `None` (counted) if it cannot
-/// be filled or its bytes cannot be read now. The bytes are read into a buffer from the
+/// Texture `id`'s layout, its title bytes (read with `title`) and their hash; `None`
+/// (counted) if it cannot be filled or its bytes cannot be read now. The bytes are read into a buffer from the
 /// state's pool, handed over with them (a caller done with them gives the buffer back).
-fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
+fn read(st: &mut State, id: ResourceId, title: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<(Texture, Vec<u8>, u64)> {
     let e = st.entries.get_mut(&id)?;
     if e.layout.is_none() {
         match layout(&e.desc) {
@@ -1135,7 +1362,11 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     let t = e.layout.clone()?;
     let n = usize::try_from(t.size).ok()?;
     let (address, filled) = (e.desc.address, e.digest.is_some());
-    let Some(bytes) = read_title(&title_read, address, n, &mut st.pool) else {
+    let start = Instant::now();
+    let got = read_title(title, address, n, &mut st.pool);
+    let d = got.as_deref().map(digest);
+    st.counters.read_ns = st.counters.read_ns.saturating_add(ns_of(start.elapsed()));
+    let (Some(bytes), Some(d)) = (got, d) else {
         st.counters.unread += 1;
         if st.unread.insert(id) {
             st.counters.unread_copies += 1;
@@ -1148,7 +1379,7 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
         }
         return None;
     };
-    let d = digest(&bytes);
+    st.counters.read_bytes += bytes.len() as u64;
     Some((t, bytes, d))
 }
 
@@ -1511,7 +1742,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let title = std::thread::spawn(move || {
             WAITING.with(|w| *w.borrow_mut() = Some(tx));
-            let ro = ReadOnly(other);
+            let ro = ReadOnly(other, Mutex::default());
             let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
             ro.told(ResourceId(1), desc);
             ro.forget(ResourceId(1));
@@ -1690,5 +1921,237 @@ mod probe_cost_tests {
         assert!(st.probe_round(), "the first after a present");
         assert!(!st.probe_round());
         assert_eq!((st.counters.frames, st.counters.probe_rounds_skipped), (1, 3));
+    }
+}
+
+/// The checks before a submission left out where `mem` saw no write
+/// (`VCSTORE_FILL_SKIP_UNWRITTEN`), against a fake title memory that records writes as
+/// `mem` does (per page, given once to the one who asks).
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+
+    const PAGE: u64 = 4096;
+    const BASE: u64 = 0x10_0000;
+
+    /// Title bytes from `BASE`, the pages written since the fills last asked, and the bytes
+    /// read whole (not the one-byte tries).
+    #[derive(Default)]
+    struct Fake {
+        bytes: Vec<u8>,
+        seen: BTreeSet<u64>,
+        read: u64,
+    }
+
+    fn write(m: &Mutex<Fake>, at: u64, data: &[u8]) {
+        let mut f = lock(m);
+        let o = (at - BASE) as usize;
+        f.bytes[o..o + data.len()].copy_from_slice(data);
+        for p in at / PAGE..=(at + data.len() as u64 - 1) / PAGE {
+            f.seen.remove(&p);
+        }
+    }
+
+    fn read_fake(m: &Mutex<Fake>, at: u64, out: &mut [u8]) -> bool {
+        let mut f = lock(m);
+        let Some(o) = at.checked_sub(BASE).map(|o| o as usize).filter(|o| o + out.len() <= f.bytes.len()) else { return false };
+        out.copy_from_slice(&f.bytes[o..o + out.len()]);
+        if out.len() > 1 {
+            f.read += out.len() as u64;
+        }
+        true
+    }
+
+    /// `mem`'s answer: the pages of each span not seen since the last question, clipped.
+    fn written(m: &Arc<Mutex<Fake>>) -> Arc<WrittenSpans> {
+        let m = Arc::clone(m);
+        Arc::new(move |spans: &[(u64, u64)]| {
+            let mut f = lock(&m);
+            spans
+                .iter()
+                .map(|&(s, e)| {
+                    let mut out: Vec<(u64, u64)> = Vec::new();
+                    for p in s / PAGE..e.div_ceil(PAGE) {
+                        if f.seen.insert(p) {
+                            out.push(((p * PAGE).max(s), ((p + 1) * PAGE).min(e)));
+                        }
+                    }
+                    Some(merge(out))
+                })
+                .collect()
+        })
+    }
+
+    fn desc(address: u64) -> TitleResourceDesc {
+        TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 1, address }
+    }
+
+    fn size() -> u64 {
+        layout(&desc(BASE)).expect("a linear texture").size
+    }
+
+    /// A copy made (as [`ReadOnly::made`], without its worker: the tests hand over
+    /// what it would find).
+    fn make(ro: &ReadOnly, id: ResourceId, address: u64) {
+        ro.told(id, desc(address));
+        let mut st = lock(&ro.0);
+        let seq = st.made_seq;
+        let e = st.entries.get_mut(&id).expect("told");
+        e.made = true;
+        e.seq = seq;
+        st.made_seq += 1;
+        st.order.push(id);
+        st.fresh.push(id);
+    }
+
+    /// One submission's fills as [`ReadOnly::fill_locked`] makes them, the card's copies
+    /// kept in `card`.
+    fn submit(ro: &ReadOnly, m: &Mutex<Fake>, card: &mut HashMap<ResourceId, Vec<u8>>) {
+        let asked = ask(&ro.0);
+        let mut st = lock(&ro.0);
+        let todo = gather(&mut st, Instant::now(), &|a, o| read_fake(m, a, o), asked.as_ref());
+        for (id, _, bytes, d, again) in todo {
+            filled(&mut st, id, d, bytes.len() as u64, all_zero(&bytes), again, HostQueueId(0));
+            card.insert(id, bytes);
+        }
+    }
+
+    /// The worker found copy `id` changed.
+    fn hand_over(ro: &ReadOnly, id: ResourceId) {
+        let mut st = lock(&ro.0);
+        let n = st.entries[&id].fill_no;
+        st.found.push((id, n));
+    }
+
+    fn setup(n: usize, with_written: bool) -> (ReadOnly, Arc<Mutex<Fake>>) {
+        let m = Arc::new(Mutex::new(Fake { bytes: (0..n).map(|i| (i % 251) as u8 + 1).collect(), ..Fake::default() }));
+        let ro = ReadOnly::default();
+        if with_written {
+            ro.set_refill_written(written(&m));
+        }
+        (ro, m)
+    }
+
+    #[test]
+    fn an_unwritten_hot_copy_is_not_read_again_and_a_written_one_is_filled_again() {
+        let n = size();
+        let (ro, m) = setup(n as usize * 2, true);
+        let id = ResourceId(1);
+        make(&ro, id, BASE);
+        let mut card = HashMap::new();
+        submit(&ro, &m, &mut card);
+        assert_eq!(lock(&m).read, n, "the first fill reads it");
+        // Written, found by the worker: read, filled again, hot.
+        write(&m, BASE + 100, &[0xaa; 8]);
+        hand_over(&ro, id);
+        submit(&ro, &m, &mut card);
+        assert_eq!(lock(&m).read, 2 * n);
+        assert_eq!(ro.counters().refills, 1);
+        assert!(lock(&ro.0).hot.contains_key(&id));
+        // Not written since: not read, counted as a check unchanged.
+        for k in 1..=3 {
+            submit(&ro, &m, &mut card);
+            assert_eq!(lock(&m).read, 2 * n, "submission {k}: not read again");
+            assert_eq!(lock(&ro.0).hot[&id], HOT - k);
+        }
+        let c = ro.counters();
+        assert_eq!((c.skipped_unwritten, c.skipped_unwritten_bytes, c.refills), (3, 3 * n, 1));
+        // Written again: read, filled again with the new bytes.
+        write(&m, BASE + n - 8, &[0x55; 8]);
+        submit(&ro, &m, &mut card);
+        assert_eq!(lock(&m).read, 3 * n);
+        assert_eq!(ro.counters().refills, 2);
+        assert_eq!(card[&id], lock(&m).bytes[..n as usize]);
+        // Handed over again by the worker though unwritten (its read came before the last
+        // one here): not read.
+        hand_over(&ro, id);
+        submit(&ro, &m, &mut card);
+        assert_eq!(lock(&m).read, 3 * n);
+        assert_eq!(ro.counters().skipped_unwritten, 5, "the hot check and the hand-over");
+    }
+
+    /// Copies that share bytes: a write given to one's question is seen by the other's
+    /// later check (the log), not lost.
+    #[test]
+    fn a_write_given_for_one_copy_is_not_lost_for_another_on_the_same_bytes() {
+        let n = size();
+        let (ro, m) = setup(n as usize * 2, true);
+        let (a, b) = (ResourceId(1), ResourceId(2));
+        make(&ro, a, BASE);
+        make(&ro, b, BASE + n / 2);
+        let mut card = HashMap::new();
+        submit(&ro, &m, &mut card);
+        // Both made hot and recorded.
+        write(&m, BASE + n / 2, &[9; 8]);
+        hand_over(&ro, a);
+        hand_over(&ro, b);
+        submit(&ro, &m, &mut card);
+        // `a` cools down and leaves the hot set; `b` stays.
+        lock(&ro.0).hot.remove(&a);
+        lock(&ro.0).hot.insert(b, HOT);
+        // A write in the shared bytes, given to `b`'s question only.
+        write(&m, BASE + n - 16, &[7; 8]);
+        submit(&ro, &m, &mut card);
+        assert_eq!(card[&b], lock(&m).bytes[(n / 2) as usize..(n / 2 + n) as usize]);
+        // The worker finds `a` changed: `mem` gives no write now, the log has it.
+        let before = lock(&m).read;
+        hand_over(&ro, a);
+        submit(&ro, &m, &mut card);
+        assert_eq!(lock(&m).read, before + n, "read again");
+        assert_eq!(card[&a], lock(&m).bytes[..n as usize]);
+    }
+
+    /// Random writes, hand-overs and copies sharing bytes: what the card holds after each
+    /// submission is the same with the checks left out as without, with fewer bytes read.
+    #[test]
+    fn the_card_holds_the_same_with_and_without_the_skip() {
+        let n = size();
+        let total = (n * 4) as usize;
+        let (on, mon) = setup(total, true);
+        let (off, moff) = setup(total, false);
+        let ids: Vec<(ResourceId, u64)> = (0..6).map(|i| (ResourceId(i + 1), BASE + u64::from(i) * n / 2)).collect();
+        for &(id, at) in &ids {
+            make(&on, id, at);
+            make(&off, id, at);
+        }
+        let (mut con, mut coff) = (HashMap::new(), HashMap::new());
+        let mut x = 0x9e37_79b9_u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for step in 0..400 {
+            match next() % 4 {
+                0 => {
+                    let at = BASE + next() % (total as u64 - 8);
+                    let v = (next() as u8) | 1;
+                    write(&mon, at, &[v; 8]);
+                    write(&moff, at, &[v; 8]);
+                }
+                1 => {
+                    let id = ids[(next() % ids.len() as u64) as usize].0;
+                    hand_over(&on, id);
+                    hand_over(&off, id);
+                }
+                _ => {}
+            }
+            submit(&on, &mon, &mut con);
+            submit(&off, &moff, &mut coff);
+            assert_eq!(con, coff, "step {step}");
+            let (hon, hoff) = (lock(&on.0).hot.clone(), lock(&off.0).hot.clone());
+            assert_eq!(hon, hoff, "step {step}");
+        }
+        let (a, b) = (on.counters(), off.counters());
+        assert_eq!((a.fills, a.refills), (b.fills, b.refills));
+        assert!(a.skipped_unwritten > 0 && lock(&mon).read < lock(&moff).read, "{} vs {} bytes read", lock(&mon).read, lock(&moff).read);
+        assert_eq!(a.read_bytes, lock(&mon).read);
+    }
+
+    #[test]
+    fn spans_merge_when_they_overlap_or_touch() {
+        assert_eq!(merge(vec![(10, 20), (0, 5), (5, 7), (15, 30), (40, 40), (31, 32)]), vec![(0, 7), (10, 30), (31, 32)]);
     }
 }

@@ -367,6 +367,21 @@ impl DescRun {
                 })
             }));
         }
+        // The same for the fills' checks before a submission (`VCSTORE_FILL_SKIP_UNWRITTEN`),
+        // with their own record: the parts of each span written since they last asked.
+        if vcs_gpu_back::d3d12::fill::skip_unwritten_on() {
+            let m = Arc::clone(&mem);
+            kept.set_refill_written(Arc::new(move |spans: &[(u64, u64)]| {
+                m.with(|m| {
+                    spans
+                        .iter()
+                        .map(|&(s, e)| {
+                            m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
+                        })
+                        .collect()
+                })
+            }));
+        }
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
             vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0) ^ released.view_generation(address)
         });
