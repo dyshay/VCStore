@@ -170,6 +170,18 @@ frame counts are not compared. The switch stays off until measured with A/B phas
   system calls per 5 s 6.6 M -> 35 k; landing time per 5 s 2.6 s -> 1.2 s;
   7.5 M runs written with plain stores, no crash and no device loss.
 
+### Read-only texture checks left out where nothing wrote (2026-12-03)
+
+Before each submission, the submitting thread used to read and hash every hot read-only
+texture copy and every copy the fills' worker handed over. In a heavy scene that was about
+a seventh of the frames thread. Now it first asks `mem` which of their bytes were written
+(#153), and does not read a copy that nobody wrote since a read that matched its fill. Two
+A/B pairs on an RTX 4090, heavy scene, window 100 to 230 s: 0.385 and 0.386 fps without,
+0.433 and 0.409 fps with (+12 % and +6 %); no crash, no device loss. 204 GB of re-reads
+were left out per 5 minutes. The questions to `mem` cost about 15.5 s per 5 minutes
+(`ask_ns`), more than the 11 s of reads left: `mem` asks write-watch block by block. The
+skip is the default; its switch is gone.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

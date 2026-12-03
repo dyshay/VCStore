@@ -27,7 +27,7 @@
 //! within a few submissions when the submitting thread hashed [`REFRESH_BYTES`] of them
 //! per submission: in both, a change is seen eventually, not before a given submission.
 //!
-//! **Unwritten copies** (`VCSTORE_FILL_SKIP_UNWRITTEN=1`, off by default, being measured):
+//! **Unwritten copies** (measured: +6 to +12 % frame rate in a heavy scene):
 //! before reading the hot copies and those the worker handed over, the submitting thread
 //! asks `mem` which of their bytes were written since it last asked ([`WrittenSpans`], its
 //! own record, apart from the worker's). A copy whose last read followed such a question,
@@ -89,15 +89,6 @@ pub fn written_on() -> bool {
 /// (`vcs_mem::Watcher::Refill`): for each, the parts written since the last question that
 /// covered them, or `None` when `mem` cannot say (all of it counts as written).
 pub type WrittenSpans = dyn Fn(&[(u64, u64)]) -> Vec<Option<Vec<(u64, u64)>>> + Send + std::marker::Sync;
-
-/// `VCSTORE_FILL_SKIP_UNWRITTEN=1` (off by default; a path being measured): the submitting
-/// thread does not read again a hot or handed-over copy `mem` says is unwritten since its
-/// last read, which matched its last fill ([`WrittenSpans`], installed by the program).
-#[must_use]
-pub fn skip_unwritten_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_SKIP_UNWRITTEN").is_some_and(|v| v == "1"))
-}
 
 /// Written spans kept for [`WrittenSpans`]' checks: past this, the oldest go, and copies
 /// asked before them are read again.
@@ -245,7 +236,7 @@ pub struct FillCounters {
     pub read_bytes: u64,
     pub read_ns: u64,
     /// Checks of hot or handed-over copies left out, and their bytes: `mem` saw no write
-    /// since a read that matched their fill (`VCSTORE_FILL_SKIP_UNWRITTEN`); the copies
+    /// since a read that matched their fill (module documentation); the copies
     /// asked of `mem`, and the time of the questions.
     pub skipped_unwritten: u64,
     pub skipped_unwritten_bytes: u64,
@@ -675,7 +666,7 @@ impl ReadOnly {
     }
 
     /// `mem`'s record of the spans written, for the submitting thread's checks
-    /// (`VCSTORE_FILL_SKIP_UNWRITTEN`, [`WrittenSpans`]).
+    /// ([`WrittenSpans`]; without it every check reads).
     pub fn set_refill_written(&self, written: Arc<WrittenSpans>) {
         lock(&self.0).refill_written = Some(written);
     }
@@ -790,7 +781,7 @@ impl ReadOnly {
         let _one = lock(&self.1);
         // Asked before the state's lock is taken (each answer holds `mem`'s lock), and
         // before the reads it spares.
-        let asked = if skip_unwritten_on() { ask(&self.0) } else { None };
+        let asked = ask(&self.0);
         let mut st = lock(&self.0);
         st.uploads.retain(|(_, f, v)| {
             // SAFETY: a fence of ours.
@@ -1056,7 +1047,7 @@ fn read_after(st: &mut State, answer: &Answer, id: ResourceId, d: u64) {
 /// bytes read with `title`: first fills (within [`FILL_BYTES`]), then the hot copies and
 /// those the worker handed over whose bytes changed, then those last filled all zero that
 /// a probe finds written. `asked`: `mem`'s answer for the checks
-/// (`VCSTORE_FILL_SKIP_UNWRITTEN`).
+/// (none: every check reads).
 fn gather(st: &mut State, now: Instant, title: &dyn Fn(u64, &mut [u8]) -> bool, asked: Option<&Asked>) -> Vec<Todo> {
     let answer = asked.map(|a| answered(st, a)).unwrap_or_default();
     let mut todo: Vec<Todo> = Vec::new();
@@ -1925,7 +1916,7 @@ mod probe_cost_tests {
 }
 
 /// The checks before a submission left out where `mem` saw no write
-/// (`VCSTORE_FILL_SKIP_UNWRITTEN`), against a fake title memory that records writes as
+/// (module documentation), against a fake title memory that records writes as
 /// `mem` does (per page, given once to the one who asks).
 #[cfg(test)]
 mod skip_tests {

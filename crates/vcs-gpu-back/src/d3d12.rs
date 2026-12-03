@@ -552,7 +552,7 @@ impl D3d12Host {
     }
 
     /// `mem`'s record of the title spans written, for the fills' checks before a
-    /// submission (`VCSTORE_FILL_SKIP_UNWRITTEN`, [`fill::WrittenSpans`]).
+    /// submission ([`fill::WrittenSpans`]).
     pub fn set_refill_written(&self, written: Arc<fill::WrittenSpans>) {
         self.read_only.set_refill_written(written);
     }

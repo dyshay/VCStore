@@ -367,9 +367,9 @@ impl DescRun {
                 })
             }));
         }
-        // The same for the fills' checks before a submission (`VCSTORE_FILL_SKIP_UNWRITTEN`),
-        // with their own record: the parts of each span written since they last asked.
-        if vcs_gpu_back::d3d12::fill::skip_unwritten_on() {
+        // The same for the fills' checks before a submission, with their own record: the
+        // parts of each span written since they last asked.
+        {
             let m = Arc::clone(&mem);
             kept.set_refill_written(Arc::new(move |spans: &[(u64, u64)]| {
                 m.with(|m| {
