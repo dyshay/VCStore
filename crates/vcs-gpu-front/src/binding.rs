@@ -180,6 +180,33 @@ impl StageBinding {
     }
 }
 
+/// Entries of a descriptor table taken as read whatever the translation says (a table it
+/// says nothing of, or whose count it does not bound).
+pub const TABLE_ENTRIES_AT_LEAST: u32 = 32;
+
+impl Binding {
+    /// The descriptor tables in `args` with how many of their entries the pipeline's
+    /// programs read: for each table, the most any stage asks ([`StageBinding::table_ask`]:
+    /// the entries its programs load descriptors from, those they write through, those a
+    /// root constant picks), and [`TABLE_ENTRIES_AT_LEAST`] at least. What the buffer
+    /// views there show must be on the card before the work runs: a program that loads a
+    /// descriptor from entry 86 of its table reads that buffer as much as one that loads
+    /// entry 3.
+    #[must_use]
+    pub fn tables_read(&self, args: &BTreeMap<u32, RootValue>) -> Vec<(u64, u32)> {
+        args.iter()
+            .filter_map(|(&slot, v)| match v {
+                RootValue::Table(handle) => Some((slot, *handle)),
+                _ => None,
+            })
+            .map(|(slot, handle)| {
+                let entries = self.stages.iter().map(|s| s.table_ask(slot, args).entries).max().unwrap_or(0);
+                (handle, entries.max(TABLE_ENTRIES_AT_LEAST))
+            })
+            .collect()
+    }
+}
+
 /// Where a host pipeline takes the title's root arguments.
 // Each flag is an independent fact of the pipeline, read where it matters.
 #[allow(clippy::struct_excessive_bools)]
@@ -332,6 +359,34 @@ pub const fn host_topology(topology: u32) -> (u32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A work reads the buffer views of every table entry its programs load descriptors
+    /// from: a table whose programs reach entry 185 is read that far, not for its first
+    /// few entries alone (the views past them were never brought to the card for it).
+    #[test]
+    fn a_table_is_read_as_far_as_its_programs_reach() {
+        let stage = |tables: Vec<TableSpan>, table_uavs: Vec<(u32, u32)>| StageBinding { table_uavs, tables, ..StageBinding::default() };
+        let binding = Binding {
+            stages: vec![
+                // Loads descriptors from the first 90 entries of table 0, writes through 185.
+                stage(vec![TableSpan { slot: 0, entries: 90, exact: true }], vec![(0, 185)]),
+                // Another stage reads fewer of it, and five of table 1.
+                stage(vec![TableSpan { slot: 0, entries: 4, exact: true }, TableSpan { slot: 1, entries: 5, exact: true }], Vec::new()),
+            ],
+            ..Binding::default()
+        };
+        let mut args = BTreeMap::new();
+        args.insert(0, RootValue::Table(0x8000_0000));
+        args.insert(1, RootValue::Table(0x8100_0000));
+        args.insert(2, RootValue::Constants { offset: 0, values: vec![0] });
+        // A table the translation says nothing of.
+        args.insert(3, RootValue::Table(0x8200_0000));
+        assert_eq!(
+            binding.tables_read(&args),
+            [(0x8000_0000, 186), (0x8100_0000, TABLE_ENTRIES_AT_LEAST), (0x8200_0000, TABLE_ENTRIES_AT_LEAST)]
+        );
+        assert_eq!(Binding::default().tables_read(&args).len(), 3, "no stage: the least of each");
+    }
 
     struct Host;
 

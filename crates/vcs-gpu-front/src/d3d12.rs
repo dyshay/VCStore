@@ -111,6 +111,12 @@ pub trait HostObjects: Send + Sync + 'static {
     fn table_spans(&self, _args: &[(u32, RootValue)]) -> Vec<vcs_mem::Span> {
         Vec::new()
     }
+    /// The title memory the buffer views of the first `entries` entries of the
+    /// descriptor table at `handle` show, as the title's heap holds them now. Default:
+    /// what [`table_spans`](Self::table_spans) gives for the table.
+    fn table_buffers(&self, handle: u64, _entries: u32) -> Vec<vcs_mem::Span> {
+        self.table_spans(&[(0, RootValue::Table(handle))])
+    }
     /// The title memory every buffer view of the title's heap shows (as the last check
     /// placed them), for works whose programs pick buffers from the whole heap
     /// ([`crate::binding::Binding::whole_heap`]). Default: none.
@@ -1149,7 +1155,19 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .filter(|(_, v)| matches!(v, RootValue::Table(_)))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
-        if args.is_empty() { Vec::new() } else { self.objects.table_spans(&args) }
+        if args.is_empty() {
+            return Vec::new();
+        }
+        // As many entries of each table as the pipeline's programs read: a program loads
+        // descriptors from wherever its table holds them, not from its first few entries.
+        match work.state.pipeline.map(|p| self.objects.pipeline(p)) {
+            Some(Ok(HostPipeline { root: Some((_, binding)), .. })) => binding
+                .tables_read(work.state.root_args(bind))
+                .into_iter()
+                .flat_map(|(handle, entries)| self.objects.table_buffers(handle, entries))
+                .collect(),
+            _ => self.objects.table_spans(&args),
+        }
     }
 
     fn whole_heap_reads(&self, work: &Work) -> Option<Arc<Vec<vcs_mem::Span>>> {

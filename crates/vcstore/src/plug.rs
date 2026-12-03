@@ -232,6 +232,9 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
 /// Slots of a descriptor table whose buffer views a work is taken to read (the table's
 /// length is the translation's; this many cover what the title's tables hold).
 const TABLE_SLOTS: u64 = 32;
+/// The most slots of one table read for a work's buffer views (a bound on the read of
+/// title memory per work; tables are far shorter).
+const TABLE_SLOTS_MOST: u32 = 4096;
 /// Bytes of a buffer view taken as read at most.
 const TABLE_VIEW_BYTES: u64 = 16 << 20;
 
@@ -349,6 +352,9 @@ impl HostObjects for TitleObjects {
         if let Some(desc) = &self.desc {
             desc.writable(at);
         }
+    }
+    fn table_buffers(&self, handle: u64, entries: u32) -> Vec<vcs_mem::Span> {
+        table_buffers_from(handle, u64::from(entries.min(TABLE_SLOTS_MOST)))
     }
     fn table_spans(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<vcs_mem::Span> {
         args.iter()
