@@ -366,6 +366,37 @@ fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::
     out
 }
 
+impl TitleObjects {
+    /// The host pipeline of the title's pipeline `id`, made under the list's sample mask
+    /// `mask` (`None`: the list set none), with the layout of its root signature.
+    fn pipeline_for(&self, id: PipelineId, mask: Option<u32>) -> Result<HostPipeline, Skip> {
+        let l = match vcs_res::host_binding_of_masked(id.0, mask) {
+            vcs_res::HostAsk::Ready(l) => l,
+            vcs_res::HostAsk::Building => return Err(Skip::Missing("host pipeline (being made)")),
+            vcs_res::HostAsk::Unknown => return Err(Skip::Missing("pipeline (unknown to the resource side)")),
+            vcs_res::HostAsk::LeftOut(_) => return Err(Skip::Unsupported("a pipeline left out on purpose")),
+            vcs_res::HostAsk::Refused => {
+                return Err(Skip::Unsupported("a pipeline with no host pipeline (not translated, or refused)"));
+            }
+        };
+        let key = windows::core::Interface::as_raw(&l.pso) as usize;
+        let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+        let binding = match bindings.get(&id.0) {
+            Some((k, b)) if *k == key => Arc::clone(b),
+            _ => {
+                let card = self.card.as_ref();
+                let b = Arc::new(binding_of(&l, card.and_then(|c| c.directory()), card.and_then(|c| c.strides_address())));
+                bindings.insert(id.0, (key, Arc::clone(&b)));
+                b
+            }
+        };
+        Ok(HostPipeline {
+            pso: l.pso,
+            root: Some((l.root, binding)),
+        })
+    }
+}
+
 impl HostObjects for TitleObjects {
     fn heap_buffers(&self) -> Option<Arc<Vec<vcs_mem::Span>>> {
         let desc = self.desc.as_ref()?;
@@ -425,30 +456,10 @@ impl HostObjects for TitleObjects {
             .collect()
     }
     fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
-        let l = match vcs_res::host_binding_of(id.0) {
-            vcs_res::HostAsk::Ready(l) => l,
-            vcs_res::HostAsk::Building => return Err(Skip::Missing("host pipeline (being made)")),
-            vcs_res::HostAsk::Unknown => return Err(Skip::Missing("pipeline (unknown to the resource side)")),
-            vcs_res::HostAsk::LeftOut(_) => return Err(Skip::Unsupported("a pipeline left out on purpose")),
-            vcs_res::HostAsk::Refused => {
-                return Err(Skip::Unsupported("a pipeline with no host pipeline (not translated, or refused)"));
-            }
-        };
-        let key = windows::core::Interface::as_raw(&l.pso) as usize;
-        let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
-        let binding = match bindings.get(&id.0) {
-            Some((k, b)) if *k == key => Arc::clone(b),
-            _ => {
-                let card = self.card.as_ref();
-                let b = Arc::new(binding_of(&l, card.and_then(|c| c.directory()), card.and_then(|c| c.strides_address())));
-                bindings.insert(id.0, (key, Arc::clone(&b)));
-                b
-            }
-        };
-        Ok(HostPipeline {
-            pso: l.pso,
-            root: Some((l.root, binding)),
-        })
+        self.pipeline_for(id, None)
+    }
+    fn pipeline_with_mask(&self, id: PipelineId, mask: Option<u32>) -> Result<HostPipeline, Skip> {
+        self.pipeline_for(id, mask)
     }
     fn root_signature(&self, _: RootSigId) -> Option<ID3D12RootSignature> {
         // Every title pipeline is translated: its host root signature is its own.

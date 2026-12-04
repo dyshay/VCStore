@@ -1490,6 +1490,131 @@ fn a_draw_fills_its_render_target() {
     assert_eq!(&pixels[256 * 8 + 4 * 8..256 * 8 + 4 * 8 + 4], &[0, 255, 0, 255]);
 }
 
+/// The [`Objects`] of [`a_sample_mask_that_keeps_no_sample_skips_its_draw`], noting the
+/// masks the encoder asks for a pipeline under.
+struct Asked {
+    inner: Objects,
+    masks: std::sync::Mutex<Vec<Option<u32>>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Asked {}
+// SAFETY: as above.
+unsafe impl Sync for Asked {}
+
+impl HostObjects for Asked {
+    fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
+        self.inner.pipeline(id)
+    }
+    fn pipeline_with_mask(&self, id: PipelineId, mask: Option<u32>) -> Result<HostPipeline, Skip> {
+        self.masks.lock().unwrap().push(mask);
+        self.inner.pipeline(id)
+    }
+    fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature> {
+        self.inner.root_signature(id)
+    }
+    fn command_signature(&self, id: SignatureId) -> Result<(ID3D12CommandSignature, crate::indirect::Signature), Skip> {
+        self.inner.command_signature(id)
+    }
+    fn locate(&self, addr: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        self.inner.locate(addr, len)
+    }
+    fn gpu_address(&self, addr: u64) -> Option<u64> {
+        self.inner.gpu_address(addr)
+    }
+    fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.inner.table(bind, slot, handle)
+    }
+}
+
+/// A draw under a list sample mask that keeps no sample of its one-sample target is
+/// skipped with its own reason and writes nothing; one that keeps sample 0 draws. Each
+/// mask asks for its own host pipeline (D3D12 takes the mask with the pipeline).
+#[test]
+fn a_sample_mask_that_keeps_no_sample_skips_its_draw() {
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let vs = compile(VS, "vs", "vs_5_1");
+    let ps = compile(VS, "ps", "ps_5_1");
+    // SAFETY: plain object creation from the shader's own root signature.
+    let (root, pipeline) = unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).expect("root");
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: bytecode(&vs),
+            PS: bytecode(&ps),
+            SampleMask: u32::MAX,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let p: ID3D12PipelineState = device.CreateGraphicsPipelineState(&raw const desc).expect("pipeline");
+        (root, p)
+    };
+    let objects = Asked {
+        inner: Objects { memory, root: Some(root), pipeline: Some(pipeline), binding: None },
+        masks: std::sync::Mutex::new(Vec::new()),
+    };
+    let commands = D3d12Commands::new(objects);
+    let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
+    rig.host.register(ResourceId(3), &rt, ResKind::Texture);
+    let view = TargetView { sub: Subresource::new(3, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    let mut state = State::default();
+    for c in [
+        Call::SetRootSignature { bind: Bind::Graphics, root: RootSigId(1) },
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetRoot {
+            bind: Bind::Graphics,
+            slot: 0,
+            value: RootValue::Constants { offset: 0, values: [0.0f32, 1.0, 0.0, 1.0].map(f32::to_bits).to_vec() },
+        },
+        Call::SetTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32),
+        Call::SetTargets { colors: vec![view], depth: None },
+        Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+    ] {
+        state.apply(&c);
+    }
+    // A known clear first: the skipped draw may change nothing.
+    let clear = work(None, State::default(), Call::ClearTarget { view, color: [0.0, 0.0, 0.0, 0.0] });
+    rig.run(|r| commands.record(&rig.host, r, &clear, &[], &mut Vec::new()).expect("cleared"));
+    let draw = |state: &State| {
+        let w = work(Some(Bind::Graphics), state.clone(), Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 });
+        let mut out = Ok(());
+        rig.run(|r| out = commands.record(&rig.host, r, &w, &[], &mut Vec::new()));
+        out
+    };
+    // The upper sixteen samples: sample 0 of the one-sample target is clear, so nothing is
+    // drawn, and the pipeline is asked for under that mask.
+    state.apply(&Call::SetSampleMask(0xffff_0000));
+    assert_eq!(
+        draw(&state),
+        Err(Skip::Unsupported("a sample mask that keeps none of the target's samples"))
+    );
+    let pixels = read_texture(&rig, &rt, 16, 16);
+    assert_eq!(&pixels[..4], &[0, 0, 0, 0], "a mask clearing every sample draws nothing");
+    // Masks that keep sample 0 draw; each is asked for by itself.
+    for mask in [1, 3] {
+        state.apply(&Call::SetSampleMask(mask));
+        draw(&state).expect("drawn");
+    }
+    let pixels = read_texture(&rig, &rt, 16, 16);
+    assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
+    // The mask that kept nothing asked for no pipeline at all: its draws never reach one,
+    // and no do-nothing pipeline is made. Each mask that does asks for its own.
+    assert_eq!(
+        *commands.objects().masks.lock().unwrap(),
+        vec![Some(1), Some(3)],
+        "two masks, two host pipelines"
+    );
+}
+
 /// The pipeline-state stream of [`a_draw_passes_only_within_its_depth_bounds`]: [`VS`]
 /// into one RGBA8 target over a D32 depth target, the depth test off and the depth
 /// bounds test on.
