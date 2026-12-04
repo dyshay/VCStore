@@ -67,7 +67,7 @@
 //! title pipeline is translated).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
@@ -463,6 +463,29 @@ pub struct DescRun {
     /// `mem`'s answers kept for a check, and what asks them at once.
     memo: Arc<MapsMemo>,
     prepare: Arc<Prepare>,
+    /// The lander's retires noted while the lock was held ([`Self::retire`]).
+    late: LateRetire,
+}
+
+/// The latest submission the lander found landed while `desc`'s lock was held, for its
+/// next holder to retire (0: none). The lander's numbers only grow, so the latest covers
+/// every one before it.
+#[derive(Default)]
+struct LateRetire(std::sync::atomic::AtomicU64);
+
+impl LateRetire {
+    fn note(&self, seq: u64) {
+        self.0.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The latest noted, once.
+    fn take(&self) -> Option<u64> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        let seq = self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+        (seq != 0).then_some(seq)
+    }
 }
 
 
@@ -548,28 +571,24 @@ impl DescRun {
         // may have been written since the worker last asked, or `mem` cannot say.
         if vcs_gpu_back::d3d12::fill::written_on() {
             let m = Arc::clone(&mem);
+            let ask = |m: &mut dyn vcs_mem::Mem, &(s, e): &(u64, u64)| -> bool {
+                m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty())
+            };
             kept.set_fill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                m.with(|m| {
-                    spans
-                        .iter()
-                        .map(|&(s, e)| m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty()))
-                        .collect()
-                })
+                // `mem`'s lock goes to waiting callers between two spans.
+                m.with_each(spans, ask)
             }));
         }
         // The same for the fills' checks before a submission, with their own record: the
         // parts of each span written since they last asked.
         {
             let m = Arc::clone(&mem);
+            let ask = |m: &mut dyn vcs_mem::Mem, &(s, e): &(u64, u64)| -> Option<Vec<(u64, u64)>> {
+                m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
+            };
             kept.set_refill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                m.with(|m| {
-                    spans
-                        .iter()
-                        .map(|&(s, e)| {
-                            m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
-                        })
-                        .collect()
-                })
+                // As the fills' worker's question above.
+                m.with_each(spans, ask)
             }));
         }
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
@@ -640,6 +659,7 @@ impl DescRun {
             gate: CheckGate::default(),
             memo,
             prepare,
+            late: LateRetire::default(),
         }))
     }
 
@@ -659,7 +679,7 @@ impl DescRun {
     /// of that list (`vcs_desc::DescHeap::direct_buffers`).
     #[must_use]
     pub fn direct_buffers(&self) -> (u64, Vec<(u64, u64)>) {
-        let inner = lock(&self.inner);
+        let inner = self.inner();
         let (v, list) = inner.heap.direct_buffers();
         (v, list.collect())
     }
@@ -667,7 +687,7 @@ impl DescRun {
     /// The version of [`DescRun::direct_buffers`]' list.
     #[must_use]
     pub fn direct_buffers_version(&self) -> u64 {
-        lock(&self.inner).heap.direct_buffers().0
+        self.inner().heap.direct_buffers().0
     }
 
     /// The slots of that heap kept for the host's own views (`vcs_desc::Layout::own`).
@@ -700,7 +720,7 @@ impl DescRun {
             return Err(Skip::Missing("the title's view heap on the host (none made yet)"));
         };
         let Some(first) = handle.checked_sub(base).map(|b| b / SLOT).filter(|&i| i < u64::from(all)) else {
-            lock(&self.inner).tables.outside += 1;
+            self.inner().tables.outside += 1;
             return Err(Skip::Missing("a descriptor table in no shader-visible view heap of the title's"));
         };
         if !(handle - base).is_multiple_of(SLOT) {
@@ -755,7 +775,7 @@ impl DescRun {
         } else {
             Vec::new()
         };
-        let mut guard = lock(&self.inner);
+        let mut guard = self.inner();
         let inner = &mut *guard;
         inner.tables.past_end += u64::from(wanted - n);
         let bound = match inner.heap.table_held(&words, &ask.written, &mut inner.host) {
@@ -785,7 +805,7 @@ impl DescRun {
         let first = ((handle - base) / SLOT) as u32;
         let in_direct = self.sampler_layout.direct().min(slots);
         if direct && first < in_direct && (!ask.exact || first + ask.entries <= in_direct) {
-            lock(&self.inner).sampler_tables.in_place += 1;
+            self.inner().sampler_tables.in_place += 1;
             return Ok(first * SLOT as u32);
         }
         let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(SAMPLER_TABLE_CAP) };
@@ -801,7 +821,7 @@ impl DescRun {
             .iter()
             .map(|b| std::array::from_fn(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]])))
             .collect();
-        let mut guard = lock(&self.inner);
+        let mut guard = self.inner();
         let inner = &mut *guard;
         match inner.samplers.table_held(&words, &mut inner.host) {
             Ok((HeldTable(id), slot)) => {
@@ -872,7 +892,7 @@ impl DescRun {
             oob_select: 3,
         });
         let usage = if uav { vcs_desc::Usage::UavRaw } else { vcs_desc::Usage::SrvRaw };
-        let mut guard = lock(&self.inner);
+        let mut guard = self.inner();
         let inner = &mut *guard;
         match inner.heap.one_view(view, usage, &mut inner.host) {
             Ok((run, slot, _)) => {
@@ -893,7 +913,7 @@ impl DescRun {
         let (samplers, runs): (Vec<u64>, Vec<u64>) = tables.iter().partition(|&&r| r & SAMPLER_HOLD != 0);
         let runs: Vec<vcs_desc::RunId> = runs.into_iter().map(vcs_desc::RunId).collect();
         let samplers: Vec<HeldTable> = samplers.into_iter().map(|r| HeldTable((r & !SAMPLER_HOLD) as u32)).collect();
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         inner.heap.submitted(&runs, vcs_desc::Fence(seq));
         inner.samplers.submitted(&samplers, vcs_desc::Fence(seq));
     }
@@ -901,7 +921,7 @@ impl DescRun {
     /// A submission goes to the card: the title's heaps are checked.
     pub fn check(&self) {
         let told = std::mem::take(&mut *lock(&self.told));
-        let mut guard = lock(&self.inner);
+        let mut guard = self.inner();
         let inner = &mut *guard;
         let start = Instant::now();
         let mut changed = false;
@@ -1049,10 +1069,42 @@ impl DescRun {
 
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables
     /// they used are free.
+    ///
+    /// The lander does not wait for `desc`'s lock behind a check (about 260 ms per 5 s
+    /// when it did): `seq` is noted ([`LateRetire`]) and
+    /// applied now if the lock is free, else by its next holder before anything else.
+    /// Every use of the ring takes the lock first, so a table is freed at the latest
+    /// before the next use that could want its room, and never before its submission
+    /// passed.
     pub fn retire(&self, seq: u64) {
-        let mut inner = lock(&self.inner);
+        // The lander's wait for the lock, in the 5-second ledger (`retire.desc_wait`).
+        let asked = Instant::now();
+        self.late.note(seq);
+        let held = self.inner.try_lock();
+        vcs_mem::shared::holds::Split::RetireDescWait.add(asked.elapsed());
+        let held = match held {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        drop(self.catch_up(held));
+    }
+
+    fn retire_in(inner: &mut Inner, seq: u64) {
         inner.heap.retire(vcs_desc::Fence(seq));
         inner.samplers.retire(vcs_desc::Fence(seq));
+    }
+
+    /// `desc`'s state, after the retires the lander noted while it was held.
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.catch_up(lock(&self.inner))
+    }
+
+    fn catch_up<'a>(&self, mut inner: MutexGuard<'a, Inner>) -> MutexGuard<'a, Inner> {
+        if let Some(seq) = self.late.take() {
+            Self::retire_in(&mut inner, seq);
+        }
+        inner
     }
 
     /// The direct heap's slot at title address `at` is written through by a shader: it is
@@ -1065,7 +1117,7 @@ impl DescRun {
         if i >= u64::from(slots) {
             return;
         }
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         if !inner.heap.writable(i as u32) {
             return;
         }
@@ -1111,7 +1163,7 @@ impl DescRun {
 
     /// For the 5-second line.
     pub fn line(&self) -> String {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         let most = std::mem::take(&mut inner.most);
         let c = inner.heap.counters();
         let t = &inner.tables;
@@ -1262,7 +1314,7 @@ impl<B: MemBridge> MemBridge for DescBridge<B> {
 /// The heap's table of strides (`vcs_desc::strides`) as the card's upload takes it.
 impl vcs_gpu_back::tables::StrideSource for DescRun {
     fn take_strides(&self) -> Vec<(u32, Vec<u32>)> {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner();
         let strides = inner.heap.strides_mut();
         if strides.changed() { strides.take() } else { Vec::new() }
     }
@@ -1309,6 +1361,21 @@ mod tests {
     /// sampler heap the system does not watch, one asked in batches (some asked again
     /// with another span, some not asked between two batches), the other heap by heap.
     /// What each read covers the writes, and the batched one asks `mem` once per check.
+    /// The lander's retires noted while `desc` is held: the latest is given once, and a
+    /// later one noted after it was taken is given next.
+    #[test]
+    fn retires_noted_while_held_give_the_latest_once() {
+        let late = LateRetire::default();
+        assert_eq!(late.take(), None);
+        late.note(3);
+        late.note(7);
+        late.note(5);
+        assert_eq!(late.take(), Some(7), "the latest covers the ones before it");
+        assert_eq!(late.take(), None, "given once");
+        late.note(9);
+        assert_eq!(late.take(), Some(9));
+    }
+
     #[test]
     fn batched_questions_give_the_parts_asked_one_by_one() {
         use vcs_mem::{FakeClassMem, Mem};

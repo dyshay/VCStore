@@ -216,6 +216,10 @@ pub struct MemOver<M> {
     epoch_sync: bool,
     /// With `epoch_sync`: what the current epoch found ([`KnownMapped`]).
     known: Mutex<KnownMapped>,
+    /// `mem`'s shared front, if `mem` is a handle of one, taken once when the bridge is
+    /// made (a handle's front never changes): a retire goes through it without this
+    /// bridge's lock.
+    front: Option<Arc<vcs_mem::SharedMem>>,
 }
 
 /// Title ranges a submission of the current epoch found mapped whole and not held by the
@@ -346,7 +350,9 @@ fn cut_out(spans: &mut Vec<Span>, gap: Span) -> u64 {
 
 impl<M: Mem + Send + 'static> MemOver<M> {
     pub fn new(mem: M, taken: Taken) -> Self {
+        let front = mem.front();
         Self {
+            front,
             mem: Mutex::new(mem),
             taken,
             errors: AtomicU64::new(0),
@@ -743,12 +749,14 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // the submitting thread would wait on for the whole retire; the front lets its own
         // lock go to waiting callers between parts of the landing. The labels follow the
         // retire's last part.
-        let front = {
-            let mem = self.mem();
-            Split::RetireBridgeWait.add(mem.waited());
-            mem.front()
-        };
-        if let Some(front) = front {
+        //
+        // The front is the one kept when the bridge was made: this bridge's lock is not
+        // taken to ask for it. The lander held that lock for nothing (0.1 ms per 5 s) and
+        // waited 435 to 475 ms per 5 s for it behind the submitting thread, which holds it
+        // through each whole submit. The order with a submit is unchanged: a submission is
+        // told to `mem` before it goes to the card, so before its queue can pass it, and
+        // each call of both takes `mem`'s core in turn.
+        if let Some(front) = &self.front {
             if let Err(e) = front.retire_handing_off(Fence(seq)) {
                 self.refused("a retire", &e);
             }
@@ -941,6 +949,41 @@ mod tests {
         bridge.passed(3, &[], &|_| 0);
         bridge.passed(4, &[], &|_| 0);
         assert_eq!(bridge.errors(), 2, "no retire refused");
+    }
+
+    /// A retire completes while another thread holds the bridge's lock (as the
+    /// submitting thread does through a submit).
+    #[test]
+    fn a_retire_completes_while_a_submit_holds_the_bridge() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use vcs_mem::{AlwaysCopy, SharedMem};
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let shared = SharedMem::new(Box::new(AlwaysCopy::new(FakeTitle::default(), tap)));
+        let mut h = shared.handle();
+        let span = Span::new(0x10_0000, 0x11_0000);
+        h.reserve(span).unwrap();
+        h.section_created(1, 0x1_0000).unwrap();
+        h.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
+        let bridge = Arc::new(MemOver::new(h, taken));
+        let label = WriteLabel::set(0x10_8000, Width::W64, 7);
+        let _ = bridge.submit(1, &MemUse::default(), &[label]);
+
+        let held = bridge.mem();
+        let (done, retired) = mpsc::channel();
+        let lander = {
+            let bridge = Arc::clone(&bridge);
+            std::thread::spawn(move || {
+                bridge.passed(1, &[label], &|_| 0);
+                done.send(()).unwrap();
+            })
+        };
+        let got = retired.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        lander.join().unwrap();
+        assert!(got.is_ok(), "the retire waited for the bridge's lock");
+        assert_eq!(bridge.errors(), 0, "retired as `mem` was told of it");
     }
 
     /// A submission naming more unmapped ranges than the safety net retries (here six)
