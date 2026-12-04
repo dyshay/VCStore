@@ -1205,6 +1205,7 @@ mod tests {
     }
 
     /// The `mem` behind a test's front, which is a [`FakeClassMem`] (to drive its fakes).
+    #[expect(clippy::cast_ptr_alignment, reason = "the data pointer of a trait object made from a FakeClassMem is aligned for it")]
     fn class(m: &mut dyn Mem) -> &mut crate::classed::FakeClassMem {
         // SAFETY: every core this is called on was made from a `FakeClassMem` in the test
         // below, so the trait object's data pointer points at one, borrowed for as long.
