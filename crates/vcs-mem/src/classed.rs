@@ -249,7 +249,7 @@ thread_local! {
     /// [`shown_once`]'s map operations on this thread (tests count their own).
     static ALIAS_MAP_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`ClassMem::land_parts`] calls on this thread: a landing in parts
-    /// ([`LAND_YIELD`]) makes one a part.
+    /// ([`LandSteps`]) makes one a part.
     static LAND_PARTS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -500,48 +500,33 @@ struct Pending {
     took: Vec<(Fence, u64)>,
 }
 
-/// `VCSTORE_LAND_YIELD` (off; being measured): a retire lands in parts, and lets `mem`'s
-/// lock go to the callers waiting for it between them ([`crate::shared::SharedMem`] does
-/// the letting go; `ClassMem` says where it may). A part ends between two targets of a
-/// write, between two pieces of a target, and every [`LandSteps::runs`] runs (at most
-/// [`LAND_CHUNK_BYTES`]) of a piece. What lands, and its order within a target, do not
-/// change; the retire returns, and its fence and labels reach the title, after its last
-/// part. `1`: on. A number `n` above 1 (tests): `n` runs a part, and every retire stops
-/// at every point and goes on at once, so the suites run every way back in.
-pub const LAND_YIELD: &str = "VCSTORE_LAND_YIELD";
-
 /// Bytes of runs one part of a landing lands at most (a longer run is cut).
 pub const LAND_CHUNK_BYTES: u64 = 4 << 20;
 
-/// How a landing goes in parts ([`LAND_YIELD`]).
+/// How a retire's landing goes in parts. It lands in parts, and lets `mem`'s lock go to
+/// the callers waiting for it between them ([`crate::shared::SharedMem`] does the letting
+/// go; `ClassMem` says where it may): between two write targets, between two pieces of a
+/// target, and every [`LandSteps::runs`] runs (at most [`LAND_CHUNK_BYTES`]) of a piece.
+/// What lands, and its order within a target, are those of a landing in one go; the
+/// retire returns, and its fence and labels reach the title, after its last part.
+/// Measured on the card: the title's waits for the lock fell from 6.7 to 2.3 s in 5 s,
+/// the longest hold of a retire from 676 to 86 ms (`docs/progress.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LandSteps {
     /// Runs of a piece landed in one part.
     pub runs: usize,
-    /// Every retire stops at every point and goes on at once (tests: every way back in).
+    /// Tests: every retire stops at every point and goes on at once (every way back in).
     pub every_point: bool,
 }
 
 impl LandSteps {
-    /// Runs of a part when on.
-    pub const RUNS: usize = 4096;
-
-    /// What [`LAND_YIELD`] says (read once).
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        static READ: std::sync::OnceLock<Option<LandSteps>> = std::sync::OnceLock::new();
-        *READ.get_or_init(|| {
-            let v = std::env::var(LAND_YIELD).ok()?;
-            match v.trim().parse::<usize>().ok()? {
-                0 => None,
-                1 => Some(Self { runs: Self::RUNS, every_point: false }),
-                n => Some(Self { runs: n, every_point: true }),
-            }
-        })
-    }
+    /// Parts of 4,096 runs.
+    pub const DEFAULT: Self = Self { runs: 4096, every_point: false };
+    /// Tests: as few parts as the byte limit allows (what one go lands, to compare with).
+    pub const ONE_GO: Self = Self { runs: usize::MAX, every_point: false };
 }
 
-/// A landing that stopped with parts left ([`LAND_YIELD`]): its submission, out of
+/// A landing that stopped with parts left ([`LandSteps`]): its submission, out of
 /// `pending`, and where to go on.
 ///
 /// Where it stops, `mem` is whole, and what is still to land is in flight as before the
@@ -578,7 +563,6 @@ struct LandRuns {
     /// The bytes from `land[next]` to the piece's end are in `in_flight` (put back when
     /// the landing stopped): each part takes its bytes out before it lands.
     held: bool,
-    began: Instant,
     note: crate::landing::TargetNote,
 }
 
@@ -754,8 +738,8 @@ pub struct ClassMem<T, C, O> {
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
-    /// [`LAND_YIELD`]: how landings go in parts (`None`: in one go, as before).
-    steps: Option<LandSteps>,
+    /// How landings go in parts.
+    steps: LandSteps,
     /// A landing that stopped with parts left ([`Landing`]).
     landing: Option<Landing>,
     /// Tests only: arm without asking once more (to show the replay catches it).
@@ -812,7 +796,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             kept_by: HashMap::new(),
             check_due: false,
             check_cursor: 0,
-            steps: LandSteps::from_env(),
+            steps: LandSteps::DEFAULT,
             landing: None,
             #[cfg(test)]
             skip_once_more: false,
@@ -866,9 +850,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         &mut self.os
     }
 
-    /// How landings go in parts ([`LAND_YIELD`]; `None`: in one go). Only between
-    /// retires: a landing under way is finished first.
-    pub fn set_land_steps(&mut self, steps: Option<LandSteps>) -> Result<(), MemError> {
+    /// How landings go in parts (tests: [`LandSteps::ONE_GO`], small parts, every point).
+    /// A landing under way is finished first.
+    pub fn set_land_steps(&mut self, steps: LandSteps) -> Result<(), MemError> {
         self.finish_landing()?;
         self.steps = steps;
         Ok(())
@@ -1959,91 +1943,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// One not passed yet does not hold back later ones that passed on their own queue
     /// ([`Mem::retire_one`]): bytes both wrote stay with the later one (`in_flight`).
     fn land_passed(&mut self) -> Result<(), MemError> {
-        match self.steps {
-            None => self.land_passed_whole(),
-            Some(s) if s.every_point => {
-                while self.land_passed_steps(&|| true)? {}
-                Ok(())
-            }
-            Some(_) => self.land_passed_steps(&|| false).map(|_| ()),
+        if self.steps.every_point {
+            while self.land_passed_steps(&|| true)? {}
+            Ok(())
+        } else {
+            self.land_passed_steps(&|| false).map(|_| ())
         }
-    }
-
-    /// [`land_passed`](Self::land_passed) in one go ([`LAND_YIELD`] off).
-    fn land_passed_whole(&mut self) -> Result<(), MemError> {
-        let mut i = 0;
-        while let Some(front) = self.pending.get(i) {
-            if front.fence > self.passed && !self.passed_alone.contains(&front.fence) {
-                i += 1;
-                continue;
-            }
-            if front.targets.iter().any(|&t| self.locked(t)) {
-                break;
-            }
-            let Some(sub) = self.pending.remove(i) else {
-                break;
-            };
-            self.passed_alone.remove(&sub.fence);
-            self.census_at_retire(&sub);
-            self.stale_unowned(&sub);
-            // What this one landed under later writes: once, however its targets overlap.
-            let mut under_later: Vec<PhysSpan> = Vec::new();
-            for (i, &target) in sub.targets.iter().enumerate() {
-                let label = i >= sub.writes;
-                let named = i < sub.named;
-                let mine: Vec<Span> =
-                    self.in_flight
-                        .get(&target.backing)
-                        .map_or_else(Vec::new, |m| {
-                            m.overlapping(target.span)
-                                .into_iter()
-                                .filter(|&(_, f)| f == sub.fence)
-                                .map(|(s, _)| s)
-                                .collect()
-                        });
-                if label {
-                    // A later submission still in flight whose writes cover the label
-                    // took its bytes in `in_flight`, but it lands only what its card
-                    // changed: the label, which it may never store over, lands now, when
-                    // its own queue passed it, and the later one's bytes over it after.
-                    self.land_label_under_later(sub.fence, target)?;
-                } else {
-                    // So does what this one's card changed under a later submission's
-                    // write: the title is told of this one now, and the later one lands
-                    // only what lies between its own copies out (this one's stores made
-                    // before them would never land; made between them, only at its retire).
-                    self.land_write_under_later(sub.fence, target, &mut under_later)?;
-                }
-                for span in mine {
-                    let piece = PhysSpan::new(target.backing, span);
-                    if let Some(m) = self.in_flight.get_mut(&target.backing) {
-                        m.remove(span);
-                    }
-                    if label {
-                        // A label writes all its bytes.
-                        self.land(sub.fence, piece)?;
-                        continue;
-                    }
-                    // Only what the card changed: the title's stores to the other bytes,
-                    // made while it ran, stay (they are stale on the card already).
-                    let asked = Instant::now();
-                    let changed = self.card.changed(sub.fence, piece)?;
-                    Split::RetireAsk.add(asked.elapsed());
-                    self.card_changed(sub.fence, piece, &changed, true);
-                    let changed = self.without_landed_lately(sub.fence, piece, changed)?;
-                    self.stats.unchanged +=
-                        span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
-                    self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
-                }
-            }
-            self.card.release(sub.fence);
-        }
-        // Kept only while a submission that was in flight then is still to land.
-        if !self.landed_lately.is_empty() {
-            let oldest = self.pending.front().map(|p| p.fence);
-            self.landed_lately.retain(|l| oldest.is_some_and(|f| f <= l.upto));
-        }
-        Ok(())
     }
 
     /// The next submission [`land_passed`](Self::land_passed) lands: the first passed
@@ -2061,8 +1966,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         None
     }
 
-    /// [`land_passed`](Self::land_passed) in parts ([`LAND_YIELD`]): the landing under
-    /// way first, then the passed submissions in the same order. True when it stopped
+    /// [`land_passed`](Self::land_passed), in parts ([`LandSteps`]): the landing under
+    /// way first, then the passed submissions in fence order. True when it stopped
     /// for `pause` with landing left ([`Landing`]; the next call goes on with it). It
     /// may stop between two submissions, between two write targets, between two pieces
     /// of a write target, and between two parts of a piece's runs; never inside a
@@ -2080,7 +1985,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stale_unowned(&sub);
                 Landing { sub, done: Vec::new(), target: 0, runs: None }
             };
-            // An error ends the landing, as it ends a landing in one go.
+            // An error ends the landing (its submission is out of `pending` already).
             if self.land_some(&mut landing, pause)? {
                 self.landing = Some(landing);
                 return Ok(true);
@@ -2117,9 +2022,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if over { self.finish_landing() } else { Ok(()) }
     }
 
-    /// One submission's landing ([`Landing`]), from where it stopped: as in
-    /// [`land_passed_whole`](Self::land_passed_whole), target by target. True when it
-    /// stopped for `pause`.
+    /// One submission's landing ([`Landing`]), from where it stopped, target by target:
+    /// its writes, then its labels. True when it stopped for `pause`.
     fn land_some(&mut self, landing: &mut Landing, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
         let fence = landing.sub.fence;
         if let Some(runs) = landing.runs.as_mut() {
@@ -2140,8 +2044,16 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.overlapping(target.span).into_iter().filter(|&(_, f)| f == fence).map(|(s, _)| s).collect()
             });
             if label {
+                // A later submission still in flight whose writes cover the label
+                // took its bytes in `in_flight`, but it lands only what its card
+                // changed: the label, which it may never store over, lands now, when
+                // its own queue passed it, and the later one's bytes over it after.
                 self.land_label_under_later(fence, target)?;
             } else {
+                // So does what this one's card changed under a later submission's
+                // write: the title is told of this one now, and the later one lands
+                // only what lies between its own copies out (this one's stores made
+                // before them would never land; made between them, only at its retire).
                 // Taken again when the landing goes on: `done` leaves out what it brought
                 // or looked at, so only bytes a later write took over meanwhile come.
                 self.land_write_under_later(fence, target, &mut landing.done)?;
@@ -2154,9 +2066,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     m.remove(span);
                 }
                 if label {
+                    // A label writes all its bytes.
                     self.land(fence, piece)?;
                     continue;
                 }
+                // Only what the card changed: the title's stores to the other bytes,
+                // made while it ran, stay (they are stale on the card already).
                 let asked = Instant::now();
                 let changed = self.card.changed(fence, piece)?;
                 Split::RetireAsk.add(asked.elapsed());
@@ -2194,7 +2109,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// landing only those still in flight under this fence or a later one (a kernel write
     /// or a free dropped the others meanwhile).
     fn land_runs(&mut self, runs: &mut LandRuns, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
-        let most = self.steps.map_or(usize::MAX, |s| s.runs.max(1));
+        let most = self.steps.runs.max(1);
         let backing = runs.piece.backing;
         while runs.next < runs.land.len() {
             let from = runs.next;
@@ -2416,35 +2331,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         );
     }
 
-    /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
-    /// or leaves it on the card (card-only bytes, and S bytes of a named write with
-    /// [`Config::lazy_s`]), all at once: one look at the classes over `outer`, the runs
-    /// to leave on the card left together, the runs to land landed together
-    /// ([`land_parts`](Self::land_parts)). A submission can leave a million runs of two
-    /// bytes in one buffer; one landing each held `mem`'s lock for seconds.
-    fn land_or_leave_parts(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Result<(), MemError> {
-        let Some(runs) = self.sort_runs(fence, outer, parts, named) else {
-            return Ok(());
-        };
-        let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
-        let t_land = Instant::now();
-        let landed = self.land_parts(fence, outer.backing, &runs.land);
-        let land_took = t_land.elapsed();
-        let d = crate::landing::totals().since(&before);
-        crate::landing::note_target(crate::landing::TargetNote {
-            us: runs.began.elapsed().as_micros() as u64,
-            land_us: land_took.as_micros() as u64,
-            window_runs: d.window_runs,
-            os_writes: d.os_writes,
-            fresh_inserts: self.stats.fresh_inserts - fresh_before,
-            ..runs.note
-        });
-        landed
-    }
-
-    /// The first half of [`land_or_leave_parts`](Self::land_or_leave_parts): the runs to
-    /// leave on the card left there, and those to land sorted out, with what the target's
-    /// note says so far. `None` when there are no runs.
+    /// What a card write changed in `outer` (the runs `parts`, sorted, disjoint), sorted
+    /// into what lands and what is left on the card (card-only bytes, and S bytes of a
+    /// named write with [`Config::lazy_s`]), all at once: one look at the classes over
+    /// `outer`, the runs to leave on the card left there together; the runs to land are
+    /// landed together, in parts ([`land_runs`](Self::land_runs),
+    /// [`land_parts`](Self::land_parts)). A submission can leave a million runs of two
+    /// bytes in one buffer; one landing each held `mem`'s lock for seconds. Also what the
+    /// target's note says so far. `None` when there are no runs.
     fn sort_runs(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Option<LandRuns> {
         if parts.is_empty() {
             return None;
@@ -2557,7 +2451,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             land,
             next: 0,
             held: false,
-            began,
             note: crate::landing::TargetNote {
                 fence: fence.0,
                 phys: outer,
@@ -3111,8 +3004,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             .into_iter()
             .map(|(_, p)| p)
             .collect();
-        // Nothing lands under a lock: a stopped landing over it ends first, as it would
-        // have before the lock in one go ([`LAND_YIELD`]).
+        // Nothing lands under a lock: a stopped landing over it ends first, as if it had
+        // landed whole before the lock.
         for &p in &phys {
             self.finish_landing_over(p)?;
         }
@@ -3168,7 +3061,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             return Err(MemError::Locked(span));
         }
         // A stopped landing over it lands first, so it is not taken for a later write in
-        // flight whose bytes land over the label ([`LAND_YIELD`]).
+        // flight whose bytes land over the label.
         self.finish_landing_over(phys)?;
         // A submission still in flight over it finishes after this label in the card's
         // order: its bytes land over these, and no wait for it (another queue may wait
@@ -3632,7 +3525,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
-        // A landing that stopped lands before any later one ([`LAND_YIELD`]).
+        // A landing that stopped lands before any later one.
         self.finish_landing()?;
         self.card.wait(fence)?;
         self.passed = self.passed.max(fence);
@@ -3663,8 +3556,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
-        // A landing that stopped lands before any later one ([`LAND_YIELD`]); a settle
-        // that finds its bytes in flight comes here for it too.
+        // A landing that stopped lands before any later one; a settle that finds its
+        // bytes in flight comes here for it too.
         self.finish_landing()?;
         // Lock ledger: the parts of this hold, summed for the 5-second line.
         let mut lap = Instant::now();
@@ -3692,8 +3585,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Split::RetireRest.lap(&mut lap);
         let asked = Split::RetireAsk.total();
         let landed = match pause {
-            Some(pause) if self.steps.is_some() => self.land_passed_steps(pause),
-            _ => self.land_passed().map(|()| false),
+            Some(pause) => self.land_passed_steps(pause),
+            None => self.land_passed().map(|()| false),
         };
         let asking = Split::RetireAsk.total().saturating_sub(asked);
         Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
@@ -3702,9 +3595,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// [`Mem::land_more`]: a stopped landing goes on.
     fn land_more_inner(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
-        if self.steps.is_none() {
-            return Ok(false);
-        }
         let lap = Instant::now();
         let asked = Split::RetireAsk.total();
         let landed = self.land_passed_steps(pause);
@@ -3730,7 +3620,7 @@ impl FakeClassMem {
     }
 }
 
-/// Tests of landings in parts ([`LAND_YIELD`]): a one-block section at `0x10` blocks,
+/// Tests of landings in parts ([`LandSteps`]): a one-block section at `0x10` blocks,
 /// the block after it reserved (for a view beside it), the card's read-write, filled by
 /// the CPU; submission 1 writes its first `0x1000` bytes, unnamed (landed in full). The
 /// caller sets the card to change every other two bytes: 1,024 runs.
@@ -4178,7 +4068,7 @@ mod tests {
             if store {
                 assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
             }
-            // Landed in parts (`VCSTORE_LAND_YIELD` above 1), each part compares its own
+            // Landed in parts (small parts, [`LandSteps`]), each part compares its own
             // runs and the bytes between parts are not compared: the counts are per part.
             if LAND_PARTS_CALLS.get() - calls > 1 {
                 continue;
@@ -4348,7 +4238,7 @@ mod tests {
         let st = m.stats();
         assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
         assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
-        // Landed in parts (`VCSTORE_LAND_YIELD` above 1), each part compares its own runs
+        // Landed in parts (small parts, [`LandSteps`]), each part compares its own runs
         // and the bytes between parts are not compared: the counts are per part.
         if LAND_PARTS_CALLS.get() - calls == 1 {
             assert_eq!(st.fresh_by_compare - before.fresh_by_compare, 1, "the card told");
@@ -4485,7 +4375,7 @@ mod tests {
         let st = m.stats();
         assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
         assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
-        // Landed in parts (`VCSTORE_LAND_YIELD` above 1), each part compares its own runs
+        // Landed in parts (small parts, [`LandSteps`]), each part compares its own runs
         // and the bytes between parts are not compared: the counts are per part.
         if LAND_PARTS_CALLS.get() - calls == 1 {
             assert_eq!(st.fresh_by_compare - before.fresh_by_compare, 1, "the card told");
@@ -4554,7 +4444,7 @@ mod tests {
     /// Two views of the same 64 KiB of a section (aliases): the card's write through one
     /// lands once per physical byte, the map cut by view, not by run: one operation for
     /// each of the two views showing it, per landing call (a landing in parts,
-    /// `VCSTORE_LAND_YIELD`, makes one call a part; its 8,192 runs are two parts at
+    /// [`LandSteps`], makes one call a part; its 8,192 runs are two parts at
     /// 4,096 a part).
     #[test]
     fn aliased_views_land_each_byte_once_cut_by_view() {
@@ -4780,7 +4670,7 @@ mod tests {
     }
 
     /// The same submissions landed in one go and in parts of three runs, stopping at
-    /// every point and going on at once ([`LAND_YIELD`]): two writes over the same bytes
+    /// every point and going on at once ([`LandSteps`]): two writes over the same bytes
     /// (the later one takes them over, so the earlier lands under it) and a label. The
     /// title's bytes, the card's and the bytes landed are the same, and the oracle's.
     #[test]
@@ -4801,11 +4691,11 @@ mod tests {
             b
         };
         let mut whole = FakeClassMem::fake(cfg);
-        whole.set_land_steps(None).unwrap();
+        whole.set_land_steps(LandSteps::ONE_GO).unwrap();
         whole.card_mut().touch_stride = 2;
         go(&mut whole);
         let mut parts = FakeClassMem::fake(cfg);
-        parts.set_land_steps(Some(LandSteps { runs: 3, every_point: true })).unwrap();
+        parts.set_land_steps(LandSteps { runs: 3, every_point: true }).unwrap();
         parts.card_mut().touch_stride = 2;
         go(&mut parts);
         let mut o = FakeAlwaysCopy::fake();
@@ -4842,7 +4732,7 @@ mod tests {
             m.submit_unnamed_writes(&later, &[later_write]).unwrap();
         };
         let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
-        m.set_land_steps(Some(LandSteps { runs: 2, every_point: false })).unwrap();
+        m.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         m.card_mut().touch_stride = 2;
         many_runs(&mut m);
         assert_eq!(m.retire_one_pausing(Fence(1), &|| true), Ok(true), "stopped after a part");

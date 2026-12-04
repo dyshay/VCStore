@@ -446,7 +446,7 @@ pub trait Mem {
         Err(MemError::FenceNotSubmitted(fence))
     }
     /// [`retire_one`](Self::retire_one), stopping where `mem` is whole when `pause` says
-    /// so (`VCSTORE_LAND_YIELD`, read in `crate::classed`): `Ok(true)` when it stopped
+    /// so (`crate::classed::LandSteps`): `Ok(true)` when it stopped
     /// with landing left, which [`land_more`](Self::land_more) goes on with; `Ok(false)`
     /// when everything landed. Every other call may come between the two: one that needs
     /// what is still to land finishes it first.
@@ -463,7 +463,7 @@ pub trait Mem {
         Ok(false)
     }
     /// The shared front this is a handle of, if it is one (the back end's bridge then
-    /// retires through the front without its own lock, `VCSTORE_LAND_YIELD`).
+    /// retires through the front without its own lock).
     fn front(&self) -> Option<std::sync::Arc<crate::shared::SharedMem>> {
         None
     }

@@ -20,13 +20,12 @@
 //! Every way in drains the journal and the ring before its own call, so `mem` sees
 //! things in the order they happened on the threads that saw them.
 //!
-//! **A retire that lets the core go** (`VCSTORE_LAND_YIELD`, off; read in
-//! [`crate::classed`]): a landing can hold the core for hundreds of milliseconds while
-//! title threads wait for it. With the switch, [`SharedMem::retire_handing_off`] lands in
-//! parts and, between two parts, when callers wait for the core (a count raised around
-//! the lock), lets it go and takes it back only once they have had it: a fair hand-off,
-//! which `std`'s mutex alone does not give (the thread that lets go can take it again
-//! before a waiter wakes).
+//! **A retire that lets the core go**: a landing in one hold held the core for hundreds
+//! of milliseconds while title threads waited for it. [`SharedMem::retire_handing_off`]
+//! lands in parts ([`crate::classed::LandSteps`]) and, between two parts, when callers
+//! wait for the core (a count raised around the lock), lets it go and takes it back only
+//! once they have had it: a fair hand-off, which `std`'s mutex alone does not give (the
+//! thread that lets go can take it again before a waiter wakes).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -182,7 +181,7 @@ pub struct SharedCounters {
     pub faults_waited: u64,
     /// Calls `mem` refused.
     pub refused: u64,
-    /// Times a retire let the core go to callers waiting for it (`VCSTORE_LAND_YIELD`).
+    /// Times a retire let the core go to callers waiting for it.
     pub hand_offs: u64,
 }
 
@@ -211,8 +210,6 @@ pub struct SharedMem {
     handing: AtomicUsize,
     gate: Mutex<()>,
     turn: Condvar,
-    /// `VCSTORE_LAND_YIELD`: retires through this front let the core go.
-    hand_off: AtomicBool,
     hand_offs: AtomicU64,
 }
 
@@ -525,8 +522,8 @@ pub mod holds {
         RetireLand,
         /// A retire: the wait for the card and its stagings let go.
         RetireRest,
-        /// A retire: the core let go to waiting callers between parts of its landing
-        /// (`VCSTORE_LAND_YIELD`), until they had it.
+        /// A retire: the core let go to waiting callers between parts of its landing,
+        /// until they had it.
         RetireHandedOff,
         /// The bridge: spans `mem` does not map left out of a submission.
         BridgeMappedOnly,
@@ -626,21 +623,8 @@ impl SharedMem {
             handing: AtomicUsize::new(0),
             gate: Mutex::new(()),
             turn: Condvar::new(),
-            hand_off: AtomicBool::new(crate::classed::LandSteps::from_env().is_some()),
             hand_offs: AtomicU64::new(0),
         })
-    }
-
-    /// Whether retires through this front let the core go (`VCSTORE_LAND_YIELD`).
-    #[must_use]
-    pub fn hands_off(&self) -> bool {
-        self.hand_off.load(Ordering::Relaxed)
-    }
-
-    /// Sets what `VCSTORE_LAND_YIELD` set (tests; `mem` must land in parts too:
-    /// `ClassMem::set_land_steps`).
-    pub fn set_hand_off(&self, on: bool) {
-        self.hand_off.store(on, Ordering::Relaxed);
     }
 
     /// Gives `mem` back, if this is the last handle.
@@ -727,13 +711,10 @@ impl SharedMem {
     /// Retires `fence` ([`Mem::retire_one`]), letting the core go to the callers waiting
     /// for it between parts of the landing ([`Mem::retire_one_pausing`]; the core is
     /// whole there). Returns once all of it landed, so the retire's fence and labels,
-    /// which the caller tells the title after it returns, follow its last part. With
-    /// `VCSTORE_LAND_YIELD` off this is one hold, as before.
+    /// which the caller tells the title after it returns, follow its last part. A `mem`
+    /// that lands in one go (the oracle) retires in one hold.
     #[track_caller]
     pub fn retire_handing_off(&self, fence: Fence) -> Result<(), MemError> {
-        if !self.hands_off() {
-            return self.with(|m| m.retire_one(fence));
-        }
         let pause = || self.waiting.load(Ordering::Relaxed) > 0;
         let mut core = self.hold();
         let mut more = core.retire_one_pausing(fence, &pause);
@@ -1212,7 +1193,7 @@ mod tests {
         unsafe { &mut *std::ptr::from_mut(m).cast::<crate::classed::FakeClassMem>() }
     }
 
-    /// `VCSTORE_LAND_YIELD`: while a landing of 1,024 runs hands the core off in parts of
+    /// While a landing of 1,024 runs hands the core off in parts of
     /// two runs, a second thread stores into the bytes the card did not change and maps
     /// and unmaps a view beside them, again and again. The title's bytes are the oracle's,
     /// which retired first and then did what the second thread did, in its order; the
@@ -1237,11 +1218,10 @@ mod tests {
         let block = Span::new(0x10 * crate::PAGE_64K, 0x11 * crate::PAGE_64K);
         let beside = Span::new(block.end, block.end + crate::PAGE_64K);
         let mut mem = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
-        mem.set_land_steps(Some(LandSteps { runs: 2, every_point: false })).unwrap();
+        mem.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         mem.card_mut().touch_stride = 2;
         many_runs(&mut mem);
         let shared = SharedMem::new(Box::new(mem));
-        shared.set_hand_off(true);
 
         let apply = move |x: &mut dyn Harness, call: Call| match call {
             Call::Store(at, seed) => x.cpu_write(Span::new(at, at + 2), seed).unwrap(),

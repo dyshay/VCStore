@@ -619,11 +619,11 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
-        // `VCSTORE_LAND_YIELD` (read in `vcs_mem::classed`): the retire goes through
-        // `mem`'s shared front without this bridge's lock, which the submitting thread
-        // would wait on for the whole retire; the front lets its own lock go to waiting
-        // callers between parts of the landing. The labels follow the retire's last part.
-        let front = self.mem().front().filter(|f| f.hands_off());
+        // Through `mem`'s shared front the retire goes without this bridge's lock, which
+        // the submitting thread would wait on for the whole retire; the front lets its own
+        // lock go to waiting callers between parts of the landing. The labels follow the
+        // retire's last part.
+        let front = self.mem().front();
         if let Some(front) = front {
             if let Err(e) = front.retire_handing_off(Fence(seq)) {
                 self.refused("a retire", &e);
