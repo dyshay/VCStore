@@ -99,6 +99,10 @@ pub struct Landing {
     pub span: Span,
     /// Elements the kernel moves (one thread each).
     pub elements: u32,
+    /// The subresource's mip and array slice, and the mips of the layout.
+    pub mip: u32,
+    pub slice: u32,
+    pub mips: u32,
 }
 
 /// Where a copy's elements are, in linear rows (`src` of the kernel).
@@ -210,7 +214,7 @@ pub fn landing(address: u64, texture: &Texture, sub: u32, at: [u32; 3], elements
         Span::at(address + u64::from(slice) * layout.slice_size, layout.slice_size)
     }
     .ok_or("a texture past the address space")?;
-    Ok(Landing { words, address, span, elements: count })
+    Ok(Landing { words, address, span, elements: count, mip, slice, mips })
 }
 
 /// The byte offset from the texture's first byte the kernel writes element (`x`, `y`,

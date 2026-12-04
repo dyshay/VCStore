@@ -237,7 +237,9 @@ Follow-ups (#177): such a copy now also lands in title memory (written by a comp
 the texture's console layout on the card, declared written, landed as card writes are),
 and copies between formats of one element size go through a buffer; the copies still
 refused are counted by format pair in the log (`texture-region copies refused for their
-format pair`). Not measured on a boot yet.
+format pair`). An opening boot with the landing on crashed in loading (run
+`20261204-034220`) where main at the same base ran 300 s (0.43 fps), so the landing is
+behind `VCSTORE_TEXCOPY_LAND` (off) while it is measured; its first 64 landings are logged.
 
 ### Methods we don't answer, and those we answer quietly (2026-12-03, #173)
 

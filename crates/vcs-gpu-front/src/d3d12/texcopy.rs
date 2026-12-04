@@ -175,6 +175,47 @@ fn location(res: &ID3D12Resource, at: D3D12_TEXTURE_COPY_LOCATION_0, kind: D3D12
     }
 }
 
+/// `VCSTORE_TEXCOPY_LAND=1` (off by default; a risky new path being measured: a boot with it
+/// crashed in loading where one without did not): a copy into a texture the card only reads
+/// also lands in title memory (module notes). Off, such a copy changes the texture's host
+/// copy alone, as before #177; copies between formats of one element size still go
+/// through a buffer.
+#[must_use]
+pub fn land_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    LAND_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) || *ON.get_or_init(|| std::env::var_os("VCSTORE_TEXCOPY_LAND").is_some_and(|v| v == "1"))
+}
+
+/// Turns [`land_on`] on for this crate's tests, whatever the environment says.
+pub(crate) static LAND_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Landings said in the log so far (the first [`LANDINGS_SAID`]).
+static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The first landings recorded are said in the log, each with its texture.
+pub const LANDINGS_SAID: u32 = 64;
+
+/// A landing recorded into a texture the card only reads: the first [`LANDINGS_SAID`] are
+/// said in the log (texture, subresource, mip and slice, the host's and the layout's mip
+/// counts, where the copy starts, elements, and the span declared written).
+pub fn said(texture: u32, sub: u32, host_mips: u32, at: [u32; 3], land: &Landing) {
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LANDINGS_SAID {
+        tracing::info!(
+            texture,
+            sub,
+            mip = land.mip,
+            slice = land.slice,
+            host_mips,
+            layout_mips = land.mips,
+            ?at,
+            elements = land.elements,
+            address = format_args!("{:#x}", land.address),
+            span = format_args!("{:#x}..{:#x}", land.span.start, land.span.end),
+            mode = land.words[0],
+            "texture-region copy landing in title memory"
+        );
+    }
+}
+
 /// Copies whose landing was not made, by reason (counted, and said at powers of two).
 static NOT_LANDED: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
 

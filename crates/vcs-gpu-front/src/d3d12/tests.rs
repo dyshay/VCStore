@@ -385,13 +385,15 @@ fn copies_between_formats_d3d12_refuses_go_through_a_buffer() {
 /// A copy into a texture the card only reads also writes its texels into the texture's
 /// title memory on the card, in its console layout (4 KiB standard swizzle here): from a
 /// footprint in title memory, and from another texture (through a buffer). Its host copy
-/// holds them too (#177).
+/// holds them too (#177; `VCSTORE_TEXCOPY_LAND`).
 #[test]
 fn copies_into_a_texture_the_card_only_reads_land_in_its_title_memory() {
     use crate::stream::{CopyBox, CopyPlace, Placed};
     use vcs_gpu_back::d3d12::texcopy::Rows;
     use vcs_gpu_back::{TitleResourceDesc, TitleResources};
     let Some((device, _one)) = device() else { return };
+    // The landing is behind `VCSTORE_TEXCOPY_LAND` while it is measured.
+    super::texcopy::LAND_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
     let commands = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });

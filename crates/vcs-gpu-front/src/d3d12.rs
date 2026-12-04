@@ -1676,9 +1676,10 @@ impl<O: HostObjects> D3d12Commands<O> {
         // rows (`None`: another texture, or a footprint).
         let none = back::Rows { offset: 0, row_pitch: 0, depth_pitch: 0 };
         let read_only = match dst {
-            CopyPlace::Sub(sub) => host.landing(sub.resource, sub.index, at, [0; 3], none).map(|_| sub),
-            CopyPlace::Placed(_) => None,
+            CopyPlace::Sub(sub) if texcopy::land_on() => host.landing(sub.resource, sub.index, at, [0; 3], none).map(|_| sub),
+            _ => None,
         };
+        let host_mips = u32::from(dd.MipLevels.max(1));
         if read_only.is_some() && !shaders {
             texcopy::not_landed("a list that runs no shader");
         }
@@ -1686,7 +1687,17 @@ impl<O: HostObjects> D3d12Commands<O> {
         let landing = |elements: [u32; 3], rows: back::Rows| {
             let sub = lands?;
             match host.landing(sub.resource, sub.index, at, elements, rows)? {
-                Ok(l) => Some(l),
+                // The host's subresources split by its own mip count: another count than
+                // the layout's would put the copy in another mip.
+                Ok(l) if l.mips != host_mips => {
+                    texcopy::not_landed("a mip count other than the host copy's");
+                    texcopy::said(sub.resource.0, sub.index, host_mips, at, &l);
+                    None
+                }
+                Ok(l) => {
+                    texcopy::said(sub.resource.0, sub.index, host_mips, at, &l);
+                    Some(l)
+                }
                 Err(why) => {
                     texcopy::not_landed(why);
                     None
