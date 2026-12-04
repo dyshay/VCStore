@@ -619,13 +619,31 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
+        // `VCSTORE_LAND_YIELD` (read in `vcs_mem::classed`): the retire goes through
+        // `mem`'s shared front without this bridge's lock, which the submitting thread
+        // would wait on for the whole retire; the front lets its own lock go to waiting
+        // callers between parts of the landing. The labels follow the retire's last part.
+        let front = self.mem().front().filter(|f| f.hands_off());
+        if let Some(front) = front {
+            if let Err(e) = front.retire_handing_off(Fence(seq)) {
+                self.refused("a retire", &e);
+            }
+            if performed_on_pass(labels) {
+                self.perform(&mut front.handle(), labels, clock);
+            }
+            return;
+        }
         let mut mem = self.mem();
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);
         }
-        if !performed_on_pass(labels) {
-            return;
+        if performed_on_pass(labels) {
+            self.perform(&mut *mem, labels, clock);
         }
+    }
+
+    /// Performs a passed submission's labels in title memory, in order.
+    fn perform(&self, mem: &mut dyn Mem, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         for l in labels {
             let r = mem.update_label(l.addr, l.width.bytes() as u8, &mut |v| {
                 crate::labels::perform(l, v, clock)
