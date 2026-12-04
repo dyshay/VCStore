@@ -564,6 +564,28 @@ impl FrameThread {
                         // covered (one question per run of blocks where it can).
                         let [watch_queries, watch_blocks] = vcs_mem::classed::take_watch_counts();
                         tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, watch_queries, watch_blocks, "guards in the last 5 s");
+                        // What each watcher's questions cost (#184): time under mem's
+                        // lock and in the OS, and the blocks they looked at.
+                        for (who, counts) in ["desc", "fill", "refill"].into_iter().zip(vcs_mem::classed::take_watcher_counts()) {
+                            let [calls, bytes, ns, os_ns, asked_used, asked_unused, empty_used, empty_unused, still_guarded, reguarded_used, reguarded_unused] = counts;
+                            if calls > 0 {
+                                tracing::info!(
+                                    who,
+                                    calls,
+                                    asked_mib = bytes >> 20,
+                                    us = ns / 1000,
+                                    os_us = os_ns / 1000,
+                                    asked_used,
+                                    asked_unused,
+                                    empty_used,
+                                    empty_unused,
+                                    still_guarded,
+                                    reguarded_used,
+                                    reguarded_unused,
+                                    "watchers in the last 5 s: calls of written_for, MiB asked about, time in them (under mem's lock) and in the OS's write-watch question; watched blocks asked (used by a submission before, or never) and those found unwritten; unwatched blocks found still guarded, and made stale whole and guarded again (used before, or never)"
+                                );
+                            }
+                        }
                         // The title's DirectStorage reads: enqueued, finished, still pending,
                         // and the time inflating and unpacking took (#77).
                         let d = vcs_hle::modules::dstorage::summary();

@@ -276,6 +276,25 @@ fn the_census_says_what_keeps_s_blocks_in_s() {
     assert!(lately.staged >= 4 * P, "staged whole at each use after a write: {:?}", census.s);
 }
 
+/// A watcher's questions are counted under its name: the calls, the bytes asked about, and
+/// what its unwatched blocks took (guarded at the first question, found guarded at the
+/// second). Other tests ask too, so the counts are at least this test's.
+#[test]
+fn a_watcher_s_questions_are_counted_under_its_name() {
+    use vcs_mem::Watcher;
+    let v = s(0x500 * P, 0x502 * P);
+    let mut m = FakeClassMem::fake(Config::default());
+    m.reserve(v).unwrap();
+    m.map_pages(v.start, &[40, 41], Protection::READ_WRITE).unwrap();
+    assert!(!m.written_for(Watcher::Refill, v).is_empty(), "all of it the first time");
+    assert!(m.written_for(Watcher::Refill, v).is_empty());
+    let counts = vcs_mem::classed::take_watcher_counts()[Watcher::Refill as usize];
+    let [calls, bytes, _, _, _, _, _, _, still_guarded, _, reguarded_unused] = counts;
+    assert!(calls >= 2 && bytes >= 4 * P, "{counts:?}");
+    assert!(reguarded_unused >= 2, "two blocks no submission used, guarded at the first question: {counts:?}");
+    assert!(still_guarded >= 2, "and found guarded at the second: {counts:?}");
+}
+
 #[test]
 fn a_write_through_any_alias_of_a_cold_block_faults_reopens_and_reclassifies() {
     let mut sc = Script::default();

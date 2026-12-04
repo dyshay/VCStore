@@ -342,6 +342,48 @@ fn count_watch(queries: u64, blocks: u64) {
     WATCH_BLOCKS.fetch_add(blocks, Relaxed);
 }
 
+/// Over the run, whoever asks (a submission's use or a watcher): nanoseconds in the OS's
+/// write-watch question; then blocks: watched and asked, used by a submission before or
+/// never; of those, the ones the answer found unwritten, same split; unwatched ones found
+/// still guarded (nothing to do); unwatched ones made stale whole and guarded again, used
+/// before or never.
+static WATCH_DETAIL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn count_detail(which: usize, n: u64) {
+    WATCH_DETAIL[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A watched block was asked about: `used` by a submission before, `any` write found.
+fn count_answer(used: bool, any: bool) {
+    count_detail(if used { 1 } else { 2 }, 1);
+    if !any {
+        count_detail(if used { 3 } else { 4 }, 1);
+    }
+}
+
+fn watch_detail() -> [u64; 8] {
+    std::array::from_fn(|i| WATCH_DETAIL[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The columns [`take_watcher_counts`] gives per watcher.
+pub const WATCHER_COLUMNS: usize = 11;
+
+/// Since the last [`take_watcher_counts`], per [`Watcher`].
+static WATCHERS: [[std::sync::atomic::AtomicU64; WATCHER_COLUMNS]; Watcher::COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; WATCHER_COLUMNS] }; Watcher::COUNT];
+
+/// What each [`Watcher`]'s questions ([`ClassMem::written_for`]) cost since the last call
+/// (the run's 5-second line, #184), in [`Watcher`]'s order: calls; bytes asked about;
+/// nanoseconds in the calls (under `mem`'s lock); then what the calls added to the eight
+/// counts of the write-watch detail: nanoseconds in the OS's question; watched blocks
+/// asked, used by a submission before or never; of those, the ones found unwritten, same
+/// split; unwatched blocks found still guarded; unwatched blocks made stale whole and
+/// guarded again, used before or never.
+#[must_use]
+pub fn take_watcher_counts() -> [[u64; WATCHER_COLUMNS]; Watcher::COUNT] {
+    std::array::from_fn(|w| std::array::from_fn(|i| WATCHERS[w][i].swap(0, std::sync::atomic::Ordering::Relaxed)))
+}
+
 /// Since the last [`take_stage_counts`].
 static STAGE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
@@ -1196,6 +1238,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// [`interpreted_written`](Self::interpreted_written) for any [`Watcher`]: each is
     /// given the writes since its own last call, apart from the others.
     pub fn written_for(&mut self, who: Watcher, within: Span) -> Vec<Span> {
+        let (began, before) = (Instant::now(), watch_detail());
+        let out = self.written_for_inner(who, within);
+        let counts = &WATCHERS[who as usize];
+        let add = |i: usize, n: u64| {
+            counts[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        };
+        add(0, 1);
+        add(1, within.len());
+        add(2, began.elapsed().as_nanos() as u64);
+        for (i, (after, before)) in watch_detail().iter().zip(before).enumerate() {
+            add(3 + i, after.saturating_sub(before));
+        }
+        out
+    }
+
+    /// [`written_for`](Self::written_for), uncounted.
+    fn written_for_inner(&mut self, who: Watcher, within: Span) -> Vec<Span> {
         if within.is_empty() {
             return Vec::new();
         }
@@ -1254,10 +1313,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             if self.ask(key) {
                 self.saw_write(key, block_phys(key), false);
             }
-        } else if !b.guard.blocks(true) {
+        } else if b.guard.blocks(true) {
+            count_detail(5, 1);
+        } else {
             // Writable and unwatched: anything may have been written. A block of the cold
             // machine is guarded from now on (as its next use would), so the writes after
             // this call fault instead of being guessed again.
+            count_detail(if b.uses > 0 { 6 } else { 7 }, 1);
             self.stale(block_phys(key));
             if b.phase == Phase::Open && self.kind(key) == Kind::Cold {
                 self.block(key).phase = Phase::Guarded;
@@ -1346,16 +1408,20 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 _ => pieces.push((va, phys)),
             }
         }
+        let t = Instant::now();
         let asked: Vec<(Span, PhysSpan, Vec<Span>)> = pieces
             .into_iter()
             .map(|(va, phys)| (va, phys, self.os.take_written(va)))
             .collect();
+        count_detail(0, t.elapsed().as_nanos() as u64);
         self.stats.watch_asks += asked.len() as u64;
         self.stats.watch_blocks += run.len() as u64;
         count_watch(asked.len() as u64, run.len() as u64);
         for &key in run {
             let block = block_phys(key);
-            self.block(key).asks += 1;
+            let b = self.block(key);
+            b.asks += 1;
+            let used = b.uses > 0;
             let mut any = false;
             for (va, phys, written) in &asked {
                 let Some(part) = phys.span.intersect(block.span) else {
@@ -1377,6 +1443,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     any = true;
                 }
             }
+            count_answer(used, any);
             if any {
                 self.saw_write(key, block, false);
             }
@@ -1389,13 +1456,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let mut any = false;
         let views = self.space.views_of(block_phys(key));
         self.stats.watch_blocks += 1;
-        self.block(key).asks += 1;
+        let b = self.block(key);
+        b.asks += 1;
+        let used = b.uses > 0;
         count_watch(views.len() as u64, 1);
         for (va, phys) in views {
             self.stats.watch_asks += 1;
             self.stats.watch_asked_bytes += va.len();
             self.ranges.book_mut().note_watched(phys);
-            for w in self.os.take_written(va) {
+            let t = Instant::now();
+            let written = self.os.take_written(va);
+            count_detail(0, t.elapsed().as_nanos() as u64);
+            for w in written {
                 let start = phys.span.start + (w.start - va.start);
                 self.stale(PhysSpan::new(
                     phys.backing,
@@ -1404,6 +1476,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 any = true;
             }
         }
+        count_answer(used, any);
         any
     }
 
