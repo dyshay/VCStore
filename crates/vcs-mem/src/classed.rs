@@ -418,6 +418,40 @@ pub(crate) fn gpu_writable(attrs: &RangeMap<Attrs>, va: Span, phys: PhysSpan) ->
     (parts, cut)
 }
 
+/// Runs longer than `most` bytes cut in pieces of `most` (the same bytes, in order).
+fn cut_long_runs(runs: &mut Vec<Span>, most: u64) {
+    if runs.iter().all(|r| r.len() <= most) {
+        return;
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    for &r in runs.iter() {
+        let mut at = r.start;
+        while at < r.end {
+            let end = r.end.min(at.saturating_add(most));
+            out.push(Span::new(at, end));
+            at = end;
+        }
+    }
+    *runs = out;
+}
+
+/// The bytes of `runs` that lie in `within` (both sorted, disjoint), in order.
+fn intersect_runs(runs: &[Span], within: &[Span]) -> Vec<Span> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < runs.len() && j < within.len() {
+        if let Some(both) = runs[i].intersect(within[j]) {
+            out.push(both);
+        }
+        if runs[i].end <= within[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// `changed` (sorted runs) without the parts that lie in `landed` (sorted runs) and for
 /// which `same` holds: the bytes there are still what an earlier landing brought.
 fn not_landed_already(changed: &[Span], landed: &[Span], mut same: impl FnMut(Span) -> bool) -> Vec<Span> {
@@ -461,6 +495,88 @@ struct Pending {
     /// it was submitted (it became their last writer), with the bytes: those land only
     /// through this one's copies out, when it retires ([`census`]).
     took: Vec<(Fence, u64)>,
+}
+
+/// `VCSTORE_LAND_YIELD` (off; being measured): a retire lands in parts, and lets `mem`'s
+/// lock go to the callers waiting for it between them ([`crate::shared::SharedMem`] does
+/// the letting go; `ClassMem` says where it may). A part ends between two targets of a
+/// write, between two pieces of a target, and every [`LandSteps::runs`] runs (at most
+/// [`LAND_CHUNK_BYTES`]) of a piece. What lands, and its order within a target, do not
+/// change; the retire returns, and its fence and labels reach the title, after its last
+/// part. `1`: on. A number `n` above 1 (tests): `n` runs a part, and every retire stops
+/// at every point and goes on at once, so the suites run every way back in.
+pub const LAND_YIELD: &str = "VCSTORE_LAND_YIELD";
+
+/// Bytes of runs one part of a landing lands at most (a longer run is cut).
+pub const LAND_CHUNK_BYTES: u64 = 4 << 20;
+
+/// How a landing goes in parts ([`LAND_YIELD`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandSteps {
+    /// Runs of a piece landed in one part.
+    pub runs: usize,
+    /// Every retire stops at every point and goes on at once (tests: every way back in).
+    pub every_point: bool,
+}
+
+impl LandSteps {
+    /// Runs of a part when on.
+    pub const RUNS: usize = 4096;
+
+    /// What [`LAND_YIELD`] says (read once).
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        static READ: std::sync::OnceLock<Option<LandSteps>> = std::sync::OnceLock::new();
+        *READ.get_or_init(|| {
+            let v = std::env::var(LAND_YIELD).ok()?;
+            match v.trim().parse::<usize>().ok()? {
+                0 => None,
+                1 => Some(Self { runs: Self::RUNS, every_point: false }),
+                n => Some(Self { runs: n, every_point: true }),
+            }
+        })
+    }
+}
+
+/// A landing that stopped with parts left ([`LAND_YIELD`]): its submission, out of
+/// `pending`, and where to go on.
+///
+/// Where it stops, `mem` is whole, and what is still to land is in flight as before the
+/// retire: targets not begun are in `in_flight` under the submission's fence as they
+/// were; of a piece under way, the bytes from its next run to its end are put back there
+/// when it stops. So every other call sees bytes it still has to land as a write in
+/// flight: a submission does not copy them in (the card's copy is the newer) and may take
+/// them over (they still land, as under a later write at a retire); a kernel write after
+/// the fact, a free or a forgotten backing drops them (they do not land); a call that
+/// needs them (a retire, a settle, a kernel write begun, an unmapping, a lock or a label
+/// over them) finishes the landing first, and sees what one hold would have left.
+#[derive(Debug)]
+struct Landing {
+    sub: Pending,
+    /// Bytes this landing brought or looked at already: never landed again under a later
+    /// write that took them over while the lock was let go (a byte lands at most once).
+    done: Vec<PhysSpan>,
+    /// The target to go on with (its pieces still in flight; its step under later writes
+    /// is taken again, which leaves out `done`).
+    target: usize,
+    /// A piece's runs under way.
+    runs: Option<LandRuns>,
+}
+
+/// The runs of one piece to land, sorted by [`ClassMem::sort_runs`] (what stays on the
+/// card is left there already), and how far they landed.
+#[derive(Debug)]
+struct LandRuns {
+    fence: Fence,
+    piece: PhysSpan,
+    land: Vec<Span>,
+    /// The next run to land.
+    next: usize,
+    /// The bytes from `land[next]` to the piece's end are in `in_flight` (put back when
+    /// the landing stopped): each part takes its bytes out before it lands.
+    held: bool,
+    began: Instant,
+    note: crate::landing::TargetNote,
 }
 
 /// A census of write bytes changing hands between submissions in flight, over the run
@@ -635,6 +751,10 @@ pub struct ClassMem<T, C, O> {
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
+    /// [`LAND_YIELD`]: how landings go in parts (`None`: in one go, as before).
+    steps: Option<LandSteps>,
+    /// A landing that stopped with parts left ([`Landing`]).
+    landing: Option<Landing>,
     /// Tests only: arm without asking once more (to show the replay catches it).
     #[cfg(test)]
     skip_once_more: bool,
@@ -689,6 +809,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             kept_by: HashMap::new(),
             check_due: false,
             check_cursor: 0,
+            steps: LandSteps::from_env(),
+            landing: None,
             #[cfg(test)]
             skip_once_more: false,
             #[cfg(test)]
@@ -739,6 +861,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// The OS side, to change.
     pub const fn os_mut(&mut self) -> &mut O {
         &mut self.os
+    }
+
+    /// How landings go in parts ([`LAND_YIELD`]; `None`: in one go). Only between
+    /// retires: a landing under way is finished first.
+    pub fn set_land_steps(&mut self, steps: Option<LandSteps>) -> Result<(), MemError> {
+        self.finish_landing()?;
+        self.steps = steps;
+        Ok(())
     }
 
     /// The block holding the byte at `at`, if `mem` has state for it.
@@ -1826,6 +1956,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// One not passed yet does not hold back later ones that passed on their own queue
     /// ([`Mem::retire_one`]): bytes both wrote stay with the later one (`in_flight`).
     fn land_passed(&mut self) -> Result<(), MemError> {
+        match self.steps {
+            None => self.land_passed_whole(),
+            Some(s) if s.every_point => {
+                while self.land_passed_steps(&|| true)? {}
+                Ok(())
+            }
+            Some(_) => self.land_passed_steps(&|| false).map(|_| ()),
+        }
+    }
+
+    /// [`land_passed`](Self::land_passed) in one go ([`LAND_YIELD`] off).
+    fn land_passed_whole(&mut self) -> Result<(), MemError> {
         let mut i = 0;
         while let Some(front) = self.pending.get(i) {
             if front.fence > self.passed && !self.passed_alone.contains(&front.fence) {
@@ -1899,6 +2041,214 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.landed_lately.retain(|l| oldest.is_some_and(|f| f <= l.upto));
         }
         Ok(())
+    }
+
+    /// The next submission [`land_passed`](Self::land_passed) lands: the first passed
+    /// one (in fence order, or alone on its queue), unless a lock holds it back.
+    fn next_passed(&self) -> Option<usize> {
+        for (i, p) in self.pending.iter().enumerate() {
+            if p.fence > self.passed && !self.passed_alone.contains(&p.fence) {
+                continue;
+            }
+            if p.targets.iter().any(|&t| self.locked(t)) {
+                return None;
+            }
+            return Some(i);
+        }
+        None
+    }
+
+    /// [`land_passed`](Self::land_passed) in parts ([`LAND_YIELD`]): the landing under
+    /// way first, then the passed submissions in the same order. True when it stopped
+    /// for `pause` with landing left ([`Landing`]; the next call goes on with it). It
+    /// may stop between two submissions, between two write targets, between two pieces
+    /// of a write target, and between two parts of a piece's runs; never inside a
+    /// part, nor once a submission's labels begin (they land after all its data, with
+    /// no stop between them).
+    fn land_passed_steps(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        loop {
+            let mut landing = if let Some(landing) = self.landing.take() {
+                landing
+            } else {
+                let Some(i) = self.next_passed() else { break };
+                let Some(sub) = self.pending.remove(i) else { break };
+                self.passed_alone.remove(&sub.fence);
+                self.census_at_retire(&sub);
+                self.stale_unowned(&sub);
+                Landing { sub, done: Vec::new(), target: 0, runs: None }
+            };
+            // An error ends the landing, as it ends a landing in one go.
+            if self.land_some(&mut landing, pause)? {
+                self.landing = Some(landing);
+                return Ok(true);
+            }
+            self.card.release(landing.sub.fence);
+            if self.next_passed().is_some() && pause() {
+                return Ok(true);
+            }
+        }
+        if !self.landed_lately.is_empty() {
+            let oldest = self.pending.front().map(|p| p.fence);
+            self.landed_lately.retain(|l| oldest.is_some_and(|f| f <= l.upto));
+        }
+        Ok(false)
+    }
+
+    /// A call that needs what a stopped landing still has to land: the landing goes to its
+    /// end first (no stop). Nothing when no landing stopped.
+    fn finish_landing(&mut self) -> Result<(), MemError> {
+        if self.landing.is_some() {
+            self.land_passed_steps(&|| false)?;
+        }
+        Ok(())
+    }
+
+    /// [`finish_landing`](Self::finish_landing) if what it still has to land lies in
+    /// `phys` (its bytes are in flight there, under its fence or a later one that took
+    /// them over).
+    fn finish_landing_over(&mut self, phys: PhysSpan) -> Result<(), MemError> {
+        let over = self
+            .landing
+            .as_ref()
+            .is_some_and(|l| self.writers(phys).iter().any(|&f| f >= l.sub.fence));
+        if over { self.finish_landing() } else { Ok(()) }
+    }
+
+    /// One submission's landing ([`Landing`]), from where it stopped: as in
+    /// [`land_passed_whole`](Self::land_passed_whole), target by target. True when it
+    /// stopped for `pause`.
+    fn land_some(&mut self, landing: &mut Landing, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        let fence = landing.sub.fence;
+        if let Some(runs) = landing.runs.as_mut() {
+            if self.land_runs(runs, pause)? {
+                return Ok(true);
+            }
+            if let Some(runs) = landing.runs.take() {
+                Self::note_runs(runs);
+            }
+        }
+        while landing.target < landing.sub.targets.len() {
+            let i = landing.target;
+            let target = landing.sub.targets[i];
+            let label = i >= landing.sub.writes;
+            let named = i < landing.sub.named;
+            // Its pieces not landed yet: still in flight under this fence.
+            let mine: Vec<Span> = self.in_flight.get(&target.backing).map_or_else(Vec::new, |m| {
+                m.overlapping(target.span).into_iter().filter(|&(_, f)| f == fence).map(|(s, _)| s).collect()
+            });
+            if label {
+                self.land_label_under_later(fence, target)?;
+            } else {
+                // Taken again when the landing goes on: `done` leaves out what it brought
+                // or looked at, so only bytes a later write took over meanwhile come.
+                self.land_write_under_later(fence, target, &mut landing.done)?;
+            }
+            let mut left = mine.len();
+            for span in mine {
+                left -= 1;
+                let piece = PhysSpan::new(target.backing, span);
+                if let Some(m) = self.in_flight.get_mut(&target.backing) {
+                    m.remove(span);
+                }
+                if label {
+                    self.land(fence, piece)?;
+                    continue;
+                }
+                let asked = Instant::now();
+                let changed = self.card.changed(fence, piece)?;
+                Split::RetireAsk.add(asked.elapsed());
+                self.card_changed(fence, piece, &changed, true);
+                let changed = self.without_landed_lately(fence, piece, changed)?;
+                self.stats.unchanged += span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
+                landing.done.push(piece);
+                if let Some(mut runs) = self.sort_runs(fence, piece, &changed, named) {
+                    cut_long_runs(&mut runs.land, LAND_CHUNK_BYTES);
+                    if self.land_runs(&mut runs, pause)? {
+                        landing.runs = Some(runs);
+                        return Ok(true);
+                    }
+                    Self::note_runs(runs);
+                }
+                // Between two pieces: the rest are in flight as they were.
+                if left > 0 && pause() {
+                    return Ok(true);
+                }
+            }
+            landing.target += 1;
+            // Between two write targets; not before the labels (they follow the data at
+            // once).
+            if landing.target < landing.sub.writes && pause() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lands `runs` from where they stopped, [`LandSteps::runs`] at a time (at most
+    /// [`LAND_CHUNK_BYTES`]), in order. True when it stopped for `pause` with runs left:
+    /// the bytes from the next run to the piece's end are put back in flight under the
+    /// fence then (once), and each later part takes its own bytes out before it lands,
+    /// landing only those still in flight under this fence or a later one (a kernel write
+    /// or a free dropped the others meanwhile).
+    fn land_runs(&mut self, runs: &mut LandRuns, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        let most = self.steps.map_or(usize::MAX, |s| s.runs.max(1));
+        let backing = runs.piece.backing;
+        while runs.next < runs.land.len() {
+            let from = runs.next;
+            let mut to = from;
+            let mut bytes = 0;
+            while to < runs.land.len() && to - from < most && (to == from || bytes < LAND_CHUNK_BYTES) {
+                bytes += runs.land[to].len();
+                to += 1;
+            }
+            runs.next = to;
+            let mut part = runs.land[from..to].to_vec();
+            if runs.held {
+                let end = runs.land.get(to).map_or(runs.piece.span.end, |s| s.start);
+                part = self.take_back(runs.fence, PhysSpan::new(backing, Span::new(runs.land[from].start, end)), &part);
+            }
+            let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
+            let t = Instant::now();
+            let landed = self.land_parts(runs.fence, backing, &part);
+            let took = t.elapsed();
+            let d = crate::landing::totals().since(&before);
+            runs.note.land_us += took.as_micros() as u64;
+            runs.note.window_runs += d.window_runs;
+            runs.note.os_writes += d.os_writes;
+            runs.note.fresh_inserts += self.stats.fresh_inserts - fresh_before;
+            landed?;
+            if runs.next < runs.land.len() && pause() {
+                if !runs.held {
+                    // Taken out of flight with the whole piece before it began: nothing
+                    // else ran since, so this range is free in `in_flight`.
+                    let rest = Span::new(runs.land[runs.next].start, runs.piece.span.end);
+                    self.in_flight.entry(backing).or_default().insert(rest, runs.fence);
+                    runs.held = true;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The runs `part` (sorted) of `range` still to land after the lock was let go: those
+    /// still in flight under `fence` or a later fence. `range`'s bytes under `fence` leave
+    /// `in_flight` (they land now); a later fence's stay (it lands what it changes later).
+    fn take_back(&mut self, fence: Fence, range: PhysSpan, part: &[Span]) -> Vec<Span> {
+        let Some(m) = self.in_flight.get_mut(&range.backing) else {
+            return Vec::new();
+        };
+        let still: Vec<Span> = m.overlapping(range.span).into_iter().filter(|&(_, f)| f >= fence).map(|(s, _)| s).collect();
+        m.retain(range.span, |_, &f| f != fence);
+        intersect_runs(part, &still)
+    }
+
+    /// A piece's landing is done: its note for the slow retire's log (the time is the
+    /// time under the lock, the parts summed).
+    fn note_runs(runs: LandRuns) {
+        let mut note = runs.note;
+        note.us = note.sort_us + note.land_us;
+        crate::landing::note_target(note);
     }
 
     /// The bytes of a retiring submission's writes that no
@@ -2070,8 +2420,31 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// ([`land_parts`](Self::land_parts)). A submission can leave a million runs of two
     /// bytes in one buffer; one landing each held `mem`'s lock for seconds.
     fn land_or_leave_parts(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Result<(), MemError> {
-        if parts.is_empty() {
+        let Some(runs) = self.sort_runs(fence, outer, parts, named) else {
             return Ok(());
+        };
+        let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
+        let t_land = Instant::now();
+        let landed = self.land_parts(fence, outer.backing, &runs.land);
+        let land_took = t_land.elapsed();
+        let d = crate::landing::totals().since(&before);
+        crate::landing::note_target(crate::landing::TargetNote {
+            us: runs.began.elapsed().as_micros() as u64,
+            land_us: land_took.as_micros() as u64,
+            window_runs: d.window_runs,
+            os_writes: d.os_writes,
+            fresh_inserts: self.stats.fresh_inserts - fresh_before,
+            ..runs.note
+        });
+        landed
+    }
+
+    /// The first half of [`land_or_leave_parts`](Self::land_or_leave_parts): the runs to
+    /// leave on the card left there, and those to land sorted out, with what the target's
+    /// note says so far. `None` when there are no runs.
+    fn sort_runs(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Option<LandRuns> {
+        if parts.is_empty() {
+            return None;
         }
         let began = Instant::now();
         let records = self.ranges.book().records(outer);
@@ -2175,27 +2548,29 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let sorted = began.elapsed();
         let left = leave.len() as u64;
         self.leave_on_card_parts(outer.backing, &leave);
-        let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
-        let t_land = Instant::now();
-        let landed = self.land_parts(fence, outer.backing, &land);
-        let land_took = t_land.elapsed();
-        let d = crate::landing::totals().since(&before);
-        crate::landing::note_target(crate::landing::TargetNote {
-            fence: fence.0,
-            phys: outer,
-            named,
-            runs: parts.len() as u64,
-            bytes: parts.iter().map(|p| p.len()).sum(),
-            landed: landed_by,
-            left,
-            us: began.elapsed().as_micros() as u64,
-            sort_us: sorted.as_micros() as u64,
-            land_us: land_took.as_micros() as u64,
-            window_runs: d.window_runs,
-            os_writes: d.os_writes,
-            fresh_inserts: self.stats.fresh_inserts - fresh_before,
-        });
-        landed
+        Some(LandRuns {
+            fence,
+            piece: outer,
+            land,
+            next: 0,
+            held: false,
+            began,
+            note: crate::landing::TargetNote {
+                fence: fence.0,
+                phys: outer,
+                named,
+                runs: parts.len() as u64,
+                bytes: parts.iter().map(|p| p.len()).sum(),
+                landed: landed_by,
+                left,
+                us: 0,
+                sort_us: sorted.as_micros() as u64,
+                land_us: 0,
+                window_runs: 0,
+                os_writes: 0,
+                fresh_inserts: 0,
+            },
+        })
     }
 
     /// Leaves runs of `backing` on the card (newer there than in title memory): each
@@ -2725,12 +3100,17 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     }
 
     fn lock(&mut self, span: Span) -> Result<LockId, MemError> {
-        let phys = self
+        let phys: Vec<PhysSpan> = self
             .space
             .mapped(span)
             .into_iter()
             .map(|(_, p)| p)
             .collect();
+        // Nothing lands under a lock: a stopped landing over it ends first, as it would
+        // have before the lock in one go ([`LAND_YIELD`]).
+        for &p in &phys {
+            self.finish_landing_over(p)?;
+        }
         self.next_lock += 1;
         self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
         Ok(LockId(self.next_lock))
@@ -2755,6 +3135,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.retire_one_inner(fence)
     }
 
+    fn retire_one_pausing(&mut self, fence: Fence, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        self.retire_one_with(fence, Some(pause))
+    }
+
+    fn land_more(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        self.land_more_inner(pause)
+    }
+
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
         self.settle_and_land(&pieces)
@@ -2774,6 +3162,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         if self.locked(phys) {
             return Err(MemError::Locked(span));
         }
+        // A stopped landing over it lands first, so it is not taken for a later write in
+        // flight whose bytes land over the label ([`LAND_YIELD`]).
+        self.finish_landing_over(phys)?;
         // A submission still in flight over it finishes after this label in the card's
         // order: its bytes land over these, and no wait for it (another queue may wait
         // for the CPU, which may wait for this label).
@@ -3236,6 +3627,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
+        // A landing that stopped lands before any later one ([`LAND_YIELD`]).
+        self.finish_landing()?;
         self.card.wait(fence)?;
         self.passed = self.passed.max(fence);
         // The card has run the copies of submissions up to here: their stagings go.
@@ -3256,9 +3649,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn retire_one_inner(&mut self, fence: Fence) -> Result<(), MemError> {
+        self.retire_one_with(fence, None).map(|_| ())
+    }
+
+    /// [`Mem::retire_one`]; with `pause` ([`Mem::retire_one_pausing`]), the landing may
+    /// stop for it (true: stopped, [`Landing`]).
+    fn retire_one_with(&mut self, fence: Fence, pause: Option<&dyn Fn() -> bool>) -> Result<bool, MemError> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
+        // A landing that stopped lands before any later one ([`LAND_YIELD`]); a settle
+        // that finds its bytes in flight comes here for it too.
+        self.finish_landing()?;
         // Lock ledger: the parts of this hold, summed for the 5-second line.
         let mut lap = Instant::now();
         self.card.wait(fence)?;
@@ -3284,7 +3686,23 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         Split::RetireRest.lap(&mut lap);
         let asked = Split::RetireAsk.total();
-        let landed = self.land_passed();
+        let landed = match pause {
+            Some(pause) if self.steps.is_some() => self.land_passed_steps(pause),
+            _ => self.land_passed().map(|()| false),
+        };
+        let asking = Split::RetireAsk.total().saturating_sub(asked);
+        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        landed
+    }
+
+    /// [`Mem::land_more`]: a stopped landing goes on.
+    fn land_more_inner(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        if self.steps.is_none() {
+            return Ok(false);
+        }
+        let lap = Instant::now();
+        let asked = Split::RetireAsk.total();
+        let landed = self.land_passed_steps(pause);
         let asking = Split::RetireAsk.total().saturating_sub(asked);
         Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
         landed
@@ -3305,6 +3723,23 @@ impl FakeClassMem {
             cfg,
         )
     }
+}
+
+/// Tests of landings in parts ([`LAND_YIELD`]): a one-block section at `0x10` blocks,
+/// the block after it reserved (for a view beside it), the card's read-write, filled by
+/// the CPU; submission 1 writes its first `0x1000` bytes, unnamed (landed in full). The
+/// caller sets the card to change every other two bytes: 1,024 runs.
+#[cfg(test)]
+pub(crate) fn many_runs(x: &mut dyn Harness) {
+    let block = Span::new(0x10 * PAGE_64K, 0x11 * PAGE_64K);
+    x.reserve(Span::new(block.start, block.end + PAGE_64K)).unwrap();
+    x.section_created(1, PAGE_64K).unwrap();
+    x.section_created(2, PAGE_64K).unwrap();
+    x.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+    x.set_attrs(block, Attrs { gpu: GpuAccess::ReadWrite, ..Attrs::default() }).unwrap();
+    x.cpu_write(block, 100).unwrap();
+    let sub = Submission { fence: Fence(1), ..Submission::default() };
+    x.submit_unnamed_writes(&sub, &[Span::new(block.start, block.start + 0x1000)]).unwrap();
 }
 
 impl<T: TitleMemory, C: CardMemory> ClassMem<T, C, FakeOs> {
@@ -3418,7 +3853,7 @@ impl<T: FakeTitleSide, C: FakeCardSide> Harness for ClassMem<T, C, FakeOs> {
 mod tests {
     use super::*;
     use crate::copy::FakeAlwaysCopy;
-    use crate::iface::{GpuAccess, UseHint};
+    use crate::iface::{GpuAccess, Label, UseHint};
     use crate::replay::{Checks, replay_with};
     use crate::trace::{Event, Record};
 
@@ -4317,5 +4752,90 @@ mod tests {
         assert_eq!(batched, 3, "one question per run of blocks");
         assert_eq!(per_block, 18 + 18 + 4, "block by block, and the two cut blocks twice");
         assert_eq!(st.watch_blocks, 16 + 16 + 4);
+    }
+
+    /// The same submissions landed in one go and in parts of three runs, stopping at
+    /// every point and going on at once ([`LAND_YIELD`]): two writes over the same bytes
+    /// (the later one takes them over, so the earlier lands under it) and a label. The
+    /// title's bytes, the card's and the bytes landed are the same, and the oracle's.
+    #[test]
+    fn a_landing_in_parts_lands_what_one_go_lands() {
+        let block = s(0x10 * P, 0x11 * P);
+        let go = |m: &mut dyn Harness| {
+            many_runs(m);
+            let label = Label { at: block.start + 0x2000, bytes: 8, value: 7 };
+            let sub = Submission { fence: Fence(2), labels: vec![label], ..Submission::default() };
+            m.submit_unnamed_writes(&sub, &[s(block.start + 0x800, block.start + 0x1800)]).unwrap();
+            m.retire_one(Fence(1)).unwrap();
+            m.retire_one(Fence(2)).unwrap();
+        };
+        let cfg = Config { lazy_s: false, ..Config::default() };
+        let card = |m: &FakeClassMem| {
+            let mut b = vec![0; P as usize];
+            m.card().pages.read(PhysSpan::new(Backing::Section(1), s(0, P)), &mut b);
+            b
+        };
+        let mut whole = FakeClassMem::fake(cfg);
+        whole.set_land_steps(None).unwrap();
+        whole.card_mut().touch_stride = 2;
+        go(&mut whole);
+        let mut parts = FakeClassMem::fake(cfg);
+        parts.set_land_steps(Some(LandSteps { runs: 3, every_point: true })).unwrap();
+        parts.card_mut().touch_stride = 2;
+        go(&mut parts);
+        let mut o = FakeAlwaysCopy::fake();
+        o.card_mut().touch_stride = 2;
+        go(&mut o);
+        assert_eq!(parts.peek_all(), whole.peek_all());
+        assert_eq!(parts.peek_all(), o.peek_all(), "the oracle's");
+        assert_eq!(card(&parts), card(&whole));
+        assert_eq!(parts.stats().bytes_out, whole.stats().bytes_out, "each byte landed once");
+        assert!(parts.landing.is_none() && parts.in_flight.values().all(RangeMap::is_empty));
+    }
+
+    /// A landing stops after its first part (`pause` says so at every point); while it
+    /// waits, the title stores into bytes the card did not change, maps and unmaps a view
+    /// beside it, `DirectStorage` writes bytes it has still to land, and a submission
+    /// writes others. Then it goes on to the end. The title's bytes are the oracle's,
+    /// which retired first and did the rest after: the stores stay, the kernel's bytes
+    /// stay, every byte the card changed lands once, and the later write lands over it.
+    #[test]
+    fn calls_between_the_parts_of_a_landing_see_it_whole() {
+        let block = s(0x10 * P, 0x11 * P);
+        let beside = s(block.end, block.end + P);
+        let store = s(block.start + 0xF02, block.start + 0xF04);
+        let kernel = s(block.start + 0xE00, block.start + 0xE10);
+        let later = Submission { fence: Fence(2), ..Submission::default() };
+        let later_write = s(block.start + 0xD00, block.start + 0xD40);
+        let between = |m: &mut dyn Harness| {
+            m.cpu_write(store, 200).unwrap();
+            m.map_view(beside, 2, 0, Protection::READ_WRITE).unwrap();
+            m.cpu_write(s(beside.start, beside.start + 0x40), 201).unwrap();
+            m.unmap(beside).unwrap();
+            m.kernel_fill(kernel, 300).unwrap();
+            m.kernel_wrote(kernel).unwrap();
+            m.submit_unnamed_writes(&later, &[later_write]).unwrap();
+        };
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        m.set_land_steps(Some(LandSteps { runs: 2, every_point: false })).unwrap();
+        m.card_mut().touch_stride = 2;
+        many_runs(&mut m);
+        assert_eq!(m.retire_one_pausing(Fence(1), &|| true), Ok(true), "stopped after a part");
+        assert!(m.landing.is_some());
+        between(&mut m);
+        while m.land_more(&|| true).unwrap() {}
+        // Every other two bytes of 0x1000, but for the kernel's 16 bytes (4 runs).
+        assert_eq!(m.stats().bytes_out, 0x800 - 8, "each byte the card changed landed once");
+        m.retire_one(Fence(2)).unwrap();
+
+        let mut o = FakeAlwaysCopy::fake();
+        o.card_mut().touch_stride = 2;
+        many_runs(&mut o);
+        o.retire_one(Fence(1)).unwrap();
+        between(&mut o);
+        o.retire_one(Fence(2)).unwrap();
+        assert_eq!(m.peek_all(), o.peek_all());
+        assert_eq!(m.cpu_digest(store).unwrap(), o.cpu_digest(store).unwrap(), "the store stays");
+        assert!(m.landing.is_none() && m.in_flight.values().all(RangeMap::is_empty));
     }
 }
