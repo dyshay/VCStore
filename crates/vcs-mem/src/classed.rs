@@ -475,8 +475,11 @@ fn count_copy_in(which: usize, n: u64) {
 /// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
 /// between them are then staged again).
 const STALE_EXACT_RUNS: usize = 4096;
-/// Bytes [`ClassMem::check_kept`] compares per retired write at most.
+/// Bytes [`ClassMem::check_kept`] compares per retire at most (all its calls together:
+/// one per piece landed whole, one per span landed by runs).
 const KEPT_CHECK_BYTES: u64 = 32 << 20;
+/// Ranges that differ [`ClassMem::check_kept`] logs per retire at most.
+const KEPT_CHECK_SAID: u32 = 8;
 const STALE_TOGETHER: u64 = OS_PAGE_BYTES;
 
 /// Over the run ([`gpu_protection_clips`]).
@@ -849,6 +852,11 @@ pub struct ClassMem<T, C, O> {
     /// With [`Config::check_every`]: the bytes [`ClassMem::card_changed`] kept fresh, with
     /// the submission at whose retire they last were (for the check's findings).
     kept_by: HashMap<Backing, RangeMap<Fence>>,
+    /// [`ClassMem::check_kept`]'s budget for the retire under way: its fence, the bytes it
+    /// may still compare and the ranges it has logged. Per retire, not per call, so a
+    /// landing by piece (a call per 64 KiB) and one by runs (a call per span) are checked
+    /// and logged alike.
+    kept_check: (Fence, u64, u32),
     /// A check of the card's copy is due ([`Config::check_every`]).
     check_due: bool,
     /// Where the next check starts in its submission's bytes to compare (each compares a
@@ -936,6 +944,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             piece_before: Vec::new(),
             piece_after: Vec::new(),
             kept_by: HashMap::new(),
+            kept_check: (Fence(0), KEPT_CHECK_BYTES, 0),
             check_due: false,
             check_cursor: 0,
             epoch_found: EpochFound::default(),
@@ -1182,7 +1191,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         let views = self.space.views_of(piece);
         let whole = self.card.read_back_is_whole();
-        let (mut left, mut said) = (KEPT_CHECK_BYTES, 0);
+        if self.kept_check.0 != fence {
+            self.kept_check = (fence, KEPT_CHECK_BYTES, 0);
+        }
+        let (_, mut left, mut said) = self.kept_check;
         let (mut title, mut now, mut after) = (Vec::new(), Vec::new(), Vec::new());
         for k in kept {
             // Through the first view that shows the run's start, as far as it shows it.
@@ -1221,7 +1233,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stats.kept_differing_card += of_card;
                 count_stage(6, of_title + of_card);
                 said += 1;
-                if said <= 8 {
+                if said <= KEPT_CHECK_SAID {
                     let off = part.start + first.unwrap_or(0) as u64;
                     let key = (piece.backing, off / PAGE_64K);
                     tracing::warn!(
@@ -1243,6 +1255,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 }
             }
         }
+        self.kept_check = (fence, left, said);
     }
 
     /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
@@ -5342,6 +5355,51 @@ mod tests {
         assert_eq!(m.stats().pieces_whole, 1);
         // Every other 0x40 bytes of 0xFF80: once each, not once per address.
         assert_eq!(m.stats().bytes_out, (P - 0x80) / 2);
+    }
+
+    /// A section shown at two addresses, read by the card until its block is cold, then
+    /// written whole by a submission; while it is in flight the title stores through the
+    /// other address into bytes the card leaves. Landed by piece and by runs: the store is
+    /// not kept fresh (the retire's check finds no byte held fresh that differs), the next
+    /// submission reads the oracle's bytes, and the title's are the oracle's.
+    #[test]
+    fn a_store_through_another_view_while_a_piece_is_in_flight_is_not_kept_fresh() {
+        let (a, b) = (s(0x20 * P, 0x21 * P), s(0x30 * P, 0x31 * P));
+        let go = |x: &mut dyn Harness| {
+            x.section_created(1, P).unwrap();
+            for va in [a, b] {
+                x.reserve(va).unwrap();
+                x.map_view(va, 1, 0, Protection::READ_WRITE).unwrap();
+                x.set_attrs(va, Attrs { gpu: GpuAccess::ReadWrite, ..Attrs::default() }).unwrap();
+            }
+            x.cpu_write(a, 100).unwrap();
+            for f in 1..=4 {
+                x.submit(&Submission { fence: Fence(f), reads: vec![a], ..Submission::default() }).unwrap();
+                x.retire(Fence(f)).unwrap();
+            }
+            x.submit_unnamed_writes(&Submission { fence: Fence(5), ..Submission::default() }, &[a]).unwrap();
+            // In flight: through the other address, into a run the card leaves (the
+            // second 0x40 bytes: odd runs are not touched).
+            x.cpu_write(s(b.start + 0x40, b.start + 0x80), 200).unwrap();
+            x.retire(Fence(5)).unwrap();
+            x.submit(&Submission { fence: Fence(6), reads: vec![a, b], ..Submission::default() }).unwrap();
+            x.retire(Fence(6)).unwrap();
+        };
+        for base in [Config::default(), Config::BY_RUNS] {
+            let cfg = Config { lazy_s: false, quiet_epochs: 1, check_every: 1, ..base };
+            let mut m = FakeClassMem::fake(cfg);
+            m.card_mut().touch_stride = 0x40;
+            go(&mut m);
+            let mut o = FakeAlwaysCopy::fake();
+            o.card_mut().touch_stride = 0x40;
+            go(&mut o);
+            let by = if cfg.land_by_runs { "by runs" } else { "by piece" };
+            assert_eq!(m.peek_all(), o.peek_all(), "{by}");
+            assert_eq!(m.card_digests(), o.card_digests(), "{by}: every submission read the oracle's bytes");
+            let st = m.stats();
+            assert_eq!((st.kept_differing_title, st.kept_differing_card, st.check_differing_bytes), (0, 0, 0), "{by}: {st:?}");
+            assert!(cfg.land_by_runs || st.pieces_whole > 0, "{st:?}");
+        }
     }
 
     /// [`Config::epoch_sync`]: two write-watched blocks read by every submission.
