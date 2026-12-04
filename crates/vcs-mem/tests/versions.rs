@@ -251,13 +251,19 @@ fn run<A: Harness, B: Harness>(events: &[Event], test: &mut A, oracle: &mut B) -
 /// left there while a later submission writes them), so at the next retire it has landed
 /// a submission the oracle still has in flight: the retire-point comparisons must leave
 /// those bytes out on both sides.
+///
+/// Version sides move no bytes, so `ClassMem` lands by runs over them
+/// (`Config::land_by_runs` is implied): the byte sides compared with them land by runs
+/// too. Landed by piece (the default), the byte sides agree with the oracle as well.
 #[test]
 fn versions_find_what_bytes_find_and_move_as_much() {
-    let cfg = Config::quiet(4);
+    let cfg = Config { quiet_epochs: 4, ..Config::BY_RUNS };
     for seed in [0x9e37_79b9_7f4a_7c15, 0x2545_f491_4f6c_dd1d, 7] {
         let events = synthetic(seed);
         let (mut bm, mut bo) = (FakeClassMem::fake(cfg), FakeAlwaysCopy::fake());
         let bytes = run(&events, &mut bm, &mut bo);
+        let by_pieces = run(&events, &mut FakeClassMem::fake(Config::quiet(4)), &mut FakeAlwaysCopy::fake());
+        assert!(by_pieces.agrees(), "by piece: {:#?}", by_pieces.divergences);
         let (mut vm, mut vo) = (
             VersionClassMem::versions(cfg),
             VersionAlwaysCopy::versions(),

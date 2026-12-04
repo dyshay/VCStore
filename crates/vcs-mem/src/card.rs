@@ -204,6 +204,10 @@ impl Buffers {
     }
 }
 
+/// What [`CardMemory::changed_parts`] calls for each part of a span: its offset, its bytes
+/// before the submission (`None`: all of the part changed) and its bytes after.
+pub type PartVisitor<'a> = dyn FnMut(u64, Option<&[u8]>, &[u8]) + 'a;
+
 /// The card's copy of title memory.
 ///
 /// The card keeps one copy per physical range, so two views of one page are one copy
@@ -294,6 +298,23 @@ pub trait CardMemory {
     /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
     /// a readback buffer made when they are needed, not after every submission).
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
+    /// For a landing by 64 KiB piece (the default; `crate::Config::land_by_runs`): calls `each(at,
+    /// before, after)` for parts of `from` (within one of submission `fence`'s writes, not
+    /// a label, the fence passed), in order, where `at` is the part's first physical
+    /// offset and `before`/`after` its bytes before and after the submission (`before`
+    /// `None`: all of the part changed). The bytes the submission changed in `from` are
+    /// exactly those where a part's two copies differ (all of a part without `before`),
+    /// which is what [`changed`](Self::changed) names; bytes in no part did not change.
+    /// `None`: this card cannot (the caller lands by runs instead). By default, `None`.
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut PartVisitor<'_>,
+    ) -> Option<Result<(), MemError>> {
+        let _ = (fence, from, each);
+        None
+    }
 }
 
 /// A card behind a box (the core picks the device's card or one in RAM at run time).
@@ -340,6 +361,14 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         (**self).read_now(from, out)
     }
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut PartVisitor<'_>,
+    ) -> Option<Result<(), MemError>> {
+        (**self).changed_parts(fence, from, each)
+    }
 }
 
 /// The title's side.
@@ -366,6 +395,14 @@ pub trait TitleMemory {
             }
         }
         first
+    }
+    /// Writes, of `after` (the bytes of `phys` as a submission left them, shown at `at`),
+    /// those that differ from `before` (all of them when `None`): only the changed bytes,
+    /// so the title's stores to the others stay; the bytes written. By default their runs
+    /// go to [`write_runs`](Self::write_runs); the process's own pages store them into a
+    /// window of the section where there is one (`crate::win::ProcessTitle`).
+    fn write_changed(&mut self, at: Addr, phys: PhysSpan, before: Option<&[u8]>, after: &[u8]) -> Result<u64, MemError> {
+        write_changed_by_runs(self, at, phys, before, after)
     }
     /// Whether the two sides move bytes. Sides that keep versions instead
     /// ([`crate::versions`], for replaying a recorded run whose copies add up to terabytes)
@@ -395,6 +432,26 @@ pub trait TitleMemory {
         self.write(at, phys, &new.to_le_bytes()[..n])?;
         Ok(new)
     }
+}
+
+/// [`TitleMemory::write_changed`] by runs: the changed bytes' runs, then
+/// [`TitleMemory::write_runs`].
+pub fn write_changed_by_runs<T: TitleMemory + ?Sized>(
+    title: &mut T,
+    at: Addr,
+    phys: PhysSpan,
+    before: Option<&[u8]>,
+    after: &[u8],
+) -> Result<u64, MemError> {
+    let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::new();
+    let mut bytes = 0u64;
+    crate::merge::for_each_landed(before, after, |a, b| {
+        let (a64, b64) = (a as u64, b as u64);
+        runs.push((at + a64, PhysSpan::new(phys.backing, Span::new(phys.span.start + a64, phys.span.start + b64)), &after[a..b]));
+        bytes += b64 - a64;
+    });
+    title.write_runs(&runs)?;
+    Ok(bytes)
 }
 
 /// The bits of a value `bytes` wide (4 or 8).
@@ -850,6 +907,31 @@ impl CardMemory for FakeCard {
 
     fn release(&mut self, fence: Fence) {
         self.snapshots.remove(&fence);
+    }
+
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut PartVisitor<'_>,
+    ) -> Option<Result<(), MemError>> {
+        if fence > self.passed {
+            return Some(Err(MemError::Card("read back before its fence passed")));
+        }
+        let Some(snap) = self.snapshots.get(&fence) else {
+            return Some(Err(MemError::Card("no readback for this fence")));
+        };
+        let Some((target, parts, bytes)) =
+            snap.iter().rev().find(|(t, _, _)| t.backing == from.backing && t.span.contains(from.span))
+        else {
+            return Some(Err(MemError::Card("not written by this submission")));
+        };
+        // What the fake touched is what it changed (`changed`): no copy before.
+        for p in parts.iter().filter_map(|p| p.intersect(from.span)) {
+            let at = (p.start - target.span.start) as usize;
+            each(p.start, None, &bytes[at..at + p.len() as usize]);
+        }
+        Some(Ok(()))
     }
 
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {

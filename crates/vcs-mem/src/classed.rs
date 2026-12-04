@@ -63,6 +63,7 @@ use crate::replay::Harness;
 use crate::shared::holds::Split;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
+use crate::sync_count::{BlockLook, SubmitKind};
 
 /// Bytes of a page of the host's protections (a guard covers whole pages).
 const OS_PAGE_BYTES: u64 = 0x1000;
@@ -108,6 +109,44 @@ pub struct Config {
     /// CPU read of such memory goes to memory at every access). On by default until
     /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
     pub compare_uncached: bool,
+    /// One memory synchronisation per epoch ([`Mem::epoch`]) instead of one per
+    /// submission. On in the run: the back end tells `mem` of each epoch (`vcstore` sets
+    /// it). Off by default here, because a `mem` that no caller tells of epochs (the
+    /// fakes, the replays, tests) must look at every submission; tests turn it on to
+    /// compare the two. Measured on an RTX 4090 in one scene, over landing by piece (two
+    /// pairs): 0.89 to 0.98 and 0.73 to 0.97 frames a second. The card is
+    /// told of a view and a 64 KiB block is brought up to date (write-watch asked, guard
+    /// set, or made stale whole) once per epoch, at the first submission of the epoch
+    /// that names it; later submissions of the epoch take what that one found, and still
+    /// copy in what is not fresh and book their own writes in flight. A submission with
+    /// labels alone books its labels in flight and nothing else (the classes' clock does
+    /// not move for it).
+    ///
+    /// What it gives up: a CPU write between two submissions of one epoch that only
+    /// write-watch would tell (no fault of ours, no kernel write) is seen at the next
+    /// epoch. The graph begins an epoch at each push of the title's calls and at each
+    /// memory wait the CPU path meets, which are the points where the title can have
+    /// written what the following work reads (`vcs_graph::Queues::epoch`). A change of
+    /// mapping, protection or attributes, a lock, or memory forgotten ends what the epoch
+    /// found at once.
+    pub epoch_sync: bool,
+    /// A retire lands its writes by runs, as before landing by piece: for tests that
+    /// compare the two. Off by default.
+    ///
+    /// By default a retire lands a write by 64 KiB piece ([`ClassMem::land_piece_whole`]):
+    /// the card's two copies of the piece, before and after the submission, are compared in
+    /// one pass that stores the changed bytes into title memory
+    /// ([`TitleMemory::write_changed`]; through the section's window where there is one),
+    /// with no list of runs and no books per run. A piece goes by runs where the card
+    /// cannot give its copies ([`CardMemory::changed_parts`]), where bytes of it stay on
+    /// the card (class G, lazy S, bytes left there), where another submission in flight
+    /// writes it too or an earlier landing's bytes are kept over it (`LandedLately`), or
+    /// where no view shows all of it. Freshness is not booked per run: a landed piece's
+    /// bytes keep the freshness they had (what the card changed and was fresh is still
+    /// the title's copy, once landed); those that were stale stay stale and are staged
+    /// again at their next use. Measured on an RTX 4090 in one scene (two pairs): 0.79 to
+    /// 0.87 and 0.68 to 0.96 frames a second.
+    pub land_by_runs: bool,
 }
 
 impl Config {
@@ -120,6 +159,14 @@ impl Config {
         check_every: 0,
         fresh_by_compare: true,
         compare_uncached: true,
+        epoch_sync: false,
+        land_by_runs: false,
+    };
+
+    /// [`Config::DEFAULT`] landing by runs ([`Config::land_by_runs`]), for tests.
+    pub const BY_RUNS: Self = Self {
+        land_by_runs: true,
+        ..Self::DEFAULT
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -303,6 +350,57 @@ pub fn landing_fixes() -> [u64; 3] {
     [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
 }
 
+/// Why a piece went by runs ([`take_land_pieces`]).
+#[derive(Clone, Copy)]
+enum PieceWhy {
+    Whole,
+    Lately,
+    OnCard,
+    Shared,
+    Stays,
+    Unshown,
+    Card,
+}
+
+static LAND_PIECES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the last call: pieces landed whole, and pieces
+/// that went by runs because an earlier landing's bytes were kept over them, bytes were
+/// left on the card there, another submission in flight writes them, bytes of them stay
+/// on the card by class, a view did not show all of them, or the card could not give its
+/// copies; in that order.
+#[must_use]
+pub fn take_land_pieces() -> [u64; 7] {
+    LAND_PIECES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Over the run, in nanoseconds: a landing's reads of what came back from the card, and
+/// its writes into title memory. A retire adds what it spent of each to the lock ledger
+/// ([`Split::RetireReadBack`], [`Split::RetireWrite`]), as it does for the asking.
+static LAND_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAND_WRITE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds the time since `from` to `counter` ([`LAND_READ_NS`], [`LAND_WRITE_NS`]).
+fn count_since(counter: &std::sync::atomic::AtomicU64, from: Instant) {
+    counter.fetch_add(from.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The landing parts' totals so far: (asking the card, reading back, writing).
+fn land_totals() -> (std::time::Duration, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (Split::RetireAsk.total(), LAND_READ_NS.load(Relaxed), LAND_WRITE_NS.load(Relaxed))
+}
+
+/// What a retire's landing took since `before` ([`land_totals`]), `took` in all: the
+/// asking apart, the reading back and the writing inside the landing.
+fn add_land_parts(before: (std::time::Duration, u64, u64), took: std::time::Duration) {
+    use std::time::Duration;
+    let (asked, read, written) = land_totals();
+    Split::RetireLand.add(took.saturating_sub(asked.saturating_sub(before.0)));
+    Split::RetireReadBack.add(Duration::from_nanos(read.saturating_sub(before.1)));
+    Split::RetireWrite.add(Duration::from_nanos(written.saturating_sub(before.2)));
+}
+
 /// Since the last [`take_watch_counts`]: write-watch questions `mem` asked the OS, and the
 /// 64 KiB blocks they covered.
 static WATCH_QUERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -377,8 +475,11 @@ fn count_copy_in(which: usize, n: u64) {
 /// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
 /// between them are then staged again).
 const STALE_EXACT_RUNS: usize = 4096;
-/// Bytes [`ClassMem::check_kept`] compares per retired write at most.
+/// Bytes [`ClassMem::check_kept`] compares per retire at most (all its calls together:
+/// one per piece landed whole, one per span landed by runs).
 const KEPT_CHECK_BYTES: u64 = 32 << 20;
+/// Ranges that differ [`ClassMem::check_kept`] logs per retire at most.
+const KEPT_CHECK_SAID: u32 = 8;
 const STALE_TOGETHER: u64 = OS_PAGE_BYTES;
 
 /// Over the run ([`gpu_protection_clips`]).
@@ -600,6 +701,8 @@ pub struct MechStats {
     pub kept_on_card: u64,
     /// Bytes a GPU write left that no view showed when they were to land.
     pub unlandable: u64,
+    /// Pieces landed whole, in one pass ([`ClassMem::land_piece_whole`]).
+    pub pieces_whole: u64,
     /// Kernel writes announced (begun, or reported after).
     pub kernel_writes: u64,
     /// Bytes of GPU writes in flight that a kernel write made moot.
@@ -676,6 +779,16 @@ pub struct MechStats {
     /// Of those, bytes where the card no longer held what the submission left: something
     /// changed the card's copy after the submission's copy out.
     pub kept_differing_card: u64,
+    /// 64 KiB blocks brought up to date before a submission (write-watch asked, guard
+    /// set, or made stale whole).
+    pub block_syncs: u64,
+    /// Blocks a submission touched that its epoch had brought up to date already, not
+    /// looked at again ([`Config::epoch_sync`]).
+    pub blocks_left_to_epoch: u64,
+    /// Submissions that named no title memory (labels alone).
+    pub label_only: u64,
+    /// Epochs begun ([`Mem::epoch`]).
+    pub epochs: u64,
 }
 
 impl MechStats {
@@ -730,14 +843,30 @@ pub struct ClassMem<T, C, O> {
     stats: MechStats,
     /// Buffers kept between stagings and landings ([`crate::card::Buffers`]).
     buffers: crate::card::Buffers,
+    /// A piece's parts from the card ([`ClassMem::land_piece_whole`]), kept between
+    /// pieces: (first byte, length, whether a copy before is known), the bytes before and
+    /// the bytes after, one after the other.
+    piece_parts: Vec<(u64, usize, bool)>,
+    piece_before: Vec<u8>,
+    piece_after: Vec<u8>,
     /// With [`Config::check_every`]: the bytes [`ClassMem::card_changed`] kept fresh, with
     /// the submission at whose retire they last were (for the check's findings).
     kept_by: HashMap<Backing, RangeMap<Fence>>,
+    /// [`ClassMem::check_kept`]'s budget for the retire under way: its fence, the bytes it
+    /// may still compare and the ranges it has logged. Per retire, not per call, so a
+    /// landing by piece (a call per 64 KiB) and one by runs (a call per span) are checked
+    /// and logged alike.
+    kept_check: (Fence, u64, u32),
     /// A check of the card's copy is due ([`Config::check_every`]).
     check_due: bool,
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
+    /// What the current epoch found ([`Config::epoch_sync`]).
+    epoch_found: EpochFound,
+    /// Changes of mapping, protection, attributes or locks, and memory forgotten
+    /// ([`Mem::map_generation`]).
+    generation: u64,
     /// How landings go in parts.
     steps: LandSteps,
     /// A landing that stopped with parts left ([`Landing`]).
@@ -758,6 +887,24 @@ struct Via(Addr);
 impl Piece for Via {
     fn skip(&self, by: u64) -> Self {
         Self(self.0 + by)
+    }
+}
+
+/// What the submissions of the current epoch found ([`Config::epoch_sync`]): title ranges
+/// the card was told of, and physical blocks brought up to date. Emptied when an epoch
+/// begins, and when a change of mapping, protection, attributes or locks, or memory
+/// forgotten, could make it wrong.
+#[derive(Debug, Default)]
+struct EpochFound {
+    shown: RangeMap<()>,
+    synced: HashMap<Backing, RangeMap<()>>,
+}
+
+impl EpochFound {
+    fn clear(&mut self) {
+        if !self.shown.is_empty() || !self.synced.is_empty() {
+            *self = Self::default();
+        }
     }
 }
 
@@ -793,9 +940,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
             buffers: crate::card::Buffers::default(),
+            piece_parts: Vec::new(),
+            piece_before: Vec::new(),
+            piece_after: Vec::new(),
             kept_by: HashMap::new(),
+            kept_check: (Fence(0), KEPT_CHECK_BYTES, 0),
             check_due: false,
             check_cursor: 0,
+            epoch_found: EpochFound::default(),
+            generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
             #[cfg(test)]
@@ -1038,7 +1191,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         let views = self.space.views_of(piece);
         let whole = self.card.read_back_is_whole();
-        let (mut left, mut said) = (KEPT_CHECK_BYTES, 0);
+        if self.kept_check.0 != fence {
+            self.kept_check = (fence, KEPT_CHECK_BYTES, 0);
+        }
+        let (_, mut left, mut said) = self.kept_check;
         let (mut title, mut now, mut after) = (Vec::new(), Vec::new(), Vec::new());
         for k in kept {
             // Through the first view that shows the run's start, as far as it shows it.
@@ -1077,7 +1233,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stats.kept_differing_card += of_card;
                 count_stage(6, of_title + of_card);
                 said += 1;
-                if said <= 8 {
+                if said <= KEPT_CHECK_SAID {
                     let off = part.start + first.unwrap_or(0) as u64;
                     let key = (piece.backing, off / PAGE_64K);
                     tracing::warn!(
@@ -1099,6 +1255,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 }
             }
         }
+        self.kept_check = (fence, left, said);
     }
 
     /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
@@ -1106,6 +1263,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for s in &mut self.seen {
             s.remove(span);
         }
+        self.epoch_undone();
+    }
+
+    /// A mapping, a protection, attributes or a lock changed, or memory was forgotten:
+    /// what the epoch found may be wrong now ([`Config::epoch_sync`]), and the bridge's
+    /// answers about mapped and held ranges too ([`Mem::map_generation`]).
+    fn epoch_undone(&mut self) {
+        self.epoch_found.clear();
+        self.generation += 1;
     }
 
     fn make_fresh(&mut self, phys: PhysSpan) {
@@ -1589,11 +1755,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let kind = self.kind(key);
         let quiet = self.cfg.quiet_epochs;
         let b = *self.block(key);
+        let caught = self.stats.armed_caught;
+        let mut look = BlockLook::Clean;
         match kind {
             Kind::Copied => {
                 count_stage(3, PAGE_64K);
                 self.stale(block_phys(key));
                 self.block(key).phase = Phase::Open;
+                look = BlockLook::StaleUnread;
             }
             Kind::Hot => {
                 if b.phase != Phase::Open {
@@ -1604,10 +1773,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 if !b.watch {
                     count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
+                    look = BlockLook::StaleUnread;
                 } else if now.0 - b.last_write.0 >= quiet {
                     self.arm(key);
                 } else if self.ask(key) {
                     self.saw_write(key, block_phys(key), false);
+                    look = BlockLook::Written;
                 }
             }
             Kind::Cold => match b.phase {
@@ -1616,6 +1787,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                         self.arm(key);
                     } else if self.ask(key) {
                         self.saw_write(key, block_phys(key), false);
+                        look = BlockLook::Written;
                     }
                 }
                 Phase::Open => {
@@ -1624,6 +1796,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
                     self.block(key).phase = Phase::Guarded;
+                    look = BlockLook::StaleUnread;
                 }
                 Phase::Guarded => {
                     if now.0 - b.last_write.0 >= quiet {
@@ -1634,6 +1807,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 Phase::Armed | Phase::Cold => {}
             },
         }
+        if self.stats.armed_caught > caught {
+            // Arming asked once more and found a write.
+            look = BlockLook::Written;
+        }
+        self.stats.block_syncs += 1;
+        crate::sync_count::block(look);
         self.apply_guard(key);
         let b = self.block(key);
         b.streak = if b.written { b.streak + 1 } else { 0 };
@@ -1730,6 +1909,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_blocks(&mut self, phys: PhysSpan) {
+        self.epoch_undone();
         let keys: Vec<Key> = keys_of(phys).collect();
         for key in keys {
             self.blocks.remove(&key);
@@ -1738,6 +1918,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_backing(&mut self, backing: Backing) {
+        self.epoch_undone();
         self.ranges
             .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.card
@@ -1884,7 +2065,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let t = Instant::now();
         let before = crate::landing::totals();
         let mut buf = self.buffers.take(buffer_len(&self.title, phys.span.len()));
+        let read = Instant::now();
         self.card.read_back(fence, phys, &mut buf)?;
+        count_since(&LAND_READ_NS, read);
         let written = self.write_title(phys, &buf);
         self.buffers.give(buf);
         written?;
@@ -1906,8 +2089,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 let from = (part.start - phys.span.start) as usize;
                 let at = va.start + (part.start - piece.span.start);
                 let bytes = part_of(buf, from, part.len());
-                self.title
-                    .write(at, PhysSpan::new(phys.backing, part), bytes)?;
+                let writing = Instant::now();
+                let w = self.title.write(at, PhysSpan::new(phys.backing, part), bytes);
+                count_since(&LAND_WRITE_NS, writing);
+                w?;
                 done.insert(part, ());
             }
         }
@@ -2059,8 +2244,31 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.land_write_under_later(fence, target, &mut landing.done)?;
             }
             let mut left = mine.len();
+            let by_pieces = !self.cfg.land_by_runs && !label && self.title.carries_bytes();
             for span in mine {
                 left -= 1;
+                if by_pieces {
+                    // By 64 KiB piece (unless `Config::land_by_runs`): each piece out of flight
+                    // as it lands; the rest stay in flight under the fence when it stops.
+                    let mut at = span.start;
+                    while at < span.end {
+                        let end = ((at / PAGE_64K + 1) * PAGE_64K).min(span.end);
+                        let piece = PhysSpan::new(target.backing, Span::new(at, end));
+                        at = end;
+                        if let Some(m) = self.in_flight.get_mut(&target.backing) {
+                            m.remove(piece.span);
+                        }
+                        if self.land_piece_whole(fence, piece, named)? {
+                            landing.done.push(piece);
+                        } else if self.land_piece_runs(fence, piece, named, landing, pause)? {
+                            return Ok(true);
+                        }
+                        if (at < span.end || left > 0) && pause() {
+                            return Ok(true);
+                        }
+                    }
+                    continue;
+                }
                 let piece = PhysSpan::new(target.backing, span);
                 if let Some(m) = self.in_flight.get_mut(&target.backing) {
                     m.remove(span);
@@ -2070,22 +2278,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     self.land(fence, piece)?;
                     continue;
                 }
-                // Only what the card changed: the title's stores to the other bytes,
-                // made while it ran, stay (they are stale on the card already).
-                let asked = Instant::now();
-                let changed = self.card.changed(fence, piece)?;
-                Split::RetireAsk.add(asked.elapsed());
-                self.card_changed(fence, piece, &changed, true);
-                let changed = self.without_landed_lately(fence, piece, changed)?;
-                self.stats.unchanged += span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
-                landing.done.push(piece);
-                if let Some(mut runs) = self.sort_runs(fence, piece, &changed, named) {
-                    cut_long_runs(&mut runs.land, LAND_CHUNK_BYTES);
-                    if self.land_runs(&mut runs, pause)? {
-                        landing.runs = Some(runs);
-                        return Ok(true);
-                    }
-                    Self::note_runs(runs);
+                if self.land_piece_runs(fence, piece, named, landing, pause)? {
+                    return Ok(true);
                 }
                 // Between two pieces: the rest are in flight as they were.
                 if left > 0 && pause() {
@@ -2100,6 +2294,208 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         Ok(false)
+    }
+
+    /// Lands what submission `fence`'s card changed in `piece` (out of flight already),
+    /// by runs: only what the card changed, so the title's stores to the other bytes,
+    /// made while it ran, stay (they are stale on the card already). True when it stopped
+    /// for `pause` inside the piece's runs (`landing.runs` holds them).
+    fn land_piece_runs(&mut self, fence: Fence, piece: PhysSpan, named: bool, landing: &mut Landing, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        let asked = Instant::now();
+        let changed = self.card.changed(fence, piece)?;
+        Split::RetireAsk.add(asked.elapsed());
+        self.card_changed(fence, piece, &changed, true);
+        let changed = self.without_landed_lately(fence, piece, changed)?;
+        self.stats.unchanged += piece.span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
+        landing.done.push(piece);
+        if let Some(mut runs) = self.sort_runs(fence, piece, &changed, named) {
+            cut_long_runs(&mut runs.land, LAND_CHUNK_BYTES);
+            if self.land_runs(&mut runs, pause)? {
+                landing.runs = Some(runs);
+                return Ok(true);
+            }
+            Self::note_runs(runs);
+        }
+        Ok(false)
+    }
+
+    /// Lands `piece` (at most one 64 KiB block, out of flight already) of submission
+    /// `fence`'s write whole, in one pass: the card's copies of
+    /// it before and after the submission compared, the changed bytes stored into title
+    /// memory through each view that shows them (once per physical byte), the guard of its
+    /// block looked at once, nothing booked per run. False, with nothing done, where it
+    /// must go by runs ([`Config::land_by_runs`] says where); the reason is counted.
+    fn land_piece_whole(&mut self, fence: Fence, piece: PhysSpan, named: bool) -> Result<bool, MemError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let refuse = |why: PieceWhy| {
+            LAND_PIECES[why as usize].fetch_add(1, Relaxed);
+            Ok(false)
+        };
+        // An earlier landing's bytes kept over it: its runs go by `without_landed_lately`.
+        if self.landed_lately.iter().any(|l| l.by != fence && fence <= l.upto && l.over.overlaps(piece)) {
+            return refuse(PieceWhy::Lately);
+        }
+        // Bytes left on the card there: their books go by runs.
+        if !self.on_card_parts(piece).is_empty() {
+            return refuse(PieceWhy::OnCard);
+        }
+        // Another submission in flight writes it too: what lands is kept for it
+        // (`note_landed`), by runs.
+        if self.pending.iter().any(|p| p.fence != fence && p.targets[..p.writes].iter().any(|t| t.overlaps(piece))) {
+            return refuse(PieceWhy::Shared);
+        }
+        // Bytes that stay on the card (G, and S a named write leaves with lazy S).
+        for (p, rec) in self.ranges.book().records(piece) {
+            if rec.class == Class::G || (named && rec.class == Class::S && self.lazy_s_in(p)) {
+                return refuse(PieceWhy::Stays);
+            }
+        }
+        // Every byte shown by a view, each through one.
+        let views = self.space.views_of(piece);
+        let shown = shown_once(&views);
+        let covered: u64 = shown.iter().flat_map(|(_, _, g)| g.iter().map(|s| s.len())).sum();
+        if covered != piece.span.len() {
+            return refuse(PieceWhy::Unshown);
+        }
+        // The card's copies, into buffers kept between pieces (the card's lock is not held
+        // while title memory is written).
+        let t = Instant::now();
+        let before_totals = crate::landing::totals();
+        let (mut parts, mut before, mut after) =
+            (std::mem::take(&mut self.piece_parts), std::mem::take(&mut self.piece_before), std::mem::take(&mut self.piece_after));
+        parts.clear();
+        before.clear();
+        after.clear();
+        let asked = Instant::now();
+        let got = self.card.changed_parts(fence, piece, &mut |at, b, a| {
+            parts.push((at, a.len(), b.is_some()));
+            if let Some(b) = b {
+                before.extend_from_slice(b);
+            }
+            after.extend_from_slice(a);
+        });
+        Split::RetireAsk.add(asked.elapsed());
+        let landed = match got {
+            None => {
+                (self.piece_parts, self.piece_before, self.piece_after) = (parts, before, after);
+                return refuse(PieceWhy::Card);
+            }
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) => self.store_piece(fence, piece, &shown, &parts, &before, &after),
+        };
+        (self.piece_parts, self.piece_before, self.piece_after) = (parts, before, after);
+        let landed = landed?;
+        LAND_PIECES[PieceWhy::Whole as usize].fetch_add(1, Relaxed);
+        self.stats.pieces_whole += 1;
+        self.stats.unchanged += piece.span.len() - landed.min(piece.span.len());
+        self.stats.bytes_out += landed;
+        for key in keys_of(piece) {
+            self.apply_guard(key);
+        }
+        let ns = t.elapsed().as_nanos() as u64;
+        if landed > 0 {
+            self.ranges.book_mut().note_copy_out_parts(piece.backing, &[piece.span], ns);
+        }
+        crate::landing::landed(fence, piece, landed, &before_totals, t.elapsed());
+        crate::landing::note_target(crate::landing::TargetNote {
+            fence: fence.0,
+            phys: piece,
+            named,
+            runs: 0,
+            bytes: landed,
+            landed: Vec::new(),
+            left: 0,
+            us: t.elapsed().as_micros() as u64,
+            sort_us: 0,
+            land_us: t.elapsed().as_micros() as u64,
+            window_runs: 0,
+            os_writes: 0,
+            fresh_inserts: 0,
+        });
+        Ok(true)
+    }
+
+    /// [`land_piece_whole`](Self::land_piece_whole)'s stores: the parts the card gave
+    /// (`parts`, their bytes before and after one after the other in `before` and
+    /// `after`) written into title memory through the views `shown`. The bytes changed.
+    ///
+    /// Freshness first: where the card cannot say what it changed, or an earlier
+    /// submission still to land declared the same bytes written, they stop being fresh
+    /// (as [`card_changed`](Self::card_changed) does); the others keep what they had.
+    /// Where a store fails, the whole piece stops being fresh (title and card may differ
+    /// there).
+    fn store_piece(
+        &mut self,
+        fence: Fence,
+        piece: PhysSpan,
+        shown: &[(Span, PhysSpan, Vec<Span>)],
+        parts: &[(u64, usize, bool)],
+        before: &[u8],
+        after: &[u8],
+    ) -> Result<u64, MemError> {
+        let mut whole: Vec<Span> = Vec::new();
+        if self.card.changes_known(fence, piece) {
+            for p in self.pending.iter().take_while(|p| p.fence < fence) {
+                whole.extend(p.targets[..p.writes].iter().filter(|t| t.backing == piece.backing).filter_map(|t| t.span.intersect(piece.span)));
+            }
+        } else {
+            whole.push(piece.span);
+        }
+        for w in whole {
+            let n = self.fresh_bytes(PhysSpan::new(piece.backing, w));
+            self.stats.stale_whole += n;
+            count_stage(2, n);
+            if let Some(m) = self.fresh.get_mut(&piece.backing) {
+                m.remove(w);
+            }
+        }
+        let writing = Instant::now();
+        let mut first = Ok(());
+        let mut changed = 0u64;
+        let (mut b_at, mut a_at) = (0usize, 0usize);
+        for &(at, len, known) in parts {
+            let after_part = &after[a_at..a_at + len];
+            a_at += len;
+            let before_part = known.then(|| {
+                let b = &before[b_at..b_at + len];
+                b_at += len;
+                b
+            });
+            let part = Span::new(at, at + len as u64);
+            for (va, view, gaps) in shown {
+                for g in gaps {
+                    let Some(x) = g.intersect(part) else { continue };
+                    let from = (x.start - at) as usize..(x.end - at) as usize;
+                    let addr = va.start + (x.start - view.span.start);
+                    let r = self.title.write_changed(
+                        addr,
+                        PhysSpan::new(piece.backing, x),
+                        before_part.map(|b| &b[from.clone()]),
+                        &after_part[from],
+                    );
+                    match r {
+                        Ok(n) => changed += n,
+                        Err(e) => {
+                            if first.is_ok() {
+                                first = Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        count_since(&LAND_WRITE_NS, writing);
+        if first.is_err()
+            && let Some(m) = self.fresh.get_mut(&piece.backing)
+        {
+            m.remove(piece.span);
+        }
+        // `VCSTORE_MEM_CHECK_EVERY` (a diagnostic): the bytes this piece keeps fresh are
+        // compared three ways, as at a retire by runs ([`check_kept`](Self::check_kept)).
+        if first.is_ok() && self.cfg.check_every > 0 {
+            self.check_kept(fence, piece);
+        }
+        first.map(|()| changed)
     }
 
     /// Lands `runs` from where they stopped, [`LandSteps::runs`] at a time (at most
@@ -2242,7 +2638,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let Some(both) = l.over.span.intersect(piece.span) else { continue };
             // This one's bytes there as it left them, read once.
             let mut after = self.buffers.take(both.len() as usize);
-            if let Err(e) = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]) {
+            let read = Instant::now();
+            let read_back = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]);
+            count_since(&LAND_READ_NS, read);
+            if let Err(e) = read_back {
                 self.buffers.give(after);
                 return Err(e);
             }
@@ -2501,7 +2900,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let before = crate::landing::totals();
         let over = PhysSpan::new(backing, Span::new(first.start, last.end));
         let mut buf = self.buffers.take(buffer_len(&self.title, over.span.len()));
-        if let Err(e) = self.card.read_back(fence, over, &mut buf) {
+        let read = Instant::now();
+        let r = self.card.read_back(fence, over, &mut buf);
+        count_since(&LAND_READ_NS, read);
+        if let Err(e) = r {
             self.buffers.give(buf);
             return Err(e);
         }
@@ -2548,7 +2950,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if !runs.is_sorted_by_key(|r| r.0) {
             runs.sort_by_key(|r| r.0);
         }
+        let writing = Instant::now();
         let result = self.title.write_runs(&runs);
+        count_since(&LAND_WRITE_NS, writing);
         let asked: u64 = parts.iter().map(|p| p.len()).sum();
         let landed: u64 = runs.iter().map(|r| r.1.span.len()).sum();
         // What landed, merged where runs touch.
@@ -2750,6 +3154,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// The title's protection changed over `span`.
     fn protection_changed(&mut self, span: Span) {
+        self.epoch_undone();
         for (va, phys) in self.space.mapped(span) {
             let writable = self.space.views_of(phys).iter().any(|(v, _)| {
                 self.space
@@ -2917,6 +3322,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn set_attrs(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
+        self.epoch_undone();
         self.attrs.insert(span, attrs);
         for (_, phys) in pieces {
             self.ranges.observe(phys, Seen::Described(attrs));
@@ -3011,6 +3417,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         self.next_lock += 1;
         self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
+        self.epoch_undone();
         Ok(LockId(self.next_lock))
     }
 
@@ -3105,6 +3512,16 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Some(self.space.mapped_run(at, most))
     }
 
+    fn epoch(&mut self) {
+        self.stats.epochs += 1;
+        crate::sync_count::epoch();
+        self.epoch_found.clear();
+    }
+
+    fn map_generation(&self) -> Option<u64> {
+        Some(self.generation)
+    }
+
     fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
         let mut parts = Vec::new();
         if self.locks.is_empty() {
@@ -3150,6 +3567,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn submit_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        let started = Instant::now();
+        let work = !(sub.reads.is_empty() && sub.writes.is_empty() && unnamed.is_empty());
+        let r = self.submit_core(sub, unnamed, work);
+        crate::sync_count::core(SubmitKind::of(work), started.elapsed());
+        r
+    }
+
+    /// [`submit_inner`](Self::submit_inner); `work`: the submission names title memory.
+    fn submit_core(&mut self, sub: &Submission, unnamed: &[Span], work: bool) -> Result<(), MemError> {
         if sub.fence <= self.submitted {
             return Err(MemError::FenceOrder {
                 last: self.submitted,
@@ -3197,7 +3623,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
         Split::SubmitResolve.lap(&mut lap);
-        self.card.shown(&views);
+        if self.cfg.epoch_sync {
+            // The card is told of a view once per epoch.
+            views.retain(|&(va, _)| !va.is_empty() && !self.epoch_found.shown.covers(va));
+            if !views.is_empty() {
+                self.card.shown(&views);
+                for &(va, _) in &views {
+                    self.epoch_found.shown.insert(va, ());
+                }
+            }
+        } else {
+            self.card.shown(&views);
+        }
         Split::SubmitShown.lap(&mut lap);
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
@@ -3212,17 +3649,44 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .map(|(b, m)| (b, m.pieces().map(|(s, v)| (s, *v)).collect()))
             .collect();
         wanted.sort_by_key(|w| w.0);
-        // What is known of CPU writes first, for every block the card uses...
-        let mut keys: Vec<Key> = wanted
-            .iter()
-            .flat_map(|(b, pieces)| {
-                pieces
-                    .iter()
-                    .flat_map(move |(s, _)| keys_of(PhysSpan::new(*b, *s)))
-            })
-            .collect();
+        // What is known of CPU writes first, for every block the card uses (once per
+        // epoch with `epoch_sync`: the blocks its earlier submissions looked at are left)...
+        let mut keys: Vec<Key> = Vec::new();
+        let mut left = 0;
+        for (b, pieces) in &wanted {
+            let synced = self.epoch_found.synced.get(b).filter(|_| self.cfg.epoch_sync);
+            for &(s, _) in pieces {
+                let all = PhysSpan::new(*b, s);
+                let Some(m) = synced else {
+                    keys.extend(keys_of(all));
+                    continue;
+                };
+                let before = keys.len();
+                for gap in m.gaps(s) {
+                    keys.extend(keys_of(PhysSpan::new(*b, gap)));
+                }
+                left += (keys_of(all).count() as u64).saturating_sub((keys.len() - before) as u64);
+            }
+        }
         keys.sort_unstable();
         keys.dedup();
+        if self.cfg.epoch_sync {
+            self.stats.blocks_left_to_epoch += left;
+            crate::sync_count::blocks_left(left);
+            // Runs of neighbouring blocks, one insert each.
+            let mut run: Option<PhysSpan> = None;
+            for &key in &keys {
+                let b = block_phys(key);
+                if let Some(r) = run.as_mut().filter(|r| r.backing == b.backing && r.span.end == b.span.start) {
+                    r.span.end = b.span.end;
+                } else if let Some(r) = run.replace(b) {
+                    self.epoch_found.synced.entry(r.backing).or_default().insert(r.span, ());
+                }
+            }
+            if let Some(r) = run {
+                self.epoch_found.synced.entry(r.backing).or_default().insert(r.span, ());
+            }
+        }
         for key in keys {
             self.sync_block(key);
         }
@@ -3359,7 +3823,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
-        self.ranges.advance();
+        if !work {
+            self.stats.label_only += 1;
+        }
+        // The classes' clock moves per submission; with `epoch_sync`, per submission
+        // with work only (a label alone books its bytes in flight and nothing else).
+        if work || !self.cfg.epoch_sync {
+            self.ranges.advance();
+        }
         Split::SubmitRest.lap(&mut lap);
         Ok(())
     }
@@ -3583,23 +4054,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         Split::RetireRest.lap(&mut lap);
-        let asked = Split::RetireAsk.total();
+        let before = land_totals();
         let landed = match pause {
             Some(pause) => self.land_passed_steps(pause),
             None => self.land_passed().map(|()| false),
         };
-        let asking = Split::RetireAsk.total().saturating_sub(asked);
-        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        add_land_parts(before, lap.elapsed());
         landed
     }
 
     /// [`Mem::land_more`]: a stopped landing goes on.
     fn land_more_inner(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
         let lap = Instant::now();
-        let asked = Split::RetireAsk.total();
+        let before = land_totals();
         let landed = self.land_passed_steps(pause);
-        let asking = Split::RetireAsk.total().saturating_sub(asked);
-        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        add_land_parts(before, lap.elapsed());
         landed
     }
 }
@@ -4029,7 +4498,7 @@ mod tests {
         for store in [false, true] {
             let mut m = FakeClassMem::fake(Config {
                 lazy_s: false,
-                ..Config::default()
+                ..Config::BY_RUNS
             });
             m.card_mut().touch_stride = 2;
             let block = s(0x10 * P, 0x11 * P);
@@ -4093,7 +4562,7 @@ mod tests {
     fn a_write_lands_at_its_own_retire_under_a_later_write_in_flight() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let block = s(0x10 * P, 0x11 * P);
         let buf = s(block.start, block.start + 0x1000);
@@ -4202,7 +4671,7 @@ mod tests {
     fn a_landing_read_back_in_part_is_compared_by_the_card() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         m.card_mut().touch_stride = 2;
         m.card_mut().changed_only = true;
@@ -4255,7 +4724,7 @@ mod tests {
     /// the stale runs alone, and the card ends up with the title's bytes.
     #[test]
     fn stale_runs_close_together_are_read_from_the_title_at_once() {
-        let mut m = FakeClassMem::fake(Config::default());
+        let mut m = FakeClassMem::fake(Config::BY_RUNS);
         let block = s(0x10 * P, 0x13 * P);
         m.reserve(block).unwrap();
         m.section_created(1, 3 * P).unwrap();
@@ -4294,7 +4763,7 @@ mod tests {
     #[test]
     fn stale_runs_a_few_bytes_apart_are_staged_as_one_piece() {
         {
-            let mut m = FakeClassMem::fake(Config::default());
+            let mut m = FakeClassMem::fake(Config::BY_RUNS);
             let block = s(0x10 * P, 0x11 * P);
             m.reserve(block).unwrap();
             m.section_created(1, P).unwrap();
@@ -4339,7 +4808,7 @@ mod tests {
     fn a_large_landing_read_back_in_part_is_compared_by_the_card() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         m.card_mut().touch_stride = 2;
         m.card_mut().changed_only_from = 0x1000;
@@ -4394,7 +4863,7 @@ mod tests {
         use crate::replay::Harness;
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let mut o = FakeAlwaysCopy::fake();
         m.card_mut().touch_stride = stride;
@@ -4480,7 +4949,7 @@ mod tests {
     fn a_due_check_waits_for_a_submission_that_reads() {
         let mut m = FakeClassMem::fake(Config {
             check_every: 2,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let all = s(0x10 * P, 0x11 * P);
         m.reserve(all).unwrap();
@@ -4684,7 +5153,7 @@ mod tests {
             m.retire_one(Fence(1)).unwrap();
             m.retire_one(Fence(2)).unwrap();
         };
-        let cfg = Config { lazy_s: false, ..Config::default() };
+        let cfg = Config { lazy_s: false, ..Config::BY_RUNS };
         let card = |m: &FakeClassMem| {
             let mut b = vec![0; P as usize];
             m.card().pages.read(PhysSpan::new(Backing::Section(1), s(0, P)), &mut b);
@@ -4731,7 +5200,7 @@ mod tests {
             m.kernel_wrote(kernel).unwrap();
             m.submit_unnamed_writes(&later, &[later_write]).unwrap();
         };
-        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
         m.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         m.card_mut().touch_stride = 2;
         many_runs(&mut m);
@@ -4752,5 +5221,294 @@ mod tests {
         assert_eq!(m.peek_all(), o.peek_all());
         assert_eq!(m.cpu_digest(store).unwrap(), o.cpu_digest(store).unwrap(), "the store stays");
         assert!(m.landing.is_none() && m.in_flight.values().all(RangeMap::is_empty));
+    }
+
+    /// Tests of landings by piece (the default): a four-block section at
+    /// `0x10` blocks, the card's read-write, filled by the CPU; submission 1 writes, unnamed,
+    /// from inside its first block to inside its fourth (four pieces, two of them in part).
+    fn four_pieces(x: &mut dyn Harness) -> Span {
+        let all = s(0x10 * P, 0x14 * P);
+        x.reserve(all).unwrap();
+        x.section_created(1, 4 * P).unwrap();
+        x.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+        x.set_attrs(all, Attrs { gpu: GpuAccess::ReadWrite, ..Attrs::default() }).unwrap();
+        x.cpu_write(all, 100).unwrap();
+        let write = s(all.start + 0x100, all.end - 0x100);
+        let sub = Submission { fence: Fence(1), ..Submission::default() };
+        x.submit_unnamed_writes(&sub, &[write]).unwrap();
+        write
+    }
+
+    fn whole_card(m: &FakeClassMem, len: u64) -> Vec<u8> {
+        let mut b = vec![0; len as usize];
+        m.card().pages.read(PhysSpan::new(Backing::Section(1), s(0, len)), &mut b);
+        b
+    }
+
+    /// The same submissions landed by runs in one go, and by piece in parts stopping at
+    /// every point (or not) and going on at once: a write over four pieces, then a label
+    /// and a later write over parts of it (the later one takes those bytes over; the
+    /// earlier lands them under it). The title's bytes, the card's and the bytes landed
+    /// are the same, and the oracle's, whatever the card changes.
+    #[test]
+    fn a_landing_by_pieces_lands_what_a_landing_by_runs_lands() {
+        let all = s(0x10 * P, 0x14 * P);
+        let go = |m: &mut dyn Harness| {
+            four_pieces(m);
+            let label = Label { at: all.start + 2 * P + 0x40, bytes: 8, value: 7 };
+            let sub = Submission { fence: Fence(2), labels: vec![label], ..Submission::default() };
+            m.submit_unnamed_writes(&sub, &[s(all.start + 3 * P + 0x800, all.start + 3 * P + 0x1800)]).unwrap();
+            m.retire_one(Fence(1)).unwrap();
+            m.retire_one(Fence(2)).unwrap();
+        };
+        for stride in [0, 2, 0x40, 0x1000] {
+            for every_point in [false, true] {
+                let mut runs = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
+                runs.set_land_steps(LandSteps::ONE_GO).unwrap();
+                runs.card_mut().touch_stride = stride;
+                go(&mut runs);
+                let mut pieces = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+                pieces.set_land_steps(LandSteps { runs: 3, every_point }).unwrap();
+                pieces.card_mut().touch_stride = stride;
+                go(&mut pieces);
+                let mut o = FakeAlwaysCopy::fake();
+                o.card_mut().touch_stride = stride;
+                go(&mut o);
+                let at = format!("stride {stride:#x}, every point {every_point}");
+                assert_eq!(pieces.peek_all(), runs.peek_all(), "{at}");
+                assert_eq!(pieces.peek_all(), o.peek_all(), "the oracle's, {at}");
+                assert_eq!(whole_card(&pieces, 4 * P), whole_card(&runs, 4 * P), "{at}");
+                assert_eq!(pieces.stats().bytes_out, runs.stats().bytes_out, "each byte landed once, {at}");
+                assert!(pieces.stats().pieces_whole >= 4, "{at}: {:?}", pieces.stats());
+                assert!(pieces.landing.is_none() && pieces.in_flight.values().all(RangeMap::is_empty), "{at}");
+            }
+        }
+    }
+
+    /// A landing by piece stops after its first piece; while it waits, the title stores
+    /// into bytes the card did not change, `DirectStorage` writes bytes it has still to
+    /// land, and a submission writes others it has still to land. Then it goes on to the
+    /// end. The title's bytes are the oracle's, which retired first and did the rest
+    /// after.
+    #[test]
+    fn calls_between_the_pieces_of_a_landing_see_it_whole() {
+        let all = s(0x10 * P, 0x14 * P);
+        let store = s(all.start + P + 0xF02, all.start + P + 0xF04);
+        let kernel = s(all.start + 2 * P + 0xE00, all.start + 2 * P + 0xE10);
+        let later = Submission { fence: Fence(2), ..Submission::default() };
+        let later_write = s(all.start + 3 * P + 0xD00, all.start + 3 * P + 0xD40);
+        let between = |m: &mut dyn Harness| {
+            m.cpu_write(store, 200).unwrap();
+            m.kernel_fill(kernel, 300).unwrap();
+            m.kernel_wrote(kernel).unwrap();
+            m.submit_unnamed_writes(&later, &[later_write]).unwrap();
+        };
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        m.card_mut().touch_stride = 2;
+        four_pieces(&mut m);
+        assert_eq!(m.retire_one_pausing(Fence(1), &|| true), Ok(true), "stopped after a piece");
+        assert!(m.landing.is_some());
+        assert_eq!(m.stats().pieces_whole, 1);
+        between(&mut m);
+        while m.land_more(&|| true).unwrap() {}
+        m.retire_one(Fence(2)).unwrap();
+
+        let mut o = FakeAlwaysCopy::fake();
+        o.card_mut().touch_stride = 2;
+        four_pieces(&mut o);
+        o.retire_one(Fence(1)).unwrap();
+        between(&mut o);
+        o.retire_one(Fence(2)).unwrap();
+        assert_eq!(m.peek_all(), o.peek_all());
+        assert_eq!(m.cpu_digest(store).unwrap(), o.cpu_digest(store).unwrap(), "the store stays");
+        assert!(m.landing.is_none() && m.in_flight.values().all(RangeMap::is_empty));
+    }
+
+    /// A piece shown at two addresses, one of them write-combined, written by a named
+    /// write through the other: landed whole, each changed byte once, through one view;
+    /// what both addresses show is the oracle's.
+    #[test]
+    fn a_piece_shown_at_two_addresses_lands_once() {
+        use crate::iface::CpuCaching;
+        let (a, b) = (s(0x20 * P, 0x21 * P), s(0x30 * P, 0x31 * P));
+        let go = |x: &mut dyn Harness| {
+            x.section_created(1, P).unwrap();
+            for (va, cpu) in [(a, CpuCaching::Cached), (b, CpuCaching::WriteCombined)] {
+                x.reserve(va).unwrap();
+                x.map_view(va, 1, 0, Protection::READ_WRITE).unwrap();
+                x.set_attrs(va, Attrs { gpu: GpuAccess::ReadWrite, cpu, ..Attrs::default() }).unwrap();
+            }
+            x.cpu_write(a, 100).unwrap();
+            x.submit(&Submission { fence: Fence(1), writes: vec![s(a.start + 0x40, a.end - 0x40)], ..Submission::default() }).unwrap();
+            x.cpu_write(s(b.start + 0x2, b.start + 0x4), 200).unwrap();
+            x.retire(Fence(1)).unwrap();
+        };
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        m.card_mut().touch_stride = 0x40;
+        go(&mut m);
+        let mut o = FakeAlwaysCopy::fake();
+        o.card_mut().touch_stride = 0x40;
+        go(&mut o);
+        assert_eq!(m.peek_all(), o.peek_all());
+        assert_eq!(m.cpu_digest(a).unwrap(), o.cpu_digest(a).unwrap());
+        assert_eq!(m.cpu_digest(b).unwrap(), o.cpu_digest(b).unwrap());
+        assert_eq!(m.stats().pieces_whole, 1);
+        // Every other 0x40 bytes of 0xFF80: once each, not once per address.
+        assert_eq!(m.stats().bytes_out, (P - 0x80) / 2);
+    }
+
+    /// A section shown at two addresses, read by the card until its block is cold, then
+    /// written whole by a submission; while it is in flight the title stores through the
+    /// other address into bytes the card leaves. Landed by piece and by runs: the store is
+    /// not kept fresh (the retire's check finds no byte held fresh that differs), the next
+    /// submission reads the oracle's bytes, and the title's are the oracle's.
+    #[test]
+    fn a_store_through_another_view_while_a_piece_is_in_flight_is_not_kept_fresh() {
+        let (a, b) = (s(0x20 * P, 0x21 * P), s(0x30 * P, 0x31 * P));
+        let go = |x: &mut dyn Harness| {
+            x.section_created(1, P).unwrap();
+            for va in [a, b] {
+                x.reserve(va).unwrap();
+                x.map_view(va, 1, 0, Protection::READ_WRITE).unwrap();
+                x.set_attrs(va, Attrs { gpu: GpuAccess::ReadWrite, ..Attrs::default() }).unwrap();
+            }
+            x.cpu_write(a, 100).unwrap();
+            for f in 1..=4 {
+                x.submit(&Submission { fence: Fence(f), reads: vec![a], ..Submission::default() }).unwrap();
+                x.retire(Fence(f)).unwrap();
+            }
+            x.submit_unnamed_writes(&Submission { fence: Fence(5), ..Submission::default() }, &[a]).unwrap();
+            // In flight: through the other address, into a run the card leaves (the
+            // second 0x40 bytes: odd runs are not touched).
+            x.cpu_write(s(b.start + 0x40, b.start + 0x80), 200).unwrap();
+            x.retire(Fence(5)).unwrap();
+            x.submit(&Submission { fence: Fence(6), reads: vec![a, b], ..Submission::default() }).unwrap();
+            x.retire(Fence(6)).unwrap();
+        };
+        for base in [Config::default(), Config::BY_RUNS] {
+            let cfg = Config { lazy_s: false, quiet_epochs: 1, check_every: 1, ..base };
+            let mut m = FakeClassMem::fake(cfg);
+            m.card_mut().touch_stride = 0x40;
+            go(&mut m);
+            let mut o = FakeAlwaysCopy::fake();
+            o.card_mut().touch_stride = 0x40;
+            go(&mut o);
+            let by = if cfg.land_by_runs { "by runs" } else { "by piece" };
+            assert_eq!(m.peek_all(), o.peek_all(), "{by}");
+            assert_eq!(m.card_digests(), o.card_digests(), "{by}: every submission read the oracle's bytes");
+            let st = m.stats();
+            assert_eq!((st.kept_differing_title, st.kept_differing_card, st.check_differing_bytes), (0, 0, 0), "{by}: {st:?}");
+            assert!(cfg.land_by_runs || st.pieces_whole > 0, "{st:?}");
+        }
+    }
+
+    /// [`Config::epoch_sync`]: two write-watched blocks read by every submission.
+    fn epoch_mem(epoch_sync: bool) -> (FakeClassMem, Span) {
+        let mut m = FakeClassMem::fake(Config { epoch_sync, ..Config::default() });
+        let all = s(0x10 * P, 0x12 * P);
+        m.allocate(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        m.cpu_write(all, 3).unwrap();
+        (m, all)
+    }
+
+    /// Bytes submission `f`, reading `all`, staged.
+    fn staged_by(m: &mut FakeClassMem, f: u64, all: Span) -> u64 {
+        let before = m.stats().bytes_in;
+        m.submit(&Submission { fence: Fence(f), reads: vec![all], ..Submission::default() }).unwrap();
+        m.stats().bytes_in - before
+    }
+
+    /// With `epoch_sync`, the segments of one epoch bring each block up to date once (the
+    /// first that names it) and stage its bytes once; off, every submission looks again.
+    #[test]
+    fn the_segments_of_one_epoch_look_at_each_block_once() {
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 1, all), 2 * P, "first use");
+        assert_eq!(m.stats().block_syncs, 2);
+        assert_eq!(staged_by(&mut m, 2, all), 0);
+        assert_eq!(staged_by(&mut m, 3, all), 0);
+        assert_eq!(m.stats().block_syncs, 2, "the epoch looked already");
+        assert_eq!(m.stats().blocks_left_to_epoch, 4);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 4, all), 0);
+        assert_eq!(m.stats().block_syncs, 4, "a new epoch looks again");
+
+        let (mut off, all) = epoch_mem(false);
+        off.epoch();
+        for f in 1..=3 {
+            staged_by(&mut off, f, all);
+        }
+        assert_eq!(off.stats().block_syncs, 6, "off: every submission looks");
+        assert_eq!(off.stats().blocks_left_to_epoch, 0);
+    }
+
+    /// What `epoch_sync` gives up, and no more: a CPU write between two submissions of one
+    /// epoch that only write-watch tells is not staged for the second, and is staged at
+    /// the next epoch's first.
+    #[test]
+    fn a_cpu_write_between_epochs_is_seen() {
+        let word = |all: Span| s(all.start + 0x800, all.start + 0x840);
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 1, all), 2 * P);
+        m.cpu_write(word(all), 9).unwrap();
+        assert_eq!(staged_by(&mut m, 2, all), 0, "inside the epoch: left to the next");
+        m.epoch();
+        assert!(staged_by(&mut m, 3, all) > 0, "the next epoch sees it");
+        assert_eq!(staged_by(&mut m, 4, all), 0, "once");
+
+        let (mut off, all) = epoch_mem(false);
+        off.epoch();
+        staged_by(&mut off, 1, all);
+        off.cpu_write(word(all), 9).unwrap();
+        assert!(staged_by(&mut off, 2, all) > 0, "off: seen at the next submission");
+    }
+
+    /// A change of mapping inside an epoch drops what the epoch found: a view mapped anew
+    /// is looked at again, as off.
+    #[test]
+    fn a_change_of_mapping_ends_what_the_epoch_found() {
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        staged_by(&mut m, 1, all);
+        let generation = m.map_generation();
+        m.set_attrs(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        assert_ne!(m.map_generation(), generation, "the bridge asks again too");
+        staged_by(&mut m, 2, all);
+        assert_eq!(m.stats().block_syncs, 4, "looked at again after the change");
+    }
+
+    /// With `epoch_sync`, a submission with a label alone books it in flight and nothing
+    /// else: no block looked at, the classes' clock unmoved; the label lands as the
+    /// oracle's does.
+    #[test]
+    fn a_label_alone_does_no_synchronisation() {
+        let (mut m, all) = epoch_mem(true);
+        let mut o = FakeAlwaysCopy::fake();
+        o.allocate(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        o.cpu_write(all, 3).unwrap();
+        m.epoch();
+        staged_by(&mut m, 1, all);
+        let (syncs, clock) = (m.stats().block_syncs, m.ranges().epoch());
+        let label = Label { at: all.start + 0x1000, bytes: 8, value: 0x1234_5678 };
+        let alone = Submission { fence: Fence(2), labels: vec![label], ..Submission::default() };
+        m.submit(&alone).unwrap();
+        o.submit(&alone).unwrap();
+        assert_eq!(m.stats().block_syncs, syncs, "no block looked at");
+        assert_eq!(m.ranges().epoch(), clock, "the classes' clock did not move");
+        assert_eq!(m.stats().label_only, 1);
+        m.retire(Fence(2)).unwrap();
+        o.retire(Fence(2)).unwrap();
+        let at = s(label.at, label.at + 8);
+        assert_eq!(m.cpu_digest(at).unwrap(), o.cpu_digest(at).unwrap(), "the label landed");
+        assert_eq!(m.peek_all(), o.peek_all());
+
+        // Off, the same label moves the clock.
+        let (mut off, all) = epoch_mem(false);
+        staged_by(&mut off, 1, all);
+        let clock = off.ranges().epoch();
+        off.submit(&alone).unwrap();
+        assert_ne!(off.ranges().epoch(), clock);
     }
 }

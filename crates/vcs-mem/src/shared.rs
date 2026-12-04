@@ -482,6 +482,14 @@ pub mod holds {
         at: &'static Location<'static>,
     }
 
+    impl<T> Timed<'_, T> {
+        /// How long the taker waited for the lock.
+        #[must_use]
+        pub const fn waited(&self) -> Duration {
+            self.waited
+        }
+    }
+
     impl<T> Deref for Timed<'_, T> {
         type Target = T;
         fn deref(&self) -> &T {
@@ -527,9 +535,20 @@ pub mod holds {
         RetireHandedOff,
         /// The bridge: spans `mem` does not map left out of a submission.
         BridgeMappedOnly,
+        /// Of `RetireAsk`: the card side finding the changed bytes in what came back
+        /// (comparing the bytes before and after), without reading what came back.
+        RetireFind,
+        /// Of `RetireLand`: the bytes to land read from what came back.
+        RetireReadBack,
+        /// Of `RetireLand`: the bytes written into title memory.
+        RetireWrite,
+        /// A retire: waiting for `mem`'s core, at its start and after each hand-off.
+        RetireCoreWait,
+        /// A retire: waiting for the bridge's lock over `mem`.
+        RetireBridgeWait,
     }
 
-    const SPLITS: usize = 11;
+    const SPLITS: usize = 16;
     const NAMES: [&str; SPLITS] = [
         "submit.resolve",
         "submit.shown",
@@ -542,6 +561,11 @@ pub mod holds {
         "retire.rest",
         "retire.handed_off",
         "bridge.mapped_only",
+        "retire.find",
+        "retire.read_back",
+        "retire.write",
+        "retire.core_wait",
+        "retire.bridge_wait",
     ];
     static SPLIT_NS: [AtomicU64; SPLITS] = [const { AtomicU64::new(0) }; SPLITS];
 
@@ -585,7 +609,20 @@ pub mod holds {
                 }
                 write!(f, "{name}={:.1}ms", d.as_secs_f64() * 1000.0)?;
             }
-            Ok(())
+            // What a retire's landing does besides reading back and writing: the books
+            // (range maps, landed-lately, class notes, guards, freshness).
+            write!(f, " retire.books={:.1}ms", self.retire_books().as_secs_f64() * 1000.0)
+        }
+    }
+
+    impl Splits {
+        /// `retire.land` without `retire.read_back` and `retire.write`.
+        #[must_use]
+        pub fn retire_books(&self) -> Duration {
+            let at = |s: Split| self.0[s as usize];
+            at(Split::RetireLand)
+                .saturating_sub(at(Split::RetireReadBack))
+                .saturating_sub(at(Split::RetireWrite))
         }
     }
 }
@@ -717,10 +754,12 @@ impl SharedMem {
     pub fn retire_handing_off(&self, fence: Fence) -> Result<(), MemError> {
         let pause = || self.waiting.load(Ordering::Relaxed) > 0;
         let mut core = self.hold();
+        holds::Split::RetireCoreWait.add(core.waited);
         let mut more = core.retire_one_pausing(fence, &pause);
         while matches!(more, Ok(true)) {
             self.hand_off(core);
             core = self.hold();
+            holds::Split::RetireCoreWait.add(core.waited);
             more = core.land_more(&pause);
         }
         more.map(|_| ())
@@ -898,6 +937,12 @@ impl Mem for SharedHandle {
     }
     fn front(&self) -> Option<Arc<SharedMem>> {
         Some(Arc::clone(&self.0))
+    }
+    fn epoch(&mut self) {
+        self.0.with(|m| m.epoch());
+    }
+    fn map_generation(&self) -> Option<u64> {
+        self.0.with(|m| m.map_generation())
     }
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
@@ -1217,7 +1262,7 @@ mod tests {
 
         let block = Span::new(0x10 * crate::PAGE_64K, 0x11 * crate::PAGE_64K);
         let beside = Span::new(block.end, block.end + crate::PAGE_64K);
-        let mut mem = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        let mut mem = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
         mem.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         mem.card_mut().touch_stride = 2;
         many_runs(&mut mem);

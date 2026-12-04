@@ -381,6 +381,32 @@ card bytes with landings in one go, in parts of 4,096 runs, and in parts of two 
 stopping at every point; a test has a second thread store and remap beside a landing
 while it hands off.
 
+### Labels wait behind landings; retires land by piece; one synchronisation per epoch (2026-12-04)
+
+The 5-second line `landing latency in the last 5 s` (per host queue: from a submission's
+fence seen passed to its labels and fence reaching the title, and the passed submissions
+waiting when each retire began) showed, on the heavy scene, the graphics queue's labels
+waiting a median of 3 to 12 ms and up to 470 ms behind a backlog of up to 87 retires,
+and the retire's split (`retire.find` 881 ms, the landing's books 957 ms per 5 s) that
+the landing's work per run of changed bytes (about 23 million runs of 6 bytes per 5 s)
+was most of it. A retire now lands a write by 64 KiB piece in one pass, and `mem`
+synchronises once per epoch of the work graph instead of once per submission. Pairs of
+300 s runs on the RTX 4090, same scene, back to back (each a switch while measured; now
+the only path):
+
+| What | Pair 1 (off / on) | Pair 2 (off / on) |
+|---|---|---|
+| Landing by piece (epoch sync on both sides) | 0.787 / 0.870 fps (+10 %) | 0.675 / 0.959 fps (+42 %) |
+| Epoch sync (landing by piece on both sides) | 0.894 / 0.984 fps (+10 %) | 0.730 / 0.968 fps (+33 %) |
+
+Landing by piece, pair 1: `retire.find` 634 to 139 ms and the books 886 to 607 ms per
+5 s; the graphics queue retired 1,115 submissions per 5 s instead of 875; 80,383 pieces
+landed whole against 7,657 by runs (an earlier landing's bytes kept over them, or bytes
+that stay on the card). No crash in any run. Tests: random runs replayed with landing by
+piece against landing by runs give the same card reads and title bytes, and landings
+stopped at every piece, with stores, kernel writes and a later submission between, give
+the oracle's bytes.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

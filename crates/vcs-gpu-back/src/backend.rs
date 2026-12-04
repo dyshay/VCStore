@@ -389,6 +389,7 @@ impl<H: Host, B: MemBridge> Backend<H, B> {
                 HostPriority::Normal
             };
             let host = self.host.create_queue(kind, priority)?;
+            self.lander.name_fence(self.host.queue_fence(host), format!("{:?}{}", queue.kind, queue.index));
             let progress = self.host.create_fence(0)?;
             self.queues.insert(
                 queue,
@@ -872,6 +873,7 @@ impl<H: Host, B: MemBridge> Queues for Backend<H, B> {
     }
 
     fn epoch(&mut self) {
+        self.bridge.epoch();
         if let Some(f) = &self.on_epoch {
             f();
         }

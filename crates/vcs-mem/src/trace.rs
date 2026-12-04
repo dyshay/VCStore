@@ -1114,6 +1114,13 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
         self.inner.held(span)
     }
+    // Not recorded: a replay synchronises as its own settings say.
+    fn epoch(&mut self) {
+        self.inner.epoch();
+    }
+    fn map_generation(&self) -> Option<u64> {
+        self.inner.map_generation()
+    }
 }
 
 #[cfg(test)]

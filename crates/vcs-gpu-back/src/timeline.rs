@@ -15,6 +15,7 @@
 //! descriptor ring).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 use vcs_graph::WriteLabel;
 
@@ -31,6 +32,20 @@ pub struct Entry {
     pub placed: bool,
     /// Labels it writes (also the values of fences the title placed in memory).
     pub labels: Vec<WriteLabel>,
+    /// When its fence was first seen passed, if it was seen before it was taken
+    /// ([`Timeline::stamp_passed`]); for the run's log only.
+    pub seen: Option<Instant>,
+}
+
+/// A submission whose own fence has passed ([`Timeline::take_passed_entries`]).
+#[derive(Clone, Debug)]
+pub struct Passed {
+    pub seq: u64,
+    pub labels: Vec<WriteLabel>,
+    /// The fence it stood behind (its host queue's), `None` if it was done at once.
+    pub fence: Option<HostFenceId>,
+    /// When its fence was first seen passed.
+    pub seen: Instant,
 }
 
 /// Submissions not landed yet, in sequence order.
@@ -55,6 +70,7 @@ impl Timeline {
             at: None,
             placed: false,
             labels,
+            seen: None,
         });
         self.next
     }
@@ -110,19 +126,58 @@ impl Timeline {
         &mut self,
         completed: impl Fn(HostFenceId) -> u64,
     ) -> Vec<(u64, Vec<WriteLabel>)> {
+        self.take_passed_entries(completed, Instant::now())
+            .into_iter()
+            .map(|p| (p.seq, p.labels))
+            .collect()
+    }
+
+    /// [`take_passed`](Self::take_passed), with each submission's fence and when it was
+    /// first seen passed (`now` if not before).
+    pub fn take_passed_entries(
+        &mut self,
+        completed: impl Fn(HostFenceId) -> u64,
+        now: Instant,
+    ) -> Vec<Passed> {
         let mut out = Vec::new();
         let mut i = 0;
         while let Some(e) = self.entries.get(i) {
-            let done = e.placed && e.at.is_none_or(|(f, v)| completed(f) >= v);
+            let done = e.seen.is_some() || (e.placed && e.at.is_none_or(|(f, v)| completed(f) >= v));
             if !done {
                 i += 1;
                 continue;
             }
             let e = self.entries.remove(i).expect("present");
-            out.push((e.seq, e.labels));
+            out.push(Passed {
+                seq: e.seq,
+                labels: e.labels,
+                fence: e.at.map(|(f, _)| f),
+                seen: e.seen.unwrap_or(now),
+            });
         }
         self.landed = self.entries.front().map_or(self.next, |e| e.seq - 1);
         out
+    }
+
+    /// Notes `now` on each submission whose own fence has passed and that was not seen
+    /// passed before, without taking any; how many passed submissions wait to be taken.
+    /// For the run's log: when the card passed a submission the lander was busy landing
+    /// others.
+    pub fn stamp_passed(&mut self, completed: impl Fn(HostFenceId) -> u64, now: Instant) -> usize {
+        let mut values: BTreeMap<HostFenceId, u64> = BTreeMap::new();
+        let mut waiting = 0;
+        for e in &mut self.entries {
+            if e.seen.is_none() {
+                let done = e.placed
+                    && e.at.is_none_or(|(f, v)| *values.entry(f).or_insert_with(|| completed(f)) >= v);
+                if !done {
+                    continue;
+                }
+                e.seen = Some(now);
+            }
+            waiting += 1;
+        }
+        waiting
     }
 }
 
@@ -182,5 +237,29 @@ mod tests {
         t.place(s1, None);
         assert_eq!(t.take_passed(|_| 0).len(), 1);
         assert_eq!(t.landed(), 2);
+    }
+
+    /// A submission seen passed while the lander was busy keeps that time, and is taken
+    /// with it, in sequence order, with its fence.
+    #[test]
+    fn a_stamp_keeps_when_a_submission_was_first_seen_passed() {
+        let (a, b) = (HostFenceId(0), HostFenceId(1));
+        let mut t = Timeline::new();
+        let s1 = t.push(Vec::new());
+        let s2 = t.push(Vec::new());
+        let s3 = t.push(Vec::new());
+        t.place(s1, Some((a, 1)));
+        t.place(s2, Some((b, 1)));
+        t.place(s3, None);
+        let early = Instant::now();
+        let done = |f: HostFenceId| u64::from(f == a);
+        assert_eq!(t.stamp_passed(done, early), 2, "s1 and s3 passed, not taken");
+        assert_eq!(t.pending(), 3, "nothing taken");
+        let later = early + std::time::Duration::from_millis(5);
+        // Queue b passes too: seen now, the other two keep their stamps.
+        let passed = t.take_passed_entries(|_| 1, later);
+        let got: Vec<(u64, Option<HostFenceId>, bool)> = passed.iter().map(|p| (p.seq, p.fence, p.seen == early)).collect();
+        assert_eq!(got, [(1, Some(a), true), (2, Some(b), false), (3, None, true)]);
+        assert_eq!(t.landed(), 3);
     }
 }

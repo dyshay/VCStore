@@ -61,6 +61,9 @@ pub trait MemBridge: Send + Sync + 'static {
     /// have); `labels` are its labels, in order. Those whose value depends on memory or a
     /// clock are performed now, reading the host's clock through `clock`.
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64);
+    /// An epoch of the work graph begins (`vcs_graph::Queues::epoch`), before the
+    /// submissions it covers. The default does nothing.
+    fn epoch(&self) {}
 }
 
 /// Stagings `mem` handed to its card, for the backend to record.
@@ -177,6 +180,15 @@ impl<C: CardMemory> CardMemory for Tap<C> {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         self.inner.read_now(from, out)
     }
+
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut vcs_mem::PartVisitor<'_>,
+    ) -> Option<Result<(), MemError>> {
+        self.inner.changed_parts(fence, from, each)
+    }
 }
 
 /// [`MemBridge`] over a `vcs_mem::Mem` whose card is a [`Tap`].
@@ -198,6 +210,22 @@ pub struct MemOver<M> {
     second: Mutex<(std::time::Instant, vcs_mem::landing::Totals)>,
     /// Ranges `mem` does not map that were cut out of submissions, each said once.
     gaps_said: Mutex<std::collections::HashSet<(u64, u64)>>,
+    /// One memory synchronisation per epoch (`vcs_mem::Config::epoch_sync`, which the
+    /// caller sets on `mem` too): `mem` is told when an epoch begins, and title ranges
+    /// found mapped and not held are not asked about again in the epoch.
+    epoch_sync: bool,
+    /// With `epoch_sync`: what the current epoch found ([`KnownMapped`]).
+    known: Mutex<KnownMapped>,
+}
+
+/// Title ranges a submission of the current epoch found mapped whole and not held by the
+/// HLE, at `mem`'s [`Mem::map_generation`] `generation`: while that stays the same, later
+/// submissions of the epoch give them to `mem` without asking again (`mem` still refuses a
+/// range that changed in between, and the safety net below cuts it).
+#[derive(Default)]
+struct KnownMapped {
+    generation: Option<u64>,
+    spans: vcs_mem::RangeMap<()>,
 }
 
 /// Ranges cut out of submissions where `mem` maps nothing, and their bytes, since the last
@@ -256,14 +284,21 @@ const MOST_PIECES: u64 = 4096;
 
 /// `spans` with what `mem` does not map left out: a span mapped whole is kept, one that is
 /// not is kept by its mapped [`PIECE`]s; the spans cut (with the bytes left out of each).
-fn mapped_only(mem: &dyn Mem, spans: &mut Vec<Span>) -> Vec<(Span, u64)> {
+/// A span past [`MOST_PIECES`] that is not mapped whole is kept whole for `mem` to refuse,
+/// and put in `unsure`.
+fn mapped_only(mem: &dyn Mem, spans: &mut Vec<Span>, unsure: &mut Vec<Span>) -> Vec<(Span, u64)> {
     let mut cut = Vec::new();
     if spans.iter().all(|&s| mem.maps(s) != Some(false)) {
         return cut;
     }
     let mut out = Vec::with_capacity(spans.len());
     for &s in spans.iter() {
-        if mem.maps(s) != Some(false) || s.len().div_ceil(PIECE) > MOST_PIECES {
+        if mem.maps(s) != Some(false) {
+            out.push(s);
+            continue;
+        }
+        if s.len().div_ceil(PIECE) > MOST_PIECES {
+            unsure.push(s);
             out.push(s);
             continue;
         }
@@ -318,7 +353,17 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             cuts: AtomicU64::new(0),
             second: Mutex::new((std::time::Instant::now(), vcs_mem::landing::Totals::default())),
             gaps_said: Mutex::new(std::collections::HashSet::new()),
+            epoch_sync: false,
+            known: Mutex::new(KnownMapped::default()),
         }
+    }
+
+    /// One memory synchronisation per epoch (on in the run; the caller gives `mem` the
+    /// same setting in `vcs_mem::Config::epoch_sync`).
+    #[must_use]
+    pub fn with_epoch_sync(mut self, on: bool) -> Self {
+        self.epoch_sync = on;
+        self
     }
 
     /// `mem`, for the HLE's calls and for tests. Each hold goes in the lock ledger
@@ -381,6 +426,20 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         labels: &[WriteLabel],
         merge: bool,
     ) -> Vec<Arc<Staging>> {
+        let started = std::time::Instant::now();
+        let out = self.submit_timed(seq, memory, labels, merge);
+        vcs_mem::sync_count::bridge(vcs_mem::sync_count::SubmitKind::of(!memory.is_empty()), started.elapsed());
+        out
+    }
+
+    /// [`submit_spans`](Self::submit_spans), untimed.
+    fn submit_timed(
+        &self,
+        seq: u64,
+        memory: &MemUse,
+        labels: &[WriteLabel],
+        merge: bool,
+    ) -> Vec<Arc<Staging>> {
         // An encoder finds a segment's memory one command at a time: one span per draw's
         // constants, its target once per draw (77,001 spans a frame in the outdoor probe).
         // `mem` does the same for the same bytes however they are cut, at a cost per span,
@@ -412,11 +471,33 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // Unnamed writes go apart: `mem` makes their ranges class S and lands them in full.
         let mut unnamed = unnamed;
         let mut mem = self.mem();
+        // With `epoch_sync`, ranges an earlier submission of the epoch found mapped and not
+        // held are set apart and not asked about again; they go back after the cuts.
+        let generation = if self.epoch_sync { mem.map_generation() } else { None };
+        let mut known = lock(&self.known);
+        if generation.is_some() && known.generation != generation {
+            *known = KnownMapped { generation, spans: vcs_mem::RangeMap::new() };
+        }
+        let mut apart: [Vec<Span>; 3] = std::array::from_fn(|_| Vec::new());
+        let mut unsure = Vec::new();
+        if generation.is_some() {
+            let asked = std::time::Instant::now();
+            for (list, apart) in [&mut sub.reads, &mut sub.writes, &mut unnamed].into_iter().zip(&mut apart) {
+                list.retain(|&s| {
+                    let set_apart = known.spans.covers(s);
+                    if set_apart {
+                        apart.push(s);
+                    }
+                    !set_apart
+                });
+            }
+            Split::BridgeMappedOnly.add(asked.elapsed());
+        }
         // What `mem` does not map (a view the encoder could not size, at an address nothing
         // is placed at) is left out first, all of it at once.
         for list in [&mut sub.reads, &mut sub.writes, &mut unnamed] {
             let asked = std::time::Instant::now();
-            let cut = mapped_only(&*mem, list);
+            let cut = mapped_only(&*mem, list, &mut unsure);
             Split::BridgeMappedOnly.add(asked.elapsed());
             for (span, bytes) in cut {
                 CUTS.fetch_add(1, Ordering::Relaxed);
@@ -447,21 +528,51 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 }
             }
         }
+        // What is left was found mapped (but for `unsure`) and not held: known for the
+        // rest of the epoch once `mem` takes the submission without a cut.
+        let found: Vec<Span> = if generation.is_some() {
+            [&sub.reads, &sub.writes, &unnamed]
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|s| !unsure.contains(s))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (list, apart) in [&mut sub.reads, &mut sub.writes, &mut unnamed].into_iter().zip(apart) {
+            if !apart.is_empty() {
+                list.extend(apart);
+                list.sort_unstable_by_key(|s| (s.start, s.end));
+            }
+        }
         let before = sub.labels.len();
         sub.labels.retain(|l| {
             let span = Span::new(l.at, l.at + u64::from(l.bytes));
-            mem.held(span).is_none_or(|h| h.is_empty())
+            known.spans.covers(span) || mem.held(span).is_none_or(|h| h.is_empty())
         });
         let left_out = (before - sub.labels.len()) as u64;
         if left_out > 0 {
             HELD_LABELS.fetch_add(left_out, Ordering::Relaxed);
             tracing::warn!(seq, queue = ?memory.queue, left_out, "a submission's labels at title memory the HLE holds while it remaps it: left out");
         }
+        let mut first_try = true;
         loop {
             let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
-                Ok(()) => break,
+                Ok(()) => {
+                    if first_try && generation.is_some() {
+                        for &s in &found {
+                            known.spans.insert(s, ());
+                        }
+                        for l in &sub.labels {
+                            known.spans.insert(Span::new(l.at, l.at + u64::from(l.bytes)), ());
+                        }
+                    }
+                    break;
+                }
                 Err(e) => e,
             };
+            first_try = false;
             // A range `mem` does not map (a view the encoder could not size, at an address
             // nothing is placed at), or one the HLE holds while it remaps it ([`Mem::lock`]):
             // cut out of the submission, which is given again. `mem` checks every range
@@ -531,6 +642,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             }
             break;
         }
+        drop(known);
         drop(mem);
         self.taken.take()
     }
@@ -539,6 +651,14 @@ impl<M: Mem + Send + 'static> MemOver<M> {
 impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
     fn submit(&self, seq: u64, memory: &MemUse, labels: &[WriteLabel]) -> Vec<Arc<Staging>> {
         self.submit_spans(seq, memory, labels, true)
+    }
+
+    fn epoch(&self) {
+        // Told even with `epoch_sync` off: `mem` counts epochs for the run's line.
+        self.mem().epoch();
+        if self.epoch_sync {
+            *lock(&self.known) = KnownMapped::default();
+        }
     }
 
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
@@ -623,7 +743,11 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // the submitting thread would wait on for the whole retire; the front lets its own
         // lock go to waiting callers between parts of the landing. The labels follow the
         // retire's last part.
-        let front = self.mem().front();
+        let front = {
+            let mem = self.mem();
+            Split::RetireBridgeWait.add(mem.waited());
+            mem.front()
+        };
         if let Some(front) = front {
             if let Err(e) = front.retire_handing_off(Fence(seq)) {
                 self.refused("a retire", &e);
@@ -634,6 +758,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             return;
         }
         let mut mem = self.mem();
+        Split::RetireBridgeWait.add(mem.waited());
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);
         }
@@ -1376,5 +1501,35 @@ mod tests {
             merged_matches_found(seed, cut_free(vcs_mem::Config::quiet(2)), 0);
             merged_matches_found(seed, cut_free(vcs_mem::Config::quiet(1)), 0x180);
         }
+    }
+
+    /// With `epoch_sync` on both sides: the bridge tells `mem` of the epoch, the
+    /// segments of one epoch stage their bytes once and bring each block up to date once,
+    /// what was found mapped is not asked again, and a label alone does no
+    /// synchronisation.
+    #[test]
+    fn with_epoch_sync_the_segments_of_an_epoch_reuse_its_answers() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let cfg = vcs_mem::Config { epoch_sync: true, ..vcs_mem::Config::default() };
+        let mut mem = ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), cfg);
+        let span = Span::new(0x10_0000, 0x12_0000);
+        mem.allocate(span, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        let bridge = MemOver::new(mem, taken).with_epoch_sync(true);
+        let use_ = MemUse { reads: vec![span], ..MemUse::default() };
+        bridge.epoch();
+        assert!(!bridge.submit(1, &use_, &[]).is_empty(), "first use: staged");
+        assert!(lock(&bridge.known).spans.covers(span), "found mapped and not held");
+        assert!(bridge.submit(2, &use_, &[]).is_empty(), "staged once in the epoch");
+        let label = WriteLabel::set(0x10_8000, Width::W32, 7);
+        assert!(bridge.submit(3, &MemUse::default(), &[label]).is_empty());
+        let st = bridge.mem().stats();
+        assert_eq!((st.block_syncs, st.blocks_left_to_epoch), (2, 2));
+        assert_eq!((st.label_only, st.epochs), (1, 1));
+        assert_eq!(bridge.errors(), 0);
+        // A new epoch forgets what the last one found.
+        bridge.epoch();
+        assert!(lock(&bridge.known).spans.is_empty());
+        assert!(bridge.submit(4, &use_, &[]).is_empty(), "nothing written since");
+        assert_eq!(bridge.mem().stats().block_syncs, 4);
     }
 }

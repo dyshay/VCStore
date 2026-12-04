@@ -391,6 +391,19 @@ impl View<'_> {
         out
     }
 
+    /// The changed pieces' bytes of window `[off, off + len)`, before and after the
+    /// submission, to `each(offset from off, before, after)`: the bytes [`changed`]
+    /// names are exactly those where the two differ (all of a part without `before`).
+    ///
+    /// [`changed`]: Self::changed
+    pub fn changed_parts(&self, off: u64, len: u64, each: &mut vcs_mem::PartVisitor<'_>) {
+        for (rel, i, lo, hi) in self.parts(off, len) {
+            let Some(i) = i.filter(|&i| self.states[i].changed) else { continue };
+            let after = slot(self.results, self.layout, i, 0);
+            each(rel, self.before(i).map(|b| &b[lo..hi]), &after[lo..hi]);
+        }
+    }
+
     /// Writes into `out` (window `[off, off + out.len())`) the bytes after the submission
     /// of the pieces it changed; the other bytes are left as they are.
     pub fn fill(&self, off: u64, out: &mut [u8]) {
@@ -459,6 +472,13 @@ impl Views<'_> {
             }
         }
         out
+    }
+
+    /// [`View::changed_parts`] over the batches.
+    pub fn changed_parts(&self, off: u64, len: u64, each: &mut vcs_mem::PartVisitor<'_>) {
+        for (rel, b, n) in self.cut(off, len) {
+            self.0[b].changed_parts(off + rel, n, &mut |x, before, after| each(rel + x, before, after));
+        }
     }
 
     /// [`View::fill`] over the batches.

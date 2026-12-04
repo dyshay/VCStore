@@ -108,6 +108,7 @@ pub mod copy;
 pub mod guard;
 pub mod iface;
 pub mod landing;
+pub mod merge;
 pub mod range_map;
 pub mod ranges;
 pub mod replay;
@@ -115,6 +116,7 @@ pub mod shared;
 pub mod side;
 pub mod space;
 pub mod span;
+pub mod sync_count;
 pub mod trace;
 pub mod traced;
 pub mod versions;
@@ -122,7 +124,7 @@ pub mod versions;
 pub mod win;
 
 pub use card::{
-    CardMemory, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
+    CardMemory, PartVisitor, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
     Staging, TitleMemory,
 };
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};

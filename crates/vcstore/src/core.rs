@@ -83,7 +83,9 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, ..vcs_mem::Config::default() }
+    // One memory synchronisation per epoch: the back end tells `mem` of each epoch
+    // (`vcs_mem::Config::epoch_sync`, off in `mem` alone, where no caller tells them).
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync: true, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -277,7 +279,7 @@ impl Gpu {
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
-            inner: MemOver::new(mem.handle(), taken),
+            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true),
             desc: desc.clone(),
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
@@ -536,6 +538,17 @@ impl FrameThread {
                                 "mem's lock ledger in the last 5 s"
                             );
                         }
+                        // Memory synchronisations by kind (with work, labels alone), their
+                        // time, and the 64 KiB blocks they looked at.
+                        tracing::info!("{}", vcs_mem::sync_count::take().line(true));
+                        // Per host queue: from a submission's fence seen passed to its
+                        // labels and fence given to the title, and the passed submissions
+                        // waiting when each retire began.
+                        tracing::info!(queues = %vcs_gpu_back::lander::take_latency(), "landing latency in the last 5 s");
+                        // Retires land by 64 KiB piece: pieces landed whole, and those that
+                        // went by runs, by why.
+                        let [whole, lately, on_card, shared, stays, unshown, card_side] = vcs_mem::classed::take_land_pieces();
+                        tracing::info!(whole, lately, on_card, shared, stays, unshown, card = card_side, "pieces landed whole in the last 5 s, and those that went by runs, by why");
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {
