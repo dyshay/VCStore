@@ -164,6 +164,38 @@ pub const fn host_format(console: u32) -> u32 {
     }
 }
 
+/// The host format a target view in console format `console` is made in, of a host
+/// texture made in `resource`: the texture's own format where it stands in for the
+/// view's (a format the card does not draw to: `vcs_desc::formats::stand_in`), else the
+/// view's [`host_format`].
+#[must_use]
+pub const fn view_format(console: u32, resource: u32) -> u32 {
+    let host = host_format(console);
+    if vcs_desc::formats::stands_in(resource, host) { resource } else { host }
+}
+
+/// Whether a title texture of this description has a companion for its planes written
+/// through unordered access, and in which formats: a depth buffer the title asked to be
+/// written so (the host takes no depth buffer with that use). The depth plane's companion
+/// is in the depth format's colour family (32-bit, or 16-bit), the stencil plane's in
+/// 8 bits; a 24-bit depth plane has none (no colour format of its size takes unordered
+/// access): `(depth plane, stencil plane)`, `None` for a plane without one.
+#[must_use]
+pub const fn companion_formats(d: &TitleResourceDesc) -> (Option<u32>, Option<u32>) {
+    if d.flags & DEPTH_STENCIL == 0 || d.flags & UNORDERED_ACCESS == 0 || d.sample_count > 1 || d.dimension != 3 {
+        return (None, None);
+    }
+    match vcs_desc::formats::family(host_format(d.format)) {
+        // 32-bit float depth with 8-bit stencil.
+        19 => (Some(39), Some(60)),
+        // 24-bit depth with 8-bit stencil (and the console's 16/8, which it stands for).
+        44 => (None, Some(60)),
+        39 => (Some(39), None),
+        53 => (Some(53), None),
+        _ => (None, None),
+    }
+}
+
 /// The host's side of the title's resource creation (the device layer calls it).
 pub trait TitleResources: Send + Sync {
     /// The title created resource `id` of this shape. A host that makes its own copy of
@@ -235,6 +267,34 @@ mod tests {
         assert!(tex(RENDER_TARGET | UNORDERED_ACCESS).asks_unordered_access());
         assert_eq!(tex(DEPTH_STENCIL).host_flags(), DEPTH_STENCIL);
         assert_eq!(tex(0).host_flags(), 0);
+    }
+
+    /// #189: a target view names the stand-in its texture was made in, and only then.
+    #[test]
+    fn target_views_name_their_textures_stand_in() {
+        assert_eq!(view_format(86, 28), 28, "B5G5R5A1 drawn in the RGBA8 that stands for it");
+        assert_eq!(view_format(115, 28), 28);
+        assert_eq!(view_format(67, 10), 10);
+        assert_eq!(view_format(86, 86), 86, "a card that takes it keeps it");
+        assert_eq!(view_format(29, 28), 29, "no stand-in: the view's own format");
+        assert_eq!(view_format(116, 10), 10, "the console's own formats as before");
+    }
+
+    /// #187: a depth buffer the title writes through unordered access has a colour
+    /// companion per plane that has a colour twin.
+    #[test]
+    fn depth_buffers_written_as_unordered_access_have_companions() {
+        let depth = |format, flags| TitleResourceDesc { format, ..tex(flags) };
+        assert_eq!(companion_formats(&depth(40, DEPTH_STENCIL | UNORDERED_ACCESS)), (Some(39), None));
+        assert_eq!(companion_formats(&depth(39, DEPTH_STENCIL | UNORDERED_ACCESS)), (Some(39), None));
+        assert_eq!(companion_formats(&depth(20, DEPTH_STENCIL | UNORDERED_ACCESS)), (Some(39), Some(60)));
+        assert_eq!(companion_formats(&depth(55, DEPTH_STENCIL | UNORDERED_ACCESS)), (Some(53), None));
+        assert_eq!(companion_formats(&depth(45, DEPTH_STENCIL | UNORDERED_ACCESS)), (None, Some(60)), "no 24-bit colour twin");
+        assert_eq!(companion_formats(&depth(118, DEPTH_STENCIL | UNORDERED_ACCESS)), (None, Some(60)));
+        assert_eq!(companion_formats(&depth(40, DEPTH_STENCIL)), (None, None), "not asked");
+        assert_eq!(companion_formats(&depth(28, RENDER_TARGET | UNORDERED_ACCESS)), (None, None));
+        let ms = TitleResourceDesc { sample_count: 4, ..depth(40, DEPTH_STENCIL | UNORDERED_ACCESS) };
+        assert_eq!(companion_formats(&ms), (None, None), "no unordered access to multisampled textures");
     }
 
     #[test]

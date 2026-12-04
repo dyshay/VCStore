@@ -36,7 +36,7 @@ use super::D3d12Maker;
 use crate::decode::{Sampler, View};
 use crate::formats::{dxgi, uav_format};
 use crate::host::{MakeError, Usage};
-use crate::views::{HostDim, HostResource, HostSampler, HostView, SamplerCaps, approximations, host_sampler, host_view};
+use crate::views::{HostDim, HostResource, HostSampler, HostView, SamplerCaps, approximations, companion_view, host_sampler, host_view};
 
 /// What the resource side answers for a view's address: the host resource that holds
 /// it. The address may lie inside the resource (buffers, stencil planes).
@@ -106,6 +106,14 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             .ok_or(MakeError("no host resource holds the address"))
             .and_then(|(resource, info)| Ok((resource, host_view(view, usage, &info)?)));
         let (resource, h) = made.inspect_err(|e| note_unmade(e.0, address))?;
+        // Unordered access to a depth buffer's plane: its companion's
+        // ([`crate::views::companion_view`]).
+        if h.usage == Usage::Uav
+            && let Some(c) = companion(&resource, h.plane)
+        {
+            COMPANION_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return checked_view(device, &c, &companion_view(&h), at);
+        }
         checked_view(device, &resource, &h, at)
     }
 
@@ -436,6 +444,40 @@ pub fn uav_desc(h: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// (`vcs-gpu-back`'s copies of the title's textures): [`check`] then allows those formats.
 pub const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x7c5a_1e2b_93d4_4f0e_a6b1_0d3c_5e7f_9a21);
 
+/// The private data a host depth buffer written through unordered access carries: the
+/// colour textures standing for its depth plane and its stencil plane in such writes
+/// (`vcs-gpu-back`'s companions; [`companion`]).
+pub const COMPANION_DEPTH: windows::core::GUID = windows::core::GUID::from_u128(0x3e1f_6a42_0c9b_4d7e_9a55_21b8_c4d0_7f13);
+/// See [`COMPANION_DEPTH`].
+pub const COMPANION_STENCIL: windows::core::GUID = windows::core::GUID::from_u128(0x3e1f_6a42_0c9b_4d7e_9a55_21b8_c4d0_7f14);
+
+/// The companion of plane `plane` of `resource` (a depth buffer the title also writes
+/// through unordered access), if it has one.
+#[must_use]
+pub fn companion(resource: &ID3D12Resource, plane: u32) -> Option<ID3D12Resource> {
+    let guid = if plane == 0 { COMPANION_DEPTH } else { COMPANION_STENCIL };
+    let mut size = size_of::<usize>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a query of the caller's resource into a pointer-sized local; the data, when
+    // set, is an interface pointer the runtime added a reference to for us.
+    let got = unsafe { resource.GetPrivateData(&raw const guid, &raw mut size, Some((&raw mut raw).cast())) };
+    if got.is_err() || raw.is_null() || size != size_of::<usize>() as u32 {
+        return None;
+    }
+    // SAFETY: an interface pointer set with `SetPrivateDataInterface`, whose reference the
+    // query gave us: owned from here.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+    unknown.cast().ok()
+}
+
+/// Unordered-access views made on a depth buffer's companion so far.
+static COMPANION_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unordered-access views made on depth buffers' companions so far ([`companion`]).
+pub fn companion_views() -> u64 {
+    COMPANION_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What [`crate::check`] needs of `resource`.
 #[must_use]
 pub fn facts(resource: &ID3D12Resource) -> ResourceFacts {
@@ -465,6 +507,18 @@ pub fn facts(resource: &ID3D12Resource) -> ResourceFacts {
 #[must_use]
 pub fn format_support(device: &ID3D12Device, format: u32) -> u32 {
     supports(device, format)
+}
+
+/// The format a host texture the card writes is made in for `format` on `device`: its
+/// stand-in where the card refuses the format to draw or to write through typed
+/// unordered-access views ([`crate::formats::stand_in`]), else `format`. Pipelines, views
+/// and the textures themselves all ask this, so they agree.
+#[must_use]
+pub fn target_stand_in(device: &ID3D12Device, format: u32) -> u32 {
+    if !crate::formats::STAND_INS.iter().any(|&(f, _)| f == format) {
+        return format;
+    }
+    crate::formats::stand_in(format, supports(device, format))
 }
 
 fn supports(device: &ID3D12Device, format: u32) -> u32 {
@@ -497,46 +551,84 @@ pub fn unmade() -> Vec<(&'static str, u64, String)> {
     UNMADE.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1, format!("{:#x}", e.2))).collect()
 }
 
-/// The views refused, by reason and view format: how many, and the first, as asked;
-/// whether it was told ([`new_refusals`]).
+/// The views refused, by reason, view format and kind of resource: how many, and the
+/// first, as asked; whether it was told ([`new_refusals`]).
 static REFUSED: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
 
-/// Reason, view format, how many, the first, whether it was told.
-type Refused = (&'static str, u32, u64, String, bool);
+/// Reason, view format, kind of resource ([`resource_kind`]), how many, the first, whether
+/// it was told.
+type Refused = (&'static str, u32, &'static str, u64, String, bool);
 
-fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
-    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-    match refused.iter_mut().find(|e| e.0 == why && e.1 == h.format) {
-        Some(e) => e.2 += 1,
-        None => refused.push((why, h.format, 1, format!("resource {r:?}, view {h:?}"), false)),
+/// What a host resource was made for, for the census of views refused (#187 tells depth
+/// buffers apart from textures made with neither render target nor unordered access).
+#[must_use]
+pub const fn resource_kind(r: &ResourceFacts) -> &'static str {
+    const RENDER_TARGET: u32 = 0x1;
+    const DEPTH_STENCIL: u32 = 0x2;
+    const UNORDERED_ACCESS: u32 = 0x4;
+    if r.dimension == 1 {
+        "buffer"
+    } else if r.flags & DEPTH_STENCIL != 0 {
+        "depth"
+    } else if r.flags & RENDER_TARGET != 0 {
+        "render target"
+    } else if r.flags & UNORDERED_ACCESS != 0 {
+        "unordered access"
+    } else {
+        "neither render target nor unordered access"
     }
 }
 
-/// The reasons views were first refused for since the last call, once per view format,
-/// each with the first view refused for it (for the run's log; this crate logs nothing
-/// itself).
+fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
+    let kind = resource_kind(r);
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    match refused.iter_mut().find(|e| e.0 == why && e.1 == h.format && e.2 == kind) {
+        Some(e) => e.3 += 1,
+        None => refused.push((why, h.format, kind, 1, format!("resource {r:?}, view {h:?}"), false)),
+    }
+}
+
+/// The reasons views were first refused for since the last call, once per view format
+/// and kind of resource, each with the first view refused for it (for the run's log; this
+/// crate logs nothing itself).
 pub fn new_refusals() -> Vec<String> {
     let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
     refused
         .iter_mut()
-        .filter(|e| !e.4)
+        .filter(|e| !e.5)
         .map(|e| {
-            e.4 = true;
-            format!("{} (format {}): {}", e.0, e.1, e.3)
+            e.5 = true;
+            format!("{} (format {}, {}): {}", e.0, e.1, e.2, e.4)
         })
         .collect()
 }
 
-/// Views refused so far, by reason.
-pub fn refusals() -> Vec<(&'static str, u64)> {
+/// Views refused so far, by reason and kind of resource.
+pub fn refusals() -> Vec<(&'static str, &'static str, u64)> {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut out: Vec<(&'static str, u64)> = Vec::new();
+    let mut out: Vec<(&'static str, &'static str, u64)> = Vec::new();
     for e in refused.iter() {
-        match out.iter_mut().find(|o| o.0 == e.0) {
-            Some(o) => o.1 += e.2,
-            None => out.push((e.0, e.2)),
+        match out.iter_mut().find(|o| o.0 == e.0 && o.1 == e.2) {
+            Some(o) => o.2 += e.3,
+            None => out.push((e.0, e.2, e.3)),
         }
     }
+    out
+}
+
+/// Views refused so far by view format and kind of resource, the most first (at most
+/// `n`): which formats the card refuses for which use (#189).
+pub fn refusals_by_format(n: usize) -> Vec<(u32, &'static str, u64)> {
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut out: Vec<(u32, &'static str, u64)> = Vec::new();
+    for e in refused.iter() {
+        match out.iter_mut().find(|o| o.0 == e.1 && o.1 == e.2) {
+            Some(o) => o.2 += e.3,
+            None => out.push((e.1, e.2, e.3)),
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.truncate(n);
     out
 }
 

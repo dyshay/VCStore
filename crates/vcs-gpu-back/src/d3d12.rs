@@ -251,6 +251,11 @@ pub struct D3d12Host {
     unknown_barriers: std::sync::atomic::AtomicU64,
     /// Why ([`unknown::Unknown`]).
     unknown: Mutex<unknown::Unknown>,
+    /// The companions of depth buffers the title writes through unordered access, by
+    /// title resource ([`crate::companion`]).
+    companions: RwLock<HashMap<ResourceId, companions::Companions>>,
+    /// What they did.
+    companion_counters: Mutex<crate::companion::CompanionCounters>,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
@@ -399,6 +404,8 @@ impl D3d12Host {
             debug_seen: Mutex::new(std::collections::HashSet::new()),
             unknown_barriers: std::sync::atomic::AtomicU64::new(0),
             unknown: Mutex::new(unknown::Unknown::default()),
+            companions: RwLock::new(HashMap::new()),
+            companion_counters: Mutex::new(crate::companion::CompanionCounters::default()),
         })
     }
 
@@ -486,7 +493,10 @@ impl D3d12Host {
         let desc = self.read_only.to_make(id)?;
         // Made writable where the format allows (a shader may write it through a view the
         // title made for that: `written_on_card`), else as the title made it.
-        let made = if typed_uav(&self.device, crate::resources::host_format(desc.format)) {
+        // Never in a stand-in ([`vcs_desc::formats::stand_in`]): its fills copy the title's
+        // bytes as they are.
+        let format = crate::resources::host_format(desc.format);
+        let made = if typed_uav(&self.device, format) && vcs_desc::d3d12::target_stand_in(&self.device, format) == format {
             let writable = crate::resources::TitleResourceDesc { flags: desc.flags | 0x4, ..desc };
             title_texture(&self.device, &writable).or_else(|_| title_texture(&self.device, &desc))
         } else {
@@ -812,10 +822,36 @@ impl D3d12Host {
         Ok(u)
     }
 
-    fn legacy_barriers(&self, list: &ID3D12GraphicsCommandList, barriers: &[HostBarrier]) {
+    fn record_barriers(&self, rec: &D3d12Rec, items: &[(HostBarrier, Option<ID3D12Resource>)]) {
+        if items.is_empty() {
+            return;
+        }
+        match (&rec.list7, self.model) {
+            (Some(l7), BarrierModel::Enhanced) => self.enhanced_barriers(l7, items),
+            (None, BarrierModel::Enhanced) => {
+                tracing::error!("an enhanced host whose list has no Barrier: barriers dropped");
+            }
+            (_, BarrierModel::Legacy) => self.legacy_barriers(&rec.list, items),
+        }
+    }
+
+    /// What the companions of depth buffers written through unordered access did
+    /// ([`crate::companion`]), for the run's line.
+    #[must_use]
+    pub fn companion_counters(&self) -> crate::companion::CompanionCounters {
+        *lock(&self.companion_counters)
+    }
+
+    /// The host resource a barrier names: `over` (a companion) when given, else the title
+    /// resource's copy.
+    fn barrier_resource(&self, resource: ResourceId, over: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        over.cloned().or_else(|| self.resource(resource))
+    }
+
+    fn legacy_barriers(&self, list: &ID3D12GraphicsCommandList, barriers: &[(HostBarrier, Option<ID3D12Resource>)]) {
         let mut out = Vec::with_capacity(barriers.len());
         let mut held = Vec::new();
-        for b in barriers {
+        for (b, over) in barriers {
             match *b {
                 HostBarrier::Transition {
                     resource,
@@ -823,7 +859,7 @@ impl D3d12Host {
                     before,
                     after,
                 } => {
-                    let Some(res) = self.resource(resource) else {
+                    let Some(res) = self.barrier_resource(resource, over.as_ref()) else {
                         self.unknown_barrier(resource);
                         continue;
                     };
@@ -861,12 +897,12 @@ impl D3d12Host {
         drop(held);
     }
 
-    fn enhanced_barriers(&self, list7: &ID3D12GraphicsCommandList7, barriers: &[HostBarrier]) {
+    fn enhanced_barriers(&self, list7: &ID3D12GraphicsCommandList7, barriers: &[(HostBarrier, Option<ID3D12Resource>)]) {
         let mut textures = Vec::new();
         let mut buffers = Vec::new();
         let mut globals = Vec::new();
         let mut held = Vec::new();
-        for b in barriers {
+        for (b, over) in barriers {
             match *b {
                 HostBarrier::Texture {
                     resource,
@@ -878,7 +914,7 @@ impl D3d12Host {
                     layout_before,
                     layout_after,
                 } => {
-                    let Some(res) = self.resource(resource) else {
+                    let Some(res) = self.barrier_resource(resource, over.as_ref()) else {
                         self.unknown_barrier(resource);
                         continue;
                     };
@@ -1264,13 +1300,67 @@ impl Host for D3d12Host {
     }
 
     fn barriers(&self, rec: &mut D3d12Rec, barriers: &[HostBarrier]) {
-        match (&rec.list7, self.model) {
-            (Some(l7), BarrierModel::Enhanced) => self.enhanced_barriers(l7, barriers),
-            (None, BarrierModel::Enhanced) => {
-                tracing::error!("an enhanced host whose list has no Barrier: barriers dropped");
-            }
-            (_, BarrierModel::Legacy) => self.legacy_barriers(&rec.list, barriers),
+        let with_companions = !read(&self.companions).is_empty();
+        if !with_companions {
+            let items: Vec<(HostBarrier, Option<ID3D12Resource>)> = barriers.iter().map(|b| (*b, None)).collect();
+            self.record_barriers(rec, &items);
+            return;
         }
+        // A depth buffer with companions entering or leaving unordered access: its steps
+        // ([`crate::companion::plan`]) in place of its barrier, in order with the others.
+        let mut items: Vec<(HostBarrier, Option<ID3D12Resource>)> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let resource = match *b {
+                HostBarrier::Transition { resource, .. } | HostBarrier::Texture { resource, .. } => Some(resource),
+                _ => None,
+            };
+            let found = resource.and_then(|r| read(&self.companions).get(&r).map(|c| (r, c.shape, c.planes.clone())));
+            let Some((resource, shape, planes)) = found else {
+                items.push((*b, None));
+                continue;
+            };
+            let Some(steps) = crate::companion::plan(b, &shape) else {
+                items.push((*b, None));
+                continue;
+            };
+            let Some(depth) = self.resource(resource) else {
+                self.unknown_barrier(resource);
+                continue;
+            };
+            let mut copied = false;
+            for step in steps {
+                match step {
+                    crate::companion::Step::Barrier(crate::companion::Side::Depth, hb) => items.push((hb, None)),
+                    crate::companion::Step::Barrier(crate::companion::Side::Companion(p), hb) => {
+                        if let Some(c) = &planes[p as usize] {
+                            items.push((hb, Some(c.clone())));
+                        }
+                    }
+                    crate::companion::Step::Copy { plane, depth: dsub, companion, into_companion } => {
+                        let Some(c) = &planes[plane as usize] else { continue };
+                        self.record_barriers(rec, &items);
+                        items.clear();
+                        companions::copy(&rec.list, &depth, dsub, c, companion, into_companion);
+                        lock(&self.companion_counters).copies += 1;
+                        copied = true;
+                    }
+                }
+            }
+            if copied {
+                let into = matches!(
+                    *b,
+                    HostBarrier::Transition { after, .. } if after.0 & crate::barrier::Legacy::UNORDERED_ACCESS.0 != 0
+                ) || matches!(*b, HostBarrier::Texture { layout_after: Layout::UnorderedAccess, .. });
+                let k = rec.kind as usize;
+                let mut counters = lock(&self.companion_counters);
+                if into {
+                    counters.enters[k] += 1;
+                } else {
+                    counters.leaves[k] += 1;
+                }
+            }
+        }
+        self.record_barriers(rec, &items);
     }
 
     fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>, from: u64) -> Result<Option<u64>, HostError> {
@@ -1950,9 +2040,29 @@ pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, 
     let device = device_of(resource).ok_or("a target view of a resource with no device")?;
     let need = if depth { vcs_desc::check::support::DEPTH_STENCIL } else { vcs_desc::check::support::RENDER_TARGET };
     if vcs_desc::d3d12::format_support(&device, f) & need == 0 {
-        return Err(if depth { "a depth view in a format the card takes no depth in" } else { "a render target in a format the card does not draw to" });
+        let why = if depth { "a depth view in a format the card takes no depth in" } else { "a render target in a format the card does not draw to" };
+        note_target_refused(why, f);
+        return Err(why);
     }
     Ok(())
+}
+
+/// Target views refused for their format, by reason and format: how many.
+static TARGET_REFUSED: Mutex<Vec<(&'static str, u32, u64)>> = Mutex::new(Vec::new());
+
+fn note_target_refused(why: &'static str, format: u32) {
+    let mut t = lock(&TARGET_REFUSED);
+    match t.iter_mut().find(|e| e.0 == why && e.1 == format) {
+        Some(e) => e.2 += 1,
+        None => t.push((why, format, 1)),
+    }
+}
+
+/// Render-target and depth views refused so far because the card does not draw to their
+/// format, by reason and format (#189's census: which formats need a stand-in).
+#[must_use]
+pub fn target_refusals() -> Vec<(&'static str, u32, u64)> {
+    lock(&TARGET_REFUSED).clone()
 }
 
 /// The device `resource` was made on.
@@ -2021,6 +2131,8 @@ pub fn copy_ok(dst: &D3D12_RESOURCE_DESC, src: &D3D12_RESOURCE_DESC) -> Result<(
     let (d, s) = (dst.Format.0 as u32, src.Format.0 as u32);
     if family(d) == family(s) || castable_bits(d) != 0 && castable_bits(d) == castable_bits(s) {
         Ok(())
+    } else if vcs_desc::formats::stands_in(d, s) || vcs_desc::formats::stands_in(s, d) {
+        Err("a whole-resource copy between a stood-in target and its own format")
     } else {
         Err("a whole-resource copy between texture formats D3D12 does not copy between")
     }
@@ -2134,7 +2246,12 @@ pub fn texture_copy_ok(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area:
     let castable = both_textures && castable_bits(df) != 0 && castable_bits(df) == castable_bits(sf);
     let reinterpreted = both_textures && reinterprets(df, sf);
     if family(df) != family(sf) && !castable && !reinterpreted {
-        return Err("a texture-region copy between formats D3D12 does not copy between");
+        return Err(if vcs_desc::formats::stands_in(df, sf) || vcs_desc::formats::stands_in(sf, df) {
+            // A conversion pass would do it; none is made until a run shows one matters.
+            "a texture-region copy between a stood-in target and its own format"
+        } else {
+            "a texture-region copy between formats D3D12 does not copy between"
+        });
     }
     let (lo, hi) = match area {
         Some(b) => ([b.left, b.top, b.front], [b.right, b.bottom, b.back]),
@@ -2185,6 +2302,20 @@ fn castable_device(device: &ID3D12Device) -> Option<ID3D12Device10> {
     (ok && o.RelaxedFormatCastingSupported.as_bool() && o.EnhancedBarriersSupported.as_bool()).then(|| device.cast().ok()).flatten()
 }
 
+/// The host format of the copy of title texture `d`: its [`crate::resources::host_format`],
+/// or, for a texture the card writes (a render target, an unordered-access texture) in a
+/// format the card does not both draw to and write through unordered access, the wider
+/// format that stands in for it (#189; `vcs_desc::formats::stand_in`). Views, target views
+/// and pipelines name the same stand-in.
+fn texture_format(device: &ID3D12Device, d: &crate::resources::TitleResourceDesc) -> u32 {
+    let format = crate::resources::host_format(d.format);
+    if d.host_made() && d.flags & 0x2 == 0 {
+        vcs_desc::d3d12::target_stand_in(device, format)
+    } else {
+        format
+    }
+}
+
 /// The host's copy of a title texture the card writes, in the common state (the graph
 /// declares title resources common; an enhanced host takes legacy-made resources only
 /// from there).
@@ -2210,7 +2341,7 @@ pub fn title_texture(
         Height: d.height.max(1),
         DepthOrArraySize: d.depth_or_array_size.max(1),
         MipLevels: d.mip_levels,
-        Format: DXGI_FORMAT(crate::resources::host_format(d.format) as i32),
+        Format: DXGI_FORMAT(texture_format(device, d) as i32),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: d.sample_count.max(1),
             Quality: 0,
@@ -2318,10 +2449,15 @@ impl crate::resources::TitleResources for D3d12Host {
         }
         let r = title_texture(&self.device, desc).inspect_err(|_| lock(&self.unknown).refused(id))?;
         self.register(id, &r, ResKind::Texture);
+        if let Some(c) = companions::make(&self.device, self.model, &r, desc, &mut lock(&self.companion_counters)) {
+            write(&self.companions).insert(id, c);
+        }
         Ok(())
     }
 
     fn released(&self, id: ResourceId) {
+        // Its companions live as long as its copy (the copy holds them).
+        write(&self.companions).remove(&id);
         lock(&self.unknown).released(id);
         self.read_only.forget(id);
         let Some((r, _)) = write(&self.resources).remove(&id) else {
@@ -2602,6 +2738,9 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
     Ok(device)
 }
 
+#[cfg(test)]
+mod companion_tests;
+mod companions;
 pub mod fill;
 #[cfg(test)]
 mod tests;
