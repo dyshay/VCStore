@@ -692,6 +692,21 @@ impl ReadOnly {
         st.hot.remove(&id);
     }
 
+    /// For a texture the card only reads: its title address and its console layout (worked
+    /// out once, as its fills take it), or why it has none. `None` for any other texture.
+    #[must_use]
+    pub fn layout_of(&self, id: ResourceId) -> Option<Result<(u64, Texture), &'static str>> {
+        let mut st = lock(&self.0);
+        let e = st.entries.get_mut(&id)?;
+        if e.layout.is_none() {
+            match layout(&e.desc) {
+                Ok(t) => e.layout = Some(t),
+                Err(why) => return Some(Err(why)),
+            }
+        }
+        Some(e.layout.clone().map(|t| (e.desc.address, t)).ok_or("no layout"))
+    }
+
     /// The state of copy `id` in one line, for draw markers: whether it is made, its
     /// fills so far, whether its bytes are known, written on the card, changing lately
     /// ("hot"), unreadable, or never to be filled. `None` when the title never told of it

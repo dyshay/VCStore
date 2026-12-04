@@ -1049,6 +1049,14 @@ impl Layout {
         [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
     }
 
+    /// An XOR mode's address bits once [`Layout::configure_xor`] has named
+    /// the console: for each of the block's low 16 address bits, the x, y
+    /// and z coordinate bits whose parity gives it (z: the array slice, or
+    /// the depth slice of a 3D texture). `None` for the other modes.
+    pub fn xor_equations(&self) -> Option<&'static [[u16; 3]; 16]> {
+        self.xor
+    }
+
     /// The element whose bytes hold byte `offset` of the layout: (mip, x, y,
     /// z), the inverse of [`Layout::offset`] (z is the array slice or the
     /// depth slice). `None` outside the layout, in padding, or where the

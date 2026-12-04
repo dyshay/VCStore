@@ -127,6 +127,15 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
 
 thread_local! {
     static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LANDED: std::cell::RefCell<Vec<vcs_mem::Span>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Title memory the work being recorded on this thread writes beyond what its words name
+/// (a texture-region copy into a texture the card only reads also writes the texture's
+/// title bytes): read and written by the work if it is recorded, so `mem` lands what the
+/// card changed there.
+pub fn note_landed(span: vcs_mem::Span) {
+    LANDED.with(|l| l.borrow_mut().push(span));
 }
 
 /// The index in its segment of the work being recorded on this thread, while
@@ -330,8 +339,10 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         let mut held = Vec::new();
         crate::marker::start(work.segment, work.index);
         INDEX.with(|i| i.set(Some(work.index)));
+        LANDED.with(|l| l.borrow_mut().clear());
         let recorded = self.commands.record(host, rec, &w, work.accesses, &mut held);
         INDEX.with(|i| i.set(None));
+        let landed = LANDED.with(|l| std::mem::take(&mut *l.borrow_mut()));
         crate::marker::drop_note();
         // The host tables made for it are given their fence with the segment's.
         memory.tables.extend(held);
@@ -339,6 +350,8 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             Ok(()) => {
                 self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
+                memory.reads.extend_from_slice(&landed);
+                memory.writes.extend(landed);
                 // The writes over root read-write views of a program that reaches memory by
                 // address stay on the card, but for its size outputs ([`KEPT_ON_CARD`]).
                 let (card_only, limit) = self.commands.kept_on_card(&w);
