@@ -563,9 +563,12 @@ pub mod holds {
         /// A long question ([`super::SharedMem::with_each`]): the core let go to waiting
         /// callers between its parts, until they had it.
         QuestionHandedOff,
+        /// A retire: the lander waiting for `desc`'s lock to free the tables its
+        /// submissions held (`vcstore`'s `DescRun::retire`).
+        RetireDescWait,
     }
 
-    const SPLITS: usize = 17;
+    const SPLITS: usize = 18;
     const NAMES: [&str; SPLITS] = [
         "submit.resolve",
         "submit.shown",
@@ -584,6 +587,7 @@ pub mod holds {
         "retire.core_wait",
         "retire.bridge_wait",
         "question.handed_off",
+        "retire.desc_wait",
     ];
     static SPLIT_NS: [AtomicU64; SPLITS] = [const { AtomicU64::new(0) }; SPLITS];
 

@@ -1089,12 +1089,18 @@ impl DescRun {
     /// before the next use that could want its room, and never before its submission
     /// passed.
     pub fn retire(&self, seq: u64) {
+        // The lander's wait for the lock, in the 5-second ledger (`retire.desc_wait`).
+        let asked = Instant::now();
         if !self.no_wait {
-            Self::retire_in(&mut self.inner(), seq);
+            let mut inner = self.inner();
+            vcs_mem::shared::holds::Split::RetireDescWait.add(asked.elapsed());
+            Self::retire_in(&mut inner, seq);
             return;
         }
         self.late.note(seq);
-        let held = match self.inner.try_lock() {
+        let held = self.inner.try_lock();
+        vcs_mem::shared::holds::Split::RetireDescWait.add(asked.elapsed());
+        let held = match held {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
