@@ -1116,7 +1116,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, pages read {} (4 KiB), pages with a changed slot {}, most in a check: slots read {} pages changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
+            "{}; heaps {}, checks {}, busy {} ms, slots read {}, changed {}, pages read {} (4 KiB), pages with a changed slot {}, most in a check: slots read {} pages changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, gone {}, texture slots written through {}, barriers on unknown resources {} {:?}, refused {:?} (most by format {:?}), not made {:?}; target views refused {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}; {}",
             self.gate.take_line(),
             inner.heaps.len(),
             c.checks,
@@ -1137,7 +1137,9 @@ impl DescRun {
             self.host.unknown_barriers(),
             self.host.unknown_barrier_whys(),
             vcs_desc::d3d12::refusals(),
+            vcs_desc::d3d12::refusals_by_format(8),
             vcs_desc::d3d12::unmade(),
+            vcs_gpu_back::d3d12::target_refusals(),
             t.ring,
             c.held_made,
             c.held_reused,

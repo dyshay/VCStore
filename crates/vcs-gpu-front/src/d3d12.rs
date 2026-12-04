@@ -39,7 +39,7 @@ use windows::core::Interface;
 use std::sync::OnceLock;
 
 use vcs_gpu_back::{BarrierModel, Host, HostBarrier, HostKind};
-use vcs_gpu_back::resources::host_format;
+use vcs_gpu_back::resources::{host_format, view_format};
 use vcs_gpu_back::barrier::{Access as BAccess, Sync as BSync};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1066,8 +1066,9 @@ fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Resu
         return Err(Skip::Unsupported("a render target whose host copy cannot be drawn to (a depth buffer, or its format)"));
     }
     let (mip, slice) = mip_slice(view.sub.index, u32::from(d.MipLevels));
-    // The console's own formats name the host format its resource was made with.
-    let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(host_format(view.format) as i32) };
+    // The console's own formats name the host format its resource was made with, and a
+    // format the card does not draw to the stand-in its texture was made in (#189).
+    let format = if view.format == 0 { d.Format } else { DXGI_FORMAT(view_format(view.format, d.Format.0 as u32) as i32) };
     // A texture made typeless is drawn to in its family's typed member.
     let format = vcs_gpu_back::d3d12::target_format(format, false);
     vcs_gpu_back::d3d12::target_view_ok(&res, format, mip, slice, false).map_err(Skip::Unsupported)?;

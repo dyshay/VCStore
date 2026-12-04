@@ -164,6 +164,16 @@ pub const fn host_format(console: u32) -> u32 {
     }
 }
 
+/// The host format a target view in console format `console` is made in, of a host
+/// texture made in `resource`: the texture's own format where it stands in for the
+/// view's (a format the card does not draw to: `vcs_desc::formats::stand_in`), else the
+/// view's [`host_format`].
+#[must_use]
+pub const fn view_format(console: u32, resource: u32) -> u32 {
+    let host = host_format(console);
+    if vcs_desc::formats::stands_in(resource, host) { resource } else { host }
+}
+
 /// The host's side of the title's resource creation (the device layer calls it).
 pub trait TitleResources: Send + Sync {
     /// The title created resource `id` of this shape. A host that makes its own copy of
@@ -235,6 +245,17 @@ mod tests {
         assert!(tex(RENDER_TARGET | UNORDERED_ACCESS).asks_unordered_access());
         assert_eq!(tex(DEPTH_STENCIL).host_flags(), DEPTH_STENCIL);
         assert_eq!(tex(0).host_flags(), 0);
+    }
+
+    /// #189: a target view names the stand-in its texture was made in, and only then.
+    #[test]
+    fn target_views_name_their_textures_stand_in() {
+        assert_eq!(view_format(86, 28), 28, "B5G5R5A1 drawn in the RGBA8 that stands for it");
+        assert_eq!(view_format(115, 28), 28);
+        assert_eq!(view_format(67, 10), 10);
+        assert_eq!(view_format(86, 86), 86, "a card that takes it keeps it");
+        assert_eq!(view_format(29, 28), 29, "no stand-in: the view's own format");
+        assert_eq!(view_format(116, 10), 10, "the console's own formats as before");
     }
 
     #[test]

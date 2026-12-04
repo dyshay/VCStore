@@ -373,6 +373,49 @@ pub const fn uav_format(format: u32) -> u32 {
     }
 }
 
+/// The colour formats the console draws to and writes through unordered access that a
+/// card may refuse for one of those uses, each with the wider host format that stands in
+/// for it: the 16-bit B5G5R5A1 and B4G4R4A4 (8-bit RGBA keeps every 4-bit level exact and
+/// every 5-bit one within 1/510) and the shared-exponent R9G9B9E5 (16-bit float RGBA keeps
+/// its range and precision).
+pub const STAND_INS: [(u32, u32); 3] = [
+    (dxgi::B5G5R5A1_UNORM, dxgi::R8G8B8A8_UNORM),
+    (dxgi::B4G4R4A4_UNORM, dxgi::R8G8B8A8_UNORM),
+    (dxgi::R9G9B9E5_SHAREDEXP, dxgi::R16G16B16A16_FLOAT),
+];
+
+/// The format a host texture the card writes (a render target, an unordered-access
+/// texture) is made in for host format `format`, given the card's `D3D12_FORMAT_SUPPORT1`
+/// bits for it: its stand-in ([`STAND_INS`]) when the card does not both draw to it and
+/// write it through typed unordered-access views; the format itself otherwise (and for
+/// every format without a stand-in). A card that takes the format keeps it.
+#[must_use]
+pub const fn stand_in(format: u32, support: u32) -> u32 {
+    let both = crate::check::support::RENDER_TARGET | crate::check::support::TYPED_UNORDERED_ACCESS_VIEW;
+    let mut i = 0;
+    while i < STAND_INS.len() {
+        if STAND_INS[i].0 == format {
+            return if support & both == both { format } else { STAND_INS[i].1 };
+        }
+        i += 1;
+    }
+    format
+}
+
+/// Whether a host texture of format `host` stands in for format `format`
+/// ([`stand_in`]).
+#[must_use]
+pub const fn stands_in(host: u32, format: u32) -> bool {
+    let mut i = 0;
+    while i < STAND_INS.len() {
+        if STAND_INS[i].0 == format && STAND_INS[i].1 == host {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The typed format a view of a typeless format reads with when it names none (the
 /// texture layout library describes textures by their resource format, often typeless):
 /// the family's float or unsigned-normalised member; the format itself if typed.
@@ -462,6 +505,9 @@ pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
         g::R8_SNORM => in_order(d::R8_SNORM),
         g::R8_UINT => in_order(d::R8_UINT),
         g::R8_SINT => in_order(d::R8_SINT),
+        // The console's 16-bit depth with stencil has a 24-bit host copy: its 16-bit
+        // depth view reads the 24-bit plane, the same depth normalised.
+        g::R16_UNORM if matches!(resource, Some(44 | d::D24_UNORM_S8_UINT)) => in_order(d::R24_UNORM_X8_TYPELESS),
         g::R16_UNORM => in_order(d::R16_UNORM),
         g::R16_SNORM => in_order(d::R16_SNORM),
         g::R16_UINT => in_order(d::R16_UINT),
@@ -501,6 +547,11 @@ pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
         g::RGBA32_SINT => in_order(d::R32G32B32A32_SINT),
         g::RGBA32_FLOAT => in_order(d::R32G32B32A32_FLOAT),
         g::RGBA8_SRGB => in_order(d::R8G8B8A8_UNORM_SRGB),
+        // A texture the card writes in a format it refuses is made in its stand-in
+        // ([`stand_in`]): views of it read the stand-in, the card's channels where the
+        // format's own view puts them.
+        g::B5G5R5A1_UNORM | g::B4G4R4A4_UNORM if resource == Some(d::R8G8B8A8_UNORM) => swapped(d::R8G8B8A8_UNORM),
+        g::RGB9E5_FLOAT if resource == Some(d::R16G16B16A16_FLOAT) => in_order(d::R16G16B16A16_FLOAT),
         g::RGB9E5_FLOAT => in_order(d::R9G9B9E5_SHAREDEXP),
         g::B5G6R5_UNORM => swapped(d::B5G6R5_UNORM),
         g::B5G5R5A1_UNORM => swapped(d::B5G5R5A1_UNORM),
@@ -556,6 +607,32 @@ mod tests {
 
     /// Every typed host format the GPU stores comes back as a host format of the same
     /// family whose channels, through the swizzle, are the view's own.
+    /// #189: a stand-in only where the card refuses to draw to the format or to write
+    /// it through typed unordered-access views; views of a stood-in texture read the
+    /// stand-in with the format's own channel order.
+    #[test]
+    fn a_stand_in_only_where_the_card_refuses_the_format() {
+        use crate::check::support::{RENDER_TARGET, SHADER_LOAD, TYPED_UNORDERED_ACCESS_VIEW};
+        let both = RENDER_TARGET | TYPED_UNORDERED_ACCESS_VIEW | SHADER_LOAD;
+        assert_eq!(stand_in(dxgi::B5G5R5A1_UNORM, both), dxgi::B5G5R5A1_UNORM, "taken: kept");
+        assert_eq!(stand_in(dxgi::B5G5R5A1_UNORM, SHADER_LOAD | RENDER_TARGET), dxgi::R8G8B8A8_UNORM);
+        assert_eq!(stand_in(dxgi::B4G4R4A4_UNORM, SHADER_LOAD | TYPED_UNORDERED_ACCESS_VIEW), dxgi::R8G8B8A8_UNORM);
+        assert_eq!(stand_in(dxgi::R9G9B9E5_SHAREDEXP, SHADER_LOAD), dxgi::R16G16B16A16_FLOAT);
+        assert_eq!(stand_in(dxgi::B5G6R5_UNORM, 0), dxgi::B5G6R5_UNORM, "no stand-in for it");
+        assert_eq!(stand_in(dxgi::R8G8B8A8_UNORM, 0), dxgi::R8G8B8A8_UNORM);
+        assert!(stands_in(dxgi::R8G8B8A8_UNORM, dxgi::B4G4R4A4_UNORM));
+        assert!(stands_in(dxgi::R16G16B16A16_FLOAT, dxgi::R9G9B9E5_SHAREDEXP));
+        assert!(!stands_in(dxgi::R16G16B16A16_FLOAT, dxgi::B5G5R5A1_UNORM));
+
+        let read = |g: u16, r: u32| host_format(g, Some(r)).expect("a host format");
+        assert_eq!(read(gpu::B5G5R5A1_UNORM, dxgi::R8G8B8A8_UNORM), HostFormat { format: dxgi::R8G8B8A8_UNORM, channel: SWAP_RB });
+        assert_eq!(read(gpu::B4G4R4A4_UNORM, dxgi::R8G8B8A8_UNORM).format, dxgi::R8G8B8A8_UNORM);
+        assert_eq!(read(gpu::RGB9E5_FLOAT, dxgi::R16G16B16A16_FLOAT), HostFormat { format: dxgi::R16G16B16A16_FLOAT, channel: IN_ORDER });
+        assert_eq!(read(gpu::B5G5R5A1_UNORM, dxgi::B5G5R5A1_UNORM).format, dxgi::B5G5R5A1_UNORM, "a texture in its own format");
+        assert_eq!(read(gpu::R16_UNORM, dxgi::D24_UNORM_S8_UINT).format, dxgi::R24_UNORM_X8_TYPELESS, "16-bit depth over its 24-bit copy");
+        assert_eq!(read(gpu::R16_UNORM, dxgi::R16_UNORM).format, dxgi::R16_UNORM);
+    }
+
     #[test]
     fn host_formats_read_back_what_the_gpu_stores() {
         for format in 1..=191u32 {

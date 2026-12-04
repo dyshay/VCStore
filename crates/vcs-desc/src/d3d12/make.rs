@@ -467,6 +467,18 @@ pub fn format_support(device: &ID3D12Device, format: u32) -> u32 {
     supports(device, format)
 }
 
+/// The format a host texture the card writes is made in for `format` on `device`: its
+/// stand-in where the card refuses the format to draw or to write through typed
+/// unordered-access views ([`crate::formats::stand_in`]), else `format`. Pipelines, views
+/// and the textures themselves all ask this, so they agree.
+#[must_use]
+pub fn target_stand_in(device: &ID3D12Device, format: u32) -> u32 {
+    if !crate::formats::STAND_INS.iter().any(|&(f, _)| f == format) {
+        return format;
+    }
+    crate::formats::stand_in(format, supports(device, format))
+}
+
 fn supports(device: &ID3D12Device, format: u32) -> u32 {
     static KNOWN: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
     let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -497,46 +509,84 @@ pub fn unmade() -> Vec<(&'static str, u64, String)> {
     UNMADE.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1, format!("{:#x}", e.2))).collect()
 }
 
-/// The views refused, by reason and view format: how many, and the first, as asked;
-/// whether it was told ([`new_refusals`]).
+/// The views refused, by reason, view format and kind of resource: how many, and the
+/// first, as asked; whether it was told ([`new_refusals`]).
 static REFUSED: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
 
-/// Reason, view format, how many, the first, whether it was told.
-type Refused = (&'static str, u32, u64, String, bool);
+/// Reason, view format, kind of resource ([`resource_kind`]), how many, the first, whether
+/// it was told.
+type Refused = (&'static str, u32, &'static str, u64, String, bool);
 
-fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
-    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-    match refused.iter_mut().find(|e| e.0 == why && e.1 == h.format) {
-        Some(e) => e.2 += 1,
-        None => refused.push((why, h.format, 1, format!("resource {r:?}, view {h:?}"), false)),
+/// What a host resource was made for, for the census of views refused (#187 tells depth
+/// buffers apart from textures made with neither render target nor unordered access).
+#[must_use]
+pub const fn resource_kind(r: &ResourceFacts) -> &'static str {
+    const RENDER_TARGET: u32 = 0x1;
+    const DEPTH_STENCIL: u32 = 0x2;
+    const UNORDERED_ACCESS: u32 = 0x4;
+    if r.dimension == 1 {
+        "buffer"
+    } else if r.flags & DEPTH_STENCIL != 0 {
+        "depth"
+    } else if r.flags & RENDER_TARGET != 0 {
+        "render target"
+    } else if r.flags & UNORDERED_ACCESS != 0 {
+        "unordered access"
+    } else {
+        "neither render target nor unordered access"
     }
 }
 
-/// The reasons views were first refused for since the last call, once per view format,
-/// each with the first view refused for it (for the run's log; this crate logs nothing
-/// itself).
+fn note_refused(why: &'static str, r: &ResourceFacts, h: &HostView) {
+    let kind = resource_kind(r);
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    match refused.iter_mut().find(|e| e.0 == why && e.1 == h.format && e.2 == kind) {
+        Some(e) => e.3 += 1,
+        None => refused.push((why, h.format, kind, 1, format!("resource {r:?}, view {h:?}"), false)),
+    }
+}
+
+/// The reasons views were first refused for since the last call, once per view format
+/// and kind of resource, each with the first view refused for it (for the run's log; this
+/// crate logs nothing itself).
 pub fn new_refusals() -> Vec<String> {
     let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
     refused
         .iter_mut()
-        .filter(|e| !e.4)
+        .filter(|e| !e.5)
         .map(|e| {
-            e.4 = true;
-            format!("{} (format {}): {}", e.0, e.1, e.3)
+            e.5 = true;
+            format!("{} (format {}, {}): {}", e.0, e.1, e.2, e.4)
         })
         .collect()
 }
 
-/// Views refused so far, by reason.
-pub fn refusals() -> Vec<(&'static str, u64)> {
+/// Views refused so far, by reason and kind of resource.
+pub fn refusals() -> Vec<(&'static str, &'static str, u64)> {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut out: Vec<(&'static str, u64)> = Vec::new();
+    let mut out: Vec<(&'static str, &'static str, u64)> = Vec::new();
     for e in refused.iter() {
-        match out.iter_mut().find(|o| o.0 == e.0) {
-            Some(o) => o.1 += e.2,
-            None => out.push((e.0, e.2)),
+        match out.iter_mut().find(|o| o.0 == e.0 && o.1 == e.2) {
+            Some(o) => o.2 += e.3,
+            None => out.push((e.0, e.2, e.3)),
         }
     }
+    out
+}
+
+/// Views refused so far by view format and kind of resource, the most first (at most
+/// `n`): which formats the card refuses for which use (#189).
+pub fn refusals_by_format(n: usize) -> Vec<(u32, &'static str, u64)> {
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut out: Vec<(u32, &'static str, u64)> = Vec::new();
+    for e in refused.iter() {
+        match out.iter_mut().find(|o| o.0 == e.1 && o.1 == e.2) {
+            Some(o) => o.2 += e.3,
+            None => out.push((e.1, e.2, e.3)),
+        }
+    }
+    out.sort_by_key(|o| std::cmp::Reverse(o.2));
+    out.truncate(n);
     out
 }
 

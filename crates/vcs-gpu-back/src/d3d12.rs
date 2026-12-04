@@ -486,7 +486,10 @@ impl D3d12Host {
         let desc = self.read_only.to_make(id)?;
         // Made writable where the format allows (a shader may write it through a view the
         // title made for that: `written_on_card`), else as the title made it.
-        let made = if typed_uav(&self.device, crate::resources::host_format(desc.format)) {
+        // Never in a stand-in ([`vcs_desc::formats::stand_in`]): its fills copy the title's
+        // bytes as they are.
+        let format = crate::resources::host_format(desc.format);
+        let made = if typed_uav(&self.device, format) && vcs_desc::d3d12::target_stand_in(&self.device, format) == format {
             let writable = crate::resources::TitleResourceDesc { flags: desc.flags | 0x4, ..desc };
             title_texture(&self.device, &writable).or_else(|_| title_texture(&self.device, &desc))
         } else {
@@ -1950,9 +1953,29 @@ pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, 
     let device = device_of(resource).ok_or("a target view of a resource with no device")?;
     let need = if depth { vcs_desc::check::support::DEPTH_STENCIL } else { vcs_desc::check::support::RENDER_TARGET };
     if vcs_desc::d3d12::format_support(&device, f) & need == 0 {
-        return Err(if depth { "a depth view in a format the card takes no depth in" } else { "a render target in a format the card does not draw to" });
+        let why = if depth { "a depth view in a format the card takes no depth in" } else { "a render target in a format the card does not draw to" };
+        note_target_refused(why, f);
+        return Err(why);
     }
     Ok(())
+}
+
+/// Target views refused for their format, by reason and format: how many.
+static TARGET_REFUSED: Mutex<Vec<(&'static str, u32, u64)>> = Mutex::new(Vec::new());
+
+fn note_target_refused(why: &'static str, format: u32) {
+    let mut t = lock(&TARGET_REFUSED);
+    match t.iter_mut().find(|e| e.0 == why && e.1 == format) {
+        Some(e) => e.2 += 1,
+        None => t.push((why, format, 1)),
+    }
+}
+
+/// Render-target and depth views refused so far because the card does not draw to their
+/// format, by reason and format (#189's census: which formats need a stand-in).
+#[must_use]
+pub fn target_refusals() -> Vec<(&'static str, u32, u64)> {
+    lock(&TARGET_REFUSED).clone()
 }
 
 /// The device `resource` was made on.
@@ -2021,6 +2044,8 @@ pub fn copy_ok(dst: &D3D12_RESOURCE_DESC, src: &D3D12_RESOURCE_DESC) -> Result<(
     let (d, s) = (dst.Format.0 as u32, src.Format.0 as u32);
     if family(d) == family(s) || castable_bits(d) != 0 && castable_bits(d) == castable_bits(s) {
         Ok(())
+    } else if vcs_desc::formats::stands_in(d, s) || vcs_desc::formats::stands_in(s, d) {
+        Err("a whole-resource copy between a stood-in target and its own format")
     } else {
         Err("a whole-resource copy between texture formats D3D12 does not copy between")
     }
@@ -2134,7 +2159,12 @@ pub fn texture_copy_ok(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area:
     let castable = both_textures && castable_bits(df) != 0 && castable_bits(df) == castable_bits(sf);
     let reinterpreted = both_textures && reinterprets(df, sf);
     if family(df) != family(sf) && !castable && !reinterpreted {
-        return Err("a texture-region copy between formats D3D12 does not copy between");
+        return Err(if vcs_desc::formats::stands_in(df, sf) || vcs_desc::formats::stands_in(sf, df) {
+            // A conversion pass would do it; none is made until a run shows one matters.
+            "a texture-region copy between a stood-in target and its own format"
+        } else {
+            "a texture-region copy between formats D3D12 does not copy between"
+        });
     }
     let (lo, hi) = match area {
         Some(b) => ([b.left, b.top, b.front], [b.right, b.bottom, b.back]),
@@ -2185,6 +2215,20 @@ fn castable_device(device: &ID3D12Device) -> Option<ID3D12Device10> {
     (ok && o.RelaxedFormatCastingSupported.as_bool() && o.EnhancedBarriersSupported.as_bool()).then(|| device.cast().ok()).flatten()
 }
 
+/// The host format of the copy of title texture `d`: its [`crate::resources::host_format`],
+/// or, for a texture the card writes (a render target, an unordered-access texture) in a
+/// format the card does not both draw to and write through unordered access, the wider
+/// format that stands in for it (#189; `vcs_desc::formats::stand_in`). Views, target views
+/// and pipelines name the same stand-in.
+fn texture_format(device: &ID3D12Device, d: &crate::resources::TitleResourceDesc) -> u32 {
+    let format = crate::resources::host_format(d.format);
+    if d.host_made() && d.flags & 0x2 == 0 {
+        vcs_desc::d3d12::target_stand_in(device, format)
+    } else {
+        format
+    }
+}
+
 /// The host's copy of a title texture the card writes, in the common state (the graph
 /// declares title resources common; an enhanced host takes legacy-made resources only
 /// from there).
@@ -2210,7 +2254,7 @@ pub fn title_texture(
         Height: d.height.max(1),
         DepthOrArraySize: d.depth_or_array_size.max(1),
         MipLevels: d.mip_levels,
-        Format: DXGI_FORMAT(crate::resources::host_format(d.format) as i32),
+        Format: DXGI_FORMAT(texture_format(device, d) as i32),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: d.sample_count.max(1),
             Quality: 0,
@@ -2603,6 +2647,8 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
 }
 
 pub mod fill;
+#[cfg(test)]
+mod format_tests;
 #[cfg(test)]
 mod tests;
 mod timing;
