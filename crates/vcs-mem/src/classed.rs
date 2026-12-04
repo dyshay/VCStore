@@ -2409,12 +2409,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         after: &[u8],
     ) -> Result<u64, MemError> {
         let mut whole: Vec<Span> = Vec::new();
-        if !self.card.changes_known(fence, piece) {
-            whole.push(piece.span);
-        } else {
+        if self.card.changes_known(fence, piece) {
             for p in self.pending.iter().take_while(|p| p.fence < fence) {
                 whole.extend(p.targets[..p.writes].iter().filter(|t| t.backing == piece.backing).filter_map(|t| t.span.intersect(piece.span)));
             }
+        } else {
+            whole.push(piece.span);
         }
         for w in whole {
             let n = self.fresh_bytes(PhysSpan::new(piece.backing, w));

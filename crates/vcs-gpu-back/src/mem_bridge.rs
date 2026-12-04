@@ -185,7 +185,7 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         &mut self,
         fence: Fence,
         from: PhysSpan,
-        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+        each: &mut vcs_mem::PartVisitor<'_>,
     ) -> Option<Result<(), MemError>> {
         self.inner.changed_parts(fence, from, each)
     }

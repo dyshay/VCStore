@@ -396,7 +396,7 @@ impl View<'_> {
     /// names are exactly those where the two differ (all of a part without `before`).
     ///
     /// [`changed`]: Self::changed
-    pub fn changed_parts(&self, off: u64, len: u64, each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8])) {
+    pub fn changed_parts(&self, off: u64, len: u64, each: &mut vcs_mem::PartVisitor<'_>) {
         for (rel, i, lo, hi) in self.parts(off, len) {
             let Some(i) = i.filter(|&i| self.states[i].changed) else { continue };
             let after = slot(self.results, self.layout, i, 0);
@@ -475,7 +475,7 @@ impl Views<'_> {
     }
 
     /// [`View::changed_parts`] over the batches.
-    pub fn changed_parts(&self, off: u64, len: u64, each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8])) {
+    pub fn changed_parts(&self, off: u64, len: u64, each: &mut vcs_mem::PartVisitor<'_>) {
         for (rel, b, n) in self.cut(off, len) {
             self.0[b].changed_parts(off + rel, n, &mut |x, before, after| each(rel + x, before, after));
         }

@@ -204,6 +204,10 @@ impl Buffers {
     }
 }
 
+/// What [`CardMemory::changed_parts`] calls for each part of a span: its offset, its bytes
+/// before the submission (`None`: all of the part changed) and its bytes after.
+pub type PartVisitor<'a> = dyn FnMut(u64, Option<&[u8]>, &[u8]) + 'a;
+
 /// The card's copy of title memory.
 ///
 /// The card keeps one copy per physical range, so two views of one page are one copy
@@ -306,7 +310,7 @@ pub trait CardMemory {
         &mut self,
         fence: Fence,
         from: PhysSpan,
-        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+        each: &mut PartVisitor<'_>,
     ) -> Option<Result<(), MemError>> {
         let _ = (fence, from, each);
         None
@@ -361,7 +365,7 @@ impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
         &mut self,
         fence: Fence,
         from: PhysSpan,
-        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+        each: &mut PartVisitor<'_>,
     ) -> Option<Result<(), MemError>> {
         (**self).changed_parts(fence, from, each)
     }
@@ -909,7 +913,7 @@ impl CardMemory for FakeCard {
         &mut self,
         fence: Fence,
         from: PhysSpan,
-        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+        each: &mut PartVisitor<'_>,
     ) -> Option<Result<(), MemError>> {
         if fence > self.passed {
             return Some(Err(MemError::Card("read back before its fence passed")));

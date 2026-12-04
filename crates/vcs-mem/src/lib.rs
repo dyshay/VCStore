@@ -124,7 +124,7 @@ pub mod versions;
 pub mod win;
 
 pub use card::{
-    CardMemory, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
+    CardMemory, PartVisitor, CardSubmission, Contents, FakeCard, FakeCardSide, FakeTitle, FakeTitleSide, Runs,
     Staging, TitleMemory,
 };
 pub use class::{Cause, Class, ClassBook, ClassCounters, Counter, Epoch, Record, Transition};

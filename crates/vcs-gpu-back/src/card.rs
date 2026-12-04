@@ -1997,7 +1997,7 @@ impl CardMemory for D3d12Card {
         &mut self,
         fence: Fence,
         from: PhysSpan,
-        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+        each: &mut vcs_mem::PartVisitor<'_>,
     ) -> Option<Result<(), MemError>> {
         let card = &*self.0;
         let mut st = lock(&card.state);
