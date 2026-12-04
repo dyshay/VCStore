@@ -2352,9 +2352,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             // This one's bytes there as it left them, read once.
             let mut after = self.buffers.take(both.len() as usize);
             let read = Instant::now();
-            let r = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]);
+            let read_back = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]);
             count_since(&LAND_READ_NS, read);
-            if let Err(e) = r {
+            if let Err(e) = read_back {
                 self.buffers.give(after);
                 return Err(e);
             }
