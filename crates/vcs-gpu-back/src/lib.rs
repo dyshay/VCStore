@@ -38,7 +38,6 @@
 pub mod backend;
 pub mod barrier;
 pub mod capture;
-pub mod companion;
 #[cfg(windows)]
 pub mod card;
 #[cfg(windows)]

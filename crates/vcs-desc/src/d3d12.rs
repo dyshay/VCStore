@@ -11,8 +11,7 @@ mod make;
 mod views_tests;
 
 pub use make::{
-    CASTABLE, COMPANION_DEPTH, COMPANION_STENCIL, Resolve, ViewMaker, as_made, checked_view, companion, companion_views,
-    create_sampler, create_view, facts, format_support, new_linearised, new_refusals, new_sampler_approximations,
+    CASTABLE, Resolve, ViewMaker, as_made, checked_view, create_sampler, create_view, facts, format_support, new_linearised, new_refusals, new_sampler_approximations,
     refusals, refusals_by_format, resource_kind, sampler_caps, sampler_desc, sampler_desc2, srv_desc, target_stand_in,
     uav_desc, unmade,
 };

@@ -103,26 +103,6 @@ fn mapping(swizzle: [Sel; 4], channel: [u8; 4]) -> u32 {
     m
 }
 
-/// An unordered-access view of a depth buffer's plane made as a view of the plane's
-/// companion: the host makes no depth buffer that is also written through unordered
-/// access, which the console does, so such a buffer has a colour texture per plane
-/// beside it (`vcs-gpu-back`'s companions). The companion has one plane: the depth plane
-/// is viewed in its colour twin (32-bit float or 16-bit unsigned normalised), the stencil
-/// in 8-bit unsigned integers.
-#[must_use]
-pub fn companion_view(h: &HostView) -> HostView {
-    let format = if h.plane > 0 {
-        dxgi::R8_UINT
-    } else {
-        match h.format {
-            dxgi::D32_FLOAT | dxgi::R32_FLOAT_X8X24_TYPELESS | dxgi::D32_FLOAT_S8X24_UINT => dxgi::R32_FLOAT,
-            dxgi::D16_UNORM => dxgi::R16_UNORM,
-            f => f,
-        }
-    };
-    HostView { format, plane: 0, ..*h }
-}
-
 /// The host view that reads what `view` names, used as `usage`, in `resource`.
 pub fn host_view(
     view: &View,
@@ -573,24 +553,6 @@ fn unnormalized(h: &mut HostSampler, s: &Sampler) {
 mod tests {
     use super::*;
     use crate::decode::decode_view;
-
-    /// #187: a depth plane is written through its companion's one plane, in the colour
-    /// twin of the depth format; the stencil plane in 8-bit integers.
-    #[test]
-    fn unordered_access_to_a_depth_plane_names_its_companion() {
-        let mut h = empty(Usage::Uav);
-        h.dim = HostDim::Tex2d;
-        h.format = dxgi::R32_FLOAT_X8X24_TYPELESS;
-        assert_eq!(companion_view(&h).format, dxgi::R32_FLOAT);
-        h.format = dxgi::D16_UNORM;
-        assert_eq!(companion_view(&h).format, dxgi::R16_UNORM);
-        h.format = dxgi::R32_UINT;
-        assert_eq!(companion_view(&h).format, dxgi::R32_UINT, "a colour view keeps its format");
-        h.format = dxgi::X32_TYPELESS_G8X24_UINT;
-        h.plane = 1;
-        let c = companion_view(&h);
-        assert_eq!((c.format, c.plane), (dxgi::R8_UINT, 0));
-    }
     use crate::encode::{
         self, BUFFER_RAW, BufferRange, ResDim, Resource, SamplerDesc, Shape, ViewDesc,
     };
