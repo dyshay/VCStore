@@ -126,6 +126,8 @@ mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
+mod bias_tests;
+#[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
@@ -143,7 +145,7 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_GROUP_OFFSET,
     constants_raw, direct_bounds, program_key, raw_views, set_direct_bounds, set_raw_views, set_view_heap_limit,
     view_heap_limit,
@@ -4434,10 +4436,15 @@ mod tests {
             l
         };
         let (before, after) = (lowered(false), lowered(true));
+        // Both also read the table of strides: the store through the table's
+        // raw UAV adds its view's bias (#188).
+        let strides = super::SLOT_TABLE_STRIDES;
         assert_eq!(before.root_cbvs, vec![0]);
-        assert!(before.root_srvs.is_empty());
+        assert_eq!(before.root_srvs, vec![strides]);
         assert!(after.root_cbvs.is_empty());
-        assert_eq!(after.root_srvs, vec![0]);
+        let mut srvs = after.root_srvs.clone();
+        srvs.sort_unstable();
+        assert_eq!(srvs, vec![0, strides]);
 
         let data: Vec<u32> = (0..16u32).map(|i| 0x0202_0202u32.wrapping_mul(i + 5) ^ 0x3000_0000).collect();
         let want: Vec<u32> = data[4..8].to_vec();

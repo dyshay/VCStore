@@ -134,6 +134,7 @@ const _: () = {
     use vcs_shader::emit as e;
     assert!(vcs_desc::strides::STRIDE_SLOTS == e::SLOT_STRIDES_COUNT);
     assert!(vcs_desc::strides::VIEW_STRIDE_BITS == e::VIEW_STRIDE_BITS);
+    assert!(vcs_desc::strides::VIEW_BIAS_SHIFT == e::VIEW_BIAS_SHIFT);
     assert!(vcs_desc::strides::VIEW_INTEGER == e::VIEW_INTEGER);
     assert!(vcs_desc::strides::VIEW_SIGNED == e::VIEW_SIGNED);
 };

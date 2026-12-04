@@ -374,7 +374,13 @@ impl Host {
             .collect();
         views.sort_unstable();
         views.dedup();
+        #[cfg(test)]
+        let mut strides_params = Vec::new();
         for (slot, kind) in views {
+            #[cfg(test)]
+            if kind == 1 && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES) {
+                strides_params.push(params.len() as u32);
+            }
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -449,7 +455,13 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            #[cfg(test)]
+            STRIDES_PARAMS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(root.as_raw() as usize, strides_params);
+            Ok(root)
         }
     }
 
@@ -1250,6 +1262,53 @@ pub enum Stride {
     Format(DXGI_FORMAT, u32),
 }
 
+/// The root parameters of each test root signature that take the heap's table
+/// of strides (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`), by the signature's
+/// address: [`Host::dispatch`] binds one made from its views where the test
+/// gives none.
+#[cfg(test)]
+static STRIDES_PARAMS: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u32>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The table of strides of `views` at heap slots 0.. as the host keeps it
+/// (`vcs_desc::strides`): a buffer's stride (raw: 1), 0 for anything else;
+/// no bias (the test buffers start on 16 bytes).
+#[cfg(test)]
+pub fn strides_of(views: &[View]) -> Vec<u32> {
+    let mut words: Vec<u32> = views
+        .iter()
+        .map(|v| match *v {
+            View::RawUav(_) => 1,
+            View::HalfUav(_) => 8,
+            View::TypedUav { elem_bytes, .. } => elem_bytes,
+            View::Buffer { stride, .. } => match stride {
+                Stride::Raw => 1,
+                Stride::Typed => 16,
+                Stride::Structured(s) => s,
+                Stride::Format(_, bytes) => bytes,
+            },
+            _ => 0,
+        })
+        .collect();
+    words.resize(words.len().max(1), 0);
+    words
+}
+
+/// The root parameter [`Host::compute_pipeline`] gives `shader`'s root view
+/// at `slot` (`kind` 0 CBV, 1 SRV, 2 UAV): after the user data, by slot then
+/// kind. Tests bind by it, not by a count that moves when the translation asks
+/// for one more of its own views (the table of strides, say).
+#[cfg(test)]
+pub fn root_param(shader: &HostShader, slot: u8, kind: u8) -> u32 {
+    let mut views: Vec<(u8, u8)> = shader.root_cbvs.iter().map(|&r| (r, 0)).collect();
+    views.extend(shader.root_srvs.iter().map(|&r| (r, 1)));
+    views.extend(shader.root_uavs.iter().map(|&r| (r, 2)));
+    views.sort_unstable();
+    views.dedup();
+    let at = views.iter().position(|&v| v == (slot, kind));
+    1 + at.unwrap_or_else(|| panic!("no root view {kind} at {slot}: {views:?}")) as u32
+}
+
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
 /// the sampler heap, and the group counts.
 #[cfg(test)]
@@ -1769,6 +1828,20 @@ impl Host {
                         uavs.push((b, None, n, rb));
                     }
                 }
+            }
+            // The heap's table of strides where the test gives none: each
+            // view's stride (`strides_of`), every buffer on 16 bytes.
+            let given: Vec<u32> = d.roots.iter().map(|(p, _)| *p).collect();
+            let wanted = STRIDES_PARAMS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(root.as_raw() as usize))
+                .cloned()
+                .unwrap_or_default();
+            for param in wanted.into_iter().filter(|p| !given.contains(p)) {
+                let b = upload(&strides_of(d.views))?;
+                list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                keep.push(b);
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);

@@ -15,7 +15,7 @@
 //! (`lower::intersect::TEST_MEMORY`). A separate test supplies the real
 //! directory and checks which pages the shader asks the host to fetch.
 
-use super::host::{Dispatch, Host, Root, Stride, View};
+use super::host::{Dispatch, Host, Root, Stride, View, root_param};
 use super::lower::intersect::TEST_MEMORY;
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
@@ -716,8 +716,8 @@ fn only_active_nodes_with_bounds_or_vertices_report_missing_pages() {
                 .dispatch(&root, &pso, &Dispatch {
                     roots: vec![
                         (0, Root::Constants(constants)),
-                        (1, Root::Uav(vec![0; super::MEMORY_FAULTS as usize])),
-                        (2, Root::View { srv: true, data: directory.clone() }),
+                        (root_param(&shader, super::SLOT_FAULTS, 2), Root::Uav(vec![0; super::MEMORY_FAULTS as usize])),
+                        (root_param(&shader, super::SLOT_MEMORY, 1), Root::View { srv: true, data: directory.clone() }),
                     ],
                     views: &[
                         View::Buffer { data: &data, stride: Stride::Raw },
@@ -1121,7 +1121,7 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
                 &Dispatch {
                     roots: vec![
                         (0, Root::Constants(ud.clone())),
-                        (2, Root::View { srv: true, data: directory.clone() }),
+                        (root_param(&cross_wave, super::SLOT_MEMORY, 1), Root::View { srv: true, data: directory.clone() }),
                     ],
                     views: &[View::RawUav(1), View::RawUav(512)],
                     samplers: &[],

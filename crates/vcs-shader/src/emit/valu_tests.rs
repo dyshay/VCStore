@@ -2400,7 +2400,7 @@ const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
 }
 
 /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset` (soffset = null).
-const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+pub(super) const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
     [
         0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
         (125 << 25) | (byte_offset & 0x1F_FFFF),
@@ -2409,7 +2409,7 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
 /// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
-fn build_table_typed_cs(
+pub(super) fn build_table_typed_cs(
     body: &[u32],
     used: Vec<UsedResource>,
 ) -> Result<HostShader, crate::ShaderError> {
@@ -2472,7 +2472,7 @@ fn build_table_typed_cs(
     Ok(shader)
 }
 
-fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
+pub(super) fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
     UsedResource {
         kind,
         root: RootType::Table,
@@ -2723,12 +2723,15 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             slot: 0,
         },
     ];
+    let load_only = build_table_typed_cs(&body[..body.len() - 3], used.clone()).expect("lower");
     let shader = build_table_typed_cs(&body, used).expect("lower");
-    // Non-d16 typed loads stay untouched (no SLOT_TABLE_STRIDES root SRV, no
-    // CFG branches) so non-d16 pixel/mesh/particle/skinning shaders keep
-    // identical DXIL and pipeline cache keys while still preserving raw bits.
+    // Non-d16 typed loads stay untouched (no read of the table of strides, no
+    // CFG branches) while still preserving raw bits. The raw store of the
+    // result through table[1] reads its bias there (#188): without that
+    // store, no SLOT_TABLE_STRIDES.
+    assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
     assert!(
-        !shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+        !load_only.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
         "non-d16 typed load should not add SLOT_TABLE_STRIDES"
     );
 

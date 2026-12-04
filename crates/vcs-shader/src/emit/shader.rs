@@ -35,7 +35,14 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Where in a [`SLOT_STRIDES`] dword the view's bias is, 4 bits: the bytes
+/// (0 to 15) by which the host's raw view of the slot begins before the
+/// title's address. A raw view begins on 16 bytes of its buffer, the
+/// console's buffer views anywhere; the shader adds the bias to every byte
+/// offset through a buffer it takes from the heap or a table and reads or
+/// writes as raw bytes (#188).
+pub const VIEW_BIAS_SHIFT: u32 = 24;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
