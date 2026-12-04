@@ -384,7 +384,7 @@ mod tests {
             // Sorted, disjoint, some touching, a few (under the bulk path) or many.
             let mut spans = Vec::new();
             let mut at = u64::from(next(50));
-            for _ in 0..(1 + next(if round % 4 == 0 { 6 } else { 60 })) {
+            for _ in 0..=next(if round % 4 == 0 { 6 } else { 60 }) {
                 let len = 1 + u64::from(next(12));
                 spans.push(s(at, at + len));
                 at += len + u64::from(next(20));
