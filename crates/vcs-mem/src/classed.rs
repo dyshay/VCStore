@@ -248,6 +248,9 @@ fn shown_once(views: &[(Span, PhysSpan)]) -> Vec<(Span, PhysSpan, Vec<Span>)> {
 thread_local! {
     /// [`shown_once`]'s map operations on this thread (tests count their own).
     static ALIAS_MAP_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`ClassMem::land_parts`] calls on this thread: a landing in parts
+    /// ([`LAND_YIELD`]) makes one a part.
+    static LAND_PARTS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The blocks the runs `parts` (sorted, disjoint) of `backing` touch, each once, in order:
@@ -2599,6 +2602,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
             return Ok(());
         };
+        #[cfg(test)]
+        LAND_PARTS_CALLS.set(LAND_PARTS_CALLS.get() + 1);
         let t = Instant::now();
         let before = crate::landing::totals();
         let over = PhysSpan::new(backing, Span::new(first.start, last.end));
@@ -4532,15 +4537,20 @@ mod tests {
     }
 
     /// Two views of the same 64 KiB of a section (aliases): the card's write through one
-    /// lands once per physical byte, the map cut by view, not by run.
+    /// lands once per physical byte, the map cut by view, not by run: one operation for
+    /// each of the two views showing it, per landing call (a landing in parts,
+    /// `VCSTORE_LAND_YIELD`, makes one call a part; its 8,192 runs are two parts at
+    /// 4,096 a part).
     #[test]
     fn aliased_views_land_each_byte_once_cut_by_view() {
         let views = [(0x100 * P, 0, P), (0x200 * P, 0, P), (0x101 * P, P, P)];
-        let before = ALIAS_MAP_OPS.get();
+        let (before, calls_before) = (ALIAS_MAP_OPS.get(), LAND_PARTS_CALLS.get());
         let (same, bytes_out, ops) = land_through_views(&views, s(0x100 * P, 0x100 * P + 0x8000), 2);
+        let calls = LAND_PARTS_CALLS.get() - calls_before;
         assert!(same, "the title's bytes are the oracle's, through both views");
         assert_eq!(bytes_out, 0x4000, "once per physical byte");
-        assert_eq!(ops - before, 2, "one operation for each of the two views showing it");
+        assert!(calls >= 1, "landed");
+        assert_eq!(ops - before, 2 * calls, "one operation for each of the two views, per landing call");
     }
 
     /// The blocks a landing's runs touch, each once and in order, however many runs
