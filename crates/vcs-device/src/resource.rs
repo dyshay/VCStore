@@ -569,19 +569,16 @@ fn make_castable(
         vcs_hle::seam::mem::hinted(at, len, UseHint::IndirectArgs);
     }
     if let Some(h) = host() {
-        match h.created(id, &TitleResourceDesc { address, ..desc.into() }) {
-            Err(e) => {
-                tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
-            }
-            Ok(()) => {
-                // A depth buffer also written through unordered access: the host's
-                // companions stand for its planes in those writes (#187).
-                let planes = h.companion_planes(id);
-                if planes.contains(&true) {
-                    let layers = u32::from(desc.depth_or_array_size.max(1));
-                    let companions = DepthCompanions { mips: plane_subresources / layers, layers, planes };
-                    layer.registry.add_depth_companions(id, companions);
-                }
+        if let Err(e) = h.created(id, &TitleResourceDesc { address, ..desc.into() }) {
+            tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
+        } else {
+            // A depth buffer also written through unordered access: the host's companions
+            // stand for its planes in those writes (#187).
+            let planes = h.companion_planes(id);
+            if planes.contains(&true) {
+                let layers = u32::from(desc.depth_or_array_size.max(1));
+                let companions = DepthCompanions { mips: plane_subresources / layers, layers, planes };
+                layer.registry.add_depth_companions(id, companions);
             }
         }
     }

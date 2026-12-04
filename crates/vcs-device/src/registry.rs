@@ -234,6 +234,10 @@ struct Depths {
     generation: u64,
 }
 
+/// For each run of pages asked about, the parts written since the last question (`None`:
+/// all of it) ([`Registry::refresh_tables_with`]).
+pub type WrittenRuns = Vec<Option<Vec<Span>>>;
+
 /// Bytes of the pages a table's entries are watched by.
 const PAGE: u64 = 4096;
 
@@ -454,7 +458,7 @@ impl Registry {
 
     /// [`refresh_tables`](Self::refresh_tables) with `written`: for runs of pages, the
     /// parts of each written since the last question (`None`: all of it).
-    pub fn refresh_tables_with(&self, written: &mut dyn FnMut(&[Span]) -> Vec<Option<Vec<Span>>>) {
+    pub fn refresh_tables_with(&self, written: &mut dyn FnMut(&[Span]) -> WrittenRuns) {
         let mut cache = self.table_cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.pages.is_empty() {
             return;
