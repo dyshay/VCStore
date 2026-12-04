@@ -627,7 +627,7 @@ pub fn refusals_by_format(n: usize) -> Vec<(u32, &'static str, u64)> {
             None => out.push((e.1, e.2, e.3)),
         }
     }
-    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.sort_by_key(|o| std::cmp::Reverse(o.2));
     out.truncate(n);
     out
 }
