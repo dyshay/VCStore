@@ -322,6 +322,33 @@ pub fn landing_fixes() -> [u64; 3] {
     [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
 }
 
+/// Over the run, in nanoseconds: a landing's reads of what came back from the card, and
+/// its writes into title memory. A retire adds what it spent of each to the lock ledger
+/// ([`Split::RetireReadBack`], [`Split::RetireWrite`]), as it does for the asking.
+static LAND_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAND_WRITE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds the time since `from` to `counter` ([`LAND_READ_NS`], [`LAND_WRITE_NS`]).
+fn count_since(counter: &std::sync::atomic::AtomicU64, from: Instant) {
+    counter.fetch_add(from.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The landing parts' totals so far: (asking the card, reading back, writing).
+fn land_totals() -> (std::time::Duration, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (Split::RetireAsk.total(), LAND_READ_NS.load(Relaxed), LAND_WRITE_NS.load(Relaxed))
+}
+
+/// What a retire's landing took since `before` ([`land_totals`]), `took` in all: the
+/// asking apart, the reading back and the writing inside the landing.
+fn add_land_parts(before: (std::time::Duration, u64, u64), took: std::time::Duration) {
+    use std::time::Duration;
+    let (asked, read, written) = land_totals();
+    Split::RetireLand.add(took.saturating_sub(asked.saturating_sub(before.0)));
+    Split::RetireReadBack.add(Duration::from_nanos(read.saturating_sub(before.1)));
+    Split::RetireWrite.add(Duration::from_nanos(written.saturating_sub(before.2)));
+}
+
 /// Since the last [`take_watch_counts`]: write-watch questions `mem` asked the OS, and the
 /// 64 KiB blocks they covered.
 static WATCH_QUERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1962,7 +1989,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let t = Instant::now();
         let before = crate::landing::totals();
         let mut buf = self.buffers.take(buffer_len(&self.title, phys.span.len()));
+        let read = Instant::now();
         self.card.read_back(fence, phys, &mut buf)?;
+        count_since(&LAND_READ_NS, read);
         let written = self.write_title(phys, &buf);
         self.buffers.give(buf);
         written?;
@@ -1984,8 +2013,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 let from = (part.start - phys.span.start) as usize;
                 let at = va.start + (part.start - piece.span.start);
                 let bytes = part_of(buf, from, part.len());
-                self.title
-                    .write(at, PhysSpan::new(phys.backing, part), bytes)?;
+                let writing = Instant::now();
+                let w = self.title.write(at, PhysSpan::new(phys.backing, part), bytes);
+                count_since(&LAND_WRITE_NS, writing);
+                w?;
                 done.insert(part, ());
             }
         }
@@ -2320,7 +2351,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let Some(both) = l.over.span.intersect(piece.span) else { continue };
             // This one's bytes there as it left them, read once.
             let mut after = self.buffers.take(both.len() as usize);
-            if let Err(e) = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]) {
+            let read = Instant::now();
+            let r = self.card.read_back(fence, PhysSpan::new(piece.backing, both), &mut after[..both.len() as usize]);
+            count_since(&LAND_READ_NS, read);
+            if let Err(e) = r {
                 self.buffers.give(after);
                 return Err(e);
             }
@@ -2579,7 +2613,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let before = crate::landing::totals();
         let over = PhysSpan::new(backing, Span::new(first.start, last.end));
         let mut buf = self.buffers.take(buffer_len(&self.title, over.span.len()));
-        if let Err(e) = self.card.read_back(fence, over, &mut buf) {
+        let read = Instant::now();
+        let r = self.card.read_back(fence, over, &mut buf);
+        count_since(&LAND_READ_NS, read);
+        if let Err(e) = r {
             self.buffers.give(buf);
             return Err(e);
         }
@@ -2626,7 +2663,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if !runs.is_sorted_by_key(|r| r.0) {
             runs.sort_by_key(|r| r.0);
         }
+        let writing = Instant::now();
         let result = self.title.write_runs(&runs);
+        count_since(&LAND_WRITE_NS, writing);
         let asked: u64 = parts.iter().map(|p| p.len()).sum();
         let landed: u64 = runs.iter().map(|r| r.1.span.len()).sum();
         // What landed, merged where runs touch.
@@ -3728,23 +3767,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         Split::RetireRest.lap(&mut lap);
-        let asked = Split::RetireAsk.total();
+        let before = land_totals();
         let landed = match pause {
             Some(pause) => self.land_passed_steps(pause),
             None => self.land_passed().map(|()| false),
         };
-        let asking = Split::RetireAsk.total().saturating_sub(asked);
-        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        add_land_parts(before, lap.elapsed());
         landed
     }
 
     /// [`Mem::land_more`]: a stopped landing goes on.
     fn land_more_inner(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
         let lap = Instant::now();
-        let asked = Split::RetireAsk.total();
+        let before = land_totals();
         let landed = self.land_passed_steps(pause);
-        let asking = Split::RetireAsk.total().saturating_sub(asked);
-        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        add_land_parts(before, lap.elapsed());
         landed
     }
 }

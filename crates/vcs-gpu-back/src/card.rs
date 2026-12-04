@@ -1988,6 +1988,8 @@ impl CardMemory for D3d12Card {
             // Not brought back: nothing of it lands.
             None => {}
         }
+        // The lock ledger's part of the asking that finds the changed bytes.
+        vcs_mem::shared::holds::Split::RetireFind.add(t0.elapsed());
         Ok(out)
     }
 

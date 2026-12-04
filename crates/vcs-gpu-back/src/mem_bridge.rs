@@ -734,7 +734,11 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // the submitting thread would wait on for the whole retire; the front lets its own
         // lock go to waiting callers between parts of the landing. The labels follow the
         // retire's last part.
-        let front = self.mem().front();
+        let front = {
+            let mem = self.mem();
+            Split::RetireBridgeWait.add(mem.waited());
+            mem.front()
+        };
         if let Some(front) = front {
             if let Err(e) = front.retire_handing_off(Fence(seq)) {
                 self.refused("a retire", &e);
@@ -745,6 +749,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             return;
         }
         let mut mem = self.mem();
+        Split::RetireBridgeWait.add(mem.waited());
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);
         }

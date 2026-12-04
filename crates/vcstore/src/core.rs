@@ -554,6 +554,10 @@ impl FrameThread {
                         // Memory synchronisations by kind (with work, labels alone), their
                         // time, and the 64 KiB blocks they looked at.
                         tracing::info!("{}", vcs_mem::sync_count::take().line(epoch_sync()));
+                        // Per host queue: from a submission's fence seen passed to its
+                        // labels and fence given to the title, and the passed submissions
+                        // waiting when each retire began.
+                        tracing::info!(queues = %vcs_gpu_back::lander::take_latency(), "landing latency in the last 5 s");
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {
