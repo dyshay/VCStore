@@ -191,7 +191,7 @@ pub struct MemOver<M> {
     mem: Mutex<M>,
     taken: Taken,
     errors: AtomicU64,
-    /// Ranges cut out of its submissions where `mem` maps nothing.
+    /// Ranges cut out of its submissions: where `mem` maps nothing, or the HLE holds.
     cuts: AtomicU64,
     /// The landing totals at the start of the current second, and when it began.
     second: Mutex<(std::time::Instant, vcs_mem::landing::Totals)>,
@@ -205,6 +205,41 @@ static CUTS: AtomicU64 = AtomicU64::new(0);
 static CUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Of them, cut only after `mem` refused the submission (the safety net).
 static NET_CUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Ranges cut out of submissions because the HLE held them ([`Mem::lock`], while it remaps
+/// them), and their bytes, since the last [`take_held_cuts`]. Not in [`take_cuts`].
+static HELD_CUTS: AtomicU64 = AtomicU64::new(0);
+static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Labels left out of submissions because the HLE held their address.
+static HELD_LABELS: AtomicU64 = AtomicU64::new(0);
+/// The longest any cut range's lock had been held at the cut, in microseconds.
+static HELD_MOST_US: AtomicU64 = AtomicU64::new(0);
+
+/// What [`take_held_cuts`] gives: since the last call, for the run's 5-second line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldCuts {
+    /// Ranges cut out of submissions because the HLE held them.
+    pub ranges: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// Labels left out because the HLE held their address (a queue waiting on one would
+    /// show here).
+    pub labels: u64,
+    /// The longest a cut range's lock had been held when it was cut, in microseconds.
+    pub most_held_us: u64,
+}
+
+/// For the run's 5-second line: ranges and labels cut out of submissions because the HLE
+/// held them while it remapped them, since the last call.
+#[must_use]
+pub fn take_held_cuts() -> HeldCuts {
+    HeldCuts {
+        ranges: HELD_CUTS.swap(0, Ordering::Relaxed),
+        bytes: HELD_BYTES.swap(0, Ordering::Relaxed),
+        labels: HELD_LABELS.swap(0, Ordering::Relaxed),
+        most_held_us: HELD_MOST_US.swap(0, Ordering::Relaxed),
+    }
+}
 
 /// For the run's 5-second line: ranges cut out of submissions where `mem` maps nothing,
 /// their bytes, and how many of those `mem` had to refuse first, since the last call.
@@ -288,6 +323,25 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     /// `mem`, for the HLE's calls and for tests.
     pub fn mem(&self) -> MutexGuard<'_, M> {
         lock(&self.mem)
+    }
+
+    /// Counts and says (once per range) a range cut out of submission `seq` because the
+    /// HLE held it, `since` how long.
+    fn held_cut(&self, seq: u64, memory: &MemUse, part: Span, bytes: u64, since: std::time::Duration) {
+        HELD_CUTS.fetch_add(1, Ordering::Relaxed);
+        HELD_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        HELD_MOST_US.fetch_max(u64::try_from(since.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.cuts.fetch_add(1, Ordering::Relaxed);
+        if lock(&self.gaps_said).insert((part.start, part.end)) {
+            tracing::warn!(
+                seq,
+                queue = ?memory.queue,
+                range = format_args!("{:#x}..{:#x}", part.start, part.end),
+                bytes,
+                held_us = since.as_micros(),
+                "a submission named title memory the HLE holds while it remaps it: that range is cut out (said once per range)"
+            );
+        }
     }
 
     /// Calls `mem` refused.
@@ -374,16 +428,47 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 }
             }
         }
+        // What the HLE holds while it remaps it ([`Mem::held`]) is left out too: its bytes
+        // are being swapped, so nothing is read from it or landed in it, labels included.
+        // Its remap marks what was seen there stale, so the next submission naming it reads
+        // the new mapping.
+        for list in [&mut sub.reads, &mut sub.writes, &mut unnamed] {
+            let held: Vec<(Span, std::time::Duration)> =
+                list.iter().flat_map(|&s| mem.held(s).unwrap_or_default()).collect();
+            for (part, since) in held {
+                let bytes = cut_out(list, part);
+                if bytes > 0 {
+                    self.held_cut(seq, memory, part, bytes, since);
+                }
+            }
+        }
+        let before = sub.labels.len();
+        sub.labels.retain(|l| {
+            let span = Span::new(l.at, l.at + u64::from(l.bytes));
+            mem.held(span).is_none_or(|h| h.is_empty())
+        });
+        let left_out = (before - sub.labels.len()) as u64;
+        if left_out > 0 {
+            HELD_LABELS.fetch_add(left_out, Ordering::Relaxed);
+            tracing::warn!(seq, queue = ?memory.queue, left_out, "a submission's labels at title memory the HLE holds while it remaps it: left out");
+        }
         loop {
             let e = match mem.submit_unnamed_writes(&sub, &unnamed) {
                 Ok(()) => break,
                 Err(e) => e,
             };
             // A range `mem` does not map (a view the encoder could not size, at an address
-            // nothing is placed at): cut out of the submission, which is given again. `mem`
-            // checks every range before it changes anything, so the same fence is given
-            // again whole.
-            if let MemError::Unmapped(gap) = e {
+            // nothing is placed at), or one the HLE holds while it remaps it ([`Mem::lock`]):
+            // cut out of the submission, which is given again. `mem` checks every range
+            // before it changes anything, so the same fence is given again whole. (A held
+            // range refused the whole submission, whose other writes then never landed.)
+            let held = matches!(e, MemError::Locked(_));
+            let why = if held {
+                "a submission named title memory the HLE holds while it remaps it: that range is cut out (said once per range)"
+            } else {
+                "a submission named title memory mem does not map: that range is cut out (said once per range)"
+            };
+            if let MemError::Unmapped(gap) | MemError::Locked(gap) = e {
                 // Every range is cut, however many: each try cuts bytes, so it ends. (A
                 // span past `MOST_PIECES` is left whole to here; with a limit of tries a
                 // span over several holes refused its whole submission, whose writes then
@@ -397,10 +482,15 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 }
                 let cut = cut_out(&mut sub.reads, gap) + cut_out(&mut sub.writes, gap) + cut_out(&mut unnamed, gap);
                 if cut > 0 {
-                    CUTS.fetch_add(1, Ordering::Relaxed);
-                    NET_CUTS.fetch_add(1, Ordering::Relaxed);
+                    if held {
+                        HELD_CUTS.fetch_add(1, Ordering::Relaxed);
+                        HELD_BYTES.fetch_add(cut, Ordering::Relaxed);
+                    } else {
+                        CUTS.fetch_add(1, Ordering::Relaxed);
+                        NET_CUTS.fetch_add(1, Ordering::Relaxed);
+                        CUT_BYTES.fetch_add(cut, Ordering::Relaxed);
+                    }
                     self.cuts.fetch_add(1, Ordering::Relaxed);
-                    CUT_BYTES.fetch_add(cut, Ordering::Relaxed);
                     if lock(&self.gaps_said).insert((gap.start, gap.end)) {
                         let labels: Vec<String> = sub.labels.iter().map(|l| format!("{:#x}={:#x}", l.at, l.value)).collect();
                         tracing::warn!(
@@ -409,7 +499,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                             gap = format_args!("{:#x}..{:#x}", gap.start, gap.end),
                             cut,
                             ?labels,
-                            "a submission named title memory mem does not map: that range is cut out (said once per range)"
+                            "{why}"
                         );
                     }
                     continue;
@@ -788,6 +878,101 @@ mod tests {
         bridge.passed(1, &[label], &|_| 0);
         assert_eq!(bridge.mem().word(BASE + 0x8000), 0x4339, "the label landed");
         assert_eq!(bridge.errors(), 0);
+    }
+
+    /// A submission that names a range the HLE holds while it remaps it ([`Mem::lock`])
+    /// loses only that range: its other reads are still staged, and the set label beside
+    /// it lands when it passes. Before, `mem` refused it whole: nothing it read was staged
+    /// and none of its other writes landed.
+    #[test]
+    fn a_held_range_is_cut_and_the_rest_of_its_submission_kept() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let bridge = MemOver::new(mem, taken);
+        let held = Span::new(BASE + 0xc000, BASE + 0xd000);
+        let _lock = bridge.mem().lock(held).unwrap();
+        let label = WriteLabel::set(BASE + 0x8000, Width::W64, 0x5150);
+        let used = MemUse {
+            reads: vec![Span::new(BASE, BASE + 0x100)],
+            writes: vec![Span::new(BASE + 0xc800, BASE + 0xc900)],
+            ..MemUse::default()
+        };
+        let staged = bridge.submit(1, &used, &[label]);
+        assert!(!staged.is_empty(), "its other reads are staged");
+        assert_eq!((bridge.errors(), bridge.cuts()), (0, 1), "cut, not refused");
+        bridge.passed(1, &[label], &|_| 0);
+        assert_eq!(bridge.mem().word(BASE + 0x8000), 0x5150, "the label landed");
+        assert_eq!(bridge.errors(), 0);
+    }
+
+    /// A range cut while the HLE held it to remap it is read from the new mapping by the
+    /// next submission that names it, after the lock ends: the cut leaves nothing of the
+    /// old mapping standing for it.
+    #[test]
+    fn a_range_cut_while_held_is_read_from_its_new_mapping_after() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let bridge = MemOver::new(mem, taken);
+        let held = Span::new(BASE + 0xc000, BASE + 0xd000);
+        let reads = MemUse { reads: vec![held], ..MemUse::default() };
+        let places = |staged: &[Arc<Staging>]| -> Vec<PhysSpan> {
+            staged.iter().flat_map(|s| s.slices().map(|x| x.0).collect::<Vec<_>>()).collect()
+        };
+        assert!(!bridge.submit(1, &reads, &[]).is_empty(), "read once before the lock");
+        bridge.passed(1, &[], &|_| 0);
+        let lock = bridge.mem().lock(held).unwrap();
+        assert!(bridge.submit(2, &reads, &[]).is_empty(), "nothing of it staged while held");
+        bridge.passed(2, &[], &|_| 0);
+        {
+            // The HLE's remap, under its lock: another section behind the same addresses.
+            let mut mem = bridge.mem();
+            mem.unmap(held).unwrap();
+            mem.section_created(2, 0x1000).unwrap();
+            mem.map_view(held, 2, 0, Protection::READ_WRITE).unwrap();
+            mem.set_attrs(held, Attrs { gpu: GpuAccess::ReadWrite, ..Attrs::default() }).unwrap();
+            mem.unlock(lock).unwrap();
+        }
+        let staged = bridge.submit(3, &reads, &[]);
+        let new = PhysSpan::new(vcs_mem::Backing::Section(2), Span::new(0, 0x1000));
+        assert!(places(&staged).contains(&new), "read from the new mapping: {:?}", places(&staged));
+        assert_eq!(bridge.errors(), 0);
+    }
+
+    /// A label at an address the HLE holds is left out (it would land in the swapped
+    /// mapping), and the rest of its submission still goes: its other label lands. Before,
+    /// `mem` refused the whole submission.
+    #[test]
+    fn a_label_in_a_held_range_is_left_out_and_the_rest_kept() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let bridge = MemOver::new(mem, taken);
+        let _lock = bridge.mem().lock(Span::new(BASE + 0xc000, BASE + 0xd000)).unwrap();
+        let inside = WriteLabel::set(BASE + 0xc008, Width::W64, 0x1111);
+        let outside = WriteLabel::set(BASE + 0x8000, Width::W64, 0x2222);
+        let used = MemUse { reads: vec![Span::new(BASE, BASE + 0x100)], ..MemUse::default() };
+        let staged = bridge.submit(1, &used, &[inside, outside]);
+        assert!(!staged.is_empty(), "its reads are staged");
+        bridge.passed(1, &[inside, outside], &|_| 0);
+        assert_eq!(bridge.errors(), 0, "not refused");
+        assert_eq!(bridge.mem().word(BASE + 0x8000), 0x2222, "the other label landed");
+        assert_eq!(bridge.mem().word(BASE + 0xc008), 0, "the held one did not");
+    }
+
+    /// `held` names the locked part of a span as title addresses, only while it is locked.
+    #[test]
+    fn held_names_the_locked_part_of_a_span_until_unlocked() {
+        let (tap, _) = Tap::new(FakeCard::default(), true);
+        let mut mem = mapped(ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), vcs_mem::Config::default()));
+        let all = Span::new(BASE, BASE + 0x1_0000);
+        assert_eq!(mem.held(all), Some(vec![]));
+        let lock = mem.lock(Span::new(BASE + 0xc000, BASE + 0xd000)).unwrap();
+        let parts: Vec<Span> = mem.held(all).unwrap().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(parts, vec![Span::new(BASE + 0xc000, BASE + 0xd000)]);
+        let parts: Vec<Span> = mem.held(Span::new(BASE + 0xc800, BASE + 0xe000)).unwrap().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(parts, vec![Span::new(BASE + 0xc800, BASE + 0xd000)], "cut to the span asked");
+        assert_eq!(mem.held(Span::new(BASE, BASE + 0x100)), Some(vec![]), "outside the lock");
+        mem.unlock(lock).unwrap();
+        assert_eq!(mem.held(all), Some(vec![]));
     }
 
     /// The fake title's bytes behind either `mem`.

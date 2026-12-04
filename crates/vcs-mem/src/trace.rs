@@ -1111,6 +1111,9 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn mapped_run(&self, at: crate::Addr, most: u64) -> Option<Span> {
         self.inner.mapped_run(at, most)
     }
+    fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
+        self.inner.held(span)
+    }
 }
 
 #[cfg(test)]

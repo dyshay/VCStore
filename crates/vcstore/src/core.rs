@@ -617,6 +617,9 @@ impl FrameThread {
                             let [slow_writes, slow_pages, slow_queries] = vcs_mem::win::take_write_counts();
                             // Ranges cut out of submissions where mem maps nothing.
                             let (cut_ranges, cut_bytes, cut_after_refusal) = vcs_gpu_back::mem_bridge::take_cuts();
+                            // Ranges cut out of submissions because the HLE held them
+                            // while it remapped them.
+                            let held = vcs_gpu_back::mem_bridge::take_held_cuts();
                             // Staging and landing buffers taken from those kept, and new.
                             let (buffers_reused, buffers_fresh) = vcs_mem::card::buffer_counts();
                             tracing::info!(
@@ -640,6 +643,10 @@ impl FrameThread {
                                 cut_ranges,
                                 cut_bytes,
                                 cut_after_refusal,
+                                held_cut_ranges = held.ranges,
+                                held_cut_bytes = held.bytes,
+                                held_labels_left_out = held.labels,
+                                held_most_us = held.most_held_us,
                                 buffers_reused,
                                 buffers_fresh,
                                 "card: title memory mapped"

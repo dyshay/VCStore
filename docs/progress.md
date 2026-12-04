@@ -294,6 +294,24 @@ most). In a 420 s boot reaching the world (run `20261203-215726`, mesh dispatche
 - Allocator callback (0x48): 11,308 calls, 11 sets of (function, context) from two
   functions; the host never calls them.
 
+### Ranges the HLE holds while it remaps them (2026-12-04, #207)
+
+A submission naming title memory the HLE held while it remapped it ([`Mem::lock`]) was
+refused whole: nothing it read was staged, and its other writes and labels never landed.
+The held parts are now cut out before `mem` takes the submission (`Mem::held` names
+them), and its labels there are left out; the remap marks what was seen there stale, so
+the next submission reads the new mapping. Boots on the RTX 3090 Ti / i9-12900KS on main
+`bdd6d57`, 420 s, `VCSTORE_MESH_INDIRECT=1`, A pressed every 20 s, all reaching the
+world:
+
+| Run | Refused | Cut (ranges, bytes) | Labels left out | Longest held at a cut | fps (avg / 1 % / 0.1 %) |
+|---|---|---|---|---|---|
+| `20261204-070950` (before, `0b39339`) | 9 | - | - | - | 3.0 / 0.1 / 0.1 |
+| `20261204-080032` (before) | 6 | - | - | - | 3.2 / 0.2 / 0.1 |
+| `20261204-083817` (after) | 0 | 16, 1 MiB | 0 | 109 ms | 3.3 / 0.2 / 0.1 |
+
+No error line in the run after (6 and 10 before).
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

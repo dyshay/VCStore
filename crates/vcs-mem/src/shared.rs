@@ -529,6 +529,9 @@ impl Mem for SharedHandle {
     fn mapped_run(&self, at: crate::Addr, most: u64) -> Option<Span> {
         self.0.with(|m| m.mapped_run(at, most))
     }
+    fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
+        self.0.with(|m| m.held(span))
+    }
 }
 
 #[cfg(test)]

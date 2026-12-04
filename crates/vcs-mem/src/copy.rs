@@ -86,7 +86,8 @@ pub struct AlwaysCopy<T, C> {
     /// Submissions past `passed` that finished on their own queue
     /// ([`Mem::retire_one`]).
     passed_alone: BTreeSet<Fence>,
-    locks: HashMap<u64, Vec<PhysSpan>>,
+    /// Ranges the HLE holds, by lock, with when each was taken.
+    locks: HashMap<u64, (std::time::Instant, Vec<PhysSpan>)>,
     next_lock: u64,
     kernel: HashMap<u64, Span>,
     next_kernel: u64,
@@ -186,7 +187,7 @@ impl<T: TitleMemory, C: CardMemory> AlwaysCopy<T, C> {
     }
 
     fn locked(&self, phys: PhysSpan) -> bool {
-        self.locks.values().flatten().any(|l| l.overlaps(phys))
+        self.locks.values().flat_map(|(_, l)| l).any(|l| l.overlaps(phys))
     }
 
     /// Copies the parts of `phys` (reached at `va`) that no GPU write in flight covers.
@@ -364,6 +365,26 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
 
     fn mapped_run(&self, at: Addr, most: u64) -> Option<Span> {
         Some(self.space.mapped_run(at, most))
+    }
+
+    fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
+        let mut parts = Vec::new();
+        if self.locks.is_empty() {
+            return Some(parts);
+        }
+        for (va, phys) in self.space.mapped(span) {
+            for (since, locked) in self.locks.values() {
+                for l in locked.iter().filter(|l| l.backing == phys.backing) {
+                    let (start, end) = (l.span.start.max(phys.span.start), l.span.end.min(phys.span.end));
+                    if start < end {
+                        let at = va.start + (start - phys.span.start);
+                        parts.push((Span::new(at, at + (end - start)), since.elapsed()));
+                    }
+                }
+            }
+        }
+        parts.sort_by_key(|&(s, _)| (s.start, s.end));
+        Some(parts)
     }
 
     fn reserve(&mut self, span: Span) -> Result<(), MemError> {
@@ -548,7 +569,7 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
             .map(|(_, p)| p)
             .collect();
         self.next_lock += 1;
-        self.locks.insert(self.next_lock, phys);
+        self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
         Ok(LockId(self.next_lock))
     }
 
