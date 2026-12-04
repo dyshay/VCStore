@@ -37,7 +37,9 @@ const PARAMETER_TABLE: u32 = 0;
 const APPEND: u32 = u32::MAX;
 
 fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        d.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 /// The root-signature part of `blob`: in a container (`DXBC` magic, a 16-byte digest, a
@@ -91,7 +93,12 @@ pub fn view_ranges(blob: &[u8]) -> Option<Vec<ViewRange>> {
             let first = if offset == APPEND { next } else { offset };
             next = first.saturating_add(count);
             if matches!(kind, RANGE_SRV | RANGE_UAV) && count != 0 {
-                out.push(ViewRange { slot, first, count: count.min(MOST_ENTRIES), write: kind == RANGE_UAV });
+                out.push(ViewRange {
+                    slot,
+                    first,
+                    count: count.min(MOST_ENTRIES),
+                    write: kind == RANGE_UAV,
+                });
             }
         }
     }
@@ -114,25 +121,22 @@ pub(crate) mod tests {
         d.resize(params_at + 3 * params.len(), 0);
         for (slot, p) in params.iter().enumerate() {
             let at = params_at + 3 * slot;
-            match p {
-                Some(ranges) => {
-                    d[at] = PARAMETER_TABLE;
-                    d[at + 2] = (d.len() * 4) as u32;
-                    let ranges_at = d.len() + 2;
-                    d.extend([ranges.len() as u32, (ranges_at * 4) as u32]);
-                    for &(kind, count, offset) in *ranges {
-                        d.extend([kind, count, 0, 0]);
-                        if range_bytes == 24 {
-                            d.push(0);
-                        }
-                        d.push(offset);
+            if let Some(ranges) = p {
+                d[at] = PARAMETER_TABLE;
+                d[at + 2] = (d.len() * 4) as u32;
+                let ranges_at = d.len() + 2;
+                d.extend([ranges.len() as u32, (ranges_at * 4) as u32]);
+                for &(kind, count, offset) in *ranges {
+                    d.extend([kind, count, 0, 0]);
+                    if range_bytes == 24 {
+                        d.push(0);
                     }
+                    d.push(offset);
                 }
-                None => {
-                    d[at] = 1;
-                    d[at + 2] = (d.len() * 4) as u32;
-                    d.extend([0, 0, 1]);
-                }
+            } else {
+                d[at] = 1;
+                d[at + 2] = (d.len() * 4) as u32;
+                d.extend([0, 0, 1]);
             }
         }
         d.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -160,11 +164,21 @@ pub(crate) mod tests {
     }
 
     fn srv(slot: u32, first: u32, count: u32) -> ViewRange {
-        ViewRange { slot, first, count, write: false }
+        ViewRange {
+            slot,
+            first,
+            count,
+            write: false,
+        }
     }
 
     fn uav(slot: u32, first: u32, count: u32) -> ViewRange {
-        ViewRange { slot, first, count, write: true }
+        ViewRange {
+            slot,
+            first,
+            count,
+            write: true,
+        }
     }
 
     #[test]
@@ -173,14 +187,28 @@ pub(crate) mod tests {
             2,
             &[
                 None,
-                Some(&[(RANGE_SRV, 4, 0), (RANGE_UAV, 2, APPEND), (2, 1, 10), (RANGE_UAV, 1, APPEND)]),
+                Some(&[
+                    (RANGE_SRV, 4, 0),
+                    (RANGE_UAV, 2, APPEND),
+                    (2, 1, 10),
+                    (RANGE_UAV, 1, APPEND),
+                ]),
                 Some(&[(3, 8, 0)]),
                 Some(&[(RANGE_UAV, u32::MAX, 3)]),
             ],
         );
-        let want = vec![srv(1, 0, 4), uav(1, 4, 2), uav(1, 11, 1), uav(3, 3, MOST_ENTRIES)];
+        let want = vec![
+            srv(1, 0, 4),
+            uav(1, 4, 2),
+            uav(1, 11, 1),
+            uav(3, 3, MOST_ENTRIES),
+        ];
         assert_eq!(view_ranges(&blob), Some(want.clone()));
-        assert_eq!(view_ranges(&container(&blob)), Some(want), "in a shader container");
+        assert_eq!(
+            view_ranges(&container(&blob)),
+            Some(want),
+            "in a shader container"
+        );
     }
 
     #[test]
@@ -191,7 +219,10 @@ pub(crate) mod tests {
 
     #[test]
     fn tables_of_constants_and_samplers_and_damaged_blobs_give_none() {
-        assert_eq!(view_ranges(&rts0(2, &[Some(&[(2, 4, 0), (3, 1, 0)]), None])), Some(Vec::new()));
+        assert_eq!(
+            view_ranges(&rts0(2, &[Some(&[(2, 4, 0), (3, 1, 0)]), None])),
+            Some(Vec::new())
+        );
         let mut blob = rts0(2, &[Some(&[(RANGE_UAV, 1, 0)])]);
         blob.truncate(blob.len() - 4);
         assert_eq!(view_ranges(&blob), None, "cut short");
