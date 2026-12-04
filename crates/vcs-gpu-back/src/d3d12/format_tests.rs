@@ -251,7 +251,7 @@ fn device_draws_into_a_target_in_a_format_the_card_may_refuse_and_samples_it() {
     unsafe { rec.list.CopyBufferRegion(&back, 0, &out, 0, 16) };
     run(&host, q, rec);
     let bytes = map(&back, 16);
-    let c: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let c: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let want = [1.0, 0.5, 0.0, 1.0];
     for (got, want) in c.iter().zip(want) {
         assert!((got - want).abs() <= 1.0 / 31.0 + 1e-3, "read {c:?}, drew {want:?}");
