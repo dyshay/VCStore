@@ -36,7 +36,7 @@ use super::D3d12Maker;
 use crate::decode::{Sampler, View};
 use crate::formats::{dxgi, uav_format};
 use crate::host::{MakeError, Usage};
-use crate::views::{HostDim, HostResource, HostSampler, HostView, SamplerCaps, approximations, host_sampler, host_view};
+use crate::views::{HostDim, HostResource, HostSampler, HostView, SamplerCaps, approximations, companion_view, host_sampler, host_view};
 
 /// What the resource side answers for a view's address: the host resource that holds
 /// it. The address may lie inside the resource (buffers, stencil planes).
@@ -106,6 +106,14 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             .ok_or(MakeError("no host resource holds the address"))
             .and_then(|(resource, info)| Ok((resource, host_view(view, usage, &info)?)));
         let (resource, h) = made.inspect_err(|e| note_unmade(e.0, address))?;
+        // Unordered access to a depth buffer's plane: its companion's
+        // ([`crate::views::companion_view`]).
+        if h.usage == Usage::Uav
+            && let Some(c) = companion(&resource, h.plane)
+        {
+            COMPANION_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return checked_view(device, &c, &companion_view(&h), at);
+        }
         checked_view(device, &resource, &h, at)
     }
 
@@ -435,6 +443,40 @@ pub fn uav_desc(h: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// The private data a host resource made castable to every format of its size carries
 /// (`vcs-gpu-back`'s copies of the title's textures): [`check`] then allows those formats.
 pub const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x7c5a_1e2b_93d4_4f0e_a6b1_0d3c_5e7f_9a21);
+
+/// The private data a host depth buffer written through unordered access carries: the
+/// colour textures standing for its depth plane and its stencil plane in such writes
+/// (`vcs-gpu-back`'s companions; [`companion`]).
+pub const COMPANION_DEPTH: windows::core::GUID = windows::core::GUID::from_u128(0x3e1f_6a42_0c9b_4d7e_9a55_21b8_c4d0_7f13);
+/// See [`COMPANION_DEPTH`].
+pub const COMPANION_STENCIL: windows::core::GUID = windows::core::GUID::from_u128(0x3e1f_6a42_0c9b_4d7e_9a55_21b8_c4d0_7f14);
+
+/// The companion of plane `plane` of `resource` (a depth buffer the title also writes
+/// through unordered access), if it has one.
+#[must_use]
+pub fn companion(resource: &ID3D12Resource, plane: u32) -> Option<ID3D12Resource> {
+    let guid = if plane == 0 { COMPANION_DEPTH } else { COMPANION_STENCIL };
+    let mut size = size_of::<usize>() as u32;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a query of the caller's resource into a pointer-sized local; the data, when
+    // set, is an interface pointer the runtime added a reference to for us.
+    let got = unsafe { resource.GetPrivateData(&raw const guid, &raw mut size, Some((&raw mut raw).cast())) };
+    if got.is_err() || raw.is_null() || size != size_of::<usize>() as u32 {
+        return None;
+    }
+    // SAFETY: an interface pointer set with `SetPrivateDataInterface`, whose reference the
+    // query gave us: owned from here.
+    let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+    unknown.cast().ok()
+}
+
+/// Unordered-access views made on a depth buffer's companion so far.
+static COMPANION_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unordered-access views made on depth buffers' companions so far ([`companion`]).
+pub fn companion_views() -> u64 {
+    COMPANION_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// What [`crate::check`] needs of `resource`.
 #[must_use]

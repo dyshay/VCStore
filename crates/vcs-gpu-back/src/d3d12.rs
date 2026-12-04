@@ -251,6 +251,11 @@ pub struct D3d12Host {
     unknown_barriers: std::sync::atomic::AtomicU64,
     /// Why ([`unknown::Unknown`]).
     unknown: Mutex<unknown::Unknown>,
+    /// The companions of depth buffers the title writes through unordered access, by
+    /// title resource ([`crate::companion`]).
+    companions: RwLock<HashMap<ResourceId, companions::Companions>>,
+    /// What they did.
+    companion_counters: Mutex<crate::companion::CompanionCounters>,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
@@ -399,6 +404,8 @@ impl D3d12Host {
             debug_seen: Mutex::new(std::collections::HashSet::new()),
             unknown_barriers: std::sync::atomic::AtomicU64::new(0),
             unknown: Mutex::new(unknown::Unknown::default()),
+            companions: RwLock::new(HashMap::new()),
+            companion_counters: Mutex::new(crate::companion::CompanionCounters::default()),
         })
     }
 
@@ -824,10 +831,38 @@ impl D3d12Host {
         Ok(u)
     }
 
-    fn legacy_barriers(&self, list: &ID3D12GraphicsCommandList, barriers: &[HostBarrier]) {
+    fn record_barriers(&self, rec: &D3d12Rec, items: &[(HostBarrier, Option<ID3D12Resource>)]) {
+        if items.is_empty() {
+            return;
+        }
+        match (&rec.list7, self.model) {
+            (Some(l7), BarrierModel::Enhanced) => self.enhanced_barriers(l7, items),
+            (None, BarrierModel::Enhanced) => {
+                tracing::error!("an enhanced host whose list has no Barrier: barriers dropped");
+            }
+            (_, BarrierModel::Legacy) => self.legacy_barriers(&rec.list, items),
+        }
+    }
+
+    /// What the companions of depth buffers written through unordered access did
+    /// ([`crate::companion`]), for the run's line.
+    #[must_use]
+    pub fn companion_counters(&self) -> crate::companion::CompanionCounters {
+        let mut c = *lock(&self.companion_counters);
+        c.inside = read(&self.companions).values().filter(|c| c.inside).count() as u64;
+        c
+    }
+
+    /// The host resource a barrier names: `over` (a companion) when given, else the title
+    /// resource's copy.
+    fn barrier_resource(&self, resource: ResourceId, over: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        over.cloned().or_else(|| self.resource(resource))
+    }
+
+    fn legacy_barriers(&self, list: &ID3D12GraphicsCommandList, barriers: &[(HostBarrier, Option<ID3D12Resource>)]) {
         let mut out = Vec::with_capacity(barriers.len());
         let mut held = Vec::new();
-        for b in barriers {
+        for (b, over) in barriers {
             match *b {
                 HostBarrier::Transition {
                     resource,
@@ -835,7 +870,7 @@ impl D3d12Host {
                     before,
                     after,
                 } => {
-                    let Some(res) = self.resource(resource) else {
+                    let Some(res) = self.barrier_resource(resource, over.as_ref()) else {
                         self.unknown_barrier(resource);
                         continue;
                     };
@@ -873,12 +908,12 @@ impl D3d12Host {
         drop(held);
     }
 
-    fn enhanced_barriers(&self, list7: &ID3D12GraphicsCommandList7, barriers: &[HostBarrier]) {
+    fn enhanced_barriers(&self, list7: &ID3D12GraphicsCommandList7, barriers: &[(HostBarrier, Option<ID3D12Resource>)]) {
         let mut textures = Vec::new();
         let mut buffers = Vec::new();
         let mut globals = Vec::new();
         let mut held = Vec::new();
-        for b in barriers {
+        for (b, over) in barriers {
             match *b {
                 HostBarrier::Texture {
                     resource,
@@ -890,7 +925,7 @@ impl D3d12Host {
                     layout_before,
                     layout_after,
                 } => {
-                    let Some(res) = self.resource(resource) else {
+                    let Some(res) = self.barrier_resource(resource, over.as_ref()) else {
                         self.unknown_barrier(resource);
                         continue;
                     };
@@ -1276,13 +1311,72 @@ impl Host for D3d12Host {
     }
 
     fn barriers(&self, rec: &mut D3d12Rec, barriers: &[HostBarrier]) {
-        match (&rec.list7, self.model) {
-            (Some(l7), BarrierModel::Enhanced) => self.enhanced_barriers(l7, barriers),
-            (None, BarrierModel::Enhanced) => {
-                tracing::error!("an enhanced host whose list has no Barrier: barriers dropped");
-            }
-            (_, BarrierModel::Legacy) => self.legacy_barriers(&rec.list, barriers),
+        let with_companions = !read(&self.companions).is_empty();
+        if !with_companions {
+            let items: Vec<(HostBarrier, Option<ID3D12Resource>)> = barriers.iter().map(|b| (*b, None)).collect();
+            self.record_barriers(rec, &items);
+            return;
         }
+        // A depth buffer with companions entering or leaving unordered access: its steps
+        // ([`crate::companion::plan`]) in place of its barrier, in order with the others.
+        let mut items: Vec<(HostBarrier, Option<ID3D12Resource>)> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let resource = match *b {
+                HostBarrier::Transition { resource, .. } | HostBarrier::Texture { resource, .. } => Some(resource),
+                _ => None,
+            };
+            let found = resource.and_then(|r| read(&self.companions).get(&r).map(|c| (r, c.shape, c.planes.clone())));
+            let Some((resource, shape, planes)) = found else {
+                items.push((*b, None));
+                continue;
+            };
+            let Some(steps) = crate::companion::plan(b, &shape) else {
+                items.push((*b, None));
+                continue;
+            };
+            let Some(depth) = self.resource(resource) else {
+                self.unknown_barrier(resource);
+                continue;
+            };
+            let mut copied = false;
+            for step in steps {
+                match step {
+                    crate::companion::Step::Barrier(crate::companion::Side::Depth, hb) => items.push((hb, None)),
+                    crate::companion::Step::Barrier(crate::companion::Side::Companion(p), hb) => {
+                        if let Some(c) = &planes[p as usize] {
+                            items.push((hb, Some(c.clone())));
+                        }
+                    }
+                    crate::companion::Step::Copy { plane, depth: dsub, companion, into_companion } => {
+                        let Some(c) = &planes[plane as usize] else { continue };
+                        self.record_barriers(rec, &items);
+                        items.clear();
+                        companions::copy(&rec.list, &depth, dsub, c, companion, into_companion);
+                        lock(&self.companion_counters).copies += 1;
+                        copied = true;
+                    }
+                }
+            }
+            if copied {
+                let into = matches!(
+                    *b,
+                    HostBarrier::Transition { after, .. } if after.0 & crate::barrier::Legacy::UNORDERED_ACCESS.0 != 0
+                ) || matches!(*b, HostBarrier::Texture { layout_after: Layout::UnorderedAccess, .. });
+                let k = rec.kind as usize;
+                {
+                    let mut counters = lock(&self.companion_counters);
+                    if into {
+                        counters.enters[k] += 1;
+                    } else {
+                        counters.leaves[k] += 1;
+                    }
+                }
+                if let Some(c) = write(&self.companions).get_mut(&resource) {
+                    c.inside = into;
+                }
+            }
+        }
+        self.record_barriers(rec, &items);
     }
 
     fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>, from: u64) -> Result<Option<u64>, HostError> {
@@ -2376,10 +2470,21 @@ impl crate::resources::TitleResources for D3d12Host {
         }
         let r = title_texture(&self.device, desc).inspect_err(|_| lock(&self.unknown).refused(id))?;
         self.register(id, &r, ResKind::Texture);
+        if let Some(c) = companions::make(&self.device, self.model, &r, desc, &mut lock(&self.companion_counters)) {
+            write(&self.companions).insert(id, c);
+        }
         Ok(())
     }
 
+    fn companion_planes(&self, id: ResourceId) -> [bool; 2] {
+        read(&self.companions).get(&id).map_or([false; 2], |c| c.shape.has)
+    }
+
     fn released(&self, id: ResourceId) {
+        // Its companions live as long as its copy (the copy holds them).
+        if write(&self.companions).remove(&id).is_some_and(|c| c.inside) {
+            lock(&self.companion_counters).released_inside += 1;
+        }
         lock(&self.unknown).released(id);
         self.read_only.forget(id);
         let Some((r, _)) = write(&self.resources).remove(&id) else {
@@ -2660,10 +2765,11 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
     Ok(device)
 }
 
+#[cfg(test)]
+mod companion_tests;
+mod companions;
 pub mod fill;
 pub mod texcopy;
-#[cfg(test)]
-mod format_tests;
 #[cfg(test)]
 mod tests;
 mod timing;
