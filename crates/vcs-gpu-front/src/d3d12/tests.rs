@@ -392,7 +392,7 @@ fn copies_into_a_texture_the_card_only_reads_land_in_its_title_memory() {
     use vcs_gpu_back::d3d12::texcopy::Rows;
     use vcs_gpu_back::{TitleResourceDesc, TitleResources};
     let Some((device, _one)) = device() else { return };
-    // The landing is behind `VCSTORE_TEXCOPY_LAND` while it is measured.
+    // Both copies land, the partial ones too (`VCSTORE_TEXCOPY_LAND=1`).
     super::texcopy::LAND_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
     let rig = Rig::new(device.clone());
     let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");

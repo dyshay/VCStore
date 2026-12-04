@@ -241,6 +241,16 @@ format pair`). An opening boot with the landing on crashed in loading (run
 `20261204-034220`) where main at the same base ran 300 s (0.43 fps), so the landing is
 behind `VCSTORE_TEXCOPY_LAND` (off) while it is measured; its first 64 landings are logged.
 
+Splitting it (2026-12-04, opening boots of 300 s on the RTX 4090): declaring the copied bytes
+without the pass, and the pass without declaring them, each ran 300 s; landing both
+crashed. Declaring only the copied mip instead of the whole chain, and leaving out the
+mip tail, still crashed. Landing only into linear textures ran 300 s, only into tiled ones
+crashed; landing only the first 120 copies ran 300 s. Landing only copies of whole
+subresources ran 300 s (0.4 fps as main): the crash needs copies of part of a
+subresource, pages of 66 x 66 blocks copied into 5808 x 5808 single-mip BC1 textures
+(placed back to back, the console's default 4 KiB standard swizzle). So by default only
+whole subresources land; why the pages crash the title is still open.
+
 ### Methods we don't answer, and those we answer quietly (2026-12-03, #173)
 
 The end-of-run report gives each method's first and last call, and lists the methods

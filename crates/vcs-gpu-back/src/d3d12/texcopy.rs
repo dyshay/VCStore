@@ -103,6 +103,8 @@ pub struct Landing {
     pub mip: u32,
     pub slice: u32,
     pub mips: u32,
+    /// The copy covers its whole subresource.
+    pub whole: bool,
 }
 
 /// Where a copy's elements are, in linear rows (`src` of the kernel).
@@ -208,13 +210,30 @@ pub fn landing(address: u64, texture: &Texture, sub: u32, at: [u32; 3], elements
         }
         _ => {}
     }
-    let span = if three_d {
-        Span::at(address, layout.size)
-    } else {
-        Span::at(address + u64::from(slice) * layout.slice_size, layout.slice_size)
+    let (at_mip, len) = mip_range(layout, mip, slice).ok_or("a mip past the layout")?;
+    let span = Span::at(address + at_mip, len).ok_or("a texture past the address space")?;
+    Ok(Landing { words, address, span, elements: count, mip, slice, mips, whole: origin == [0; 3] && region == size })
+}
+
+/// The bytes of mip `mip` of array slice `slice` in a layout, from the texture's first
+/// byte: where its first block (or row) starts, and its whole blocks (rows), or its tail
+/// block. A 3D texture's mips are not cut out: all of it.
+#[must_use]
+pub fn mip_range(layout: &vcs_formats::texture::Layout, mip: u32, slice: u32) -> Option<(u64, u64)> {
+    let m = layout.mips.get(mip as usize)?;
+    if layout.desc.dimension == Dimension::Tex3d {
+        return Some((0, layout.size));
     }
-    .ok_or("a texture past the address space")?;
-    Ok(Landing { words, address, span, elements: count, mip, slice, mips })
+    let base = u64::from(slice) * layout.slice_size + m.offset;
+    let len = if layout.desc.swizzle == Swizzle::LINEAR {
+        u64::from(m.pitch) * u64::from(m.rows.max(m.height)) * u64::from(layout.desc.element_bytes)
+    } else if m.tail.is_some() {
+        layout.alignment
+    } else {
+        let (bw, bh) = (layout.block[0].max(1), layout.block[1].max(1));
+        (u64::from(m.pitch.div_ceil(bw)) * u64::from(m.rows.max(m.height).div_ceil(bh))) * layout.alignment
+    };
+    Some((base, len))
 }
 
 /// The byte offset from the texture's first byte the kernel writes element (`col`,
@@ -422,12 +441,13 @@ mod tests {
                     let rows = Rows { offset: 0, row_pitch: m.width * 16, depth_pitch: m.width * m.height * 16 };
                     let got = landing(0x1_0000, &t, sub, [0; 3], [m.width, m.height, depth], rows).unwrap_or_else(|e| panic!("{swizzle:?} {format}: {e}"));
                     assert_eq!(got.elements, m.width * m.height * depth);
+                    assert!(got.span.end <= 0x1_0000 + l.size, "{swizzle:?} mip {mip}: the declared write stays in the texture");
                     for z in 0..depth {
                         for y in 0..m.height {
                             for x in 0..m.width {
                                 let want = l.offset(mip, x, y, if three_d { z } else { slice }).expect("inside");
                                 assert_eq!(tiled_offset(&got.words, x, y, z), want, "{swizzle:?} format {format} mip {mip} slice {slice} ({x}, {y}, {z})");
-                                assert!(got.span.contains(Span::new(0x1_0000 + want, 0x1_0000 + want + 1)), "{swizzle:?}: the declared write holds it");
+                                assert!(got.span.contains(Span::new(0x1_0000 + want, 0x1_0000 + want + 1)), "{swizzle:?} mip {mip}: the declared write holds it");
                             }
                         }
                     }

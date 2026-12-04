@@ -292,6 +292,15 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<ResourceId, Entry>,
+    /// Copies a texture-region copy landed in (`super::texcopy`): each mip's hash at their
+    /// last fill, and the mips landed since ([`ReadOnly::landed`]).
+    landed: HashMap<ResourceId, (Vec<u64>, Vec<u32>)>,
+    /// Fills of those said in the log so far.
+    landed_said: u32,
+    /// When a copy last landed in each texture, and its title span then.
+    landed_at: HashMap<ResourceId, (Instant, u64, u64)>,
+    /// Releases of landed textures said in the log so far.
+    released_said: u32,
     /// The copies whose last fill was all zero, by their place in `order` (`Entry::seq`):
     /// the probes go over these, not over every copy.
     zeros: std::collections::BTreeSet<(u64, ResourceId)>,
@@ -649,7 +658,18 @@ impl ReadOnly {
 
     /// The title released `id`.
     pub fn forget(&self, id: ResourceId) {
-        lock_for_title(&self.0).remove(id);
+        let mut st = lock_for_title(&self.0);
+        // A texture a copy landed in, released by the title: said (the first 64), with the
+        // time since the last landing, so a texture whose memory the title reuses at once
+        // shows.
+        if let Some((at, lo, hi)) = st.landed_at.remove(&id)
+            && st.released_said < 64
+        {
+            st.released_said += 1;
+            tracing::info!(id = id.0, ms = at.elapsed().as_millis() as u64, span = format_args!("{lo:#x}..{hi:#x}"), "a texture a copy landed in released by the title");
+        }
+        st.landed.remove(&id);
+        st.remove(id);
     }
 
     /// The host released view copy `id` (`super::views`).
@@ -690,6 +710,35 @@ impl ReadOnly {
             e.on_card = true;
         }
         st.hot.remove(&id);
+    }
+
+    /// The other textures the card only reads whose title bytes `span` reaches (their
+    /// numbers, at most 64).
+    #[must_use]
+    pub fn overlapping(&self, id: ResourceId, span: vcs_mem::Span) -> Vec<u32> {
+        let st = lock(&self.0);
+        st.entries
+            .iter()
+            .filter(|&(&other, e)| {
+                let bytes = e.layout.as_ref().map_or(e.bytes, |t| t.size);
+                other != id && e.desc.address < span.end && span.start < e.desc.address.saturating_add(bytes.max(1))
+            })
+            .map(|(other, _)| other.0)
+            .take(64)
+            .collect()
+    }
+
+    /// A texture-region copy landed mip `mip` of copy `id` in title memory: its next fills
+    /// compare each mip with the last ([`compare_landed`]).
+    pub fn landed(&self, id: ResourceId, mip: u32) {
+        let mut st = lock(&self.0);
+        let e = st.landed.entry(id).or_default();
+        if !e.1.contains(&mip) {
+            e.1.push(mip);
+        }
+        if let Some((lo, len)) = st.entries.get(&id).map(|e| (e.desc.address, e.layout.as_ref().map_or(e.bytes, |t| t.size))) {
+            st.landed_at.insert(id, (Instant::now(), lo, lo.saturating_add(len)));
+        }
     }
 
     /// For a texture the card only reads: its title address and its console layout (worked
@@ -844,6 +893,7 @@ impl ReadOnly {
             // is filled by the next frame, not at the worker's next pass (until then the
             // card sampled zeros: a video's first frames were green).
             let zero = all_zero(&bytes);
+            compare_landed(&mut st, id, &t, &bytes);
             give_buffer(&mut st.pool, bytes);
             match recorded {
                 Ok(staged) => {
@@ -888,6 +938,46 @@ impl ReadOnly {
                 u.2 = value;
             }
         }
+    }
+}
+
+/// Fills of copies landed in said in the log ([`compare_landed`]).
+const LANDED_SAID: u32 = 64;
+
+/// Copy `id` is filled from `bytes` (laid out as `t`): if a texture-region copy landed in
+/// it, each mip's hash is compared with its last fill's, and the first [`LANDED_SAID`]
+/// fills say which mips changed and which were landed since (a mip that changed but was
+/// not landed was written by someone else: the title, or a landing past its mip).
+fn compare_landed(st: &mut State, id: ResourceId, t: &Texture, bytes: &[u8]) {
+    // With partial copies landing too (`VCSTORE_TEXCOPY_LAND=1`, while their crash is
+    // investigated), every fill keeps its mips' hashes, so a texture's first fill after a
+    // landing has one to compare with; by default only textures landed in do, from their
+    // first fill after it.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !st.landed.contains_key(&id) && !*ON.get_or_init(|| std::env::var_os("VCSTORE_TEXCOPY_LAND").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let (before, landed) = st.landed.entry(id).or_default();
+    let layout = &t.planes[0].layout;
+    let slices = if layout.desc.dimension == Dimension::Tex3d { 1 } else { layout.slices };
+    let mut now = Vec::new();
+    for slice in 0..slices {
+        for mip in 0..layout.mips.len() as u32 {
+            let d = super::texcopy::mip_range(layout, mip, slice)
+                .and_then(|(at, len)| bytes.get(usize::try_from(at).ok()?..usize::try_from(at + len).ok()?.min(bytes.len())))
+                .map_or(0, digest);
+            now.push(d);
+        }
+    }
+    let changed: Vec<usize> = now.iter().enumerate().filter(|&(i, d)| before.get(i).is_some_and(|b| b != d)).map(|(i, _)| i).collect();
+    let mips = layout.mips.len();
+    let landed_now = std::mem::take(landed);
+    let first = before.is_empty();
+    *before = now;
+    if !first && !landed_now.is_empty() && st.landed_said < LANDED_SAID {
+        st.landed_said += 1;
+        let foreign: Vec<usize> = changed.iter().copied().filter(|&i| !landed_now.contains(&((i % mips) as u32))).collect();
+        tracing::info!(id = id.0, mips, ?changed, landed = ?landed_now, ?foreign, "a landed texture filled again: the mips that changed in title memory since its last fill (index: slice * mips + mip)");
     }
 }
 
