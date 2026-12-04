@@ -273,6 +273,21 @@ pub fn element(format: u32) -> Option<(u32, u32)> {
     vcs_formats::texture::format(format).filter(|f| !f.stencil).map(|f| (f.bytes, f.block))
 }
 
+/// Bytes, texels per side and copy format of an element of `format` at subresource `sub`
+/// of the texture `d` describes: as [`element`], and also a 32-bit depth plane (of a
+/// depth-only texture, or plane 0 of a depth-stencil one), which D3D12 copies as 32-bit
+/// typeless rows. Host depth textures are 32-bit typeless themselves.
+fn copy_element(d: &D3D12_RESOURCE_DESC, format: u32, sub: u32) -> Option<(u32, u32, u32)> {
+    let depth_stencil = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0;
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
+    let depth_plane = sub < u32::from(d.MipLevels.max(1)) * slices;
+    match format {
+        39 if depth_plane => Some((4, 1, 39)),
+        19 | 20 | 40 if depth_stencil && depth_plane => Some((4, 1, 39)),
+        _ => element(format).map(|(n, b)| (n, b, format)),
+    }
+}
+
 /// The two copies through a buffer that make `CopyTextureRegion(dst, at, src, area)`
 /// between two textures whose formats have elements of one size, element for element:
 /// the region in whole source elements (it may end at the edge of its mip), landing on
@@ -282,7 +297,7 @@ pub fn element(format: u32) -> Option<(u32, u32)> {
 /// # Errors
 /// Why it cannot be made so.
 pub fn through(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area: Option<&D3D12_BOX>) -> Result<Through, &'static str> {
-    let (CopySide::Texture(dd, _), CopySide::Texture(sd, _)) = (dst, src) else {
+    let (CopySide::Texture(dd, dsub), CopySide::Texture(sd, ssub)) = (dst, src) else {
         return Err("a texture-region copy through a buffer between a texture and a footprint");
     };
     if dd.SampleDesc.Count > 1 || sd.SampleDesc.Count > 1 {
@@ -290,7 +305,8 @@ pub fn through(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area: Option<
     }
     let (df, dsize) = dst.extent()?;
     let (sf, ssize) = src.extent()?;
-    let ((dn, db), (sn, sb)) = (element(df).ok_or("a texture-region copy of a format with no layout")?, element(sf).ok_or("a texture-region copy of a format with no layout")?);
+    let no_layout = "a texture-region copy of a format with no layout";
+    let ((dn, db, df), (sn, sb, sf)) = (copy_element(dd, df, dsub).ok_or(no_layout)?, copy_element(sd, sf, ssub).ok_or(no_layout)?);
     if dn != sn {
         return Err("a texture-region copy between formats of other element sizes");
     }
@@ -319,6 +335,11 @@ pub fn through(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area: Option<
         if at[i].checked_add(len).is_none_or(|end| end > room) {
             return Err("a texture-region copy to past its destination");
         }
+    }
+    // D3D12 copies a depth-stencil texture's subresource whole.
+    let depth_stencil = |d: &D3D12_RESOURCE_DESC| (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0;
+    if (depth_stencil(dd) || depth_stencil(sd)) && (lo != [0; 3] || hi != ssize || at != [0; 3] || ssize != dsize) {
+        return Err("a texture-region copy of part of a depth-stencil subresource");
     }
     let row_pitch = (elements[0] * dn).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     let bytes = u64::from(row_pitch) * u64::from(elements[1]) * u64::from(elements[2]);
@@ -479,6 +500,24 @@ mod tests {
         // Depth is not taken.
         let (depth, plain) = (desc(40, 8, 8), desc(r32, 8, 8));
         assert_eq!(through(CopySide::Texture(&plain, 0), [0; 3], CopySide::Texture(&depth, 0), None).err(), Some("a texture-region copy of a format with no layout"));
+    }
+
+    /// The depth plane of a depth-stencil texture goes through 32-bit typeless rows into a
+    /// 32-bit typeless texture (a host depth texture), whole; its stencil plane and part
+    /// of it do not.
+    #[test]
+    fn a_depth_plane_goes_through_32_bit_rows_whole() {
+        let mut ds = desc(19, 8, 8);
+        ds.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let r32 = desc(39, 8, 8);
+        let plan = through(CopySide::Texture(&r32, 0), [0; 3], CopySide::Texture(&ds, 0), None).expect("the depth plane");
+        assert_eq!((plan.src_rows.Format.0, plan.dst_rows.Format.0), (39, 39));
+        assert_eq!((plan.src_rows.Width, plan.src_rows.Height, plan.elements), (8, 8, [8, 8, 1]));
+        assert!(through(CopySide::Texture(&r32, 0), [0; 3], CopySide::Texture(&ds, 1), None).is_err(), "the stencil plane");
+        let part = D3D12_BOX { left: 0, top: 0, front: 0, right: 4, bottom: 8, back: 1 };
+        assert_eq!(through(CopySide::Texture(&r32, 0), [0; 3], CopySide::Texture(&ds, 0), Some(&part)).err(), Some("a texture-region copy of part of a depth-stencil subresource"));
+        let wide = desc(39, 16, 8);
+        assert_eq!(through(CopySide::Texture(&wide, 0), [0; 3], CopySide::Texture(&ds, 0), None).err(), Some("a texture-region copy of part of a depth-stencil subresource"), "into part of another size");
     }
 
     #[test]
