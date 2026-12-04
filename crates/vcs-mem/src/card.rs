@@ -298,7 +298,7 @@ pub trait CardMemory {
     /// For ranges `mem` left on the card instead of landing them (in the game: a copy to
     /// a readback buffer made when they are needed, not after every submission).
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError>;
-    /// For a landing by 64 KiB piece (`crate::Config::land_pieces`): calls `each(at,
+    /// For a landing by 64 KiB piece (the default; `crate::Config::land_by_runs`): calls `each(at,
     /// before, after)` for parts of `from` (within one of submission `fence`'s writes, not
     /// a label, the fence passed), in order, where `at` is the part's first physical
     /// offset and `before`/`after` its bytes before and after the submission (`before`

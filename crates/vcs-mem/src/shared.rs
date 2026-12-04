@@ -1262,7 +1262,7 @@ mod tests {
 
         let block = Span::new(0x10 * crate::PAGE_64K, 0x11 * crate::PAGE_64K);
         let beside = Span::new(block.end, block.end + crate::PAGE_64K);
-        let mut mem = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        let mut mem = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
         mem.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         mem.card_mut().touch_stride = 2;
         many_runs(&mut mem);

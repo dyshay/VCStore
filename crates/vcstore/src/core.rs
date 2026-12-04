@@ -87,21 +87,7 @@ fn mem_config() -> vcs_mem::Config {
     if epoch_sync {
         tracing::info!("mem: one memory synchronisation per epoch (VCSTORE_EPOCH_SYNC=1)");
     }
-    let land_pieces = land_pieces();
-    if land_pieces {
-        tracing::info!("mem: a retire lands by 64 KiB piece, in one pass (VCSTORE_LAND_PIECES=1)");
-    }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync, land_pieces, ..vcs_mem::Config::default() }
-}
-
-/// `VCSTORE_LAND_PIECES=1` (off by default; being measured): a retire lands a write by
-/// 64 KiB piece, the card's copies before and after compared in one pass that stores the
-/// changed bytes into title memory (through the section's window where there is one),
-/// with no list of runs and no books per run; a piece goes by runs as before where it
-/// cannot (`vcs_mem::Config::land_pieces`). Gives up: freshness is not booked per run, so
-/// bytes that were stale stay stale once landed and are staged again at their next use.
-fn land_pieces() -> bool {
-    std::env::var_os("VCSTORE_LAND_PIECES").is_some_and(|v| v == "1")
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync, ..vcs_mem::Config::default() }
 }
 
 /// `VCSTORE_EPOCH_SYNC=1` (off by default; being measured): one memory synchronisation
@@ -572,10 +558,10 @@ impl FrameThread {
                         // labels and fence given to the title, and the passed submissions
                         // waiting when each retire began.
                         tracing::info!(queues = %vcs_gpu_back::lander::take_latency(), "landing latency in the last 5 s");
-                        if land_pieces() {
-                            let [whole, lately, on_card, shared, stays, unshown, card] = vcs_mem::classed::take_land_pieces();
-                            tracing::info!(whole, lately, on_card, shared, stays, unshown, card, "pieces landed whole in the last 5 s, and those that went by runs, by why (VCSTORE_LAND_PIECES)");
-                        }
+                        // Retires land by 64 KiB piece: pieces landed whole, and those that
+                        // went by runs, by why.
+                        let [whole, lately, on_card, shared, stays, unshown, card] = vcs_mem::classed::take_land_pieces();
+                        tracing::info!(whole, lately, on_card, shared, stays, unshown, card, "pieces landed whole in the last 5 s, and those that went by runs, by why");
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {

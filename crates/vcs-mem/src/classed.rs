@@ -126,21 +126,23 @@ pub struct Config {
     /// mapping, protection or attributes, a lock, or memory forgotten ends what the epoch
     /// found at once.
     pub epoch_sync: bool,
-    /// A retire lands a write by 64 KiB piece (`VCSTORE_LAND_PIECES=1`, off by default;
-    /// being measured): for each piece, the card's two copies, before and after the
-    /// submission, are compared in one pass that stores the changed bytes into title
-    /// memory ([`TitleMemory::write_changed`]; through the section's window where there
-    /// is one), with no list of runs and no books per run. A piece goes by runs as before
-    /// where the card cannot give its copies ([`CardMemory::changed_parts`]), where bytes
-    /// of it stay on the card (class G, lazy S, bytes left there), where another
-    /// submission in flight writes it too or an earlier landing's bytes are kept over it
-    /// (`LandedLately`), or where no view shows all of it.
+    /// A retire lands its writes by runs, as before landing by piece: for tests that
+    /// compare the two. Off by default.
     ///
-    /// What it gives up: freshness is not booked per run. A landed piece's bytes keep the
-    /// freshness they had (what the card changed and was fresh is still the title's copy,
-    /// once landed); those that were stale stay stale and are staged again at their next
-    /// use. So staging may rise.
-    pub land_pieces: bool,
+    /// By default a retire lands a write by 64 KiB piece ([`ClassMem::land_piece_whole`]):
+    /// the card's two copies of the piece, before and after the submission, are compared in
+    /// one pass that stores the changed bytes into title memory
+    /// ([`TitleMemory::write_changed`]; through the section's window where there is one),
+    /// with no list of runs and no books per run. A piece goes by runs where the card
+    /// cannot give its copies ([`CardMemory::changed_parts`]), where bytes of it stay on
+    /// the card (class G, lazy S, bytes left there), where another submission in flight
+    /// writes it too or an earlier landing's bytes are kept over it (`LandedLately`), or
+    /// where no view shows all of it. Freshness is not booked per run: a landed piece's
+    /// bytes keep the freshness they had (what the card changed and was fresh is still
+    /// the title's copy, once landed); those that were stale stay stale and are staged
+    /// again at their next use. Measured on an RTX 4090 in one scene (two pairs): 0.79 to
+    /// 0.87 and 0.68 to 0.96 frames a second.
+    pub land_by_runs: bool,
 }
 
 impl Config {
@@ -154,7 +156,13 @@ impl Config {
         fresh_by_compare: true,
         compare_uncached: true,
         epoch_sync: false,
-        land_pieces: false,
+        land_by_runs: false,
+    };
+
+    /// [`Config::DEFAULT`] landing by runs ([`Config::land_by_runs`]), for tests.
+    pub const BY_RUNS: Self = Self {
+        land_by_runs: true,
+        ..Self::DEFAULT
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -338,7 +346,7 @@ pub fn landing_fixes() -> [u64; 3] {
     [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
 }
 
-/// Why a piece went by runs with [`Config::land_pieces`] ([`take_land_pieces`]).
+/// Why a piece went by runs ([`take_land_pieces`]).
 #[derive(Clone, Copy)]
 enum PieceWhy {
     Whole,
@@ -352,7 +360,7 @@ enum PieceWhy {
 
 static LAND_PIECES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-/// With [`Config::land_pieces`], since the last call: pieces landed whole, and pieces
+/// Since the last call: pieces landed whole, and pieces
 /// that went by runs because an earlier landing's bytes were kept over them, bytes were
 /// left on the card there, another submission in flight writes them, bytes of them stay
 /// on the card by class, a view did not show all of them, or the card could not give its
@@ -686,7 +694,7 @@ pub struct MechStats {
     pub kept_on_card: u64,
     /// Bytes a GPU write left that no view showed when they were to land.
     pub unlandable: u64,
-    /// Pieces landed whole, in one pass ([`Config::land_pieces`]).
+    /// Pieces landed whole, in one pass ([`ClassMem::land_piece_whole`]).
     pub pieces_whole: u64,
     /// Kernel writes announced (begun, or reported after).
     pub kernel_writes: u64,
@@ -2219,11 +2227,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.land_write_under_later(fence, target, &mut landing.done)?;
             }
             let mut left = mine.len();
-            let by_pieces = self.cfg.land_pieces && !label && self.title.carries_bytes();
+            let by_pieces = !self.cfg.land_by_runs && !label && self.title.carries_bytes();
             for span in mine {
                 left -= 1;
                 if by_pieces {
-                    // By 64 KiB piece (`Config::land_pieces`): each piece out of flight
+                    // By 64 KiB piece (unless `Config::land_by_runs`): each piece out of flight
                     // as it lands; the rest stay in flight under the fence when it stops.
                     let mut at = span.start;
                     while at < span.end {
@@ -2295,11 +2303,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     /// Lands `piece` (at most one 64 KiB block, out of flight already) of submission
-    /// `fence`'s write whole, in one pass ([`Config::land_pieces`]): the card's copies of
+    /// `fence`'s write whole, in one pass: the card's copies of
     /// it before and after the submission compared, the changed bytes stored into title
     /// memory through each view that shows them (once per physical byte), the guard of its
     /// block looked at once, nothing booked per run. False, with nothing done, where it
-    /// must go by runs ([`Config::land_pieces`] says where); the reason is counted.
+    /// must go by runs ([`Config::land_by_runs`] says where); the reason is counted.
     fn land_piece_whole(&mut self, fence: Fence, piece: PhysSpan, named: bool) -> Result<bool, MemError> {
         use std::sync::atomic::Ordering::Relaxed;
         let refuse = |why: PieceWhy| {
@@ -4468,7 +4476,7 @@ mod tests {
         for store in [false, true] {
             let mut m = FakeClassMem::fake(Config {
                 lazy_s: false,
-                ..Config::default()
+                ..Config::BY_RUNS
             });
             m.card_mut().touch_stride = 2;
             let block = s(0x10 * P, 0x11 * P);
@@ -4532,7 +4540,7 @@ mod tests {
     fn a_write_lands_at_its_own_retire_under_a_later_write_in_flight() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let block = s(0x10 * P, 0x11 * P);
         let buf = s(block.start, block.start + 0x1000);
@@ -4641,7 +4649,7 @@ mod tests {
     fn a_landing_read_back_in_part_is_compared_by_the_card() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         m.card_mut().touch_stride = 2;
         m.card_mut().changed_only = true;
@@ -4694,7 +4702,7 @@ mod tests {
     /// the stale runs alone, and the card ends up with the title's bytes.
     #[test]
     fn stale_runs_close_together_are_read_from_the_title_at_once() {
-        let mut m = FakeClassMem::fake(Config::default());
+        let mut m = FakeClassMem::fake(Config::BY_RUNS);
         let block = s(0x10 * P, 0x13 * P);
         m.reserve(block).unwrap();
         m.section_created(1, 3 * P).unwrap();
@@ -4733,7 +4741,7 @@ mod tests {
     #[test]
     fn stale_runs_a_few_bytes_apart_are_staged_as_one_piece() {
         {
-            let mut m = FakeClassMem::fake(Config::default());
+            let mut m = FakeClassMem::fake(Config::BY_RUNS);
             let block = s(0x10 * P, 0x11 * P);
             m.reserve(block).unwrap();
             m.section_created(1, P).unwrap();
@@ -4778,7 +4786,7 @@ mod tests {
     fn a_large_landing_read_back_in_part_is_compared_by_the_card() {
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         m.card_mut().touch_stride = 2;
         m.card_mut().changed_only_from = 0x1000;
@@ -4833,7 +4841,7 @@ mod tests {
         use crate::replay::Harness;
         let mut m = FakeClassMem::fake(Config {
             lazy_s: false,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let mut o = FakeAlwaysCopy::fake();
         m.card_mut().touch_stride = stride;
@@ -4919,7 +4927,7 @@ mod tests {
     fn a_due_check_waits_for_a_submission_that_reads() {
         let mut m = FakeClassMem::fake(Config {
             check_every: 2,
-            ..Config::default()
+            ..Config::BY_RUNS
         });
         let all = s(0x10 * P, 0x11 * P);
         m.reserve(all).unwrap();
@@ -5123,7 +5131,7 @@ mod tests {
             m.retire_one(Fence(1)).unwrap();
             m.retire_one(Fence(2)).unwrap();
         };
-        let cfg = Config { lazy_s: false, ..Config::default() };
+        let cfg = Config { lazy_s: false, ..Config::BY_RUNS };
         let card = |m: &FakeClassMem| {
             let mut b = vec![0; P as usize];
             m.card().pages.read(PhysSpan::new(Backing::Section(1), s(0, P)), &mut b);
@@ -5170,7 +5178,7 @@ mod tests {
             m.kernel_wrote(kernel).unwrap();
             m.submit_unnamed_writes(&later, &[later_write]).unwrap();
         };
-        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
         m.set_land_steps(LandSteps { runs: 2, every_point: false }).unwrap();
         m.card_mut().touch_stride = 2;
         many_runs(&mut m);
@@ -5193,7 +5201,7 @@ mod tests {
         assert!(m.landing.is_none() && m.in_flight.values().all(RangeMap::is_empty));
     }
 
-    /// Tests of landings by piece ([`Config::land_pieces`]): a four-block section at
+    /// Tests of landings by piece (the default): a four-block section at
     /// `0x10` blocks, the card's read-write, filled by the CPU; submission 1 writes, unnamed,
     /// from inside its first block to inside its fourth (four pieces, two of them in part).
     fn four_pieces(x: &mut dyn Harness) -> Span {
@@ -5233,11 +5241,11 @@ mod tests {
         };
         for stride in [0, 2, 0x40, 0x1000] {
             for every_point in [false, true] {
-                let mut runs = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
+                let mut runs = FakeClassMem::fake(Config { lazy_s: false, ..Config::BY_RUNS });
                 runs.set_land_steps(LandSteps::ONE_GO).unwrap();
                 runs.card_mut().touch_stride = stride;
                 go(&mut runs);
-                let mut pieces = FakeClassMem::fake(Config { lazy_s: false, land_pieces: true, ..Config::default() });
+                let mut pieces = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
                 pieces.set_land_steps(LandSteps { runs: 3, every_point }).unwrap();
                 pieces.card_mut().touch_stride = stride;
                 go(&mut pieces);
@@ -5273,7 +5281,7 @@ mod tests {
             m.kernel_wrote(kernel).unwrap();
             m.submit_unnamed_writes(&later, &[later_write]).unwrap();
         };
-        let mut m = FakeClassMem::fake(Config { lazy_s: false, land_pieces: true, ..Config::default() });
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
         m.card_mut().touch_stride = 2;
         four_pieces(&mut m);
         assert_eq!(m.retire_one_pausing(Fence(1), &|| true), Ok(true), "stopped after a piece");
@@ -5313,7 +5321,7 @@ mod tests {
             x.cpu_write(s(b.start + 0x2, b.start + 0x4), 200).unwrap();
             x.retire(Fence(1)).unwrap();
         };
-        let mut m = FakeClassMem::fake(Config { lazy_s: false, land_pieces: true, ..Config::default() });
+        let mut m = FakeClassMem::fake(Config { lazy_s: false, ..Config::default() });
         m.card_mut().touch_stride = 0x40;
         go(&mut m);
         let mut o = FakeAlwaysCopy::fake();

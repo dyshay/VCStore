@@ -1,5 +1,5 @@
 //! Finding and storing the bytes a card write changed, in one pass and with no list of
-//! runs: what a landing by 64 KiB piece (`crate::Config::land_pieces`) uses.
+//! runs: what a landing by 64 KiB piece (`crate::classed::ClassMem`, by default) uses.
 //!
 //! Two copies of the same bytes, before and after a submission, are compared 32 bytes at
 //! a time; a block that differs is looked at word by word, and a word that differs by
