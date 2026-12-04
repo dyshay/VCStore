@@ -358,6 +358,16 @@ impl ClassBook {
     /// One landing of several runs of `backing` (sorted, disjoint): their bytes under
     /// each class, one copy out for each class they touch, `nanos` shared by bytes.
     pub fn note_copy_out_parts(&mut self, backing: crate::span::Backing, parts: &[crate::span::Span], nanos: u64) {
+        self.note_copy_parts(backing, parts, nanos, false);
+    }
+
+    /// One copy to the card of several runs of `backing` (sorted, disjoint), read from the
+    /// title together: as [`note_copy_out_parts`](Self::note_copy_out_parts), inward.
+    pub fn note_copy_in_parts(&mut self, backing: crate::span::Backing, parts: &[crate::span::Span], nanos: u64) {
+        self.note_copy_parts(backing, parts, nanos, true);
+    }
+
+    fn note_copy_parts(&mut self, backing: crate::span::Backing, parts: &[crate::span::Span], nanos: u64, inward: bool) {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
             return;
         };
@@ -386,8 +396,13 @@ impl ClassBook {
         }
         for (class, bytes) in by {
             let c = self.counters.get_mut(class);
-            c.copies_out += 1;
-            c.bytes_out += bytes;
+            if inward {
+                c.copies_in += 1;
+                c.bytes_in += bytes;
+            } else {
+                c.copies_out += 1;
+                c.bytes_out += bytes;
+            }
             c.copied_bytes += bytes;
             c.nanos += (u128::from(nanos) * u128::from(bytes) / u128::from(total)) as u64;
         }

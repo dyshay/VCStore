@@ -1643,6 +1643,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         self.stats.kept_on_card += in_flight;
         skip.extend(self.on_card_parts(phys));
+        // What is skipped though it is not fresh (in flight, left on the card).
+        let held = skip.clone();
         // Fresh is on the card for every queue: the backend runs every staging's copies on
         // one upload queue, in the order they are staged, and a submission's queue waits for
         // its copies there.
@@ -1662,6 +1664,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             let group = &parts[i..j];
             i = j;
             let over = Span::new(group[0].start, group[group.len() - 1].end);
+            let t = Instant::now();
             let mut together: Option<Vec<u8>> = None;
             if group.len() > 1 && self.title.carries_bytes() {
                 let mut buf = self.buffers.take(over.len() as usize);
@@ -1677,22 +1680,44 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     self.buffers.give(buf);
                 }
             }
+            if let Some(buf) = together {
+                // Read together: the bookkeeping once for the group too (a part each, it
+                // took more of a submission than the reads once those were one).
+                let mut bytes = 0;
+                for &part in group {
+                    let from = (part.start - over.start) as usize;
+                    staging.push(PhysSpan::new(phys.backing, part), &buf[from..from + part.len() as usize]);
+                    bytes += part.len();
+                }
+                self.buffers.give(buf);
+                self.ranges.book_mut().note_copy_in_parts(phys.backing, group, t.elapsed().as_nanos() as u64);
+                self.stats.bytes_in += bytes;
+                count_stage(0, bytes);
+                count_copy_in(0, group.len() as u64);
+                // Between the parts lies only what was skipped: where all of that is
+                // fresh, the parts and it are one fresh run (one insert, and the map
+                // keeps one piece where it held one a part); where some of it is in
+                // flight or left on the card, each part alone.
+                if held.iter().any(|h| h.start < over.end && over.start < h.end) {
+                    for &part in group {
+                        self.make_fresh(PhysSpan::new(phys.backing, part));
+                    }
+                } else {
+                    self.make_fresh(PhysSpan::new(phys.backing, over));
+                }
+                continue;
+            }
             for &part in group {
                 let piece = PhysSpan::new(phys.backing, part);
                 let at = va + (part.start - phys.span.start);
                 let t = Instant::now();
-                if let Some(buf) = &together {
-                    let from = (part.start - over.start) as usize;
-                    staging.push(piece, &buf[from..from + part.len() as usize]);
-                } else {
-                    // Read straight into the staging (a kept buffer: `Buffers`).
-                    let title = &mut self.title;
-                    let read = staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out));
-                    self.stats.title_reads += 1;
-                    count_copy_in(1, 1);
-                    count_copy_in(2, part.len());
-                    read?;
-                }
+                // Read straight into the staging (a kept buffer: `Buffers`).
+                let title = &mut self.title;
+                let read = staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out));
+                self.stats.title_reads += 1;
+                count_copy_in(1, 1);
+                count_copy_in(2, part.len());
+                read?;
                 self.ranges
                     .book_mut()
                     .note_copy_in(piece, t.elapsed().as_nanos() as u64);
@@ -1700,9 +1725,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 count_stage(0, part.len());
                 count_copy_in(0, 1);
                 self.make_fresh(piece);
-            }
-            if let Some(buf) = together {
-                self.buffers.give(buf);
             }
         }
         Ok(())
