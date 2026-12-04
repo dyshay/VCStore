@@ -407,6 +407,31 @@ piece against landing by runs give the same card reads and title bytes, and land
 stopped at every piece, with stores, kernel writes and a later submission between, give
 the oracle's bytes.
 
+### The lander waits for no lock it needs only briefly (2026-12-04)
+
+The lock ledger showed the lander, the bottleneck (86 % occupied, 12.6 passed
+submissions waiting on average when a retire began), spending 30 % of its time waiting
+for locks: 435 to 475 ms per 5 s for the bridge's lock, which it held 0.1 ms in all
+(to ask `mem` for its shared front, behind the submitting thread holding it through
+each submit); about 260 ms for `desc`'s lock at retire, behind the checks; and behind
+the direct heap's buffer views asked of `mem` in one hold of up to 49 ms. Now the bridge
+keeps the front when it is made and a retire takes no bridge lock; the retire's note to
+`desc` is applied at once if its lock is free, else by the lock's next holder; and long
+questions to `mem` (the heap's buffer views, the fills' records of what was written)
+let its lock go to waiting callers between spans (`SharedMem::with_each`). Two pairs of
+300 s runs on the RTX 4090, same scene, back to back (a switch while measured; now the
+only path):
+
+| Pair | fps (off / on) |
+|---|---|
+| 1 | 0.800 / 1.031 (+29 %) |
+| 2 | 0.798 / 1.000 (+25 %) |
+
+No crash in either pair. Tests: a retire completes while another thread holds the
+bridge's lock; a question of 400 parts hands `mem`'s lock to a waiting caller long
+before it ends, every part answered in order. The ledger now also gives
+`retire.desc_wait` and `question.handed_off`.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

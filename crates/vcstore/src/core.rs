@@ -279,9 +279,7 @@ impl Gpu {
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
-            inner: MemOver::new(mem.handle(), taken)
-                .with_epoch_sync(true)
-                .with_lander_no_wait(vcs_mem::shared::lander_no_wait()),
+            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true),
             desc: desc.clone(),
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());

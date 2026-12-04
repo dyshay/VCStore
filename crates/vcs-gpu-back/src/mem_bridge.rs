@@ -217,11 +217,9 @@ pub struct MemOver<M> {
     /// With `epoch_sync`: what the current epoch found ([`KnownMapped`]).
     known: Mutex<KnownMapped>,
     /// `mem`'s shared front, if `mem` is a handle of one, taken once when the bridge is
-    /// made (a handle's front never changes).
+    /// made (a handle's front never changes): a retire goes through it without this
+    /// bridge's lock.
     front: Option<Arc<vcs_mem::SharedMem>>,
-    /// `VCSTORE_LANDER_NO_WAIT` ([`vcs_mem::shared::lander_no_wait`]): a retire goes to
-    /// `front` without this bridge's lock ([`Self::with_lander_no_wait`]).
-    no_wait: bool,
 }
 
 /// Title ranges a submission of the current epoch found mapped whole and not held by the
@@ -355,7 +353,6 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         let front = mem.front();
         Self {
             front,
-            no_wait: false,
             mem: Mutex::new(mem),
             taken,
             errors: AtomicU64::new(0),
@@ -372,23 +369,6 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     #[must_use]
     pub fn with_epoch_sync(mut self, on: bool) -> Self {
         self.epoch_sync = on;
-        self
-    }
-
-    /// `VCSTORE_LANDER_NO_WAIT` (off, being measured; read by the caller from
-    /// [`vcs_mem::shared::lander_no_wait`]): a retire takes `mem`'s shared front kept when
-    /// the bridge was made, instead of taking this bridge's lock to ask `mem` for it. The
-    /// lander held that lock for nothing (0.1 ms per 5 s) and waited 435 to 475 ms per
-    /// 5 s for it behind the submitting thread, which holds it through each whole submit.
-    ///
-    /// The order with a submit is unchanged: the lock only ever guarded the question
-    /// "which front", whose answer never changes. A submission is told to `mem` before it
-    /// goes to the card, so before its queue can pass it and the lander retire it; and the
-    /// retire already ran through the front with the bridge's lock let go, alongside a
-    /// submit, each call of both taking `mem`'s core in turn.
-    #[must_use]
-    pub fn with_lander_no_wait(mut self, on: bool) -> Self {
-        self.no_wait = on;
         self
     }
 
@@ -768,15 +748,15 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // Through `mem`'s shared front the retire goes without this bridge's lock, which
         // the submitting thread would wait on for the whole retire; the front lets its own
         // lock go to waiting callers between parts of the landing. The labels follow the
-        // retire's last part. With `no_wait`, the front kept when the bridge was made is
-        // used, and this bridge's lock is not taken at all.
-        let kept = if self.no_wait { self.front.clone() } else { None };
-        let front = kept.or_else(|| {
-            let mem = self.mem();
-            Split::RetireBridgeWait.add(mem.waited());
-            mem.front()
-        });
-        if let Some(front) = front {
+        // retire's last part.
+        //
+        // The front is the one kept when the bridge was made: this bridge's lock is not
+        // taken to ask for it. The lander held that lock for nothing (0.1 ms per 5 s) and
+        // waited 435 to 475 ms per 5 s for it behind the submitting thread, which holds it
+        // through each whole submit. The order with a submit is unchanged: a submission is
+        // told to `mem` before it goes to the card, so before its queue can pass it, and
+        // each call of both takes `mem`'s core in turn.
+        if let Some(front) = &self.front {
             if let Err(e) = front.retire_handing_off(Fence(seq)) {
                 self.refused("a retire", &e);
             }
@@ -971,8 +951,8 @@ mod tests {
         assert_eq!(bridge.errors(), 2, "no retire refused");
     }
 
-    /// `VCSTORE_LANDER_NO_WAIT`: a retire completes, its label landed, while another
-    /// thread holds the bridge's lock (as the submitting thread does through a submit).
+    /// A retire completes while another thread holds the bridge's lock (as the
+    /// submitting thread does through a submit).
     #[test]
     fn a_retire_completes_while_a_submit_holds_the_bridge() {
         use std::sync::mpsc;
@@ -986,7 +966,7 @@ mod tests {
         h.reserve(span).unwrap();
         h.section_created(1, 0x1_0000).unwrap();
         h.map_view(span, 1, 0, Protection::READ_WRITE).unwrap();
-        let bridge = Arc::new(MemOver::new(h, taken).with_lander_no_wait(true));
+        let bridge = Arc::new(MemOver::new(h, taken));
         let label = WriteLabel::set(0x10_8000, Width::W64, 7);
         let _ = bridge.submit(1, &MemUse::default(), &[label]);
 

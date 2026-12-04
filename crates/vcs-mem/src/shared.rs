@@ -213,20 +213,6 @@ pub struct SharedMem {
     hand_offs: AtomicU64,
 }
 
-/// `VCSTORE_LANDER_NO_WAIT=1` (off, being measured): the lander waits for no lock it
-/// needs for microseconds, and for no long question. Its retire goes to the shared front
-/// without the back end's bridge's lock, which the submitting thread holds through a whole
-/// submit (`vcs_gpu_back::MemOver`); its note to `desc` at a retire is left for the next
-/// holder of `desc`'s lock when a check holds it (`vcstore/src/descs.rs`); and the long
-/// questions other threads ask `mem` (the direct heap's buffers, the fills' records) let
-/// the core go to waiting callers between parts ([`SharedMem::with_each`]), as a retire
-/// does. Off: as before.
-#[must_use]
-pub fn lander_no_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VCSTORE_LANDER_NO_WAIT").is_some_and(|v| v == "1"))
-}
-
 fn unpoison<T>(r: Result<T, PoisonError<T>>) -> T {
     r.unwrap_or_else(PoisonError::into_inner)
 }

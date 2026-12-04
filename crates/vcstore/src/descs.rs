@@ -463,9 +463,7 @@ pub struct DescRun {
     /// `mem`'s answers kept for a check, and what asks them at once.
     memo: Arc<MapsMemo>,
     prepare: Arc<Prepare>,
-    /// `VCSTORE_LANDER_NO_WAIT` ([`vcs_mem::shared::lander_no_wait`]): the lander's
-    /// retires are noted in `late` when a check holds the lock ([`Self::retire`]).
-    no_wait: bool,
+    /// The lander's retires noted while the lock was held ([`Self::retire`]).
     late: LateRetire,
 }
 
@@ -577,13 +575,8 @@ impl DescRun {
                 m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty())
             };
             kept.set_fill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                // `VCSTORE_LANDER_NO_WAIT`: `mem`'s lock goes to waiting callers between
-                // two spans (`SharedMem::with_each`).
-                if vcs_mem::shared::lander_no_wait() {
-                    m.with_each(spans, ask)
-                } else {
-                    m.with(|m| spans.iter().map(|sp| ask(m, sp)).collect())
-                }
+                // `mem`'s lock goes to waiting callers between two spans.
+                m.with_each(spans, ask)
             }));
         }
         // The same for the fills' checks before a submission, with their own record: the
@@ -594,12 +587,8 @@ impl DescRun {
                 m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
             };
             kept.set_refill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                // `VCSTORE_LANDER_NO_WAIT`: as the fills' worker's question above.
-                if vcs_mem::shared::lander_no_wait() {
-                    m.with_each(spans, ask)
-                } else {
-                    m.with(|m| spans.iter().map(|sp| ask(m, sp)).collect())
-                }
+                // As the fills' worker's question above.
+                m.with_each(spans, ask)
             }));
         }
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {
@@ -670,7 +659,6 @@ impl DescRun {
             gate: CheckGate::default(),
             memo,
             prepare,
-            no_wait: vcs_mem::shared::lander_no_wait(),
             late: LateRetire::default(),
         }))
     }
@@ -1082,8 +1070,8 @@ impl DescRun {
     /// Every submission up to `seq` has passed (the lander's landed prefix): ring tables
     /// they used are free.
     ///
-    /// With `VCSTORE_LANDER_NO_WAIT` ([`vcs_mem::shared::lander_no_wait`]) the lander does
-    /// not wait for `desc`'s lock behind a check: `seq` is noted ([`LateRetire`]) and
+    /// The lander does not wait for `desc`'s lock behind a check (about 260 ms per 5 s
+    /// when it did): `seq` is noted ([`LateRetire`]) and
     /// applied now if the lock is free, else by its next holder before anything else.
     /// Every use of the ring takes the lock first, so a table is freed at the latest
     /// before the next use that could want its room, and never before its submission
@@ -1091,12 +1079,6 @@ impl DescRun {
     pub fn retire(&self, seq: u64) {
         // The lander's wait for the lock, in the 5-second ledger (`retire.desc_wait`).
         let asked = Instant::now();
-        if !self.no_wait {
-            let mut inner = self.inner();
-            vcs_mem::shared::holds::Split::RetireDescWait.add(asked.elapsed());
-            Self::retire_in(&mut inner, seq);
-            return;
-        }
         self.late.note(seq);
         let held = self.inner.try_lock();
         vcs_mem::shared::holds::Split::RetireDescWait.add(asked.elapsed());
