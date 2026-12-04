@@ -62,6 +62,9 @@ pub struct State {
     /// Min and max of the depth bounds test; [0, 1] until the list sets them, as after a
     /// reset on the console and on the host.
     pub depth_bounds: [f32; 2],
+    /// The sample mask the list set (`OMSetSampleMaskX`); `None` until it sets one, when
+    /// every sample of the target is kept, as after a reset.
+    pub sample_mask: Option<u32>,
 }
 
 impl Default for State {
@@ -80,6 +83,7 @@ impl Default for State {
             stencil_ref: 0,
             blend: [1.0; 4],
             depth_bounds: [0.0, 1.0],
+            sample_mask: None,
         }
     }
 }
@@ -147,6 +151,7 @@ impl State {
             Call::SetStencilRef(r) => self.stencil_ref = *r,
             Call::SetBlendFactor(b) => self.blend = *b,
             Call::SetDepthBounds(b) => self.depth_bounds = *b,
+            Call::SetSampleMask(m) => self.sample_mask = Some(*m),
             _ => return false,
         }
         true
@@ -187,6 +192,9 @@ impl State {
             out.push(Call::SetStencilRef(self.stencil_ref));
             out.push(Call::SetBlendFactor(self.blend));
             out.push(Call::SetDepthBounds(self.depth_bounds));
+            if let Some(mask) = self.sample_mask {
+                out.push(Call::SetSampleMask(mask));
+            }
         }
         out
     }
@@ -454,6 +462,24 @@ mod tests {
         let w = Work::read(&Work::words(&s, Some(Bind::Graphics), &draw, &Footprint::default())).expect("reads back");
         assert_eq!(w.state.depth_bounds.map(f32::to_bits), [0.125f32, 0.75].map(f32::to_bits));
         assert!(!s.calls(Bind::Compute).iter().any(|c| matches!(c, Call::SetDepthBounds(_))));
+    }
+
+    /// The sample mask is list state: unset until the list sets one (every sample kept),
+    /// the last one set after, and a draw carries it through its words; a dispatch does
+    /// not (the mask is graphics state).
+    #[test]
+    fn sample_mask_is_list_state_a_draw_carries() {
+        let mut s = State::default();
+        assert_eq!(s.sample_mask, None);
+        assert!(!s.calls(Bind::Graphics).iter().any(|c| matches!(c, Call::SetSampleMask(_))));
+        assert!(s.apply(&Call::SetSampleMask(0xffff_0000)));
+        assert!(s.apply(&Call::SetSampleMask(0x1)));
+        assert_eq!(s.sample_mask, Some(1));
+        assert!(s.calls(Bind::Graphics).contains(&Call::SetSampleMask(1)));
+        let draw = Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 };
+        let w = Work::read(&Work::words(&s, Some(Bind::Graphics), &draw, &Footprint::default())).expect("reads back");
+        assert_eq!(w.state.sample_mask, Some(1));
+        assert!(!s.calls(Bind::Compute).iter().any(|c| matches!(c, Call::SetSampleMask(_))));
     }
 
     #[test]

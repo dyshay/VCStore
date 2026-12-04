@@ -66,6 +66,12 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The host pipeline of the title's pipeline `id`, or why there is none now (being
     /// made: never waited for here).
     fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip>;
+    /// The host pipeline for a draw whose list set its sample mask to `mask` (`None`:
+    /// the list set none). D3D12 takes the sample mask with the pipeline, so each mask
+    /// gets a pipeline of its own. Default: [`HostObjects::pipeline`].
+    fn pipeline_with_mask(&self, id: PipelineId, _mask: Option<u32>) -> Result<HostPipeline, Skip> {
+        self.pipeline(id)
+    }
     /// The host root signature of the title's root signature `id` (pipelines with no
     /// [`Binding`]).
     fn root_signature(&self, id: RootSigId) -> Option<ID3D12RootSignature>;
@@ -723,7 +729,8 @@ impl<O: HostObjects> D3d12Commands<O> {
     fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, mesh: bool, held: &mut Vec<u64>) -> Result<Option<Arc<Binding>>, Skip> {
         let o = &self.objects;
         let id = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
-        let pipeline = o.pipeline(id)?;
+        // The sample mask is graphics state: a compute pipeline never carries one.
+        let pipeline = o.pipeline_with_mask(id, (bind == Bind::Graphics).then_some(state.sample_mask).flatten())?;
         crate::marker::add(|t| {
             use std::fmt::Write as _;
             let shaders = pipeline.root.as_ref().map_or("", |(_, b)| b.name.as_str());
@@ -899,6 +906,12 @@ impl<O: HostObjects> D3d12Commands<O> {
     ) -> Result<(), Skip> {
         let mesh = inputs == Inputs::Mesh;
         let indexed = inputs == Inputs::Indexed;
+        // A mask that keeps none of the target's samples draws nothing: the console's
+        // sample mask clears whole draws this way (a one-sample target keeps sample 0
+        // alone), and the host leaves them out before a pipeline is made for the mask.
+        if !keeps_sample(state.sample_mask.unwrap_or(u32::MAX), target_samples(host, state).unwrap_or(1)) {
+            return Err(Skip::Unsupported("a sample mask that keeps none of the target's samples"));
+        }
         let layout = self.roots(list, state, Bind::Graphics, mesh, held)?;
         let (topology, exact) = binding::host_topology(state.topology);
         if !exact && !mesh {
@@ -1053,6 +1066,35 @@ fn unknown(what: &'static str) -> impl Fn(windows::core::Error) -> Skip {
 const fn mip_slice(sub: u32, mips: u32) -> (u32, u32) {
     let mips = if mips == 0 { 1 } else { mips };
     (sub % mips, sub / mips)
+}
+
+/// How many samples the targets a draw of `state` writes have (the most among them;
+/// they must agree); `None` without one the host holds.
+fn target_samples(host: &D3d12Host, state: &State) -> Option<u32> {
+    let ids = state
+        .colors
+        .iter()
+        .map(|c| c.sub.resource)
+        .chain(state.depth.map(|d| d.view.sub.resource));
+    let mut samples: Option<u32> = None;
+    for id in ids {
+        let Some(res) = host.resource(id) else { continue };
+        // SAFETY: a live resource of the host's.
+        let count = unsafe { res.GetDesc() }.SampleDesc.Count.max(1);
+        samples = Some(samples.map_or(count, |n| n.max(count)));
+    }
+    samples
+}
+
+/// Whether `mask` keeps at least one sample of a target of `samples` samples: D3D12
+/// keeps sample `i` when bit `i` is set, and a one-sample target keeps sample 0 alone.
+const fn keeps_sample(mask: u32, samples: u32) -> bool {
+    let samples = if samples == 0 { 1 } else { samples };
+    let bits = match 1u32.checked_shl(samples) {
+        Some(bits) => bits - 1,
+        None => u32::MAX,
+    };
+    mask & bits != 0
 }
 
 fn target_view(host: &D3d12Host, heap: &mut ViewHeap, view: &TargetView) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE, Skip> {

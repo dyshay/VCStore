@@ -544,11 +544,12 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
-    /// The host pipeline with its pixel shader translated for the console's
-    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
-    /// `None` without a pixel shader.
+    /// The host pipelines whose state carries a sample mask the list set
+    /// ([`host_binding_of_masked`]), by mask: D3D12 takes the sample mask with
+    /// the pipeline, so each mask the title draws under has its own. Empty
+    /// until a list draws under one other than the state's own.
     #[cfg(windows)]
-    masked: OnceLock<Option<Arc<make::Pending>>>,
+    masks: Mutex<HashMap<u32, Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -736,6 +737,15 @@ pub struct HostLayout {
 #[cfg(windows)]
 #[must_use]
 pub fn host_binding_of(serial: u32) -> HostAsk {
+    host_binding_of_masked(serial, None)
+}
+
+/// [`host_binding_of`] for a draw whose list set its sample mask to `sample_mask`
+/// (`None`: the list set none): the pipeline's state carries that mask, so each mask
+/// gets a pipeline of its own ([`pending_for_mask`]).
+#[cfg(windows)]
+#[must_use]
+pub fn host_binding_of_masked(serial: u32, sample_mask: Option<u32>) -> HostAsk {
     let this = {
         let serials = serials();
         let Some(&this) = serials.get(&serial) else {
@@ -747,7 +757,11 @@ pub fn host_binding_of(serial: u32) -> HostAsk {
         }
         this
     };
-    let pending = &pipeline(this).host;
+    let pending = match sample_mask {
+        Some(mask) => pending_for_mask(pipeline(this), mask),
+        None => Arc::clone(&pipeline(this).host),
+    };
+    let pending = &pending;
     let ask = if let Some(why) = make::left_out_why(pending) {
         HostAsk::LeftOut(why)
     } else {
@@ -872,28 +886,26 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// The host pipeline of a title pipeline for a draw under the console's
-/// sample mask: its pixel shader discards the pixels the mask leaves out
-/// (`vcs_shader::emit::with_pixel_mask`). `None` while it is being made
-/// (its first use starts that) or when there is none; the draw then takes
-/// [`host_pipeline`].
+/// The pending host pipeline of a title pipeline for a draw whose list set `mask` as its
+/// sample mask. D3D12 takes the sample mask with the pipeline, so this is the title's
+/// graphics state with `mask` in place of the mask its description gave: one pipeline per
+/// mask the title draws under (a handful), made on its first draw. The title's own
+/// pipeline is used when its state already carries the mask, and a compute pipeline (no
+/// graphics state) has no mask to set.
 #[cfg(windows)]
-pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
+fn pending_for_mask(p: &Pipeline, mask: u32) -> Arc<make::Pending> {
+    let Some(graphics) = p.host.graphics.as_deref() else {
+        return Arc::clone(&p.host);
+    };
+    if graphics.sample_mask == mask {
+        return Arc::clone(&p.host);
     }
-    let p = pipeline(this);
-    let masked = p
-        .masked
-        .get_or_init(|| {
-            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
-            let mut shaders = p.shaders.clone();
-            shaders[ps] = shaders[ps].masked();
-            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
-        })
-        .as_ref()?;
-    make::made_or_start(masked)
+    let mut masks = p.masks.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(masks.entry(mask).or_insert_with(|| {
+        let mut state = Box::new(graphics.clone());
+        state.sample_mask = mask;
+        Arc::new(make::Pending::new(p.shaders.clone(), Some(state)))
+    }))
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -1047,7 +1059,7 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
-        masked: OnceLock::new(),
+        masks: Mutex::new(HashMap::new()),
         #[cfg(windows)]
         builder,
         shaders,
@@ -2672,6 +2684,43 @@ mod tests {
         assert_eq!(g.describe(), fresh.describe());
         let text = g.describe();
         assert!(text.contains("TEXCOORD"), "{text}");
+        assert_eq!(release_pipeline(p), 0);
+    }
+
+    /// The sample mask a list sets is part of the pipeline: D3D12 takes it with the
+    /// pipeline, so the title's own pipeline serves the mask its description already
+    /// gave, and every other mask gets one of its own, kept once per mask and named
+    /// apart (its state, mask included, is what the library hashes).
+    #[test]
+    fn a_list_sample_mask_gets_a_pipeline_of_its_own() {
+        let (vs, ps) = ([6u8, 1], [6u8, 2]);
+        let (desc, _elements) = plain_desc(&vs, &ps, c"POSITION");
+        let mut p = std::ptr::null();
+        assert_eq!(
+            create_graphics(std::ptr::null(), (&raw const desc).cast(), &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        let pl = pipeline(p);
+        let base = Arc::as_ptr(&pl.host) as usize;
+        // `plain_desc` gives 0xF: the draw's mask is already the title's.
+        assert_eq!(Arc::as_ptr(&pending_for_mask(pl, 0xF)) as usize, base);
+        let upper = pending_for_mask(pl, 0xffff_0000);
+        assert_ne!(Arc::as_ptr(&upper) as usize, base, "another mask, another pipeline");
+        assert_eq!(
+            Arc::as_ptr(&pending_for_mask(pl, 0xffff_0000)) as usize,
+            Arc::as_ptr(&upper) as usize,
+            "a mask is made once"
+        );
+        let lower = pending_for_mask(pl, 1);
+        assert_ne!(Arc::as_ptr(&lower) as usize, Arc::as_ptr(&upper) as usize);
+        assert_eq!(pl.masks.lock().unwrap().len(), 2, "two masks, two pipelines");
+        let state = pl.host.graphics.as_deref().expect("graphics state");
+        let mut upper_state = state.clone();
+        upper_state.sample_mask = 0xffff_0000;
+        let mut lower_state = state.clone();
+        lower_state.sample_mask = 1;
+        assert_ne!(state.describe(), upper_state.describe(), "the mask is in the key");
+        assert_ne!(upper_state.describe(), lower_state.describe());
         assert_eq!(release_pipeline(p), 0);
     }
 

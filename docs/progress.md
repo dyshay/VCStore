@@ -101,6 +101,24 @@ Repeated boots of the same startup, with the same adapter and translation settin
   1,104 and 1,096 and loaded 681 and 691 (`20261203-092953`, `-093149`). The library grew from
   27 MB to 214 MB.
 
+### The list's sample mask (2026-12-04)
+
+The console sets a draw's sample mask as list state (`OMSetSampleMaskX`, 0x470). It now
+reaches the host pipeline's sample mask, so each mask the title draws under gets a host
+pipeline of its own, and a draw whose mask keeps none of its target's samples is skipped
+with its own reason (#200).
+
+- A 300 s driven boot on the RTX 4090 (input every 20 s, mesh dispatches on) set four
+  masks: all ones, none, the upper sixteen bits and the lower sixteen bits. 856 indirect
+  and 451 mesh works were skipped for keeping no sample; the draws under all ones and the
+  lower sixteen bits ran (both keep sample 0 of a one-sample target).
+- The run made 40 host pipelines and loaded 2,740 (4 ms each way); the mask variants are
+  among the made ones (a 90 s boot without mesh dispatches made none), and 64 works waited
+  for a host pipeline being made. Frame captures show the scene rendering.
+- A 480 s driven boot without mesh dispatches crashed at about 250 s in the title's own
+  code (an unmapped write, "not a guard of ours"), the stock crash seen before; no masked
+  draw had been recorded by then.
+
 ### DirectStorage reads and decoding (2026-12-03)
 
 The `dstorage in the last 5 s` line (#77), RTX 3090 Ti, i9-12900KS, 24 workers,

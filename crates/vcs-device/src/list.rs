@@ -916,7 +916,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Methods with nothing for the host to do: markers, events, hints, debug and
-/// performance state, sample masks, shading rates (not applied yet; 0x3f0 and 0x400 are
+/// performance state, shading rates (not applied yet; 0x3f0 and 0x400 are
 /// the shading rate and its image, as `VIctory` infers them from the title's calls).
 const QUIET: [usize; 22] = [
     0x58, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x258, 0x2a0, 0x300, 0x308, 0x310, 0x318,
@@ -939,11 +939,20 @@ extern "system" fn set_heaps(_: This, count: u32, heaps: *const u64) -> HRESULT 
     S_OK
 }
 
-/// The sample mask set as list state (0x470): answered quietly (the host takes the mask
-/// with the pipeline); each mask is kept, so the run's report says whether the title
-/// ever sets one other than all ones.
-extern "system" fn sample_mask(_: This, mask: u32) -> HRESULT {
-    object::quiet_with(LIST, 0x470 / 8, &[u64::from(mask)]);
+/// The sample mask set as list state (0x470): the draws after it carry it, and their host
+/// pipeline takes it as its sample mask (`D3D12_SAMPLE_MASK`). The console's bit 0 is the
+/// only sample of a one-sample target, so a mask without it turns the draws off. Each
+/// distinct mask is logged once, so a run says which ones the title uses.
+extern "system" fn sample_mask(this: This, mask: u32) -> HRESULT {
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.contains(&mask) {
+            seen.push(mask);
+            tracing::info!(mask = format_args!("{mask:#010x}"), "a list sample mask");
+        }
+    }
+    put(this, &Call::SetSampleMask(mask));
     S_OK
 }
 
@@ -1080,24 +1089,29 @@ mod tests {
     }
 
     /// A heap selection keeps the heaps it names, not where the title's array of them
-    /// lies; a sample mask keeps its mask. Both write nothing to the stream.
+    /// lies, and writes nothing to the stream. A sample mask is list state: the draws
+    /// after it carry it (`Call::SetSampleMask`), as the host pipeline's sample mask.
     #[test]
-    fn heap_selections_and_sample_masks_keep_their_arguments() {
+    fn heap_selections_keep_their_arguments_and_sample_masks_reach_the_stream() {
         let l = new_list(0);
         let first = [0x1111_0000u64, 0x2222_0000];
         let second = [0x1111_0000u64, 0x2222_0000];
         call::<extern "system" fn(This, u32, *const u64) -> HRESULT>(l, 0x100)(l, 2, first.as_ptr());
         call::<extern "system" fn(This, u32, *const u64) -> HRESULT>(l, 0x100)(l, 2, second.as_ptr());
-        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0xffff_ffff);
-        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0x1);
         assert!(calls_of(l).is_empty());
         let all = object::unanswered();
         let of = |what: &str| all.iter().find(|u| u.object == "command list" && u.what.starts_with(what)).unwrap_or_else(|| panic!("{all:?}"));
         let heaps = of("method 0x100");
         assert!(heaps.quiet);
         assert!(heaps.args.contains(&(vec![2, 0x1111_0000, 0x2222_0000], 2)), "one set for two arrays: {:?}", heaps.args);
-        let masks = of("method 0x470");
-        assert!(masks.args.contains(&(vec![0xffff_ffff], 1)) && masks.args.contains(&(vec![1], 1)), "{:?}", masks.args);
+        assert_ne!(FUNCTIONS.0[0x470 / 8], object::quiet_table::<LIST>()[0x470 / 8], "no longer quiet");
+        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0xffff_ffff);
+        call::<extern "system" fn(This, u32) -> HRESULT>(l, 0x470)(l, 0x1);
+        assert_eq!(
+            calls_of(l),
+            vec![Call::SetSampleMask(0xffff_ffff), Call::SetSampleMask(1)],
+            "each mask reaches the draws after it"
+        );
     }
 
     fn calls_of(l: This) -> Vec<Call> {
