@@ -21,6 +21,7 @@ use vcs_mem::{Span, UseHint};
 use vcs_res::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_FALSE, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType, ObjectType};
+use crate::registry::DepthCompanions;
 
 pub const RESOURCE_IIDS: [Iid; 6] = [
     guid(0x6964_42be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]),
@@ -567,10 +568,22 @@ fn make_castable(
     {
         vcs_hle::seam::mem::hinted(at, len, UseHint::IndirectArgs);
     }
-    if let Some(h) = host()
-        && let Err(e) = h.created(id, &TitleResourceDesc { address, ..desc.into() })
-    {
-        tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
+    if let Some(h) = host() {
+        match h.created(id, &TitleResourceDesc { address, ..desc.into() }) {
+            Err(e) => {
+                tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
+            }
+            Ok(()) => {
+                // A depth buffer also written through unordered access: the host's
+                // companions stand for its planes in those writes (#187).
+                let planes = h.companion_planes(id);
+                if planes.contains(&true) {
+                    let layers = u32::from(desc.depth_or_array_size.max(1));
+                    let companions = DepthCompanions { mips: plane_subresources / layers, layers, planes };
+                    layer.registry.add_depth_companions(id, companions);
+                }
+            }
+        }
     }
     tracing::debug!(?desc, address = format_args!("{address:#x}"), size, id = id.0, "resource");
     let r = Box::new(Resource {

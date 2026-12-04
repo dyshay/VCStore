@@ -262,6 +262,28 @@ extern "system" fn create_signature(this: This, desc: *const u8, root: This, iid
     hr
 }
 
+type CreateRoot = extern "system" fn(This, u32, *const u8, usize, *const Iid, *mut This) -> HRESULT;
+
+/// `CreateRootSignature(nodes, blob, size, iid, out)`: the resource side makes it; the
+/// registry keeps where its tables hold unordered-access views
+/// ([`crate::registry::Registry::set_root_signature`]).
+extern "system" fn create_root_signature(this: This, nodes: u32, blob: *const u8, size: usize, iid: *const Iid, out: *mut This) -> HRESULT {
+    let made = vcs_res::device_methods().iter().find(|m| m.0 == 0x80).map(|m| m.1);
+    let Some(made) = made else {
+        return E_NOTIMPL;
+    };
+    // SAFETY: the resource side's `CreateRootSignature`, of this signature.
+    let made: CreateRoot = unsafe { std::mem::transmute(made) };
+    let hr = made(this, nodes, blob, size, iid, out);
+    // SAFETY: the title's out pointer, written on success.
+    if hr == S_OK && !blob.is_null() && let Some(&s) = (unsafe { out.as_ref() }) && !s.is_null() {
+        // SAFETY: the title passes `size` bytes at `blob` (the resource side read them too).
+        let bytes = unsafe { std::slice::from_raw_parts(blob, size) };
+        crate::layer().registry.set_root_signature(s as usize, bytes);
+    }
+    hr
+}
+
 /// `IUnknown` 3, object 4, device methods 76, then the newer levels' and the console's:
 /// 139 slots, all present.
 fn table() -> &'static Table<160> {
@@ -271,7 +293,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 45] = [
+        let ours: [(usize, *const ()); 46] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -298,6 +320,7 @@ fn table() -> &'static Table<160> {
             (0x128, removed_reason as *const ()),
             (0x138, query::create as *const ()),
             (0x148, create_signature as *const ()),
+            (0x80, create_root_signature as *const ()),
             (0x180, queue::create_x as *const ()),
             (0x170, heap::create_srv_x as *const ()),
             (0x178, heap::create_uav_x as *const ()),
@@ -505,11 +528,15 @@ mod tests {
         for (offset, method) in resource::device_methods() {
             assert_eq!(at(offset), method, "{offset:#x}");
         }
+        // The resource side's methods, but those the device layer wraps (it learns the
+        // command signature's records and the root signature's tables).
         for (offset, method) in vcs_res::device_methods() {
-            if offset != 0x148 {
+            if offset != 0x148 && offset != 0x80 {
                 assert_eq!(at(offset), method, "{offset:#x}");
             }
         }
+        assert_eq!(at(0x148), create_signature as *const (), "CreateCommandSignature at 0x148");
+        assert_eq!(at(0x80), create_root_signature as *const (), "CreateRootSignature at 0x80");
         assert!(table().0.len() >= object::console_slots::DEVICE);
     }
 

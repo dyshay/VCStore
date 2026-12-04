@@ -15,13 +15,15 @@
 //! - [`frame`]: the console's frame pacing (interval, origin, tokens).
 //! - [`front`]: the queue calls as frames for the core (`vcs_graph::Front`).
 //! - [`registry`]: what the front asks the layer when it decodes a list.
+//! - [`rootsig`]: the unordered-access ranges of the title's root signatures' tables.
 //! - [`memory`]: memory taken from the title's allocator, with the console's memory
 //!   types (`mem`'s class hints).
 //!
 //! # What is not there yet
 //!
 //! Views and samplers are the card's own words (`vcs-desc`'s encoder), but unordered-access
-//! counters are not carried; descriptor tables name no view (`vcs-desc` is not wired);
+//! counters are not carried; descriptor tables name only the unordered-access views of
+//! depth buffers with companions ([`registry`]);
 //! texture sizes are estimates; query results are stand-ins ([`query`]); predication,
 //! texture copies and bundles are not carried; page-mapping copies are made when called,
 //! not at their place on the queue ([`page_pool`]). Each method not written logs its table
@@ -37,6 +39,7 @@
 pub mod front;
 pub mod timing;
 pub mod registry;
+pub mod rootsig;
 
 #[cfg(windows)]
 pub mod device;
