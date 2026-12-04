@@ -342,6 +342,27 @@ A copy D3D12 takes as it is, into a texture the card only reads, that the buffer
 (with `VCSTORE_TEXCOPY_LAND` on) is made as it is, its rows not landed, rather than
 skipped.
 
+### The lander hands `mem`'s lock off while it lands (2026-12-04)
+
+The lock ledger (the 5-second line `mem's lock ledger in the last 5 s`) showed, on the
+heavy scene, retires holding `mem`'s lock 1.7 to 2.5 s in 5 s in holds of up to 730 ms,
+the title's memory calls from the HLE (`vcs-hle/src/seam/mem.rs`, 12,000 to 27,000 short
+holds) waiting 2.7 to 7.3 s for it, and the submitting thread waiting about 1 s on it and
+on the bridge's lock, held through the whole retire. A retire now lands in parts and
+lets the lock go to waiting callers between them, and the bridge no longer holds its own
+lock through it. Two pairs of 300 s runs on the RTX 4090, same scene, back to back,
+hand-off off then on (a switch while measured; now the only path):
+
+| Pair | fps (off / on) | HLE's wait for the lock (s in 5 s) | Longest retire hold | `mem` refused |
+|---|---|---|---|---|
+| 1 | 0.504 / 0.667 | 6.7 / 2.3 | 676 / 86 ms | 2 / 0 |
+| 2 | 0.453 / 0.714 | | | |
+
+No crash in either pair. Tests: the oracle and replay suites give the same title and
+card bytes with landings in one go, in parts of 4,096 runs, and in parts of two runs
+stopping at every point; a test has a second thread store and remap beside a landing
+while it hands off.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

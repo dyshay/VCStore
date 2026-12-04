@@ -445,6 +445,28 @@ pub trait Mem {
     fn retire_one(&mut self, fence: Fence) -> Result<(), MemError> {
         Err(MemError::FenceNotSubmitted(fence))
     }
+    /// [`retire_one`](Self::retire_one), stopping where `mem` is whole when `pause` says
+    /// so (`crate::classed::LandSteps`): `Ok(true)` when it stopped
+    /// with landing left, which [`land_more`](Self::land_more) goes on with; `Ok(false)`
+    /// when everything landed. Every other call may come between the two: one that needs
+    /// what is still to land finishes it first.
+    ///
+    /// The default retires at once.
+    fn retire_one_pausing(&mut self, fence: Fence, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        let _ = pause;
+        self.retire_one(fence).map(|()| false)
+    }
+    /// Goes on with a landing [`retire_one_pausing`](Self::retire_one_pausing) stopped,
+    /// stopping again when `pause` says so (`Ok(true)`). The default has nothing left.
+    fn land_more(&mut self, pause: &dyn Fn() -> bool) -> Result<bool, MemError> {
+        let _ = pause;
+        Ok(false)
+    }
+    /// The shared front this is a handle of, if it is one (the back end's bridge then
+    /// retires through the front without its own lock).
+    fn front(&self) -> Option<std::sync::Arc<crate::shared::SharedMem>> {
+        None
+    }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
     /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;

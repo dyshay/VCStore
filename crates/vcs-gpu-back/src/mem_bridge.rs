@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vcs_graph::{TimeSource, WriteLabel};
+use vcs_mem::shared::holds::{BRIDGE, Split, Timed};
 use vcs_mem::{
     CardMemory, CardSubmission, Fence, Label, Mem, MemError, PhysSpan, Span, Staging, Submission,
 };
@@ -320,9 +321,11 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         }
     }
 
-    /// `mem`, for the HLE's calls and for tests.
-    pub fn mem(&self) -> MutexGuard<'_, M> {
-        lock(&self.mem)
+    /// `mem`, for the HLE's calls and for tests. Each hold goes in the lock ledger
+    /// (`vcs_mem::shared::holds::BRIDGE`) by the caller's place.
+    #[track_caller]
+    pub fn mem(&self) -> Timed<'_, M> {
+        BRIDGE.lock(&self.mem)
     }
 
     /// Counts and says (once per range) a range cut out of submission `seq` because the
@@ -412,7 +415,9 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // What `mem` does not map (a view the encoder could not size, at an address nothing
         // is placed at) is left out first, all of it at once.
         for list in [&mut sub.reads, &mut sub.writes, &mut unnamed] {
+            let asked = std::time::Instant::now();
             let cut = mapped_only(&*mem, list);
+            Split::BridgeMappedOnly.add(asked.elapsed());
             for (span, bytes) in cut {
                 CUTS.fetch_add(1, Ordering::Relaxed);
                 CUT_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -614,13 +619,31 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     fn passed_inner(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
+        // Through `mem`'s shared front the retire goes without this bridge's lock, which
+        // the submitting thread would wait on for the whole retire; the front lets its own
+        // lock go to waiting callers between parts of the landing. The labels follow the
+        // retire's last part.
+        let front = self.mem().front();
+        if let Some(front) = front {
+            if let Err(e) = front.retire_handing_off(Fence(seq)) {
+                self.refused("a retire", &e);
+            }
+            if performed_on_pass(labels) {
+                self.perform(&mut front.handle(), labels, clock);
+            }
+            return;
+        }
         let mut mem = self.mem();
         if let Err(e) = mem.retire_one(Fence(seq)) {
             self.refused("a retire", &e);
         }
-        if !performed_on_pass(labels) {
-            return;
+        if performed_on_pass(labels) {
+            self.perform(&mut *mem, labels, clock);
         }
+    }
+
+    /// Performs a passed submission's labels in title memory, in order.
+    fn perform(&self, mem: &mut dyn Mem, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         for l in labels {
             let r = mem.update_label(l.addr, l.width.bytes() as u8, &mut |v| {
                 crate::labels::perform(l, v, clock)
