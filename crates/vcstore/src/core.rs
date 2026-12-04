@@ -90,7 +90,14 @@ fn mem_config() -> vcs_mem::Config {
     if stage_changed {
         tracing::info!("mem: a card write makes stale only what the card changed (VCSTORE_STAGE_CHANGED)");
     }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, ..vcs_mem::Config::default() }
+    // `VCSTORE_STAGE_GROUPS=1` (off by default, being measured, #171): stale parts a few
+    // bytes apart go to the card as one piece, with the fresh bytes between them, instead
+    // of one copy each (`vcs_mem::Config::stage_groups`).
+    let stage_groups = std::env::var("VCSTORE_STAGE_GROUPS").is_ok_and(|v| v == "1");
+    if stage_groups {
+        tracing::info!("mem: stale parts a few bytes apart are staged as one piece (VCSTORE_STAGE_GROUPS)");
+    }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, stage_groups, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -574,9 +581,16 @@ impl FrameThread {
                         );
                         // How finely what is staged is cut: stale parts, the reads of title
                         // memory they took, and the bytes those reads brought.
-                        let [parts, title_reads, read_bytes] = vcs_mem::classed::take_copy_in_counts();
+                        let [parts, title_reads, read_bytes, pieces, gap_bytes] = vcs_mem::classed::take_copy_in_counts();
                         if parts > 0 {
-                            tracing::info!(parts, title_reads, read_kib = read_bytes >> 10, "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read");
+                            tracing::info!(
+                                parts,
+                                title_reads,
+                                read_kib = read_bytes >> 10,
+                                pieces,
+                                gap_kib = gap_bytes >> 10,
+                                "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read; pieces staged (one copy on the card each) and, with VCSTORE_STAGE_GROUPS, fresh bytes staged between parts joined in one piece"
+                            );
                         }
                         let g = vcs_mem::win::guard_stats::take();
                         // And mem's write-watch questions, with the 64 KiB blocks they

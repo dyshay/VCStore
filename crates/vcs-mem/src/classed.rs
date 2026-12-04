@@ -118,6 +118,16 @@ pub struct Config {
     /// submissions retire out of the order they wrote in (an earlier one still in flight
     /// over the same bytes). Off by default until measured (`VCSTORE_STAGE_CHANGED`).
     pub stage_changed: bool,
+    /// Stale parts read from the title together ([`READ_TOGETHER`]) that lie within
+    /// [`STAGE_GAP`] bytes of one another go to the card as one piece, with the fresh
+    /// bytes between them (which the card holds already, as long as fresh means what it
+    /// says: the bytes are the same). The host makes one copy for each staged piece, and
+    /// a range whose stale bytes are millions of runs of a few bytes took millions of
+    /// copies of a few bytes. Not done where something between the parts is in flight or
+    /// left on the card. Off by default until measured (`VCSTORE_STAGE_GROUPS`): where a
+    /// card write no submission declared left other bytes on the card than the title's,
+    /// the title's are uploaded over them.
+    pub stage_groups: bool,
 }
 
 impl Config {
@@ -131,6 +141,7 @@ impl Config {
         fresh_by_compare: true,
         compare_uncached: true,
         stage_changed: false,
+        stage_groups: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -352,15 +363,22 @@ fn count_stage(which: usize, bytes: u64) {
     STAGE[which].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// With [`Config::stage_groups`]: stale parts no farther apart than this are staged as one
+/// piece. In a run, the parts read together were 15 bytes long and 5 bytes apart on
+/// average: this joins nearly all of them, and no gap of more than a cache line is sent.
+const STAGE_GAP: u64 = 64;
+
 /// Since the last [`take_copy_in_counts`].
-static COPY_IN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static COPY_IN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last call (the run's 5-second line), of what submissions copied to the card
 /// ([`ClassMem::copy_in`]): the stale parts staged, the reads of title memory they took
 /// ([`READ_TOGETHER`]), and the bytes those reads brought (the parts, and the fresh bytes
-/// between parts read together).
+/// between parts read together); then the pieces staged for them (one copy on the card
+/// each: as many as the parts without [`Config::stage_groups`]) and the fresh bytes
+/// staged between parts joined in one piece.
 #[must_use]
-pub fn take_copy_in_counts() -> [u64; 3] {
+pub fn take_copy_in_counts() -> [u64; 5] {
     std::array::from_fn(|i| COPY_IN[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -1684,10 +1702,31 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 // Read together: the bookkeeping once for the group too (a part each, it
                 // took more of a submission than the reads once those were one).
                 let mut bytes = 0;
+                let between_held = held.iter().any(|h| h.start < over.end && over.start < h.end);
+                let join = self.cfg.stage_groups && !between_held;
+                // The piece being put together: parts no farther apart than `STAGE_GAP`.
+                let mut piece: Option<Span> = None;
+                let put = |staging: &mut Staging, s: Span| {
+                    let from = (s.start - over.start) as usize;
+                    staging.push(PhysSpan::new(phys.backing, s), &buf[from..from + s.len() as usize]);
+                    count_copy_in(3, 1);
+                };
                 for &part in group {
-                    let from = (part.start - over.start) as usize;
-                    staging.push(PhysSpan::new(phys.backing, part), &buf[from..from + part.len() as usize]);
                     bytes += part.len();
+                    match &mut piece {
+                        Some(p) if join && part.start - p.end <= STAGE_GAP => {
+                            count_copy_in(4, part.start - p.end);
+                            p.end = part.end;
+                        }
+                        _ => {
+                            if let Some(p) = piece.replace(part) {
+                                put(staging, p);
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = piece {
+                    put(staging, p);
                 }
                 self.buffers.give(buf);
                 self.ranges.book_mut().note_copy_in_parts(phys.backing, group, t.elapsed().as_nanos() as u64);
@@ -1698,7 +1737,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 // fresh, the parts and it are one fresh run (one insert, and the map
                 // keeps one piece where it held one a part); where some of it is in
                 // flight or left on the card, each part alone.
-                if held.iter().any(|h| h.start < over.end && over.start < h.end) {
+                if between_held {
                     for &part in group {
                         self.make_fresh(PhysSpan::new(phys.backing, part));
                     }
@@ -1724,6 +1763,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.stats.bytes_in += part.len();
                 count_stage(0, part.len());
                 count_copy_in(0, 1);
+                count_copy_in(3, 1);
                 self.make_fresh(piece);
             }
         }
@@ -3883,6 +3923,50 @@ mod tests {
         m.title_mut().pages.read(phys, &mut title);
         m.card_mut().pages.read(phys, &mut card);
         assert!(title == card, "the card holds the title's bytes");
+    }
+
+    /// With `stage_groups`, stale runs a few bytes apart go to the card as one piece with
+    /// the fresh bytes between them; runs farther apart, and runs with bytes in flight
+    /// between them, each alone. The card holds the title's bytes either way.
+    #[test]
+    fn stale_runs_a_few_bytes_apart_are_staged_as_one_piece() {
+        for groups in [false, true] {
+            let mut m = FakeClassMem::fake(Config { stage_groups: groups, ..Config::default() });
+            let block = s(0x10 * P, 0x11 * P);
+            m.reserve(block).unwrap();
+            m.section_created(1, P).unwrap();
+            m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+            let read = |m: &mut FakeClassMem, fence: u64| {
+                m.submit(&Submission { fence: Fence(fence), reads: vec![block], ..Submission::default() }).unwrap();
+                m.retire(Fence(fence)).unwrap();
+            };
+            m.cpu_write(block, 1).unwrap();
+            read(&mut m, 1);
+            let first = m.stats();
+            let uploaded = m.card_mut().uploaded;
+            // Ten runs of 3 bytes every 16 (13 fresh bytes between them), and one 1,000
+            // bytes further.
+            let backing = Backing::Section(1);
+            let mut runs: Vec<Span> = (0..10u64).map(|i| s(0x100 + i * 16, 0x103 + i * 16)).collect();
+            runs.push(s(0x100 + 1000, 0x100 + 1004));
+            for &run in &runs {
+                m.fresh.get_mut(&backing).expect("fresh").remove(run);
+                m.title_mut().pages.write(PhysSpan::new(backing, run), &vec![0x5a; run.len() as usize]);
+            }
+            read(&mut m, 2);
+            let st = m.stats();
+            assert_eq!(st.bytes_in - first.bytes_in, 34, "the stale bytes, counted alike");
+            // Joined: the ten runs and the nine gaps of 13 bytes in one piece, the far run
+            // in another.
+            let want = if groups { 34 + 9 * 13 } else { 34 };
+            assert_eq!(m.card_mut().uploaded - uploaded, want, "groups: {groups}");
+            let phys = PhysSpan::new(backing, s(0, P));
+            let (mut title, mut card) = (vec![0u8; P as usize], vec![0u8; P as usize]);
+            m.title_mut().pages.read(phys, &mut title);
+            m.card_mut().pages.read(phys, &mut card);
+            assert!(title == card, "groups: {groups}: the card holds the title's bytes");
+            assert!(m.is_fresh(phys));
+        }
     }
 
     /// As above, on a card that reads back in part only its large writes (the device's
