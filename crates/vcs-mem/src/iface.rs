@@ -328,11 +328,14 @@ pub enum Watcher {
     /// The same fills' checks before a submission, of the copies that changed lately (their
     /// worker asks as [`Watcher::Fill`]).
     Refill = 2,
+    /// The device layer's cache of the descriptor tables it reads for depth buffers with
+    /// companions (`vcs-device`'s registry).
+    Tables = 3,
 }
 
 impl Watcher {
     /// How many there are.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
 }
 
 /// The title's memory, as `hle` and the work graph see it.

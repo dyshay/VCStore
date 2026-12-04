@@ -179,6 +179,8 @@ fn put(this: This, call: &Call) {
 /// carries the state it runs with, so any tail of them stands alone).
 fn built(this: This) -> List {
     let words = lock(&list(this).stream).clone();
+    // Tables on pages the title wrote since the last build are read again.
+    crate::layer().registry.refresh_tables();
     let b = vcs_gpu_front::build(&words, &*crate::layer().registry);
     if b.counters.unknown_calls > 0 || b.counters.damaged {
         tracing::warn!(counters = ?b.counters, "a list decoded with calls left out");

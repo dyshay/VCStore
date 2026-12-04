@@ -2,18 +2,21 @@
 //! ([`vcs_gpu_front::Objects`]): resources and their place in title memory, command
 //! signatures, and the render-target and depth views the title wrote with our calls.
 //!
-//! New code. Descriptor tables are not read yet (`vcs-desc` is not wired): a table names
-//! no view, so a work only declares what its root arguments and targets name.
+//! New code. Of what descriptor tables name, only the views of depth buffers that have
+//! companions are read ([`Registry::table`], #187); otherwise a work declares what its
+//! root arguments and targets name.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use vcs_gpu_back::ResKind;
 use vcs_gpu_front::stream::{Bind, RootSigId, SignatureId, TargetView};
-use vcs_gpu_front::{Objects, ResourceInfo, Signature, TableView};
-use vcs_graph::ResourceId;
+use vcs_gpu_front::{Objects, ResourceInfo, Signature, TableUsage, TableView};
+use vcs_graph::{ResourceId, Subresource};
 use vcs_mem::Span;
+
+use crate::rootsig::{self, ViewRange};
 
 fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(PoisonError::into_inner)
@@ -21,6 +24,57 @@ fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 
 fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Bytes of a slot of the console's view heap.
+const SLOT_BYTES: usize = vcs_desc::decode::IMAGE_BYTES;
+
+/// Title memory at `at`, through the OS's copy (fails instead of faulting).
+#[cfg(windows)]
+fn title_bytes(at: u64, out: &mut [u8]) -> bool {
+    use vcs_mem::TitleMemory;
+    let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, Span::new(0, 0));
+    vcs_mem::win::ProcessTitle.read(at, none, out).is_ok()
+}
+
+#[cfg(not(windows))]
+fn title_bytes(_: u64, _: &mut [u8]) -> bool {
+    false
+}
+
+/// The sub-resources image view `i` reaches, if it names a plane of a depth buffer that
+/// has a companion for it, pushed onto `out` as unordered-access uses (`write`) or
+/// shader-resource ones. A view of the stencil plane is in 8-bit integers at an address
+/// inside the buffer, one of the depth plane at its start (as `vcs_desc::views` makes their
+/// host views); the view's layers, and its one mip (written) or its mips (read).
+fn depth_planes(depths: &Depths, i: &vcs_desc::decode::ImageView, write: bool, out: &mut Vec<TableView>) {
+    let Some(id) = depths.spans.find(i.address) else { return };
+    let Some(&(span, c)) = depths.by_id.get(&id) else { return };
+    let plane = if i.format == vcs_desc::formats::gpu::R8_UINT {
+        1
+    } else if i.address == span.start {
+        0
+    } else {
+        return;
+    };
+    let first_mip = u32::from(i.base_level);
+    let last_mip = if write { first_mip } else { u32::from(i.last_level.max(i.base_level)) };
+    if !c.planes[plane as usize] || first_mip >= c.mips || i.dim.multisampled() {
+        return;
+    }
+    let (first, layers) = if i.dim.arrayed() { (i.base_array, i.layers()) } else { (0, 1) };
+    let per_plane = c.mips * c.layers;
+    let usage = if write { TableUsage::Uav } else { TableUsage::Srv };
+    for layer in first..first.saturating_add(layers).min(c.layers) {
+        for mip in first_mip..=last_mip.min(c.mips - 1) {
+            out.push(TableView {
+                usage,
+                target: Some(Subresource { resource: id, index: mip + layer * c.mips + plane * per_plane }),
+                span: None,
+                counter: None,
+            });
+        }
+    }
 }
 
 /// Resources by their span, found by address in `O(c log n)` (`c` the size classes in
@@ -140,6 +194,118 @@ pub struct Registry {
     moved_lost: std::sync::atomic::AtomicU64,
     /// Resources added and removed since the start ([`Registry::generation`]).
     changes: std::sync::atomic::AtomicU64,
+    /// The view ranges of the descriptor tables of root signatures that have some
+    /// ([`rootsig::view_ranges`]).
+    view_ranges: RwLock<HashMap<RootSigId, Arc<[ViewRange]>>>,
+    /// Depth buffers the host keeps companions for ([`DepthCompanions`]).
+    depths: RwLock<Depths>,
+    /// Whether a depth plane was reported written through a table: shader-resource
+    /// ranges are read from then on ([`Registry::table_with`]).
+    written: AtomicBool,
+    /// What tables were found to hold, until written ([`TableCache`]).
+    table_cache: std::sync::Mutex<TableCache>,
+    /// Ranges answered from it.
+    table_hits: AtomicU64,
+    /// Uses of depth planes through descriptor tables reported so far, and the tables
+    /// read for them with the time it took ([`Registry::table_with`]).
+    depth_uses: AtomicU64,
+    tables_read: AtomicU64,
+    read_ns: AtomicU64,
+}
+
+/// A depth buffer the host keeps companions for (#187: colour textures standing for its
+/// planes in unordered-access writes, `vcs_gpu_back::companion`): what
+/// [`Registry::table`] needs to name the sub-resources a view of it reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthCompanions {
+    pub mips: u32,
+    pub layers: u32,
+    /// Whether plane 0 (depth) and plane 1 (stencil) have a companion.
+    pub planes: [bool; 2],
+}
+
+/// The depth buffers with companions, found by address.
+#[derive(Default)]
+struct Depths {
+    spans: SpanIndex,
+    by_id: HashMap<ResourceId, (Span, DepthCompanions)>,
+    /// Moves when one is added or removed: what a table was found to hold of them holds
+    /// while it stays ([`TableCache`]).
+    generation: u64,
+}
+
+/// For each run of pages asked about, the parts written since the last question (`None`:
+/// all of it) ([`Registry::refresh_tables_with`]).
+pub type WrittenRuns = Vec<Option<Vec<Span>>>;
+
+/// Bytes of the pages a table's entries are watched by.
+const PAGE: u64 = 4096;
+
+/// Entries of [`TableCache::tables`] kept at most (then it starts again).
+const TABLES_KEPT: usize = 1 << 16;
+
+/// What the view ranges of tables were found to hold of depth buffers with companions,
+/// kept until a page they lie on is written ([`Registry::refresh_tables`]) or the depth
+/// buffers change. A title binds the same table for many works between two writes of its
+/// entries, and reading them is costly: the shader-visible heaps are write-combined, so
+/// each read goes to memory, about 20 microseconds for a range measured in a run.
+#[derive(Default)]
+struct TableCache {
+    /// The generation of each page (4 KiB) a kept range lies on.
+    pages: BTreeMap<u64, u64>,
+    /// By the range's first entry, its entries and whether it is written.
+    tables: HashMap<(u64, u32, bool), Cached>,
+}
+
+struct Cached {
+    /// The pages it lies on with their generations when it was read.
+    pages: Vec<(u64, u64)>,
+    /// [`Depths::generation`] when it was read.
+    depths: u64,
+    found: Vec<TableView>,
+}
+
+impl TableCache {
+    /// What was found in the range at `at` of `count` entries, if still valid.
+    fn get(&self, key: (u64, u32, bool), depths: u64) -> Option<&[TableView]> {
+        let c = self.tables.get(&key)?;
+        let valid = c.depths == depths && c.pages.iter().all(|(p, g)| self.pages.get(p) == Some(g));
+        valid.then_some(c.found.as_slice())
+    }
+
+    fn put(&mut self, key: (u64, u32, bool), depths: u64, found: Vec<TableView>) {
+        if self.tables.len() >= TABLES_KEPT {
+            self.tables.clear();
+            self.pages.clear();
+        }
+        let end = key.0.saturating_add(u64::from(key.1) * SLOT_BYTES as u64).max(key.0.saturating_add(1));
+        let pages = (key.0 / PAGE..=(end - 1) / PAGE)
+            .map(|p| {
+                let p = p * PAGE;
+                (p, *self.pages.entry(p).or_insert(0))
+            })
+            .collect();
+        self.tables.insert(key, Cached { pages, depths, found });
+    }
+
+    /// The runs of adjacent pages kept.
+    fn runs(&self) -> Vec<Span> {
+        let mut runs: Vec<Span> = Vec::new();
+        for &p in self.pages.keys() {
+            match runs.last_mut() {
+                Some(r) if r.end == p => r.end = p + PAGE,
+                _ => runs.push(Span::new(p, p + PAGE)),
+            }
+        }
+        runs
+    }
+
+    /// Pages in `span` were written: what lies on them is read again.
+    fn written(&mut self, span: Span) {
+        for (_, g) in self.pages.range_mut(span.start / PAGE * PAGE..span.end) {
+            *g += 1;
+        }
+    }
 }
 
 /// Spans [`Registry::take_moved`] keeps between two calls: a run that never asks (no
@@ -237,6 +403,137 @@ impl Registry {
             write(&self.spans).remove(info.span, id);
             self.changes.fetch_add(1, Ordering::Release);
         }
+        let mut depths = write(&self.depths);
+        if let Some((span, _)) = depths.by_id.remove(&id) {
+            depths.spans.remove(span, id);
+            depths.generation += 1;
+        }
+    }
+
+    /// The host keeps companions for the planes of depth buffer `id` ([`DepthCompanions`]):
+    /// its unordered-access views in descriptor tables are reported from now on.
+    pub fn add_depth_companions(&self, id: ResourceId, companions: DepthCompanions) {
+        let Some(info) = self.resource(id) else { return };
+        let mut depths = write(&self.depths);
+        if depths.by_id.insert(id, (info.span, companions)).is_none() {
+            depths.spans.insert(info.span, id);
+        }
+        depths.generation += 1;
+    }
+
+    /// The title created the root signature at `address` from `blob`: the view ranges of
+    /// its tables are kept, if it has any (a root signature made again at the same address
+    /// replaces them).
+    pub fn set_root_signature(&self, address: usize, blob: &[u8]) {
+        let id = RootSigId(self.object_number(address));
+        let ranges = rootsig::view_ranges(blob).unwrap_or_default();
+        let mut all = write(&self.view_ranges);
+        if ranges.is_empty() {
+            all.remove(&id);
+        } else {
+            all.insert(id, ranges.into());
+        }
+    }
+
+    /// Uses of depth planes through descriptor tables reported so far ([`Objects::table`]),
+    /// tables read for them, the microseconds those reads and decodes took, and the view
+    /// ranges answered from what was read before ([`TableCache`]).
+    pub fn depth_uses(&self) -> (u64, u64, u64, u64) {
+        (
+            self.depth_uses.load(Ordering::Relaxed),
+            self.tables_read.load(Ordering::Relaxed),
+            self.read_ns.load(Ordering::Relaxed) / 1000,
+            self.table_hits.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Before a list is built: what was found in tables on pages the title wrote since the
+    /// last call is forgotten (asked of the run's `mem`, which tells each asker the writes
+    /// since its own last question; with no `mem`, all of it).
+    pub fn refresh_tables(&self) {
+        self.refresh_tables_with(&mut |runs: &[Span]| {
+            vcs_hle::seam::mem::with(|m| runs.iter().map(|&r| m.written_for(vcs_mem::Watcher::Tables, r)).collect()).unwrap_or_else(|| vec![None; runs.len()])
+        });
+    }
+
+    /// [`refresh_tables`](Self::refresh_tables) with `written`: for runs of pages, the
+    /// parts of each written since the last question (`None`: all of it).
+    pub fn refresh_tables_with(&self, written: &mut dyn FnMut(&[Span]) -> WrittenRuns) {
+        let mut cache = self.table_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.pages.is_empty() {
+            return;
+        }
+        let runs = cache.runs();
+        for (run, parts) in runs.iter().zip(written(&runs)) {
+            match parts {
+                Some(parts) => {
+                    for p in parts {
+                        cache.written(p);
+                    }
+                }
+                None => cache.written(*run),
+            }
+        }
+    }
+
+    /// [`Objects::table`], reading the table's descriptors with `fetch` (title address,
+    /// bytes to fill; whether it could).
+    ///
+    /// Only the views of depth buffers with companions are reported: the work graph must
+    /// see a work write such a buffer through unordered access, so that its barriers move
+    /// the buffer into unordered access, where the host copies the planes into their
+    /// companions, and see a later work read it, so that they move it out again, where
+    /// the host copies the companions back (`vcs_gpu_back::companion`). A read through a
+    /// shader-resource view left undeclared left the buffer in unordered access, and the
+    /// reader saw the depth plane without the writes. Cheap where it does not apply:
+    /// nothing is read with no such buffer, nor for a table its root signature gives no
+    /// view range; shader-resource ranges only once a plane was written through a table.
+    /// What a range was found to hold is kept until its pages are written
+    /// ([`Registry::refresh_tables`], before each list is built) or the depth buffers
+    /// change.
+    pub fn table_with(&self, root: Option<RootSigId>, slot: u32, handle: u64, fetch: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Vec<TableView> {
+        let depths = read(&self.depths);
+        if depths.by_id.is_empty() {
+            return Vec::new();
+        }
+        let Some(ranges) = root.and_then(|r| read(&self.view_ranges).get(&r).cloned()) else {
+            return Vec::new();
+        };
+        let reads = self.written.load(Ordering::Relaxed);
+        let mut out = Vec::new();
+        let mut bytes = Vec::new();
+        for r in ranges.iter().filter(|r| r.slot == slot && (r.write || reads)) {
+            let at = handle.saturating_add(u64::from(r.first) * SLOT_BYTES as u64);
+            let key = (at, r.count, r.write);
+            if let Some(found) = self.table_cache.lock().unwrap_or_else(PoisonError::into_inner).get(key, depths.generation) {
+                out.extend_from_slice(found);
+                self.table_hits.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let started = std::time::Instant::now();
+            bytes.resize(r.count as usize * SLOT_BYTES, 0);
+            let ok = fetch(at, &mut bytes);
+            let mut found = Vec::new();
+            if ok {
+                for words in bytes.as_chunks::<SLOT_BYTES>().0 {
+                    if let Ok(vcs_desc::View::Image(i)) = vcs_desc::decode_view(vcs_desc::decode::view_words(words)) {
+                        depth_planes(&depths, &i, r.write, &mut found);
+                    }
+                }
+            }
+            self.tables_read.fetch_add(1, Ordering::Relaxed);
+            self.read_ns.fetch_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+            out.extend_from_slice(&found);
+            // A range that could not be read is not kept: it is asked again.
+            if ok {
+                self.table_cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, depths.generation, found);
+            }
+        }
+        if !reads && out.iter().any(|v| v.usage == TableUsage::Uav) {
+            self.written.store(true, Ordering::Relaxed);
+        }
+        self.depth_uses.fetch_add(out.len() as u64, Ordering::Relaxed);
+        out
     }
 
     /// The number of the object at `address` (a signature, a root signature), made the
@@ -298,8 +595,9 @@ impl Objects for Registry {
         read(&self.signatures).get(&id).cloned()
     }
 
-    fn table(&self, _: Option<RootSigId>, _: Bind, _: u32, _: u64) -> Vec<TableView> {
-        Vec::new()
+    /// Read from title memory as the heap holds it now ([`Registry::table_with`]).
+    fn table(&self, root: Option<RootSigId>, _: Bind, slot: u32, handle: u64) -> Vec<TableView> {
+        self.table_with(root, slot, handle, &mut title_bytes)
     }
 
     /// Asked of the run's `mem` (the HLE's seam); `None` with no `mem` installed.
@@ -516,5 +814,246 @@ mod span_index_tests {
         assert_eq!(hits, walk_hits);
         let per = |d: std::time::Duration| d.as_nanos() as f64 / addrs.len() as f64;
         println!("{} lookups, {} hits: index {:.0} ns, walk {:.0} ns", addrs.len(), hits, per(index), per(walked));
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use vcs_desc::decode::{Dim, ImageView, Sel};
+    use vcs_desc::formats::gpu;
+
+    use super::*;
+    use crate::rootsig::tests::rts0;
+
+    const SRV: u32 = 0;
+    const UAV: u32 = 1;
+    const APPEND: u32 = u32::MAX;
+    /// The depth buffer: 32-bit depth with stencil, 2 mips, one layer.
+    const DEPTH: Span = Span { start: 0x10_0000, end: 0x20_0000 };
+    const HEAP: u64 = 0xD000_0000;
+
+    /// An image view of `format` at `address`, mip `mip`.
+    fn image(address: u64, format: u16, mip: u8) -> [u32; 8] {
+        ImageView {
+            address,
+            dim: Dim::D2,
+            width: 64,
+            height: 64,
+            depth: 1,
+            base_array: 0,
+            format,
+            swizzle: Sel::XYZW,
+            base_level: mip,
+            last_level: mip,
+            tiling: 0,
+            min_lod: 0,
+            bc_swizzle: 0,
+            rest: [0; 3],
+        }
+        .encode()
+    }
+
+    /// Heap slots from `HEAP` on, as title memory.
+    fn heap(slots: &[[u32; 8]]) -> Vec<u8> {
+        slots.iter().flatten().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A reader of `mem` at `HEAP`, counting its reads.
+    fn reader<'a>(mem: &'a [u8], reads: &'a mut u32) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
+        move |at, out| {
+            *reads += 1;
+            let Some(from) = at.checked_sub(HEAP).and_then(|o| usize::try_from(o).ok()) else { return false };
+            let Some(src) = mem.get(from..from + out.len()) else { return false };
+            out.copy_from_slice(src);
+            true
+        }
+    }
+
+    /// A registry with the depth buffer (companions for both planes) and a root signature
+    /// at `0x5000`: slot 0 a root constant, slot 1 a table of 2 shader-resource views then
+    /// 2 unordered-access views, slot 2 a table of shader-resource views only.
+    fn registry() -> (Registry, ResourceId, RootSigId) {
+        let r = Registry::new();
+        let id = r.add_resource_with_planes(DEPTH, ResKind::Texture, 4, 2);
+        r.add_depth_companions(id, DepthCompanions { mips: 2, layers: 1, planes: [true, true] });
+        r.set_root_signature(0x5000, &rts0(2, &[None, Some(&[(SRV, 2, 0), (UAV, 2, APPEND)]), Some(&[(SRV, 8, 0)])]));
+        let root = RootSigId(r.object_number(0x5000));
+        (r, id, root)
+    }
+
+    fn uav(id: ResourceId, index: u32) -> TableView {
+        TableView { usage: TableUsage::Uav, target: Some(Subresource { resource: id, index }), span: None, counter: None }
+    }
+
+    fn srv(id: ResourceId, index: u32) -> TableView {
+        TableView { usage: TableUsage::Srv, ..uav(id, index) }
+    }
+
+    /// #187: the depth plane's mip 1 and the stencil plane (8-bit integers inside the
+    /// buffer) written through the table's unordered-access entries are reported as
+    /// unordered-access uses of their sub-resources (plane after plane, mip after mip).
+    /// Its shader-resource entries are read only once a plane was written through a table:
+    /// then the same views there are reported as reads, so the graph moves the buffer out
+    /// of unordered access before them.
+    #[test]
+    fn views_of_depth_planes_in_a_table_are_reported() {
+        let (r, id, root) = registry();
+        let mem = heap(&[
+            image(DEPTH.start, gpu::R32_FLOAT, 0),
+            image(DEPTH.start + 0x8_0000, gpu::R8_UINT, 0),
+            image(DEPTH.start, gpu::R32_FLOAT, 1),
+            image(DEPTH.start + 0x8_0000, gpu::R8_UINT, 0),
+        ]);
+        let mut reads = 0;
+        let got = r.table_with(Some(root), 1, HEAP, &mut reader(&mem, &mut reads));
+        assert_eq!(got, vec![uav(id, 1), uav(id, 2)]);
+        assert_eq!(reads, 1, "the unordered-access range alone is read");
+        assert_eq!(r.depth_uses().0, 2);
+        let got = r.table_with(Some(root), 1, HEAP, &mut reader(&mem, &mut reads));
+        assert_eq!(got, vec![srv(id, 0), srv(id, 2), uav(id, 1), uav(id, 2)]);
+        assert_eq!(reads, 2, "the shader-resource range read once a plane was written, the other kept");
+        let (uses, read, _, hits) = r.depth_uses();
+        assert_eq!((uses, read, hits), (6, 2, 1));
+    }
+
+    /// What a range holds is kept until mem says a page it lies on was written (or says
+    /// nothing: no mem), so a table bound by many works is read once between writes.
+    #[test]
+    fn what_a_table_holds_is_kept_until_its_page_is_written() {
+        let r = Registry::new();
+        let id = r.add_resource_with_planes(DEPTH, ResKind::Texture, 4, 2);
+        r.add_depth_companions(id, DepthCompanions { mips: 2, layers: 1, planes: [true, true] });
+        r.set_root_signature(0x7000, &rts0(2, &[Some(&[(UAV, 2, 0)])]));
+        let root = RootSigId(r.object_number(0x7000));
+        let written = heap(&[image(DEPTH.start, gpu::R32_FLOAT, 0), [0; 8]]);
+        let cleared = heap(&[[0; 8]; 2]);
+        let mut reads = 0;
+        assert_eq!(r.table_with(Some(root), 0, HEAP, &mut reader(&written, &mut reads)), vec![uav(id, 0)]);
+        // Another page written: kept.
+        r.refresh_tables_with(&mut |runs: &[Span]| runs.iter().map(|_| Some(vec![Span::new(HEAP + PAGE, HEAP + 2 * PAGE)])).collect());
+        assert_eq!(r.table_with(Some(root), 0, HEAP, &mut reader(&cleared, &mut reads)), vec![uav(id, 0)], "kept");
+        assert_eq!(reads, 1);
+        // Its page written: read again.
+        r.refresh_tables_with(&mut |runs: &[Span]| runs.iter().map(|&s| Some(vec![Span::new(s.start + 8, s.start + 16)])).collect());
+        assert!(r.table_with(Some(root), 0, HEAP, &mut reader(&cleared, &mut reads)).is_empty());
+        assert_eq!(reads, 2);
+        // No mem to ask: all of it read again.
+        r.refresh_tables_with(&mut |runs: &[Span]| vec![None; runs.len()]);
+        assert_eq!(r.table_with(Some(root), 0, HEAP, &mut reader(&written, &mut reads)), vec![uav(id, 0)]);
+        assert_eq!(reads, 3);
+        // The depth buffers changed: read again.
+        let other = r.add_resource_with_planes(Span::new(0x40_0000, 0x50_0000), ResKind::Texture, 1, 1);
+        r.add_depth_companions(other, DepthCompanions { mips: 1, layers: 1, planes: [true, false] });
+        assert_eq!(r.table_with(Some(root), 0, HEAP, &mut reader(&written, &mut reads)), vec![uav(id, 0)]);
+        assert_eq!(reads, 4);
+        assert_eq!(r.depth_uses().3, 1, "one range answered from what was kept");
+    }
+
+    /// A shader-resource view of the depth plane reads every mip it names that the buffer
+    /// has.
+    #[test]
+    fn a_read_names_each_mip_of_its_view() {
+        let (r, id, root) = registry();
+        let mut views = image(DEPTH.start, gpu::R32_FLOAT, 0);
+        // Last level 3: past the buffer's 2 mips.
+        views[3] |= 3 << 16;
+        let written = heap(&[[0; 8], [0; 8], image(DEPTH.start, gpu::R32_FLOAT, 0), [0; 8]]);
+        let mut reads = 0;
+        assert_eq!(r.table_with(Some(root), 1, HEAP, &mut reader(&written, &mut reads)), vec![uav(id, 0)]);
+        let mut slots = [[0; 8]; 8];
+        slots[0] = views;
+        let read = heap(&slots);
+        assert_eq!(r.table_with(Some(root), 2, HEAP, &mut reader(&read, &mut reads)), vec![srv(id, 0), srv(id, 1)]);
+    }
+
+    /// A table whose root signature gives it only shader-resource ranges reads nothing and
+    /// reports nothing while no plane was written through a table; nor does any table
+    /// while no depth buffer has companions, nor a table bound with no root signature known.
+    #[test]
+    fn tables_without_unordered_access_ranges_report_nothing_before_a_write() {
+        let (r, _, root) = registry();
+        let mem = heap(&[image(DEPTH.start, gpu::R32_FLOAT, 0); 8]);
+        let mut reads = 0;
+        assert!(r.table_with(Some(root), 2, HEAP, &mut reader(&mem, &mut reads)).is_empty());
+        assert!(r.table_with(Some(root), 0, HEAP, &mut reader(&mem, &mut reads)).is_empty(), "a root constant");
+        assert!(r.table_with(None, 1, HEAP, &mut reader(&mem, &mut reads)).is_empty());
+        let other = RootSigId(r.object_number(0x6000));
+        assert!(r.table_with(Some(other), 1, HEAP, &mut reader(&mem, &mut reads)).is_empty(), "a root signature never made");
+        assert_eq!(reads, 0);
+
+        let none = Registry::new();
+        none.add_resource_with_planes(DEPTH, ResKind::Texture, 4, 2);
+        none.set_root_signature(0x5000, &rts0(2, &[Some(&[(UAV, 4, 0)])]));
+        let root = RootSigId(none.object_number(0x5000));
+        assert!(none.table_with(Some(root), 0, HEAP, &mut reader(&mem, &mut reads)).is_empty());
+        assert_eq!(reads, 0, "no depth buffer with companions: nothing read");
+    }
+
+    /// Views of other memory, of a plane with no companion, of a mip the buffer does not
+    /// have, null or invalid slots, and memory that cannot be read: nothing. A released
+    /// buffer is no longer reported.
+    #[test]
+    fn only_planes_with_companions_are_reported() {
+        let r = Registry::new();
+        // 24-bit depth with stencil: a companion for the stencil plane only.
+        let id = r.add_resource_with_planes(DEPTH, ResKind::Texture, 2, 1);
+        r.add_depth_companions(id, DepthCompanions { mips: 1, layers: 1, planes: [false, true] });
+        r.set_root_signature(0x5000, &rts0(1, &[Some(&[(UAV, 6, 0)])]));
+        let root = RootSigId(r.object_number(0x5000));
+        let mem = heap(&[
+            image(DEPTH.start, gpu::R32_FLOAT, 0),
+            image(0x40_0000, gpu::R32_FLOAT, 0),
+            image(DEPTH.start + 0x100, gpu::R32_FLOAT, 0),
+            image(DEPTH.start + 0x8_0000, gpu::R8_UINT, 1),
+            [0; 8],
+            image(DEPTH.start + 0x8_0000, gpu::R8_UINT, 0),
+        ]);
+        let mut reads = 0;
+        assert_eq!(r.table_with(Some(root), 0, HEAP, &mut reader(&mem, &mut reads)), vec![uav(id, 1)]);
+        assert!(r.table_with(Some(root), 0, HEAP + 0x1000, &mut reader(&mem, &mut reads)).is_empty(), "unreadable");
+        r.remove_resource(id);
+        assert!(r.table_with(Some(root), 0, HEAP, &mut reader(&mem, &mut reads)).is_empty(), "released");
+    }
+
+    /// The list as the front builds it: a dispatch through the table writes the depth
+    /// plane, then a draw tests depth against it. The dispatch declares the plane in
+    /// unordered access and the draw in depth write, so the graph moves the buffer into
+    /// unordered access and out again, where the host syncs its companion (the device
+    /// tests of `vcs_gpu_back`'s companions check that sync on the card). The table is
+    /// read from this process's memory, as in a run.
+    #[cfg(windows)]
+    #[test]
+    fn a_dispatch_through_a_table_writes_the_depth_plane_a_later_draw_tests() {
+        use vcs_gpu_front::stream::{self, Call, DepthView, RootValue};
+        use vcs_graph::{Access, Command, State};
+
+        let (r, id, root) = registry();
+        let mem = heap(&[[0; 8], [0; 8], image(DEPTH.start, gpu::R32_FLOAT, 0), [0; 8]]);
+        let handle = mem.as_ptr() as u64;
+        let depth = TargetView { sub: Subresource { resource: id, index: 0 }, format: 40 };
+        let calls = [
+            Call::SetRootSignature { bind: Bind::Compute, root },
+            Call::SetRoot { bind: Bind::Compute, slot: 1, value: RootValue::Table(handle) },
+            Call::Dispatch { x: 1, y: 1, z: 1 },
+            Call::SetTargets { colors: Vec::new(), depth: Some(DepthView { view: depth, read_only: true }) },
+            Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 },
+        ];
+        let mut s = Vec::new();
+        for c in &calls {
+            stream::put(&mut s, c);
+        }
+        let built = vcs_gpu_front::build(&s, &r);
+        let works: Vec<Vec<Access>> = built
+            .list
+            .iter()
+            .filter_map(|c| match c {
+                Command::Work { accesses, .. } => Some(accesses.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(works.len(), 2);
+        assert!(works[0].contains(&Access::new(depth.sub, State::UNORDERED_ACCESS)), "{:?}", works[0]);
+        assert!(works[1].contains(&Access::new(depth.sub, State::DEPTH_READ)), "{:?}", works[1]);
+        assert_eq!(r.depth_uses().0, 1);
     }
 }

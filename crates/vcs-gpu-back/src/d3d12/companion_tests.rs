@@ -1,8 +1,10 @@
-//! Device test of #189: a draw into a target in a format the card may refuse, sampled
-//! back. Only with `VCSTORE_TEST_DEVICE` set (agents never run these).
+//! Device tests of #187 (a depth plane written by compute through its companion, seen by
+//! a later depth test) and #189 (a draw into a target in a format the card may refuse,
+//! sampled back). Only with `VCSTORE_TEST_DEVICE` set (agents never run these).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
 use windows::Win32::Foundation::RECT;
 use windows::core::PCSTR;
 
@@ -66,9 +68,9 @@ fn compute(device: &ID3D12Device, source: &str) -> (ID3D12RootSignature, ID3D12P
     }
 }
 
-/// A pipeline drawing one triangle over the whole target, the colour `colour`, into
-/// `target`.
-fn draw(device: &ID3D12Device, colour: &str, target: DXGI_FORMAT) -> (ID3D12RootSignature, ID3D12PipelineState) {
+/// A pipeline drawing one triangle over the whole target at depth 0.25, the colour
+/// `colour`, into `target`, with a depth test of `depth` (`None`: no depth buffer).
+fn draw(device: &ID3D12Device, colour: &str, target: DXGI_FORMAT, depth: Option<D3D12_COMPARISON_FUNC>) -> (ID3D12RootSignature, ID3D12PipelineState) {
     let source = format!(
         "[RootSignature(\"RootFlags(0)\")]\n\
          float4 vs(uint i : SV_VertexID) : SV_Position {{ float2 p = float2((i << 1) & 2, i & 2); return float4(p * 2 - 1, 0.25, 1); }}\n\
@@ -97,6 +99,15 @@ fn draw(device: &ID3D12Device, colour: &str, target: DXGI_FORMAT) -> (ID3D12Root
         };
         desc.RTVFormats[0] = target;
         desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        if let Some(func) = depth {
+            desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            desc.DepthStencilState = D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                DepthFunc: func,
+                ..Default::default()
+            };
+        }
         let p = device.CreateGraphicsPipelineState(&raw const desc).expect("pipeline");
         (root, p)
     }
@@ -147,6 +158,34 @@ fn run(host: &D3d12Host, q: HostQueueId, rec: D3d12Rec) {
     assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).expect("waited"), "the list ran");
 }
 
+/// Copies 2-D texture `t` (64x64, 4 bytes a texel, in the copy-source state) to the CPU.
+fn read_texture(host: &D3d12Host, q: HostQueueId, t: &ID3D12Resource, format: DXGI_FORMAT, before: impl FnOnce(&mut D3d12Rec)) -> Vec<u8> {
+    let back = buffer(host.device(), 256 * 64, D3D12_HEAP_TYPE_READBACK).expect("readback");
+    let mut rec = host.open(HostKind::Direct).expect("open");
+    before(&mut rec);
+    // SAFETY: borrowed pointers to live resources; an open list.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&back),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(t),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None);
+    }
+    run(host, q, rec);
+    map(&back, 256 * 64)
+}
+
 fn map(back: &ID3D12Resource, n: usize) -> Vec<u8> {
     let mut p = std::ptr::null_mut();
     // SAFETY: a readback buffer of at least `n` bytes, mapped for the read only.
@@ -165,6 +204,101 @@ fn viewport(list: &ID3D12GraphicsCommandList) {
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 64, bottom: 64 }]);
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
+}
+
+/// #187: a depth buffer the title made for unordered access too. The depth is cleared to
+/// 1; the buffer goes to unordered access (the depth is copied into its companion), a
+/// compute program writes 0.25 into its left half through an unordered-access view, which
+/// names the companion; the buffer goes back to depth (the companion is copied back) and a
+/// draw at depth 0.25 with the test "equal" passes on the left half only: the compute
+/// write reached the depth test, and the right half kept the cleared depth through both
+/// copies. Before the companion the view was refused and nothing passed.
+fn depth_plane_written_by_compute(force_legacy: bool) {
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, force_legacy).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let (depth_id, rt_id) = (ResourceId(1), ResourceId(2));
+    let desc = TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 40, sample_count: 1, flags: 0x6, layout: 0, address: 0 };
+    host.created(depth_id, &desc).expect("made");
+    let depth = host.resource(depth_id).expect("depth");
+    let companion = vcs_desc::d3d12::companion(&depth, 0).expect("a companion for the depth plane");
+    assert!(vcs_desc::d3d12::companion(&depth, 1).is_none(), "no stencil plane");
+    host.register(rt_id, &texture(&device, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("target"), ResKind::Texture);
+    let rt = host.resource(rt_id).expect("target");
+
+    let views = heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+    let dsvs = heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false);
+    let rtvs = heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+    // SAFETY: heaps of ours.
+    let (uav_at, uav_gpu, dsv, rtv) = unsafe {
+        (views.GetCPUDescriptorHandleForHeapStart(), views.GetGPUDescriptorHandleForHeapStart(), dsvs.GetCPUDescriptorHandleForHeapStart(), rtvs.GetCPUDescriptorHandleForHeapStart())
+    };
+    // The view the title's descriptor makes of the depth plane (32-bit float), made on
+    // the companion as the view maker makes it.
+    let h = vcs_desc::views::companion_view(&view(Usage::Uav, vcs_desc::formats::dxgi::R32_FLOAT));
+    vcs_desc::d3d12::checked_view(&device, &companion, &h, uav_at).expect("a view of the companion");
+    // SAFETY: views of live resources into heaps of ours.
+    unsafe {
+        device.CreateDepthStencilView(&depth, None, dsv);
+        device.CreateRenderTargetView(&rt, None, rtv);
+    }
+    let (croot, cpso) = compute(
+        &device,
+        "RWTexture2D<float> d : register(u0);\n\
+         [RootSignature(\"DescriptorTable(UAV(u0))\")]\n\
+         [numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) { d[id] = 0.25; }\n",
+    );
+    let (groot, gpso) = draw(&device, "1, 1, 1, 1", DXGI_FORMAT_R8G8B8A8_UNORM, Some(D3D12_COMPARISON_FUNC_EQUAL));
+
+    let mut rec = host.open(HostKind::Direct).expect("open");
+    host.barriers(&mut rec, &[bar(&host, depth_id, ResKind::Texture, State::COMMON, State::DEPTH_WRITE), bar(&host, rt_id, ResKind::Texture, State::COMMON, State::RENDER_TARGET)]);
+    // SAFETY: an open list; views of live resources.
+    unsafe {
+        rec.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+        rec.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+    }
+    host.barriers(&mut rec, &[bar(&host, depth_id, ResKind::Texture, State::DEPTH_WRITE, State::UNORDERED_ACCESS)]);
+    // SAFETY: as above.
+    unsafe {
+        rec.list.SetDescriptorHeaps(&[Some(views.clone())]);
+        rec.list.SetComputeRootSignature(&croot);
+        rec.list.SetPipelineState(&cpso);
+        rec.list.SetComputeRootDescriptorTable(0, uav_gpu);
+        // The left half: 32 of 64 columns.
+        rec.list.Dispatch(4, 8, 1);
+    }
+    host.barriers(&mut rec, &[bar(&host, depth_id, ResKind::Texture, State::UNORDERED_ACCESS, State::DEPTH_WRITE)]);
+    // SAFETY: as above.
+    unsafe {
+        rec.list.SetGraphicsRootSignature(&groot);
+        rec.list.SetPipelineState(&gpso);
+        rec.list.OMSetRenderTargets(1, Some(&raw const rtv), false, Some(&raw const dsv));
+        viewport(&rec.list);
+        rec.list.DrawInstanced(3, 1, 0, 0);
+    }
+    run(&host, q, rec);
+    let pixels = read_texture(&host, q, &rt, DXGI_FORMAT_R8G8B8A8_UNORM, |rec| {
+        host.barriers(rec, &[bar(&host, rt_id, ResKind::Texture, State::RENDER_TARGET, State::COPY_SOURCE)]);
+    });
+    let at = |x: usize, y: usize| &pixels[y * 256 + x * 4..y * 256 + x * 4 + 4];
+    assert_eq!(at(10, 20), [255; 4], "the compute write is seen by the depth test");
+    assert_eq!(at(31, 63), [255; 4]);
+    assert_eq!(at(32, 20), [0; 4], "the cleared depth kept through the copies");
+    assert_eq!(at(60, 5), [0; 4]);
+    let c = host.companion_counters();
+    assert_eq!((c.buffers, c.enters[0], c.leaves[0], c.copies), (1, 1, 1, 2), "{c:?}");
+    assert_eq!((c.inside, c.released_inside), (0, 0), "left unordered access: {c:?}");
+    assert!(host.debug_errors().is_empty(), "debug layer: {:#?}", host.debug_errors());
+}
+
+#[test]
+fn device_a_depth_test_sees_a_depth_plane_compute_wrote() {
+    depth_plane_written_by_compute(false);
+}
+
+#[test]
+fn device_a_depth_test_sees_a_depth_plane_compute_wrote_with_legacy_barriers() {
+    depth_plane_written_by_compute(true);
 }
 
 /// #189: a render target in B5G5R5A1, which a card may not draw to or write through
@@ -218,7 +352,7 @@ fn device_draws_into_a_target_in_a_format_the_card_may_refuse_and_samples_it() {
         device.CreateUnorderedAccessView(&out, None, Some(&raw const uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_at.ptr + step });
         device.CreateRenderTargetView(&rt, Some(&D3D12_RENDER_TARGET_VIEW_DESC { Format: target, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() }), rtv);
     }
-    let (groot, gpso) = draw(&device, "1, 0.5, 0, 1", target);
+    let (groot, gpso) = draw(&device, "1, 0.5, 0, 1", target, None);
     let (croot, cpso) = compute(
         &device,
         "Texture2D<float4> t : register(t0);\n\
