@@ -1206,6 +1206,42 @@ impl CardShared {
         lock(&self.directory).as_ref().map(|d| d.contents().entry(addr))
     }
 
+    /// The pages translated shaders reached by address and found no copy of, as the
+    /// directory's fault notes hold them now ([`crate::directory::noted_pages`]): a
+    /// diagnostic, read with a copy on the card's own queue, which the caller waits for.
+    /// `None`: no directory, or the copy could not be made or did not finish in time.
+    #[must_use]
+    pub fn fault_notes(&self) -> Option<Vec<u32>> {
+        let notes = lock(&self.directory).as_ref().map(|d| d.faults().clone())?;
+        let size = u64::from(crate::directory::MEMORY_FAULTS) * 4;
+        let back = buffer(&self.device, size, D3D12_HEAP_TYPE_READBACK).ok()?;
+        // SAFETY: a list of our own on our queue; the copy lies in both buffers (the
+        // notes are `size` bytes); the readback is read after its fence passed. Shaders
+        // may store notes meanwhile: a buffer may be written and copied at once.
+        unsafe {
+            let alloc: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>).ok()?;
+            list.CopyBufferRegion(&back, 0, &notes, 0, size);
+            list.Close().ok()?;
+            let target = {
+                let mut value = lock(&self.value);
+                *value += 1;
+                self.queue.ExecuteCommandLists(&[list.cast::<ID3D12CommandList>().ok()]);
+                self.queue.Signal(&self.fence, *value).ok()?;
+                *value
+            };
+            if !wait_fence(&self.fence, target, WAIT).ok()? {
+                return None;
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&raw mut mapped)).ok()?;
+            let pages = crate::directory::noted_pages(std::slice::from_raw_parts(mapped.cast::<u8>(), size as usize));
+            back.Unmap(0, None);
+            Some(pages)
+        }
+    }
+
     /// The directory's fault notes, for tests.
     #[cfg(test)]
     pub(crate) fn directory_faults(&self) -> Option<ID3D12Resource> {

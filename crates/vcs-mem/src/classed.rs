@@ -532,6 +532,9 @@ pub struct ClassMem<T, C, O> {
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
+    /// For the check's findings: the submissions taken when a view of each section was
+    /// last mapped.
+    mapped_at: HashMap<Backing, u64>,
     /// Addresses each [`Watcher`] was given by [`written_for`](Self::written_for) and that
     /// no write (CPU, kernel, card) nor a change of mapping touched since.
     seen: [RangeMap<()>; Watcher::COUNT],
@@ -590,6 +593,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             landed_lately: Vec::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
+            mapped_at: HashMap::new(),
             seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
             buffers: crate::card::Buffers::default(),
@@ -1353,6 +1357,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.on_card.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
         self.watched.remove(&backing);
+        self.mapped_at.remove(&backing);
     }
 
     // --- Copies -------------------------------------------------------------------------
@@ -2206,6 +2211,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         self.remapped(span);
         self.mapped(span);
+        self.mapped_at.insert(Backing::Section(section), self.stats.submissions);
         Ok(())
     }
 
@@ -2768,6 +2774,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     block = ?self.blocks.get(&key),
                     fresh = self.is_fresh(one),
                     watched = self.watched.contains(&backing),
+                    // Whether the title can have changed the byte unseen: through how
+                    // many addresses it is shown (a store through one view of a page
+                    // must be learnt through every one), and how long ago its section
+                    // was last mapped somewhere (a new view of pages held fresh).
+                    views = self.space.views_of(one).len(),
+                    mapped_submissions_ago = ?self.mapped_at.get(&backing).map(|&s| self.stats.submissions.saturating_sub(s)),
                     "mem check: the card's copy differs from the title's where mem holds it fresh"
                 );
             }

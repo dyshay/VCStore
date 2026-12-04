@@ -7,6 +7,23 @@ const GIB: u64 = 1 << 30;
 /// The run's window: from 1 GiB to the directory's reach.
 const RUN: Span = Span::new(GIB, 256 * GIB);
 
+/// The fault notes as the run's diagnostic reads them: each page at its place, the sink
+/// and anything that is not a note left out.
+#[test]
+fn noted_pages_are_read_from_their_places() {
+    let mut notes = vec![0u8; MEMORY_FAULTS as usize * 4];
+    let mut put = |place: u32, v: u32| notes[place as usize * 4..place as usize * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    let place = |page: u32| page % (MEMORY_FAULTS - 1) + 1;
+    let (a, b) = (0x3_0010, 0x10);
+    put(place(a), a);
+    put(place(b), b);
+    put(0, 0x77); // the sink
+    put(5, 0x99); // not at its place: not a note
+    put(place(MEMORY_PAGES + 3), MEMORY_PAGES + 3); // not a page of the directory
+    assert_eq!(noted_pages(&notes), [b, a]);
+    assert!(noted_pages(&[]).is_empty());
+}
+
 #[test]
 fn the_runs_window_takes_a_null_view_and_one_view_per_copy() {
     // Copy 1 (the window buffer) and copies 2..=254 (view buffers), after the null view.
@@ -203,5 +220,6 @@ fn device_a_dispatch_reads_title_memory_through_the_directory() {
     let page = (missing / TILE) as u32;
     let at = ((page % 4095 + 1) * 4) as usize;
     assert_eq!(u32::from_le_bytes(notes[at..at + 4].try_into().unwrap()), page, "the page with no copy is noted");
+    assert_eq!(rig.card.fault_notes(), Some(vec![page]), "and read back as the run's diagnostic reads it");
     assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
 }

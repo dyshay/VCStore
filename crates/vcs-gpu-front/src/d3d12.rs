@@ -1165,7 +1165,7 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         match self.objects.pipeline(p) {
             Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.by_address => {
                 let args = work.state.root_args(bind);
-                let roots = args
+                let roots: Vec<u64> = args
                     .values()
                     .filter_map(|v| match v {
                         RootValue::Uav(a) => Some(*a),
@@ -1183,7 +1183,10 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
                     Call::Dispatch { x, y, z } | Call::DispatchX { x, y, z, .. } => [x, y, z],
                     _ => [0; 3],
                 };
-                let limit = if crate::encode::is_size_output(groups, &constants) { crate::encode::KEPT_ON_CARD } else { 0 };
+                let size_output = crate::encode::is_size_output(groups, &constants);
+                // A diagnostic: where these programs point (the run's 5-second line).
+                crate::byaddr::note(&roots, &crate::byaddr::pointers(&constants), size_output);
+                let limit = if size_output { crate::encode::KEPT_ON_CARD } else { 0 };
                 (roots, limit)
             }
             _ => (Vec::new(), 0),

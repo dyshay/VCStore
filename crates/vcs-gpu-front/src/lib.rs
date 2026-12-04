@@ -45,6 +45,7 @@
 
 pub mod binding;
 pub mod build;
+pub mod byaddr;
 #[cfg(windows)]
 pub mod d3d12;
 pub mod encode;
