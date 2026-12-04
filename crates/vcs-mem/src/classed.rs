@@ -107,27 +107,6 @@ pub struct Config {
     /// CPU read of such memory goes to memory at every access). On by default until
     /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
     pub compare_uncached: bool,
-    /// A card write makes stale only the bytes the card changed, when it lands, instead of
-    /// all it declares, when it is submitted (#140). A declared write names what the card
-    /// **may** write (often a whole buffer); marked stale whole, the next submission that
-    /// used it staged all of it again, though neither the card nor the title had changed
-    /// most of it. With this, a byte of a declared write that was fresh when the write was
-    /// submitted stays fresh unless the card changed it ([`CardMemory::changed`]) or a CPU
-    /// write to it was seen, as for any other byte. All of a write is still made stale
-    /// where what the card changed is not known ([`CardMemory::changes_known`]) or where
-    /// submissions retire out of the order they wrote in (an earlier one still in flight
-    /// over the same bytes). Off by default until measured (`VCSTORE_STAGE_CHANGED`).
-    pub stage_changed: bool,
-    /// Stale parts read from the title together ([`READ_TOGETHER`]) that lie within
-    /// [`STAGE_GAP`] bytes of one another go to the card as one piece, with the fresh
-    /// bytes between them (which the card holds already, as long as fresh means what it
-    /// says: the bytes are the same). The host makes one copy for each staged piece, and
-    /// a range whose stale bytes are millions of runs of a few bytes took millions of
-    /// copies of a few bytes. Not done where something between the parts is in flight or
-    /// left on the card. Off by default until measured (`VCSTORE_STAGE_GROUPS`): where a
-    /// card write no submission declared left other bytes on the card than the title's,
-    /// the title's are uploaded over them.
-    pub stage_groups: bool,
 }
 
 impl Config {
@@ -140,8 +119,6 @@ impl Config {
         check_every: 0,
         fresh_by_compare: true,
         compare_uncached: true,
-        stage_changed: false,
-        stage_groups: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -347,7 +324,7 @@ static STAGE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::At
 
 /// Since the last call (the run's 5-second line): bytes staged for the card; bytes of
 /// retired card writes held fresh because the card did not change them
-/// ([`Config::stage_changed`]; staged again at their next use without it); bytes of card
+/// ([`ClassMem::card_changed`]); bytes of card
 /// writes made stale whole there (what the card changed was not known, or an earlier
 /// write was still in flight over them); and bytes made stale block by block at a use
 /// with no look at what was written: in blocks copied at every use, and in blocks with
@@ -363,8 +340,14 @@ fn count_stage(which: usize, bytes: u64) {
     STAGE[which].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// With [`Config::stage_groups`]: stale parts no farther apart than this are staged as one
-/// piece. In a run, the parts read together were 15 bytes long and 5 bytes apart on
+/// Stale parts read from the title together ([`READ_TOGETHER`]) that lie no farther apart
+/// than this go to the card as one piece, with the fresh bytes between them (which the
+/// card holds already: fresh bytes are the same on both sides). The host makes one copy
+/// on the card, and takes one place in its upload ring, for each staged piece, and a
+/// range whose stale bytes are millions of runs of a few bytes took millions of copies of
+/// a few bytes: one each, a boot ran a third fewer submissions (0.33 against 0.58 frames
+/// a second). Not done where something between the parts is in flight or left on the
+/// card. In a run, the parts read together were 15 bytes long and 5 bytes apart on
 /// average: this joins nearly all of them, and no gap of more than a cache line is sent.
 const STAGE_GAP: u64 = 64;
 
@@ -375,8 +358,7 @@ static COPY_IN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::
 /// ([`ClassMem::copy_in`]): the stale parts staged, the reads of title memory they took
 /// ([`READ_TOGETHER`]), and the bytes those reads brought (the parts, and the fresh bytes
 /// between parts read together); then the pieces staged for them (one copy on the card
-/// each: as many as the parts without [`Config::stage_groups`]) and the fresh bytes
-/// staged between parts joined in one piece.
+/// each) and the fresh bytes staged between parts joined in one piece ([`STAGE_GAP`]).
 #[must_use]
 pub fn take_copy_in_counts() -> [u64; 5] {
     std::array::from_fn(|i| COPY_IN[i].swap(0, std::sync::atomic::Ordering::Relaxed))
@@ -389,7 +371,7 @@ fn count_copy_in(which: usize, n: u64) {
 /// Up to this many changed runs of a card write are taken out of the fresh bytes one by
 /// one ([`ClassMem::card_changed`]); past it, runs that lie within [`STALE_TOGETHER`] bytes
 /// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
-/// between them are then staged again, as without [`Config::stage_changed`]).
+/// between them are then staged again).
 const STALE_EXACT_RUNS: usize = 4096;
 /// Bytes [`ClassMem::check_kept`] compares per retired write at most.
 const KEPT_CHECK_BYTES: u64 = 32 << 20;
@@ -573,13 +555,13 @@ pub struct MechStats {
     /// with the card's ([`Config::fresh_by_compare`]).
     pub fresh_by_compare: u64,
     /// Bytes of retired card writes held fresh because the card did not change them
-    /// ([`Config::stage_changed`]).
+    /// ([`ClassMem::card_changed`]).
     pub kept_fresh: u64,
-    /// Bytes of card writes made stale whole when they retired, with
-    /// [`Config::stage_changed`]: what the card changed was not known, or another
+    /// Bytes of card writes made stale whole when they retired: what the card changed was
+    /// not known, or another
     /// submission's write was in flight over them out of order.
     pub stale_whole: u64,
-    /// With [`Config::stage_changed`] and [`Config::check_every`]: bytes kept fresh at a
+    /// With [`Config::check_every`]: bytes kept fresh at a
     /// retire that were compared with the card's copy then
     /// ([`ClassMem::check_kept`]).
     pub kept_checked: u64,
@@ -643,7 +625,7 @@ pub struct ClassMem<T, C, O> {
     stats: MechStats,
     /// Buffers kept between stagings and landings ([`crate::card::Buffers`]).
     buffers: crate::card::Buffers,
-    /// With [`Config::check_every`]: the bytes [`Config::stage_changed`] kept fresh, with
+    /// With [`Config::check_every`]: the bytes [`ClassMem::card_changed`] kept fresh, with
     /// the submission at whose retire they last were (for the check's findings).
     kept_by: HashMap<Backing, RangeMap<Fence>>,
     /// A check of the card's copy is due ([`Config::check_every`]).
@@ -828,7 +810,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.fresh.get(&phys.backing).map_or(0, |m| m.overlapping(phys.span).into_iter().map(|(s, ())| s.len()).sum())
     }
 
-    /// [`Config::stage_changed`]: submission `fence` retired and its card changed the runs
+    /// **A card write makes stale only the bytes the card changed, when it lands**, not all
+    /// it declares when it is submitted (#140). A declared write names what the card
+    /// **may** write (often a whole buffer); made stale whole, the next submission that
+    /// used it staged all of it again, though neither the card nor the title had changed
+    /// most of it. A byte of a declared write that was fresh when the write was submitted
+    /// stays fresh unless the card changed it ([`CardMemory::changed`]) or a CPU write to
+    /// it was seen, as for any other byte.
+    ///
+    /// Submission `fence` retired and its card changed the runs
     /// `changed` (sorted) of its write over `piece`: those stop being fresh (what lands of
     /// them is fresh again once landed); the others stay as they were. `own`: the bytes
     /// are still this submission's (no later one took them over; else that one is still
@@ -884,7 +874,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
     }
 
-    /// [`Config::check_every`] with [`Config::stage_changed`], a diagnostic: the bytes of
+    /// [`Config::check_every`], a diagnostic: the bytes of
     /// `piece` kept fresh at submission `fence`'s retire are compared, now, three ways:
     /// the title's, the card's current copy, and the card's copy as the submission left
     /// it. Where the title's differ from the card's, either the card still holds what the
@@ -1703,7 +1693,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 // took more of a submission than the reads once those were one).
                 let mut bytes = 0;
                 let between_held = held.iter().any(|h| h.start < over.end && over.start < h.end);
-                let join = self.cfg.stage_groups && !between_held;
+                let join = !between_held;
                 // The piece being put together: parts no farther apart than `STAGE_GAP`.
                 let mut piece: Option<Span> = None;
                 let put = |staging: &mut Staging, s: Span| {
@@ -1848,9 +1838,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             };
             self.passed_alone.remove(&sub.fence);
             self.census_at_retire(&sub);
-            if self.cfg.stage_changed {
-                self.stale_unowned(&sub);
-            }
+            self.stale_unowned(&sub);
             // What this one landed under later writes: once, however its targets overlap.
             let mut under_later: Vec<PhysSpan> = Vec::new();
             for (i, &target) in sub.targets.iter().enumerate() {
@@ -1892,9 +1880,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
                     let changed = self.card.changed(sub.fence, piece)?;
-                    if self.cfg.stage_changed {
-                        self.card_changed(sub.fence, piece, &changed, true);
-                    }
+                    self.card_changed(sub.fence, piece, &changed, true);
                     let changed = self.without_landed_lately(sub.fence, piece, changed)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
@@ -1911,7 +1897,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(())
     }
 
-    /// [`Config::stage_changed`]: the bytes of a retiring submission's writes that no
+    /// The bytes of a retiring submission's writes that no
     /// write in flight covers any more are made stale whole. A later submission took them
     /// over and landed first (on another queue), or a kernel write dropped them: nothing
     /// of this one's lands there, so what its card changed there is never looked at.
@@ -1960,9 +1946,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// owns: only its runs' bytes, and not those an earlier landing brought already.
     fn land_changed_under_later(&mut self, fence: Fence, piece: PhysSpan) -> Result<(), MemError> {
         let changed = self.card.changed(fence, piece)?;
-        if self.cfg.stage_changed {
-            self.card_changed(fence, piece, &changed, false);
-        }
+        self.card_changed(fence, piece, &changed, false);
         let changed = self.without_landed_lately(fence, piece, changed)?;
         OWN_UNDER_LATER.fetch_add(changed.iter().map(|s| s.len()).sum(), std::sync::atomic::Ordering::Relaxed);
         self.land_parts(fence, piece.backing, &changed)
@@ -2789,11 +2773,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         // for the CPU, which may wait for this label).
         if self.in_flight_over(phys) {
             let value = self.title.update(at, phys, bytes, f)?;
-            if self.cfg.stage_changed {
-                // Written past the guards, and the write in flight may leave these bytes
-                // alone: the card's copy is stale unless that write changes them.
-                self.stale(phys);
-            }
+            // Written past the guards, and the write in flight may leave these bytes
+            // alone: the card's copy is stale unless that write changes them.
+            self.stale(phys);
             return Ok(value);
         }
         // Else the value is the newest of the title's and the card's.
@@ -2993,11 +2975,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .entry(t.backing)
                 .or_default()
                 .insert(t.span, sub.fence);
-            // The card's copy is newer until it lands. With `stage_changed`, a write's
-            // bytes stay as they are until it retires, when the card says which of them
-            // it changed ([`card_changed`](Self::card_changed)); in flight they are not
-            // copied in either way. The watchers are told now in both cases.
-            if self.cfg.stage_changed && i < card_sub.writes.len() {
+            // A write's bytes stay as they are until it retires, when the card says which
+            // of them it changed ([`card_changed`](Self::card_changed)); in flight they
+            // are not copied in. A label's bytes are the card's from now on. The watchers
+            // are told now in both cases.
+            if i < card_sub.writes.len() {
                 self.unseen(t);
             } else {
                 self.stale(t);
@@ -3925,13 +3907,12 @@ mod tests {
         assert!(title == card, "the card holds the title's bytes");
     }
 
-    /// With `stage_groups`, stale runs a few bytes apart go to the card as one piece with
-    /// the fresh bytes between them; runs farther apart, and runs with bytes in flight
-    /// between them, each alone. The card holds the title's bytes either way.
+    /// Stale runs a few bytes apart go to the card as one piece with the fresh bytes
+    /// between them; runs farther apart each alone. The card holds the title's bytes.
     #[test]
     fn stale_runs_a_few_bytes_apart_are_staged_as_one_piece() {
-        for groups in [false, true] {
-            let mut m = FakeClassMem::fake(Config { stage_groups: groups, ..Config::default() });
+        {
+            let mut m = FakeClassMem::fake(Config::default());
             let block = s(0x10 * P, 0x11 * P);
             m.reserve(block).unwrap();
             m.section_created(1, P).unwrap();
@@ -3958,13 +3939,12 @@ mod tests {
             assert_eq!(st.bytes_in - first.bytes_in, 34, "the stale bytes, counted alike");
             // Joined: the ten runs and the nine gaps of 13 bytes in one piece, the far run
             // in another.
-            let want = if groups { 34 + 9 * 13 } else { 34 };
-            assert_eq!(m.card_mut().uploaded - uploaded, want, "groups: {groups}");
+            assert_eq!(m.card_mut().uploaded - uploaded, 34 + 9 * 13);
             let phys = PhysSpan::new(backing, s(0, P));
             let (mut title, mut card) = (vec![0u8; P as usize], vec![0u8; P as usize]);
             m.title_mut().pages.read(phys, &mut title);
             m.card_mut().pages.read(phys, &mut card);
-            assert!(title == card, "groups: {groups}: the card holds the title's bytes");
+            assert!(title == card, "the card holds the title's bytes");
             assert!(m.is_fresh(phys));
         }
     }

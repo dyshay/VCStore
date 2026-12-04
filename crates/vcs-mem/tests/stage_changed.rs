@@ -1,7 +1,10 @@
-//! Staging only what changed ([`Config::stage_changed`], #140): a card write makes stale
-//! the bytes the card changed, when it lands, not all it declares. Every submission must
-//! read the same bytes on the card, and the title the same bytes after every retire, as
-//! with the switch off and as the "always copy" oracle.
+//! Staging only what changed (#140): a card write makes stale the bytes the card changed,
+//! when it lands, not all it declares. Every submission must read the same bytes on the
+//! card, and the title the same bytes after every retire, as the "always copy" oracle.
+//!
+//! While the rule was behind a switch, these tests also ran each case with it off and
+//! compared the two (the same bytes on the card, the same landed, less staged); the rule
+//! is now the only path, and the oracle is what it is compared with.
 
 use std::sync::Arc;
 
@@ -16,11 +19,7 @@ use vcs_mem::{
 
 const P: u64 = PAGE_64K;
 
-const ON: Config = Config {
-    stage_changed: true,
-    ..Config::quiet(4)
-};
-const OFF: Config = Config::quiet(4);
+const ON: Config = Config::quiet(4);
 
 fn s(a: u64, b: u64) -> Span {
     Span::new(a, b)
@@ -76,8 +75,7 @@ fn retire(m: &mut FakeClassMem, o: &mut FakeAlwaysCopy, fence: u64) {
     assert_eq!(m.peek_all(), o.peek_all(), "after retiring {fence}");
 }
 
-/// The half the card never writes is staged once, not at every use: without the switch
-/// each use stages it again.
+/// The half the card never writes is staged once, not at every use.
 #[test]
 fn the_part_of_a_declared_write_the_card_left_alone_is_not_staged_again() {
     for watch in [true, false] {
@@ -90,12 +88,10 @@ fn the_part_of_a_declared_write_the_card_left_alone_is_not_staged_again() {
             assert_eq!(m.cpu_digest(BUF), o.cpu_digest(BUF));
             m.stats()
         };
-        let (on, off) = (staged(ON), staged(OFF));
+        let on = staged(ON);
         assert_eq!(on.bytes_in, 4 * P, "watch {watch}: staged once");
-        assert!(off.bytes_in >= 4 * P + 7 * HALF, "watch {watch}: {}", off.bytes_in);
         assert_eq!(on.kept_fresh, 8 * HALF, "watch {watch}");
-        assert_eq!((on.stale_whole, off.kept_fresh, off.stale_whole), (0, 0, 0));
-        assert_eq!((on.bytes_out, on.left_on_card), (off.bytes_out, off.left_on_card), "the same bytes land");
+        assert_eq!(on.stale_whole, 0);
     }
 }
 
@@ -178,9 +174,8 @@ fn a_write_retired_before_an_earlier_one_over_the_same_bytes_keeps_nothing_fresh
         retire(&mut m, &mut o, 3);
         (m.stats().bytes_in - before, m.stats().stale_whole)
     };
-    let (on, whole) = staged_after(ON);
-    let (off, _) = staged_after(OFF);
-    assert_eq!(on, off, "staged as without the switch");
+    let (staged, whole) = staged_after(ON);
+    assert!(staged >= HALF, "the half the earlier write still owned is staged again: {staged}");
     assert_eq!(whole, HALF);
 }
 
@@ -246,7 +241,7 @@ impl FakeCardSide for Unknowing {
 }
 
 /// Where the card names no change because it could not look, nothing of the write is
-/// held fresh: every use stages it again, with the switch as without.
+/// held fresh: every use stages it again.
 #[test]
 fn a_write_the_card_could_not_bring_back_keeps_nothing_fresh() {
     let staged = |cfg: Config| {
@@ -259,10 +254,9 @@ fn a_write_the_card_could_not_bring_back_keeps_nothing_fresh() {
         (m.stats().bytes_in, m.stats().kept_fresh, m.card_digests().to_vec())
     };
     let (on, kept, on_read) = staged(ON);
-    let (off, _, off_read) = staged(OFF);
     assert_eq!(on, 4 * 4 * P);
-    assert_eq!((on, kept), (off, 0));
-    assert_eq!(on_read, off_read);
+    assert_eq!(kept, 0);
+    assert_eq!(on_read.len(), 4, "every submission read the card");
 }
 
 /// The diagnostic ([`Config::check_every`] with the switch): bytes kept fresh at a retire
@@ -494,44 +488,37 @@ fn settings(seed: u64) -> Config {
     }
 }
 
-/// Random runs with the switch on against the same runs with it off: every submission
-/// reads the same bytes on the card, the title reads the same bytes where submissions
-/// wrote and at every CPU read. Less is staged over the runs (a run may stage a little
-/// more: bytes a landing had made fresh go stale where submissions retire out of order).
+/// Random runs: the rule is exercised (bytes are kept fresh), and where `mem` holds bytes
+/// fresh the card's copy is the title's.
 #[test]
-fn random_runs_put_the_same_bytes_on_the_card_as_without_the_switch() {
-    let (mut kept, mut staged, mut staged_off) = (0, 0, 0);
+fn random_runs_keep_bytes_fresh_and_the_card_holds_them() {
+    let (mut kept, mut staged) = (0, 0);
     for seed in 1..=96 {
         let run = random_run(seed, 120);
         let world = World::of(seed);
         let cfg = settings(seed);
-        let mut on = world.classed(Config { stage_changed: true, ..cfg });
-        let mut off = world.classed(cfg);
-        let report = replayed(&run, &mut on, &mut off, seed % 12 == 0);
-        assert!(report.agrees(), "seed {seed} {world:?} {cfg:?}: {:#?}", report.divergences);
+        let mut on = world.classed(cfg);
+        let report = replayed(&run, &mut on, &mut world.oracle(), seed % 12 == 0);
         assert!(report.submissions > 0);
-        let (a, b) = (on.stats(), off.stats());
-        assert_eq!(a.check_differing_bytes, 0);
+        let a = on.stats();
+        assert_eq!(a.check_differing_bytes, 0, "seed {seed} {world:?} {cfg:?}");
         kept += a.kept_fresh;
         staged += a.bytes_in;
-        staged_off += b.bytes_in;
     }
-    assert!(kept > 0 && staged < staged_off, "the runs exercise the rule: kept {kept}, staged {staged} for {staged_off}");
+    assert!(kept > 0 && staged > 0, "the runs exercise the rule: kept {kept}, staged {staged}");
 }
 
-/// The same against the "always copy" oracle, for the runs the mechanisms agree with it
-/// on without the switch (most: the rest are runs whose submissions retire out of order
-/// over the same bytes, where the oracle and the mechanisms differ either way).
+/// Random runs against the "always copy" oracle: most agree with it. The rest are runs
+/// whose submissions retire out of order over the same bytes, where the oracle and the
+/// mechanisms differed before this rule too (the count was the same with it and without).
 #[test]
-fn random_runs_agree_with_the_oracle_as_without_the_switch() {
+fn random_runs_agree_with_the_oracle() {
     let mut agreed = 0;
     for seed in 1..=48 {
         let run = random_run(seed, 100);
         let world = World::of(seed);
         let cfg = settings(seed);
-        let off = replayed(&run, &mut world.classed(cfg), &mut world.oracle(), false);
-        let on = replayed(&run, &mut world.classed(Config { stage_changed: true, ..cfg }), &mut world.oracle(), false);
-        assert_eq!(on.divergent, off.divergent, "seed {seed} {world:?} {cfg:?}: {:#?}", on.divergences);
+        let on = replayed(&run, &mut world.classed(cfg), &mut world.oracle(), false);
         agreed += usize::from(on.agrees());
     }
     assert!(agreed >= 24, "{agreed} of 48 runs agree with the oracle");
@@ -544,14 +531,13 @@ fn the_cards_copy_equals_the_titles_where_it_is_held_fresh() {
     for seed in 1..=24 {
         let run = random_run(seed, 100);
         let world = World { changed_only: false, ..World::of(seed) };
-        let cfg = Config { stage_changed: true, check_every: 1, ..settings(seed) };
+        let cfg = Config { check_every: 1, ..settings(seed) };
         let mut on = world.classed(cfg);
-        let mut off = world.classed(Config { stage_changed: false, ..cfg });
-        let report = replayed(&run, &mut on, &mut off, false);
-        assert!(report.agrees(), "seed {seed}: {:#?}", report.divergences);
-        let (a, b) = (on.stats(), off.stats());
+        let report = replayed(&run, &mut on, &mut world.oracle(), false);
+        assert!(report.submissions > 0);
+        let a = on.stats();
         assert!(a.checks > 0);
-        assert_eq!(a.check_differing_bytes, b.check_differing_bytes, "seed {seed} {world:?}");
+        assert_eq!(a.check_differing_bytes, 0, "seed {seed} {world:?}");
         assert!(a.kept_checked > 0 || a.kept_fresh == 0);
         assert_eq!((a.kept_differing_title, a.kept_differing_card), (0, 0), "seed {seed} {world:?}");
     }

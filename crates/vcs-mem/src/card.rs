@@ -260,7 +260,7 @@ pub trait CardMemory {
     /// `from` (within one of its writes, the fence passed): the default. A card that could
     /// not bring a write back (too large, no memory for it) names nothing of it though the
     /// submission may have changed any byte, and says no here: `mem` then holds none of
-    /// `from` for fresh on the card ([`crate::classed::Config::stage_changed`]).
+    /// `from` for fresh on the card (`ClassMem::card_changed`).
     fn changes_known(&mut self, fence: Fence, from: PhysSpan) -> bool {
         let _ = (fence, from);
         true

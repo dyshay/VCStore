@@ -83,21 +83,7 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
-    // `VCSTORE_STAGE_CHANGED=1` (off by default, being measured, #140): a card write makes
-    // stale only the bytes the card changed, when it lands, instead of all it declares, so
-    // the rest is not staged again at its next use (`vcs_mem::Config::stage_changed`).
-    let stage_changed = std::env::var("VCSTORE_STAGE_CHANGED").is_ok_and(|v| v == "1");
-    if stage_changed {
-        tracing::info!("mem: a card write makes stale only what the card changed (VCSTORE_STAGE_CHANGED)");
-    }
-    // `VCSTORE_STAGE_GROUPS=1` (off by default, being measured, #171): stale parts a few
-    // bytes apart go to the card as one piece, with the fresh bytes between them, instead
-    // of one copy each (`vcs_mem::Config::stage_groups`).
-    let stage_groups = std::env::var("VCSTORE_STAGE_GROUPS").is_ok_and(|v| v == "1");
-    if stage_groups {
-        tracing::info!("mem: stale parts a few bytes apart are staged as one piece (VCSTORE_STAGE_GROUPS)");
-    }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, stage_groups, ..vcs_mem::Config::default() }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -565,8 +551,8 @@ impl FrameThread {
                                 "landing in the last 5 s"
                             );
                         }
-                        // What mem staged for the card, what `VCSTORE_STAGE_CHANGED` kept
-                        // from being staged again, and what goes stale with no look at
+                        // What mem staged for the card, what it kept from being staged again
+                        // (a card write makes stale only what the card changed), and what goes stale with no look at
                         // what was written (#140).
                         let [staged, kept_fresh, stale_whole, stale_copied, stale_unwatched, kept_checked, kept_differing] = vcs_mem::classed::take_stage_counts();
                         tracing::info!(
@@ -589,7 +575,7 @@ impl FrameThread {
                                 read_kib = read_bytes >> 10,
                                 pieces,
                                 gap_kib = gap_bytes >> 10,
-                                "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read; pieces staged (one copy on the card each) and, with VCSTORE_STAGE_GROUPS, fresh bytes staged between parts joined in one piece"
+                                "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read; pieces staged (one copy on the card each) and fresh bytes staged between parts joined in one piece"
                             );
                         }
                         let g = vcs_mem::win::guard_stats::take();
