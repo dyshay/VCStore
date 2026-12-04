@@ -67,6 +67,23 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Reads through the OS's copy; whether all of it was read. A page that is not readable
+/// fails it instead of faulting.
+fn os_read(at: Addr, out: &mut [u8]) -> bool {
+    let mut done = 0usize;
+    // SAFETY: our own process; the OS checks the range and fails instead of faulting.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            at as *const c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &raw mut done,
+        )
+    };
+    ok != 0 && done == out.len()
+}
+
 /// Writes through the OS's copy; whether all of it was written. A page that is not
 /// writable fails it (a part may be written: writing it again writes the same bytes).
 fn os_write(at: Addr, bytes: &[u8]) -> bool {
@@ -332,25 +349,33 @@ fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() ->
 
 impl TitleMemory for ProcessTitle {
     fn read(&mut self, at: Addr, _phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
-        if out.is_empty() {
+        if out.is_empty() || os_read(at, out) {
             return Ok(());
         }
-        let mut done = 0usize;
-        // SAFETY: our own process; the OS checks the range and fails instead of faulting.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                at as *const c_void,
-                out.as_mut_ptr().cast(),
-                out.len(),
-                &raw mut done,
-            )
-        };
-        if ok != 0 && done == out.len() {
-            Ok(())
-        } else {
-            Err(unmapped(at, out.len()))
+        // A no-access guard of ours over a page of it: `mem` left bytes on the card in that
+        // block, and reads the title's own bytes beside them (what the card did not
+        // change). Such a page is opened for the read and closed again, as a landing opens
+        // it. Refused, the read looked like memory nothing maps, and those bytes were cut
+        // out of their submission. Any other page that refuses the read still does.
+        let end = at + out.len() as u64;
+        let first = at & !(OS_PAGE - 1);
+        let ours = |page: u64| matches!(table::get(page), Entry::NoAccess(_));
+        if !(first..end).step_by(OS_PAGE as usize).any(ours) {
+            return Err(unmapped(at, out.len()));
         }
+        let mut page = first;
+        while page < end {
+            let from = page.max(at);
+            let to = (page + OS_PAGE).min(end);
+            let part = &mut out[(from - at) as usize..(to - at) as usize];
+            let len = part.len();
+            let read = if ours(page) { writable(page, Access::Read, || os_read(from, part)) } else { Some(os_read(from, part)) };
+            if read != Some(true) {
+                return Err(unmapped(from, len));
+            }
+            page += OS_PAGE;
+        }
+        Ok(())
     }
 
     fn write(&mut self, at: Addr, _phys: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
@@ -590,6 +615,28 @@ mod tests {
         assert_eq!(&back[..], &bytes[..]);
         // SAFETY: ours, from above.
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// `mem` reads the title's bytes on a page it left no-access (bytes left on the card
+    /// beside them): the read goes, across an open page and the guarded one, and the guard
+    /// is back after. Refused, the bytes were taken for unmapped memory and cut out of
+    /// their submission.
+    #[test]
+    fn reads_reach_pages_under_a_no_access_guard_of_ours() {
+        let base = pages(2);
+        let bytes: Vec<u8> = (0..32).map(|i| 0xa0 + i).collect();
+        ProcessTitle.write(base + 0xff0, PhysSpan::new(Backing::Section(1), Span::new(0, 32)), &bytes).unwrap();
+        // Guarded as `mem` does: the table first, then the OS.
+        let guarded = base + OS_PAGE;
+        table::set(guarded, Entry::NoAccess(PAGE_READWRITE));
+        assert!(protect(guarded, OS_PAGE, PAGE_NOACCESS));
+        assert_eq!(read_back(base + 0xff0, 32), bytes, "across the open page and the guarded one");
+        assert_eq!(read_back(guarded + 4, 2), &bytes[20..22], "inside the guarded one");
+        assert_eq!(protection_now(guarded), Some(PAGE_NOACCESS), "closed again");
+        assert_eq!(table::get(guarded), Entry::NoAccess(PAGE_READWRITE));
+        assert!(protect(guarded, OS_PAGE, PAGE_READWRITE));
+        table::set(guarded, Entry::Free);
+        free(base);
     }
 
     /// Fresh committed pages of our own, read-write, `n` of them.
