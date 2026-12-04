@@ -175,15 +175,40 @@ fn location(res: &ID3D12Resource, at: D3D12_TEXTURE_COPY_LOCATION_0, kind: D3D12
     }
 }
 
-/// `VCSTORE_TEXCOPY_LAND=1` (off by default; a risky new path being measured: a boot with it
-/// crashed in loading where one without did not): a copy into a texture the card only reads
-/// also lands in title memory (module notes). Off, such a copy changes the texture's host
-/// copy alone, as before #177; copies between formats of one element size still go
-/// through a buffer.
+/// `VCSTORE_TEXCOPY_LAND`: whether a copy into a texture the card only reads also lands
+/// in title memory (module notes). Unset (the default), a copy of a whole subresource
+/// lands, and a copy of part of one changes the texture's host copy alone: opening boots
+/// that landed those too crashed in loading, while boots that landed only whole
+/// subresources ran 300 s (the partial copies were pages copied into large single-mip
+/// textures). While that crash is investigated, `1` lands partial copies too, and `0`
+/// lands none, as before #177. Copies between formats of one element size go through a
+/// buffer either way.
 #[must_use]
 pub fn land_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    LAND_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) || *ON.get_or_init(|| std::env::var_os("VCSTORE_TEXCOPY_LAND").is_some_and(|v| v == "1"))
+    LAND_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) || land_mode() != Land::Off
+}
+
+/// Whether a copy of part of its subresource lands too (`VCSTORE_TEXCOPY_LAND=1`).
+#[must_use]
+pub fn land_partial() -> bool {
+    LAND_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) || land_mode() == Land::All
+}
+
+/// What `VCSTORE_TEXCOPY_LAND` asks ([`land_on`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Land {
+    Off,
+    Whole,
+    All,
+}
+
+fn land_mode() -> Land {
+    static MODE: std::sync::OnceLock<Land> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VCSTORE_TEXCOPY_LAND").as_deref() {
+        Ok("0") => Land::Off,
+        Ok("1") => Land::All,
+        _ => Land::Whole,
+    })
 }
 
 /// Turns [`land_on`] on for this crate's tests, whatever the environment says.
@@ -193,12 +218,29 @@ pub(crate) static LAND_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atom
 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The first landings recorded are said in the log, each with its texture.
 pub const LANDINGS_SAID: u32 = 64;
+/// Past them, the first landing into each texture is said, for this many textures.
+pub const TEXTURES_SAID: usize = 512;
 
 /// A landing recorded into a texture the card only reads: the first [`LANDINGS_SAID`] are
 /// said in the log (texture, subresource, mip and slice, the host's and the layout's mip
-/// counts, where the copy starts, elements, and the span declared written).
-pub fn said(texture: u32, sub: u32, host_mips: u32, at: [u32; 3], land: &Landing) {
-    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LANDINGS_SAID {
+/// counts, where the copy starts, elements, the span declared written, and the other
+/// textures the card only reads whose title memory that span reaches).
+pub fn said(host: &D3d12Host, texture: u32, sub: u32, host_mips: u32, at: [u32; 3], land: &Landing) {
+    // The first landings, and past them the first landing into each texture (at most
+    // [`TEXTURES_SAID`] textures).
+    static TEXTURES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let new_texture = {
+        let mut t = TEXTURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = !t.contains(&texture) && t.len() < TEXTURES_SAID;
+        if new {
+            t.push(texture);
+        }
+        new
+    };
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LANDINGS_SAID || new_texture {
+        // Other textures the card only reads whose title memory the declared span reaches
+        // (aliases; buffers are not known here).
+        let others = host.read_only_overlapping(vcs_graph::ResourceId(texture), land.span);
         tracing::info!(
             texture,
             sub,
@@ -211,6 +253,8 @@ pub fn said(texture: u32, sub: u32, host_mips: u32, at: [u32; 3], land: &Landing
             address = format_args!("{:#x}", land.address),
             span = format_args!("{:#x}..{:#x}", land.span.start, land.span.end),
             mode = land.words[0],
+            whole = land.whole,
+            ?others,
             "texture-region copy landing in title memory"
         );
     }

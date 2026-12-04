@@ -729,6 +729,18 @@ impl D3d12Host {
         Some(self.read_only.layout_of(id)?.and_then(|(address, t)| texcopy::landing(address, &t, sub, at, elements, rows)))
     }
 
+    /// The other textures the card only reads whose title bytes `span` reaches.
+    #[must_use]
+    pub fn read_only_overlapping(&self, id: ResourceId, span: vcs_mem::Span) -> Vec<u32> {
+        self.read_only.overlapping(id, span)
+    }
+
+    /// A texture-region copy landed mip `mip` of title texture `id` in title memory (for
+    /// the fills' check of what changed: [`fill::ReadOnly::landed`]).
+    pub fn landed(&self, id: ResourceId, mip: u32) {
+        self.read_only.landed(id, mip);
+    }
+
     /// Title resource `id`'s host copy in one line, for draw markers: its description on
     /// the host (dimension, size, layers, mips, format) and, for a texture the card only
     /// reads, the state of its fills ([`fill::ReadOnly::describe`]). `none` when there is

@@ -1696,11 +1696,15 @@ impl<O: HostObjects> D3d12Commands<O> {
                 // the layout's would put the copy in another mip.
                 Ok(l) if l.mips != host_mips => {
                     texcopy::not_landed("a mip count other than the host copy's");
-                    texcopy::said(sub.resource.0, sub.index, host_mips, at, &l);
+                    texcopy::said(host, sub.resource.0, sub.index, host_mips, at, &l);
+                    None
+                }
+                Ok(l) if !l.whole && !texcopy::land_partial() => {
+                    texcopy::not_landed("a copy of part of its subresource (VCSTORE_TEXCOPY_LAND=1 lands it)");
                     None
                 }
                 Ok(l) => {
-                    texcopy::said(sub.resource.0, sub.index, host_mips, at, &l);
+                    texcopy::said(host, sub.resource.0, sub.index, host_mips, at, &l);
                     Some(l)
                 }
                 Err(why) => {
@@ -1743,6 +1747,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 let landed = self.copier(host)?.through(host, rec, o, (&d, ds.index, at), (&s, ss.index), &plan, land.as_ref())?;
                 if landed && let Some(l) = land {
                     crate::encode::note_landed(l.span);
+                    host.landed(ds.resource, l.mip);
                 }
                 return Ok(());
             }
@@ -1770,6 +1775,9 @@ impl<O: HostObjects> D3d12Commands<O> {
                 && copier.land(host, rec, o, &l, from).is_ok()
             {
                 crate::encode::note_landed(l.span);
+                if let CopyPlace::Sub(sub) = dst {
+                    host.landed(sub.resource, l.mip);
+                }
             }
         }
         Ok(())
