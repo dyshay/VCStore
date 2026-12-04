@@ -572,6 +572,12 @@ impl FrameThread {
                             kept_differing_bytes = kept_differing,
                             "staging in the last 5 s: bytes staged; bytes of retired card writes kept fresh (the card did not change them); card writes made stale whole (changes not known, or an earlier write still in flight); blocks made stale at a use unasked (copied at every use; neither watched nor guarded); with VCSTORE_MEM_CHECK_EVERY, kept bytes compared with the card at their retire and those that differed"
                         );
+                        // How finely what is staged is cut: stale parts, the reads of title
+                        // memory they took, and the bytes those reads brought.
+                        let [parts, title_reads, read_bytes] = vcs_mem::classed::take_copy_in_counts();
+                        if parts > 0 {
+                            tracing::info!(parts, title_reads, read_kib = read_bytes >> 10, "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read");
+                        }
                         let g = vcs_mem::win::guard_stats::take();
                         // And mem's write-watch questions, with the 64 KiB blocks they
                         // covered (one question per run of blocks where it can).

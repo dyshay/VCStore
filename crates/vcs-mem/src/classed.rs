@@ -220,6 +220,12 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
 /// ([`ClassMem::same_as_card`]) only when those are at most this many times the runs'.
 const COMPARE_GAPS: u64 = 4;
 
+/// Parts of a range to copy in that lie within this many bytes are read from title memory
+/// with one read ([`ClassMem::copy_in`]): a read of title memory is a system call, and a
+/// range whose stale bytes are thousands of runs of a few bytes (what a card's sparse
+/// stores leave once only changed bytes go stale) took one each.
+const READ_TOGETHER: u64 = PAGE_64K;
+
 /// Runs left on the card that lie within this many bytes are landed with one read of the
 /// card ([`ClassMem::land_on_card_together`]); farther apart, one read each.
 const ONE_READ: u64 = 1 << 20;
@@ -346,6 +352,22 @@ fn count_stage(which: usize, bytes: u64) {
     STAGE[which].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Since the last [`take_copy_in_counts`].
+static COPY_IN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the last call (the run's 5-second line), of what submissions copied to the card
+/// ([`ClassMem::copy_in`]): the stale parts staged, the reads of title memory they took
+/// ([`READ_TOGETHER`]), and the bytes those reads brought (the parts, and the fresh bytes
+/// between parts read together).
+#[must_use]
+pub fn take_copy_in_counts() -> [u64; 3] {
+    std::array::from_fn(|i| COPY_IN[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn count_copy_in(which: usize, n: u64) {
+    COPY_IN[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Up to this many changed runs of a card write are taken out of the fresh bytes one by
 /// one ([`ClassMem::card_changed`]); past it, runs that lie within [`STALE_TOGETHER`] bytes
 /// go as one (a submission can leave a million runs of two bytes in a buffer: the bytes
@@ -466,6 +488,8 @@ pub struct MechStats {
     pub submissions: u64,
     /// Bytes copied to the card.
     pub bytes_in: u64,
+    /// Reads of title memory those copies took ([`READ_TOGETHER`]).
+    pub title_reads: u64,
     /// Bytes landed from the card.
     pub bytes_out: u64,
     /// Bytes not copied in because a GPU write was in flight over them.
@@ -1625,19 +1649,61 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(m) = self.fresh.get(&phys.backing) {
             skip.extend(m.overlapping(phys.span).into_iter().map(|(s, ())| s));
         }
-        for part in crate::span::uncovered(phys.span, &mut skip) {
-            let piece = PhysSpan::new(phys.backing, part);
-            let at = va + (part.start - phys.span.start);
-            let t = Instant::now();
-            // Read straight into the staging (a kept buffer: `Buffers`).
-            let title = &mut self.title;
-            staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out))?;
-            self.ranges
-                .book_mut()
-                .note_copy_in(piece, t.elapsed().as_nanos() as u64);
-            self.stats.bytes_in += part.len();
-            count_stage(0, part.len());
-            self.make_fresh(piece);
+        let parts = crate::span::uncovered(phys.span, &mut skip);
+        let mut i = 0;
+        while i < parts.len() {
+            // The parts that lie within `READ_TOGETHER` of this one: read from the title
+            // in one go, and each copied out of that read. The same bytes are staged (not
+            // the fresh ones between them, nor what is in flight or left on the card).
+            let mut j = i + 1;
+            while j < parts.len() && parts[j].end - parts[i].start <= READ_TOGETHER {
+                j += 1;
+            }
+            let group = &parts[i..j];
+            i = j;
+            let over = Span::new(group[0].start, group[group.len() - 1].end);
+            let mut together: Option<Vec<u8>> = None;
+            if group.len() > 1 && self.title.carries_bytes() {
+                let mut buf = self.buffers.take(over.len() as usize);
+                let at = va + (over.start - phys.span.start);
+                // A page between the parts may not be readable (left on the card: no
+                // access): then each part is read alone.
+                if self.title.read(at, PhysSpan::new(phys.backing, over), &mut buf).is_ok() {
+                    self.stats.title_reads += 1;
+                    count_copy_in(1, 1);
+                    count_copy_in(2, over.len());
+                    together = Some(buf);
+                } else {
+                    self.buffers.give(buf);
+                }
+            }
+            for &part in group {
+                let piece = PhysSpan::new(phys.backing, part);
+                let at = va + (part.start - phys.span.start);
+                let t = Instant::now();
+                if let Some(buf) = &together {
+                    let from = (part.start - over.start) as usize;
+                    staging.push(piece, &buf[from..from + part.len() as usize]);
+                } else {
+                    // Read straight into the staging (a kept buffer: `Buffers`).
+                    let title = &mut self.title;
+                    let read = staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out));
+                    self.stats.title_reads += 1;
+                    count_copy_in(1, 1);
+                    count_copy_in(2, part.len());
+                    read?;
+                }
+                self.ranges
+                    .book_mut()
+                    .note_copy_in(piece, t.elapsed().as_nanos() as u64);
+                self.stats.bytes_in += part.len();
+                count_stage(0, part.len());
+                count_copy_in(0, 1);
+                self.make_fresh(piece);
+            }
+            if let Some(buf) = together {
+                self.buffers.give(buf);
+            }
         }
         Ok(())
     }
@@ -3756,6 +3822,45 @@ mod tests {
         let mut got = [9u8; 2];
         m.title_mut().pages.read(phys(2, 4), &mut got);
         assert_eq!(got, [0, 0], "the title's store stays");
+    }
+
+    /// A range whose stale bytes are many small runs is copied in with one read of title
+    /// memory for the runs that lie close together, not one each; the bytes staged are
+    /// the stale runs alone, and the card ends up with the title's bytes.
+    #[test]
+    fn stale_runs_close_together_are_read_from_the_title_at_once() {
+        let mut m = FakeClassMem::fake(Config::default());
+        let block = s(0x10 * P, 0x13 * P);
+        m.reserve(block).unwrap();
+        m.section_created(1, 3 * P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        let read = |m: &mut FakeClassMem, fence: u64| {
+            m.submit(&Submission { fence: Fence(fence), reads: vec![block], ..Submission::default() }).unwrap();
+            m.retire(Fence(fence)).unwrap();
+        };
+        m.cpu_write(block, 1).unwrap();
+        read(&mut m, 1);
+        let first = m.stats();
+        assert_eq!((first.bytes_in, first.title_reads), (3 * P, 1), "one stale range: one read");
+        // 100 runs of 3 bytes every 64 bytes in the first block, and one far from them, go
+        // stale with other bytes in the title (as a card's sparse stores leave them once
+        // only changed bytes go stale; a CPU write here makes its whole block stale).
+        let backing = Backing::Section(1);
+        let mut runs: Vec<Span> = (0..100u64).map(|i| s(0x100 + i * 64, 0x103 + i * 64)).collect();
+        runs.push(s(2 * P + 8, 2 * P + 16));
+        for &run in &runs {
+            m.fresh.get_mut(&backing).expect("fresh").remove(run);
+            m.title_mut().pages.write(PhysSpan::new(backing, run), &vec![0xa5; run.len() as usize]);
+        }
+        read(&mut m, 2);
+        let st = m.stats();
+        assert_eq!(st.bytes_in - first.bytes_in, 308, "the stale runs alone are staged");
+        assert_eq!(st.title_reads - first.title_reads, 2, "one read for the 100 runs, one for the far one");
+        let phys = PhysSpan::new(Backing::Section(1), s(0, 3 * P));
+        let (mut title, mut card) = (vec![0u8; (3 * P) as usize], vec![0u8; (3 * P) as usize]);
+        m.title_mut().pages.read(phys, &mut title);
+        m.card_mut().pages.read(phys, &mut card);
+        assert!(title == card, "the card holds the title's bytes");
     }
 
     /// As above, on a card that reads back in part only its large writes (the device's
