@@ -531,6 +531,16 @@ pub trait Mem {
         None
     }
 
+    /// The parts of `span` the HLE holds ([`lock`](Mem::lock), while it remaps them), as
+    /// title ranges in address order (each cut to `span`), each with how long its lock
+    /// has been held. A submission must not touch them, and the card must not be given
+    /// them in place: this is the one place that says which ranges are held. `None` when
+    /// this `mem` keeps no locks.
+    fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
+        let _ = span;
+        None
+    }
+
     /// The bytes mapped without a gap from `at` on, `most` at most (empty when `at` is
     /// not mapped): how far a view reaches that the title points into memory holding no
     /// resource the device layer knows. `None` when this `mem` keeps no address space.
