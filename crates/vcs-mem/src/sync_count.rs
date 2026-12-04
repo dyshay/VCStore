@@ -9,7 +9,7 @@
 //! and the time the back end's bridge spends on it (which holds its own lock over the core
 //! calls), and the blocks looked at: how many were found written, how many were made stale
 //! without knowing (no write-watch there), and how many were left to the look their epoch
-//! already made (`VCSTORE_EPOCH_SYNC`, [`crate::Config::epoch_sync`]).
+//! already made ([`crate::Config::epoch_sync`], on in the run).
 //!
 //! [`ClassMem`]: crate::ClassMem
 
@@ -134,7 +134,8 @@ pub fn take() -> SyncCounts {
 }
 
 impl SyncCounts {
-    /// The plain-words line for the run's log; `epoch_sync`: whether the switch is on.
+    /// The plain-words line for the run's log; `epoch_sync`: whether `mem` synchronises
+    /// once per epoch.
     #[must_use]
     pub fn line(&self, epoch_sync: bool) -> String {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
@@ -151,7 +152,7 @@ impl SyncCounts {
             self.blocks_stale_unread,
             self.blocks_left,
             self.epochs,
-            if epoch_sync { " (one synchronisation per epoch, VCSTORE_EPOCH_SYNC=1)" } else { " (VCSTORE_EPOCH_SYNC off: one per submission)" }
+            if epoch_sync { " (one synchronisation per epoch)" } else { " (one synchronisation per submission)" }
         )
     }
 }
@@ -175,7 +176,7 @@ mod tests {
         };
         assert_eq!(
             c.line(false),
-            "mem synchronisations in the last 5 s: 3 submissions with work (4 ms under mem's lock, 6 ms in the bridge), 2 labels alone (0 ms under mem's lock, 0 ms in the bridge); 64 KiB blocks looked at 10, found written 1, made stale unread 2, left to their epoch's look 0; epochs 1 (VCSTORE_EPOCH_SYNC off: one per submission)"
+            "mem synchronisations in the last 5 s: 3 submissions with work (4 ms under mem's lock, 6 ms in the bridge), 2 labels alone (0 ms under mem's lock, 0 ms in the bridge); 64 KiB blocks looked at 10, found written 1, made stale unread 2, left to their epoch's look 0; epochs 1 (one synchronisation per submission)"
         );
     }
 }

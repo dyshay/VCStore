@@ -358,8 +358,8 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         }
     }
 
-    /// One memory synchronisation per epoch (`VCSTORE_EPOCH_SYNC`, read by the caller,
-    /// which gives `mem` the same setting in `vcs_mem::Config::epoch_sync`).
+    /// One memory synchronisation per epoch (on in the run; the caller gives `mem` the
+    /// same setting in `vcs_mem::Config::epoch_sync`).
     #[must_use]
     pub fn with_epoch_sync(mut self, on: bool) -> Self {
         self.epoch_sync = on;

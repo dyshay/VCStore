@@ -110,7 +110,11 @@ pub struct Config {
     /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
     pub compare_uncached: bool,
     /// One memory synchronisation per epoch ([`Mem::epoch`]) instead of one per
-    /// submission (`VCSTORE_EPOCH_SYNC=1`, off by default; being measured). The card is
+    /// submission. On in the run: the back end tells `mem` of each epoch (`vcstore` sets
+    /// it). Off by default here, because a `mem` that no caller tells of epochs (the
+    /// fakes, the replays, tests) must look at every submission; tests turn it on to
+    /// compare the two. Measured on an RTX 4090 in one scene, over landing by piece (two
+    /// pairs): 0.89 to 0.98 and 0.73 to 0.97 frames a second. The card is
     /// told of a view and a 64 KiB block is brought up to date (write-watch asked, guard
     /// set, or made stale whole) once per epoch, at the first submission of the epoch
     /// that names it; later submissions of the epoch take what that one found, and still
