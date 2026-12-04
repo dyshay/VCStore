@@ -160,6 +160,69 @@ impl<V: Piece> RangeMap<V> {
         self.merge_near(span);
     }
 
+    /// Sets every span of `spans` (sorted, disjoint) to `value`: what one
+    /// [`insert`](Self::insert) each gives, in one pass over the pieces from the first
+    /// span to the last. A landing of millions of runs took a walk of the tree, two
+    /// splits, a removal and a merge for each.
+    pub fn insert_all(&mut self, spans: &[Span], value: &V) {
+        /// Fewer than this are inserted one by one.
+        const FEW: usize = 8;
+        let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+            return;
+        };
+        if spans.len() < FEW {
+            for &s in spans {
+                self.insert(s, value.clone());
+            }
+            return;
+        }
+        let over = Span::new(first.start, last.end);
+        // What was there, in order; then it and the spans woven into one sorted run of
+        // pieces, the spans' value over what they cover, equal neighbours joined.
+        let old = self.remove(over);
+        let mut out: Vec<(Span, V)> = Vec::with_capacity(spans.len() + old.len());
+        let push = |out: &mut Vec<(Span, V)>, s: Span, v: V| {
+            if s.is_empty() {
+                return;
+            }
+            match out.last_mut() {
+                Some((l, lv)) if l.end == s.start && lv.skip(s.start - l.start) == v => l.end = s.end,
+                _ => out.push((s, v)),
+            }
+        };
+        let mut old = old.into_iter();
+        // The old piece being cut, or what is left of it.
+        let mut pending: Option<(Span, V)> = None;
+        for &s in spans {
+            if s.is_empty() {
+                continue;
+            }
+            while let Some((p, v)) = pending.take().or_else(|| old.next()) {
+                if p.start >= s.end {
+                    pending = Some((p, v));
+                    break;
+                }
+                if p.start < s.start {
+                    push(&mut out, Span::new(p.start, p.end.min(s.start)), v.clone());
+                }
+                if p.end > s.end {
+                    pending = Some((Span::new(s.end, p.end), v.skip(s.end - p.start)));
+                    break;
+                }
+            }
+            push(&mut out, s, value.clone());
+        }
+        for (p, v) in pending.into_iter().chain(old) {
+            push(&mut out, p, v);
+        }
+        for (s, v) in out {
+            self.pieces.insert(s.start, (s.end, v));
+        }
+        // The neighbours outside may equal the first and the last piece.
+        self.merge_near(Span::new(over.start, over.start));
+        self.merge_near(Span::new(over.end, over.end));
+    }
+
     /// Removes `span` and returns what was there, clipped, in address order.
     pub fn remove(&mut self, span: Span) -> Vec<(Span, V)> {
         if span.is_empty() {
@@ -298,6 +361,49 @@ mod tests {
         assert_eq!(m.piece_count(), 1);
         assert_eq!(m.get(99), Some((s(0, 100), &'a')));
         assert_eq!(m.get(100), None);
+    }
+
+    /// Many spans set at once leave the map as one insert each does, whatever was there:
+    /// pieces of the same value and of others, cut by the spans, between them, touching
+    /// them, and on both sides.
+    #[test]
+    fn spans_set_at_once_leave_what_one_insert_each_leaves() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for round in 0..200 {
+            let mut m = RangeMap::new();
+            for _ in 0..next(40) {
+                let a = u64::from(next(1000));
+                m.insert(s(a, a + 1 + u64::from(next(60))), next(3) as u8);
+            }
+            // Sorted, disjoint, some touching, a few (under the bulk path) or many.
+            let mut spans = Vec::new();
+            let mut at = u64::from(next(50));
+            for _ in 0..(1 + next(if round % 4 == 0 { 6 } else { 60 })) {
+                let len = 1 + u64::from(next(12));
+                spans.push(s(at, at + len));
+                at += len + u64::from(next(20));
+            }
+            let value = next(3) as u8;
+            let mut one_by_one = m.clone();
+            for &sp in &spans {
+                one_by_one.insert(sp, value);
+            }
+            m.insert_all(&spans, &value);
+            let all = s(0, 5000);
+            assert_eq!(m.overlapping(all), one_by_one.overlapping(all), "round {round}: {spans:?}");
+            assert_eq!(m.piece_count(), one_by_one.piece_count(), "round {round}: merged alike");
+        }
+        // Nothing to set changes nothing.
+        let mut m = RangeMap::new();
+        m.insert(s(0, 10), 1u8);
+        m.insert_all(&[], &2);
+        assert_eq!(m.overlapping(s(0, 20)), vec![(s(0, 10), 1)]);
     }
 
     #[test]

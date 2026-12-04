@@ -2274,10 +2274,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.make_fresh(PhysSpan::new(over.backing, s));
             }
         } else {
+            // All at once: a landing can be millions of runs of a few bytes, and an
+            // insert each was most of its time.
             self.stats.fresh_inserts += merged.len() as u64;
-            for s in merged {
-                self.make_fresh(PhysSpan::new(over.backing, s));
-            }
+            self.fresh.entry(over.backing).or_default().insert_all(&merged, &());
         }
         self.stats.bytes_out += landed;
         self.stats.unlandable += asked.saturating_sub(landed);
