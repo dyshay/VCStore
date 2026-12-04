@@ -505,6 +505,9 @@ pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
         g::R8_SNORM => in_order(d::R8_SNORM),
         g::R8_UINT => in_order(d::R8_UINT),
         g::R8_SINT => in_order(d::R8_SINT),
+        // The console's 16-bit depth with stencil has a 24-bit host copy: its 16-bit
+        // depth view reads the 24-bit plane, the same depth normalised.
+        g::R16_UNORM if matches!(resource, Some(44 | d::D24_UNORM_S8_UINT)) => in_order(d::R24_UNORM_X8_TYPELESS),
         g::R16_UNORM => in_order(d::R16_UNORM),
         g::R16_SNORM => in_order(d::R16_SNORM),
         g::R16_UINT => in_order(d::R16_UINT),
@@ -548,9 +551,6 @@ pub fn host_format(format: u16, resource: Option<u32>) -> Option<HostFormat> {
         // ([`stand_in`]): views of it read the stand-in, the card's channels where the
         // format's own view puts them.
         g::B5G5R5A1_UNORM | g::B4G4R4A4_UNORM if resource == Some(d::R8G8B8A8_UNORM) => swapped(d::R8G8B8A8_UNORM),
-        // The console's 16-bit depth with stencil has a 24-bit host copy: its 16-bit
-        // depth view reads the 24-bit plane, the same depth normalised.
-        g::R16_UNORM if matches!(resource, Some(44 | d::D24_UNORM_S8_UINT)) => in_order(d::R24_UNORM_X8_TYPELESS),
         g::RGB9E5_FLOAT if resource == Some(d::R16G16B16A16_FLOAT) => in_order(d::R16G16B16A16_FLOAT),
         g::RGB9E5_FLOAT => in_order(d::R9G9B9E5_SHAREDEXP),
         g::B5G6R5_UNORM => swapped(d::B5G6R5_UNORM),
