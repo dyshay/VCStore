@@ -2477,6 +2477,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         {
             m.remove(piece.span);
         }
+        // `VCSTORE_MEM_CHECK_EVERY` (a diagnostic): the bytes this piece keeps fresh are
+        // compared three ways, as at a retire by runs ([`check_kept`](Self::check_kept)).
+        if first.is_ok() && self.cfg.check_every > 0 {
+            self.check_kept(fence, piece);
+        }
         first.map(|()| changed)
     }
 
