@@ -899,6 +899,12 @@ impl Mem for SharedHandle {
     fn front(&self) -> Option<Arc<SharedMem>> {
         Some(Arc::clone(&self.0))
     }
+    fn epoch(&mut self) {
+        self.0.with(|m| m.epoch());
+    }
+    fn map_generation(&self) -> Option<u64> {
+        self.0.with(|m| m.map_generation())
+    }
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
     }

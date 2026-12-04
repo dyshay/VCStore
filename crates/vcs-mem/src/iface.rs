@@ -467,6 +467,19 @@ pub trait Mem {
     fn front(&self) -> Option<std::sync::Arc<crate::shared::SharedMem>> {
         None
     }
+    /// An epoch of the work graph begins (`vcs_graph::Queues::epoch`): the title may have
+    /// written, since the last one began, memory the submissions from now on read. A
+    /// `mem` that synchronises once per epoch (`crate::Config::epoch_sync`) forgets what
+    /// the last epoch found. The default does nothing.
+    fn epoch(&mut self) {}
+    /// A number that changes whenever a mapping, a protection, attributes or a lock
+    /// change, or memory is forgotten: while it stays the same, what
+    /// [`maps`](Self::maps) and [`held`](Self::held) answered for a range stays true (a
+    /// lock let go can only make fewer ranges held). `None`: this `mem` keeps no such
+    /// number, and callers ask every time.
+    fn map_generation(&self) -> Option<u64> {
+        None
+    }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
     /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;

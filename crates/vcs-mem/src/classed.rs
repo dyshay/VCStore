@@ -63,6 +63,7 @@ use crate::replay::Harness;
 use crate::shared::holds::Split;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
+use crate::sync_count::{BlockLook, SubmitKind};
 
 /// Bytes of a page of the host's protections (a guard covers whole pages).
 const OS_PAGE_BYTES: u64 = 0x1000;
@@ -108,6 +109,23 @@ pub struct Config {
     /// CPU read of such memory goes to memory at every access). On by default until
     /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
     pub compare_uncached: bool,
+    /// One memory synchronisation per epoch ([`Mem::epoch`]) instead of one per
+    /// submission (`VCSTORE_EPOCH_SYNC=1`, off by default; being measured). The card is
+    /// told of a view and a 64 KiB block is brought up to date (write-watch asked, guard
+    /// set, or made stale whole) once per epoch, at the first submission of the epoch
+    /// that names it; later submissions of the epoch take what that one found, and still
+    /// copy in what is not fresh and book their own writes in flight. A submission with
+    /// labels alone books its labels in flight and nothing else (the classes' clock does
+    /// not move for it).
+    ///
+    /// What it gives up: a CPU write between two submissions of one epoch that only
+    /// write-watch would tell (no fault of ours, no kernel write) is seen at the next
+    /// epoch. The graph begins an epoch at each push of the title's calls and at each
+    /// memory wait the CPU path meets, which are the points where the title can have
+    /// written what the following work reads (`vcs_graph::Queues::epoch`). A change of
+    /// mapping, protection or attributes, a lock, or memory forgotten ends what the epoch
+    /// found at once.
+    pub epoch_sync: bool,
 }
 
 impl Config {
@@ -120,6 +138,7 @@ impl Config {
         check_every: 0,
         fresh_by_compare: true,
         compare_uncached: true,
+        epoch_sync: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -676,6 +695,16 @@ pub struct MechStats {
     /// Of those, bytes where the card no longer held what the submission left: something
     /// changed the card's copy after the submission's copy out.
     pub kept_differing_card: u64,
+    /// 64 KiB blocks brought up to date before a submission (write-watch asked, guard
+    /// set, or made stale whole).
+    pub block_syncs: u64,
+    /// Blocks a submission touched that its epoch had brought up to date already, not
+    /// looked at again ([`Config::epoch_sync`]).
+    pub blocks_left_to_epoch: u64,
+    /// Submissions that named no title memory (labels alone).
+    pub label_only: u64,
+    /// Epochs begun ([`Mem::epoch`]).
+    pub epochs: u64,
 }
 
 impl MechStats {
@@ -738,6 +767,11 @@ pub struct ClassMem<T, C, O> {
     /// Where the next check starts in its submission's bytes to compare (each compares a
     /// window of them, the next window the next time).
     check_cursor: u64,
+    /// What the current epoch found ([`Config::epoch_sync`]).
+    epoch_found: EpochFound,
+    /// Changes of mapping, protection, attributes or locks, and memory forgotten
+    /// ([`Mem::map_generation`]).
+    generation: u64,
     /// How landings go in parts.
     steps: LandSteps,
     /// A landing that stopped with parts left ([`Landing`]).
@@ -758,6 +792,24 @@ struct Via(Addr);
 impl Piece for Via {
     fn skip(&self, by: u64) -> Self {
         Self(self.0 + by)
+    }
+}
+
+/// What the submissions of the current epoch found ([`Config::epoch_sync`]): title ranges
+/// the card was told of, and physical blocks brought up to date. Emptied when an epoch
+/// begins, and when a change of mapping, protection, attributes or locks, or memory
+/// forgotten, could make it wrong.
+#[derive(Debug, Default)]
+struct EpochFound {
+    shown: RangeMap<()>,
+    synced: HashMap<Backing, RangeMap<()>>,
+}
+
+impl EpochFound {
+    fn clear(&mut self) {
+        if !self.shown.is_empty() || !self.synced.is_empty() {
+            *self = Self::default();
+        }
     }
 }
 
@@ -796,6 +848,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             kept_by: HashMap::new(),
             check_due: false,
             check_cursor: 0,
+            epoch_found: EpochFound::default(),
+            generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
             #[cfg(test)]
@@ -1106,6 +1160,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for s in &mut self.seen {
             s.remove(span);
         }
+        self.epoch_undone();
+    }
+
+    /// A mapping, a protection, attributes or a lock changed, or memory was forgotten:
+    /// what the epoch found may be wrong now ([`Config::epoch_sync`]), and the bridge's
+    /// answers about mapped and held ranges too ([`Mem::map_generation`]).
+    fn epoch_undone(&mut self) {
+        self.epoch_found.clear();
+        self.generation += 1;
     }
 
     fn make_fresh(&mut self, phys: PhysSpan) {
@@ -1589,11 +1652,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let kind = self.kind(key);
         let quiet = self.cfg.quiet_epochs;
         let b = *self.block(key);
+        let caught = self.stats.armed_caught;
+        let mut look = BlockLook::Clean;
         match kind {
             Kind::Copied => {
                 count_stage(3, PAGE_64K);
                 self.stale(block_phys(key));
                 self.block(key).phase = Phase::Open;
+                look = BlockLook::StaleUnread;
             }
             Kind::Hot => {
                 if b.phase != Phase::Open {
@@ -1604,10 +1670,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 if !b.watch {
                     count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
+                    look = BlockLook::StaleUnread;
                 } else if now.0 - b.last_write.0 >= quiet {
                     self.arm(key);
                 } else if self.ask(key) {
                     self.saw_write(key, block_phys(key), false);
+                    look = BlockLook::Written;
                 }
             }
             Kind::Cold => match b.phase {
@@ -1616,6 +1684,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                         self.arm(key);
                     } else if self.ask(key) {
                         self.saw_write(key, block_phys(key), false);
+                        look = BlockLook::Written;
                     }
                 }
                 Phase::Open => {
@@ -1624,6 +1693,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     count_stage(4, PAGE_64K);
                     self.stale(block_phys(key));
                     self.block(key).phase = Phase::Guarded;
+                    look = BlockLook::StaleUnread;
                 }
                 Phase::Guarded => {
                     if now.0 - b.last_write.0 >= quiet {
@@ -1634,6 +1704,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 Phase::Armed | Phase::Cold => {}
             },
         }
+        if self.stats.armed_caught > caught {
+            // Arming asked once more and found a write.
+            look = BlockLook::Written;
+        }
+        self.stats.block_syncs += 1;
+        crate::sync_count::block(look);
         self.apply_guard(key);
         let b = self.block(key);
         b.streak = if b.written { b.streak + 1 } else { 0 };
@@ -1730,6 +1806,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_blocks(&mut self, phys: PhysSpan) {
+        self.epoch_undone();
         let keys: Vec<Key> = keys_of(phys).collect();
         for key in keys {
             self.blocks.remove(&key);
@@ -1738,6 +1815,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_backing(&mut self, backing: Backing) {
+        self.epoch_undone();
         self.ranges
             .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.card
@@ -2750,6 +2828,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// The title's protection changed over `span`.
     fn protection_changed(&mut self, span: Span) {
+        self.epoch_undone();
         for (va, phys) in self.space.mapped(span) {
             let writable = self.space.views_of(phys).iter().any(|(v, _)| {
                 self.space
@@ -2917,6 +2996,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn set_attrs(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
+        self.epoch_undone();
         self.attrs.insert(span, attrs);
         for (_, phys) in pieces {
             self.ranges.observe(phys, Seen::Described(attrs));
@@ -3011,6 +3091,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         self.next_lock += 1;
         self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
+        self.epoch_undone();
         Ok(LockId(self.next_lock))
     }
 
@@ -3105,6 +3186,16 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Some(self.space.mapped_run(at, most))
     }
 
+    fn epoch(&mut self) {
+        self.stats.epochs += 1;
+        crate::sync_count::epoch();
+        self.epoch_found.clear();
+    }
+
+    fn map_generation(&self) -> Option<u64> {
+        Some(self.generation)
+    }
+
     fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
         let mut parts = Vec::new();
         if self.locks.is_empty() {
@@ -3150,6 +3241,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn submit_inner(&mut self, sub: &Submission, unnamed: &[Span]) -> Result<(), MemError> {
+        let started = Instant::now();
+        let work = !(sub.reads.is_empty() && sub.writes.is_empty() && unnamed.is_empty());
+        let r = self.submit_core(sub, unnamed, work);
+        crate::sync_count::core(SubmitKind::of(work), started.elapsed());
+        r
+    }
+
+    /// [`submit_inner`](Self::submit_inner); `work`: the submission names title memory.
+    fn submit_core(&mut self, sub: &Submission, unnamed: &[Span], work: bool) -> Result<(), MemError> {
         if sub.fence <= self.submitted {
             return Err(MemError::FenceOrder {
                 last: self.submitted,
@@ -3197,7 +3297,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
         Split::SubmitResolve.lap(&mut lap);
-        self.card.shown(&views);
+        if self.cfg.epoch_sync {
+            // The card is told of a view once per epoch.
+            views.retain(|&(va, _)| !va.is_empty() && !self.epoch_found.shown.covers(va));
+            if !views.is_empty() {
+                self.card.shown(&views);
+                for &(va, _) in &views {
+                    self.epoch_found.shown.insert(va, ());
+                }
+            }
+        } else {
+            self.card.shown(&views);
+        }
         Split::SubmitShown.lap(&mut lap);
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
@@ -3212,17 +3323,44 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .map(|(b, m)| (b, m.pieces().map(|(s, v)| (s, *v)).collect()))
             .collect();
         wanted.sort_by_key(|w| w.0);
-        // What is known of CPU writes first, for every block the card uses...
-        let mut keys: Vec<Key> = wanted
-            .iter()
-            .flat_map(|(b, pieces)| {
-                pieces
-                    .iter()
-                    .flat_map(move |(s, _)| keys_of(PhysSpan::new(*b, *s)))
-            })
-            .collect();
+        // What is known of CPU writes first, for every block the card uses (once per
+        // epoch with `epoch_sync`: the blocks its earlier submissions looked at are left)...
+        let mut keys: Vec<Key> = Vec::new();
+        let mut left = 0;
+        for (b, pieces) in &wanted {
+            let synced = self.epoch_found.synced.get(b).filter(|_| self.cfg.epoch_sync);
+            for &(s, _) in pieces {
+                let all = PhysSpan::new(*b, s);
+                let Some(m) = synced else {
+                    keys.extend(keys_of(all));
+                    continue;
+                };
+                let before = keys.len();
+                for gap in m.gaps(s) {
+                    keys.extend(keys_of(PhysSpan::new(*b, gap)));
+                }
+                left += (keys_of(all).count() as u64).saturating_sub((keys.len() - before) as u64);
+            }
+        }
         keys.sort_unstable();
         keys.dedup();
+        if self.cfg.epoch_sync {
+            self.stats.blocks_left_to_epoch += left;
+            crate::sync_count::blocks_left(left);
+            // Runs of neighbouring blocks, one insert each.
+            let mut run: Option<PhysSpan> = None;
+            for &key in &keys {
+                let b = block_phys(key);
+                if let Some(r) = run.as_mut().filter(|r| r.backing == b.backing && r.span.end == b.span.start) {
+                    r.span.end = b.span.end;
+                } else if let Some(r) = run.replace(b) {
+                    self.epoch_found.synced.entry(r.backing).or_default().insert(r.span, ());
+                }
+            }
+            if let Some(r) = run {
+                self.epoch_found.synced.entry(r.backing).or_default().insert(r.span, ());
+            }
+        }
         for key in keys {
             self.sync_block(key);
         }
@@ -3359,7 +3497,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         });
         self.submitted = sub.fence;
         self.stats.submissions += 1;
-        self.ranges.advance();
+        if !work {
+            self.stats.label_only += 1;
+        }
+        // The classes' clock moves per submission; with `epoch_sync`, per submission
+        // with work only (a label alone books its bytes in flight and nothing else).
+        if work || !self.cfg.epoch_sync {
+            self.ranges.advance();
+        }
         Split::SubmitRest.lap(&mut lap);
         Ok(())
     }
@@ -4752,5 +4897,115 @@ mod tests {
         assert_eq!(m.peek_all(), o.peek_all());
         assert_eq!(m.cpu_digest(store).unwrap(), o.cpu_digest(store).unwrap(), "the store stays");
         assert!(m.landing.is_none() && m.in_flight.values().all(RangeMap::is_empty));
+    }
+
+    /// [`Config::epoch_sync`]: two write-watched blocks read by every submission.
+    fn epoch_mem(epoch_sync: bool) -> (FakeClassMem, Span) {
+        let mut m = FakeClassMem::fake(Config { epoch_sync, ..Config::default() });
+        let all = s(0x10 * P, 0x12 * P);
+        m.allocate(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        m.cpu_write(all, 3).unwrap();
+        (m, all)
+    }
+
+    /// Bytes submission `f`, reading `all`, staged.
+    fn staged_by(m: &mut FakeClassMem, f: u64, all: Span) -> u64 {
+        let before = m.stats().bytes_in;
+        m.submit(&Submission { fence: Fence(f), reads: vec![all], ..Submission::default() }).unwrap();
+        m.stats().bytes_in - before
+    }
+
+    /// With `epoch_sync`, the segments of one epoch bring each block up to date once (the
+    /// first that names it) and stage its bytes once; off, every submission looks again.
+    #[test]
+    fn the_segments_of_one_epoch_look_at_each_block_once() {
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 1, all), 2 * P, "first use");
+        assert_eq!(m.stats().block_syncs, 2);
+        assert_eq!(staged_by(&mut m, 2, all), 0);
+        assert_eq!(staged_by(&mut m, 3, all), 0);
+        assert_eq!(m.stats().block_syncs, 2, "the epoch looked already");
+        assert_eq!(m.stats().blocks_left_to_epoch, 4);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 4, all), 0);
+        assert_eq!(m.stats().block_syncs, 4, "a new epoch looks again");
+
+        let (mut off, all) = epoch_mem(false);
+        off.epoch();
+        for f in 1..=3 {
+            staged_by(&mut off, f, all);
+        }
+        assert_eq!(off.stats().block_syncs, 6, "off: every submission looks");
+        assert_eq!(off.stats().blocks_left_to_epoch, 0);
+    }
+
+    /// What `epoch_sync` gives up, and no more: a CPU write between two submissions of one
+    /// epoch that only write-watch tells is not staged for the second, and is staged at
+    /// the next epoch's first.
+    #[test]
+    fn a_cpu_write_between_epochs_is_seen() {
+        let word = |all: Span| s(all.start + 0x800, all.start + 0x840);
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        assert_eq!(staged_by(&mut m, 1, all), 2 * P);
+        m.cpu_write(word(all), 9).unwrap();
+        assert_eq!(staged_by(&mut m, 2, all), 0, "inside the epoch: left to the next");
+        m.epoch();
+        assert!(staged_by(&mut m, 3, all) > 0, "the next epoch sees it");
+        assert_eq!(staged_by(&mut m, 4, all), 0, "once");
+
+        let (mut off, all) = epoch_mem(false);
+        off.epoch();
+        staged_by(&mut off, 1, all);
+        off.cpu_write(word(all), 9).unwrap();
+        assert!(staged_by(&mut off, 2, all) > 0, "off: seen at the next submission");
+    }
+
+    /// A change of mapping inside an epoch drops what the epoch found: a view mapped anew
+    /// is looked at again, as off.
+    #[test]
+    fn a_change_of_mapping_ends_what_the_epoch_found() {
+        let (mut m, all) = epoch_mem(true);
+        m.epoch();
+        staged_by(&mut m, 1, all);
+        let generation = m.map_generation();
+        m.set_attrs(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        assert_ne!(m.map_generation(), generation, "the bridge asks again too");
+        staged_by(&mut m, 2, all);
+        assert_eq!(m.stats().block_syncs, 4, "looked at again after the change");
+    }
+
+    /// With `epoch_sync`, a submission with a label alone books it in flight and nothing
+    /// else: no block looked at, the classes' clock unmoved; the label lands as the
+    /// oracle's does.
+    #[test]
+    fn a_label_alone_does_no_synchronisation() {
+        let (mut m, all) = epoch_mem(true);
+        let mut o = FakeAlwaysCopy::fake();
+        o.allocate(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        o.cpu_write(all, 3).unwrap();
+        m.epoch();
+        staged_by(&mut m, 1, all);
+        let (syncs, clock) = (m.stats().block_syncs, m.ranges().epoch());
+        let label = Label { at: all.start + 0x1000, bytes: 8, value: 0x1234_5678 };
+        let alone = Submission { fence: Fence(2), labels: vec![label], ..Submission::default() };
+        m.submit(&alone).unwrap();
+        o.submit(&alone).unwrap();
+        assert_eq!(m.stats().block_syncs, syncs, "no block looked at");
+        assert_eq!(m.ranges().epoch(), clock, "the classes' clock did not move");
+        assert_eq!(m.stats().label_only, 1);
+        m.retire(Fence(2)).unwrap();
+        o.retire(Fence(2)).unwrap();
+        let at = s(label.at, label.at + 8);
+        assert_eq!(m.cpu_digest(at).unwrap(), o.cpu_digest(at).unwrap(), "the label landed");
+        assert_eq!(m.peek_all(), o.peek_all());
+
+        // Off, the same label moves the clock.
+        let (mut off, all) = epoch_mem(false);
+        staged_by(&mut off, 1, all);
+        let clock = off.ranges().epoch();
+        off.submit(&alone).unwrap();
+        assert_ne!(off.ranges().epoch(), clock);
     }
 }

@@ -115,6 +115,7 @@ pub mod shared;
 pub mod side;
 pub mod space;
 pub mod span;
+pub mod sync_count;
 pub mod trace;
 pub mod traced;
 pub mod versions;

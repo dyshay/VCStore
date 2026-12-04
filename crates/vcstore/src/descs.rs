@@ -1253,6 +1253,10 @@ impl<B: MemBridge> MemBridge for DescBridge<B> {
     fn passed(&self, seq: u64, labels: &[WriteLabel], clock: &dyn Fn(TimeSource) -> u64) {
         self.inner.passed(seq, labels, clock);
     }
+
+    fn epoch(&self) {
+        self.inner.epoch();
+    }
 }
 
 /// The heap's table of strides (`vcs_desc::strides`) as the card's upload takes it.

@@ -231,6 +231,10 @@ impl<B: MemBridge> MemBridge for TimedBridge<B> {
         self.inner.passed(seq, labels, clock);
         self.passed_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+
+    fn epoch(&self) {
+        self.inner.epoch();
+    }
 }
 
 // --- The front between the title's thread and the frame thread ---------------------------

@@ -83,7 +83,22 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, ..vcs_mem::Config::default() }
+    let epoch_sync = epoch_sync();
+    if epoch_sync {
+        tracing::info!("mem: one memory synchronisation per epoch (VCSTORE_EPOCH_SYNC=1)");
+    }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync, ..vcs_mem::Config::default() }
+}
+
+/// `VCSTORE_EPOCH_SYNC=1` (off by default; being measured): one memory synchronisation
+/// per epoch of the work graph instead of one per submission. `mem` tells the card of a
+/// view and brings a 64 KiB block up to date once per epoch, the back end's bridge asks
+/// whether a range is mapped and not held once per epoch, and a label alone books its
+/// bytes in flight and nothing else (`vcs_mem::Config::epoch_sync`). Gives up: a CPU write
+/// between two submissions of one epoch that only write-watch would tell is seen at the
+/// next epoch.
+fn epoch_sync() -> bool {
+    std::env::var_os("VCSTORE_EPOCH_SYNC").is_some_and(|v| v == "1")
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -277,7 +292,7 @@ impl Gpu {
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
-            inner: MemOver::new(mem.handle(), taken),
+            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(epoch_sync()),
             desc: desc.clone(),
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
@@ -536,6 +551,9 @@ impl FrameThread {
                                 "mem's lock ledger in the last 5 s"
                             );
                         }
+                        // Memory synchronisations by kind (with work, labels alone), their
+                        // time, and the 64 KiB blocks they looked at.
+                        tracing::info!("{}", vcs_mem::sync_count::take().line(epoch_sync()));
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {
