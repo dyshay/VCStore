@@ -217,35 +217,35 @@ pub fn landing(address: u64, texture: &Texture, sub: u32, at: [u32; 3], elements
     Ok(Landing { words, address, span, elements: count, mip, slice, mips })
 }
 
-/// The byte offset from the texture's first byte the kernel writes element (`x`, `y`,
-/// `z`) of the region to: [`SOURCE`]'s arithmetic on the CPU.
+/// The byte offset from the texture's first byte the kernel writes element (`col`,
+/// `row`, `layer`) of the region to: [`SOURCE`]'s arithmetic on the CPU.
 #[must_use]
-pub fn tiled_offset(words: &[u32], x: u32, y: u32, z: u32) -> u64 {
-    let w = |i: usize| u64::from(words[i]);
-    let n = w(1);
-    let (mut gx, mut gy) = (w(5) + u64::from(x), w(6) + u64::from(y));
-    let gz = w(8) + w(7) + u64::from(z);
-    let mut a = (gz / w(9)) * w(10) + w(11);
+pub fn tiled_offset(words: &[u32], col: u32, row: u32, layer: u32) -> u64 {
+    let word = |at: usize| u64::from(words[at]);
+    let bytes = word(1);
+    let (mut gx, mut gy) = (word(5) + u64::from(col), word(6) + u64::from(row));
+    let gz = word(8) + word(7) + u64::from(layer);
+    let mut offset = (gz / word(9)) * word(10) + word(11);
     match words[0] {
-        0 => a += (gy * w(12) + gx) * n,
+        0 => offset += (gy * word(12) + gx) * bytes,
         mode => {
-            gx += w(16);
-            gy += w(17);
-            let (bw, bh, lg) = (w(13), w(14), w(15));
-            a += ((gy / bh) * (w(12) / bw) + gx / bw) << lg;
+            gx += word(16);
+            gy += word(17);
+            let (bw, bh, lg) = (word(13), word(14), word(15));
+            offset += ((gy / bh) * (word(12) / bw) + gx / bw) << lg;
             if mode == 1 {
-                let t = |i: u64| w(HEADER + i as usize);
-                a += (t(bw + gy % bh) | t(bw + bh + gz % w(9))) + t(gx % bw);
+                let table = |at: u64| word(HEADER + at as usize);
+                offset += (table(bw + gy % bh) | table(bw + bh + gz % word(9))) + table(gx % bw);
             } else {
-                for i in 0..lg {
-                    let xy = w(HEADER + 2 * i as usize);
-                    let p = (gx & (xy & 0xffff)) ^ (gy & (xy >> 16)) ^ (gz & w(HEADER + 2 * i as usize + 1));
-                    a += u64::from(p.count_ones() & 1) << i;
+                for bit in 0..lg {
+                    let xy = word(HEADER + 2 * bit as usize);
+                    let bits = (gx & (xy & 0xffff)) ^ (gy & (xy >> 16)) ^ (gz & word(HEADER + 2 * bit as usize + 1));
+                    offset += u64::from(bits.count_ones() & 1) << bit;
                 }
             }
         }
     }
-    a
+    offset
 }
 
 /// A copy between two textures made through a buffer ([`through`]): the source region,
@@ -448,37 +448,37 @@ mod tests {
     fn copies_between_formats_of_one_element_size_go_through_a_buffer() {
         let (r32, rgba8, rg32, bc1, bc4, rgba16f) = (42, 28, 16, 71, 80, 10);
         // 4-byte texels of two families.
-        let (a, b) = (desc(rgba8, 64, 64), desc(r32, 64, 64));
-        let (dst, src) = (CopySide::Texture(&a, 0), CopySide::Texture(&b, 0));
+        let (dst_desc, src_desc) = (desc(rgba8, 64, 64), desc(r32, 64, 64));
+        let (dst, src) = (CopySide::Texture(&dst_desc, 0), CopySide::Texture(&src_desc, 0));
         if super::super::texture_copy_ok(dst, [0; 3], src, None).is_ok() {
             // Castable on this table: the pair needs no buffer, but the buffer takes it too.
         }
-        let t = through(dst, [0; 3], src, None).expect("through a buffer");
-        assert_eq!(t.elements, [64, 64, 1]);
-        assert_eq!(t.src_rows.RowPitch, 256);
-        assert_eq!(t.bytes, 256 * 64);
+        let plan = through(dst, [0; 3], src, None).expect("through a buffer");
+        assert_eq!(plan.elements, [64, 64, 1]);
+        assert_eq!(plan.src_rows.RowPitch, 256);
+        assert_eq!(plan.bytes, 256 * 64);
         // 4 x 4 blocks of a BC4 texture (8 bytes each) as 4 x 4 texels of 64 bits, into
         // the middle of a 16-bit float texture: D3D12 reinterprets only one family
         // of 64-bit texels with blocks.
         let (bc, plain) = (desc(bc4, 16, 16), desc(rgba16f, 8, 8));
         let area = D3D12_BOX { left: 0, top: 0, front: 0, right: 16, bottom: 16, back: 1 };
-        let t = through(CopySide::Texture(&plain, 0), [2, 2, 0], CopySide::Texture(&bc, 0), Some(&area)).expect("blocks into texels");
-        assert_eq!(t.elements, [4, 4, 1]);
-        assert_eq!((t.src_rows.Width, t.dst_rows.Width), (16, 4));
+        let plan = through(CopySide::Texture(&plain, 0), [2, 2, 0], CopySide::Texture(&bc, 0), Some(&area)).expect("blocks into texels");
+        assert_eq!(plan.elements, [4, 4, 1]);
+        assert_eq!((plan.src_rows.Width, plan.dst_rows.Width), (16, 4));
         assert_eq!(
             through(CopySide::Texture(&plain, 0), [6, 6, 0], CopySide::Texture(&bc, 0), Some(&area)).err(),
             Some("a texture-region copy to past its destination")
         );
         // Texels into a BC1 mip whose edge cuts its last block.
         let (bcd, texels) = (desc(bc1, 6, 6), desc(rg32, 2, 2));
-        let t = through(CopySide::Texture(&bcd, 0), [0; 3], CopySide::Texture(&texels, 0), None).expect("into an edge block");
-        assert_eq!((t.dst_rows.Width, t.dst_rows.Height), (8, 8));
+        let plan = through(CopySide::Texture(&bcd, 0), [0; 3], CopySide::Texture(&texels, 0), None).expect("into an edge block");
+        assert_eq!((plan.dst_rows.Width, plan.dst_rows.Height), (8, 8));
         // Other sizes.
-        let (c, d) = (desc(rgba8, 8, 8), desc(rg32, 8, 8));
-        assert_eq!(through(CopySide::Texture(&c, 0), [0; 3], CopySide::Texture(&d, 0), None).err(), Some("a texture-region copy between formats of other element sizes"));
+        let (words4, words8) = (desc(rgba8, 8, 8), desc(rg32, 8, 8));
+        assert_eq!(through(CopySide::Texture(&words4, 0), [0; 3], CopySide::Texture(&words8, 0), None).err(), Some("a texture-region copy between formats of other element sizes"));
         // Depth is not taken.
-        let (e, f) = (desc(40, 8, 8), desc(r32, 8, 8));
-        assert_eq!(through(CopySide::Texture(&f, 0), [0; 3], CopySide::Texture(&e, 0), None).err(), Some("a texture-region copy of a format with no layout"));
+        let (depth, plain) = (desc(40, 8, 8), desc(r32, 8, 8));
+        assert_eq!(through(CopySide::Texture(&plain, 0), [0; 3], CopySide::Texture(&depth, 0), None).err(), Some("a texture-region copy of a format with no layout"));
     }
 
     #[test]
