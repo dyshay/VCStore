@@ -573,28 +573,33 @@ impl DescRun {
         // may have been written since the worker last asked, or `mem` cannot say.
         if vcs_gpu_back::d3d12::fill::written_on() {
             let m = Arc::clone(&mem);
+            let ask = |m: &mut dyn vcs_mem::Mem, &(s, e): &(u64, u64)| -> bool {
+                m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty())
+            };
             kept.set_fill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                m.with(|m| {
-                    spans
-                        .iter()
-                        .map(|&(s, e)| m.written_for(vcs_mem::Watcher::Fill, Span::new(s, e)).is_none_or(|w| !w.is_empty()))
-                        .collect()
-                })
+                // `VCSTORE_LANDER_NO_WAIT`: `mem`'s lock goes to waiting callers between
+                // two spans (`SharedMem::with_each`).
+                if vcs_mem::shared::lander_no_wait() {
+                    m.with_each(spans, ask)
+                } else {
+                    m.with(|m| spans.iter().map(|sp| ask(m, sp)).collect())
+                }
             }));
         }
         // The same for the fills' checks before a submission, with their own record: the
         // parts of each span written since they last asked.
         {
             let m = Arc::clone(&mem);
+            let ask = |m: &mut dyn vcs_mem::Mem, &(s, e): &(u64, u64)| -> Option<Vec<(u64, u64)>> {
+                m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
+            };
             kept.set_refill_written(Arc::new(move |spans: &[(u64, u64)]| {
-                m.with(|m| {
-                    spans
-                        .iter()
-                        .map(|&(s, e)| {
-                            m.written_for(vcs_mem::Watcher::Refill, Span::new(s, e)).map(|w| w.iter().map(|p| (p.start, p.end)).collect())
-                        })
-                        .collect()
-                })
+                // `VCSTORE_LANDER_NO_WAIT`: as the fills' worker's question above.
+                if vcs_mem::shared::lander_no_wait() {
+                    m.with_each(spans, ask)
+                } else {
+                    m.with(|m| spans.iter().map(|sp| ask(m, sp)).collect())
+                }
             }));
         }
         let generations: Arc<vcs_gpu_back::card::Generations> = Arc::new(move |address: u64| {

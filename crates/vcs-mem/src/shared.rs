@@ -560,9 +560,12 @@ pub mod holds {
         RetireCoreWait,
         /// A retire: waiting for the bridge's lock over `mem`.
         RetireBridgeWait,
+        /// A long question ([`super::SharedMem::with_each`]): the core let go to waiting
+        /// callers between its parts, until they had it.
+        QuestionHandedOff,
     }
 
-    const SPLITS: usize = 16;
+    const SPLITS: usize = 17;
     const NAMES: [&str; SPLITS] = [
         "submit.resolve",
         "submit.shown",
@@ -580,6 +583,7 @@ pub mod holds {
         "retire.write",
         "retire.core_wait",
         "retire.bridge_wait",
+        "question.handed_off",
     ];
     static SPLIT_NS: [AtomicU64; SPLITS] = [const { AtomicU64::new(0) }; SPLITS];
 
@@ -736,7 +740,7 @@ impl SharedMem {
     /// Lets the core go to the callers waiting for it now, and comes back once as many
     /// holds as there were waiters have been taken (or none waits any more, or after
     /// [`HAND_OFF_MOST`]). The caller then takes the core again with [`hold`](Self::hold).
-    fn hand_off(&self, core: Held<'_>) {
+    fn hand_off(&self, core: Held<'_>, part: holds::Split) {
         let waiters = self.waiting.load(Ordering::SeqCst) as u64;
         let served = self.served.load(Ordering::SeqCst);
         self.handing.fetch_add(1, Ordering::SeqCst);
@@ -756,7 +760,7 @@ impl SharedMem {
         }
         drop(gate);
         self.handing.fetch_sub(1, Ordering::SeqCst);
-        holds::Split::RetireHandedOff.add(since.elapsed());
+        part.add(since.elapsed());
     }
 
     /// Retires `fence` ([`Mem::retire_one`]), letting the core go to the callers waiting
@@ -771,7 +775,7 @@ impl SharedMem {
         holds::Split::RetireCoreWait.add(core.waited);
         let mut more = core.retire_one_pausing(fence, &pause);
         while matches!(more, Ok(true)) {
-            self.hand_off(core);
+            self.hand_off(core, holds::Split::RetireHandedOff);
             core = self.hold();
             holds::Split::RetireCoreWait.add(core.waited);
             more = core.land_more(&pause);
@@ -784,6 +788,26 @@ impl SharedMem {
     pub fn with<R>(&self, f: impl FnOnce(&mut dyn Mem) -> R) -> R {
         let mut core = self.hold();
         f(&mut **core)
+    }
+
+    /// Runs `f` on the core for each of `items`, in order, letting the core go to the
+    /// callers waiting for it between two items and taking it back once they have had it
+    /// (a retire's hand-off), so a long question of many parts does not keep a retire
+    /// waiting for all of them. Each item's answer is given in one hold; the core may
+    /// change between two items, as between two calls of [`with`](Self::with). The
+    /// answers, in order.
+    #[track_caller]
+    pub fn with_each<T, R>(&self, items: &[T], mut f: impl FnMut(&mut dyn Mem, &T) -> R) -> Vec<R> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut core = self.hold();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 && self.waiting.load(Ordering::Relaxed) > 0 {
+                self.hand_off(core, holds::Split::QuestionHandedOff);
+                core = self.hold();
+            }
+            out.push(f(&mut **core, item));
+        }
+        out
     }
 
     /// Says what happened: applied now if the core is free, else journaled for its next
@@ -1146,6 +1170,38 @@ mod tests {
         assert_eq!(shared.counters().refused, 1);
         assert!(shared.fault_now(0x5000, false));
         assert_eq!(shared.counters().faults_waited, 1);
+    }
+
+    /// A question over many parts (each held 1 ms) lets the core go to a caller that
+    /// waits for it (a retire) between two parts: the caller has the core long before the
+    /// question ends, and every part is answered, in order.
+    #[test]
+    fn a_long_question_hands_the_core_off_to_a_waiting_retire() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let shared = SharedMem::new(Box::new(Log::default()));
+        let (started, go) = mpsc::channel();
+        let asked = Arc::new(AtomicBool::new(false));
+        let (front, done) = (Arc::clone(&shared), Arc::clone(&asked));
+        let question = std::thread::spawn(move || {
+            let parts: Vec<u64> = (0..400).collect();
+            let answers = front.with_each(&parts, |_, &n| {
+                if n == 0 {
+                    started.send(()).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                n * 2
+            });
+            done.store(true, Ordering::SeqCst);
+            answers
+        });
+        go.recv().unwrap();
+        let had = shared.with(|_| asked.load(Ordering::SeqCst));
+        let answers = question.join().unwrap();
+        assert!(!had, "the waiting caller had the core before the question ended");
+        assert!(shared.counters().hand_offs > 0, "the question let the core go");
+        assert_eq!(answers, (0..400).map(|n| n * 2).collect::<Vec<u64>>());
     }
 
     #[test]

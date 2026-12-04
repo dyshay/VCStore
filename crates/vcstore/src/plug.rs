@@ -333,6 +333,12 @@ fn written_view(address: u64, bytes: u64, resource: Option<vcs_mem::Span>, mappe
 /// memory it does not map, and a resource's span may hold bytes it does not map (a
 /// placed resource over part of a heap, a released allocation).
 fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::Span>, parts: &mut dyn FnMut(vcs_mem::Span) -> Vec<vcs_mem::Span>) -> Vec<vcs_mem::Span> {
+    heap_parts(&heap_joined(list, resource_at), parts)
+}
+
+/// [`heap_spans`]' spans before `mem` is asked: each view cut to its resource, sorted and
+/// joined.
+fn heap_joined(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::Span>) -> Vec<vcs_mem::Span> {
     let mut spans: Vec<vcs_mem::Span> = list
         .iter()
         .filter(|&&(a, bytes)| a != 0 && bytes != 0)
@@ -350,8 +356,13 @@ fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::
             _ => joined.push(s),
         }
     }
+    joined
+}
+
+/// [`heap_spans`]' answer from the joined spans and `mem`'s mapped parts of each.
+fn heap_parts(joined: &[vcs_mem::Span], parts: &mut dyn FnMut(vcs_mem::Span) -> Vec<vcs_mem::Span>) -> Vec<vcs_mem::Span> {
     let mut out: Vec<vcs_mem::Span> = Vec::with_capacity(joined.len());
-    for s in joined {
+    for &s in joined {
         for p in parts(s) {
             let p = vcs_mem::Span::new(p.start.max(s.start), p.end.min(s.end));
             if p.is_empty() {
@@ -413,6 +424,21 @@ impl HostObjects for TitleObjects {
             return Some(Arc::clone(spans));
         }
         let (version, list) = desc.direct_buffers();
+        // With `VCSTORE_LANDER_NO_WAIT` (`vcs_mem::shared::lander_no_wait`): the views are
+        // cut to their resources before `mem` is asked, and `mem` is asked span by span,
+        // letting its lock go to waiting callers between two spans (`SharedMem::with_each`):
+        // in one hold, this question held it up to 49 ms with the lander waiting.
+        if vcs_mem::shared::lander_no_wait() {
+            let joined = heap_joined(&list, |a| {
+                use vcs_gpu_front::Objects;
+                registry.resource_at(a).map(|(_, r)| r.span)
+            });
+            // A `mem` that keeps no address space refuses nothing as unmapped.
+            let mut answers = mem.with_each(&joined, |m, &s| m.mapped_parts(s).unwrap_or_else(|| vec![s])).into_iter();
+            let spans = Arc::new(heap_parts(&joined, &mut |_| answers.next().unwrap_or_default()));
+            *cached = Some((version, generation, Arc::clone(&spans)));
+            return Some(spans);
+        }
         // One hold of `mem` for every question.
         let spans = Arc::new(mem.with(|m| {
             heap_spans(
