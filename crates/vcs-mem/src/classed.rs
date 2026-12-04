@@ -60,6 +60,7 @@ use crate::iface::{
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
 use crate::replay::Harness;
+use crate::shared::holds::Split;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
@@ -1880,7 +1881,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     }
                     // Only what the card changed: the title's stores to the other bytes,
                     // made while it ran, stay (they are stale on the card already).
+                    let asked = Instant::now();
                     let changed = self.card.changed(sub.fence, piece)?;
+                    Split::RetireAsk.add(asked.elapsed());
                     self.card_changed(sub.fence, piece, &changed, true);
                     let changed = self.without_landed_lately(sub.fence, piece, changed)?;
                     self.stats.unchanged +=
@@ -1946,7 +1949,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Lands what submission `fence`'s card changed in `piece`, which a later submission
     /// owns: only its runs' bytes, and not those an earlier landing brought already.
     fn land_changed_under_later(&mut self, fence: Fence, piece: PhysSpan) -> Result<(), MemError> {
+        let asked = Instant::now();
         let changed = self.card.changed(fence, piece)?;
+        Split::RetireAsk.add(asked.elapsed());
         self.card_changed(fence, piece, &changed, false);
         let changed = self.without_landed_lately(fence, piece, changed)?;
         OWN_UNDER_LATER.fetch_add(changed.iter().map(|s| s.len()).sum(), std::sync::atomic::Ordering::Relaxed);
@@ -2862,6 +2867,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 got: sub.fence,
             });
         }
+        // Lock ledger: the parts of this hold, summed for the 5-second line.
+        let mut lap = Instant::now();
         let mut reads = Vec::new();
         for &span in &sub.reads {
             reads.extend(self.space.resolve(span)?);
@@ -2900,7 +2907,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for (label, &(phys, _)) in sub.labels.iter().zip(&labels) {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
+        Split::SubmitResolve.lap(&mut lap);
         self.card.shown(&views);
+        Split::SubmitShown.lap(&mut lap);
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
         for &(va, phys) in reads.iter().chain(&writes) {
@@ -2928,6 +2937,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for key in keys {
             self.sync_block(key);
         }
+        Split::SubmitBlocks.lap(&mut lap);
         // ...then copy what is not fresh, into a staging this submission owns.
         // Due every `check_every` submissions; taken by the first from there that reads or
         // writes title memory (many submissions name none: a fixed stride would keep
@@ -2950,6 +2960,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(wanted) = check {
             self.check_against_card(sub.fence, &wanted, &staging);
         }
+        Split::SubmitCopyIn.lap(&mut lap);
         if staging.is_empty() {
             self.buffers.give(staging.into_bytes());
         } else {
@@ -2960,6 +2971,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.stats.staged_peak = self.stats.staged_peak.max(self.stats.staged_live);
             self.stats.staged_peak_subs = self.stats.staged_peak_subs.max(self.staged.len() as u64);
         }
+        Split::SubmitUpload.lap(&mut lap);
 
         let card_sub = CardSubmission {
             fence: sub.fence,
@@ -3059,6 +3071,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.submitted = sub.fence;
         self.stats.submissions += 1;
         self.ranges.advance();
+        Split::SubmitRest.lap(&mut lap);
         Ok(())
     }
 
@@ -3246,6 +3259,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if fence > self.submitted {
             return Err(MemError::FenceNotSubmitted(fence));
         }
+        // Lock ledger: the parts of this hold, summed for the 5-second line.
+        let mut lap = Instant::now();
         self.card.wait(fence)?;
         if fence > self.passed {
             self.passed_alone.insert(fence);
@@ -3267,7 +3282,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.buffers.give(st.into_bytes());
             }
         }
-        self.land_passed()
+        Split::RetireRest.lap(&mut lap);
+        let asked = Split::RetireAsk.total();
+        let landed = self.land_passed();
+        let asking = Split::RetireAsk.total().saturating_sub(asked);
+        Split::RetireLand.add(lap.elapsed().saturating_sub(asking));
+        landed
     }
 }
 
