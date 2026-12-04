@@ -560,8 +560,8 @@ impl FrameThread {
                         tracing::info!(queues = %vcs_gpu_back::lander::take_latency(), "landing latency in the last 5 s");
                         // Retires land by 64 KiB piece: pieces landed whole, and those that
                         // went by runs, by why.
-                        let [whole, lately, on_card, shared, stays, unshown, card] = vcs_mem::classed::take_land_pieces();
-                        tracing::info!(whole, lately, on_card, shared, stays, unshown, card, "pieces landed whole in the last 5 s, and those that went by runs, by why");
+                        let [whole, lately, on_card, shared, stays, unshown, card_side] = vcs_mem::classed::take_land_pieces();
+                        tracing::info!(whole, lately, on_card, shared, stays, unshown, card = card_side, "pieces landed whole in the last 5 s, and those that went by runs, by why");
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {
