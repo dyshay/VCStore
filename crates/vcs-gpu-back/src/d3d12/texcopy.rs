@@ -95,8 +95,13 @@ pub struct Landing {
     pub words: Vec<u32>,
     /// The texture's first byte in title memory (the kernel's `title`).
     pub address: u64,
-    /// The bytes it may write: the array slice's whole mip chain (a 3D texture: all of it).
+    /// The bytes it may write: the copied mip ([`mip_range`]; a 3D texture: all of it).
     pub span: Span,
+    /// The bytes declared written (#212): the [`WRITTEN_PAGE`] pages its elements fall
+    /// in, sorted, for a copy of up to [`WRITTEN_EXACT_MAX`] elements; past that,
+    /// [`Landing::span`] whole. A copy of one page of an atlas declares that page's
+    /// pages, not its mip.
+    pub written: Vec<Span>,
     /// Elements the kernel moves (one thread each).
     pub elements: u32,
     /// The subresource's mip and array slice, and the mips of the layout.
@@ -105,6 +110,39 @@ pub struct Landing {
     pub mips: u32,
     /// The copy covers its whole subresource.
     pub whole: bool,
+}
+
+/// A landing of more elements declares its whole [`Landing::span`] written instead of
+/// the pages it fills (finding them is one offset per element on the CPU).
+pub const WRITTEN_EXACT_MAX: u32 = 1 << 16;
+
+/// Title memory is declared written in pages of this many bytes.
+pub const WRITTEN_PAGE: u64 = 4096;
+
+/// The pages of title memory, from `address`, that a landing of `region` elements
+/// writes into ([`tiled_offset`] of each), cut to `span`, sorted and joined where they
+/// touch. A page holds bytes the copy does not write: landing brings back only what
+/// the card changed, so they land as they were.
+fn written_pages(words: &[u32], address: u64, region: [u32; 3], span: Span) -> Vec<Span> {
+    let mut pages: Vec<u64> = Vec::new();
+    for z in 0..region[2] {
+        for y in 0..region[1] {
+            for x in 0..region[0] {
+                pages.push((address + tiled_offset(words, x, y, z)) / WRITTEN_PAGE);
+            }
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut runs: Vec<Span> = Vec::new();
+    for p in pages {
+        let (start, end) = ((p * WRITTEN_PAGE).max(span.start), ((p + 1) * WRITTEN_PAGE).min(span.end));
+        match runs.last_mut() {
+            Some(last) if last.end >= start => last.end = last.end.max(end),
+            _ => runs.push(Span::new(start, end)),
+        }
+    }
+    runs
 }
 
 /// Where a copy's elements are, in linear rows (`src` of the kernel).
@@ -212,7 +250,8 @@ pub fn landing(address: u64, texture: &Texture, sub: u32, at: [u32; 3], elements
     }
     let (at_mip, len) = mip_range(layout, mip, slice).ok_or("a mip past the layout")?;
     let span = Span::at(address + at_mip, len).ok_or("a texture past the address space")?;
-    Ok(Landing { words, address, span, elements: count, mip, slice, mips, whole: origin == [0; 3] && region == size })
+    let written = if count <= WRITTEN_EXACT_MAX { written_pages(&words, address, region, span) } else { vec![span] };
+    Ok(Landing { words, address, span, written, elements: count, mip, slice, mips, whole: origin == [0; 3] && region == size })
 }
 
 /// The bytes of mip `mip` of array slice `slice` in a layout, from the texture's first
@@ -454,6 +493,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A copy of one page into part of a large tiled mip declares written the pages its
+    /// elements fall in, not the mip (#212): every element lies in a declared page, every
+    /// declared page holds an element, and they are far less than the mip. A copy past
+    /// [`WRITTEN_EXACT_MAX`] elements declares the whole span.
+    #[test]
+    fn a_landing_of_part_of_a_mip_declares_only_the_bytes_it_writes() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S_X, Swizzle::LINEAR] {
+            let t = texture(Dimension::Tex2d, 1024, 1024, 1, 1, 71, swizzle);
+            let rows = Rows { offset: 0, row_pitch: 30 * 8, depth_pitch: 30 * 8 * 30 };
+            let (base, at, size) = (0x40_0000u64, [36 * 4, 52 * 4, 0], [30u32, 30, 1]);
+            let got = landing(base, &t, 0, at, size, rows).expect("a landing");
+            let bytes: u64 = got.written.iter().map(|w| w.end - w.start).sum();
+            assert!(bytes * 8 < got.span.end - got.span.start, "{swizzle:?}: far less than the mip");
+            assert!(got.written.windows(2).all(|w| w[0].end < w[1].start), "{swizzle:?}: sorted, apart");
+            assert!(got.written.iter().all(|w| got.span.contains(*w)), "{swizzle:?}: inside the mip");
+            let l = &t.planes[0].layout;
+            let mut pages = std::collections::BTreeSet::new();
+            for y in 0..30 {
+                for x in 0..30 {
+                    let o = base + l.offset(0, 36 + x, 52 + y, 0).expect("inside");
+                    assert!(got.written.iter().any(|w| w.contains(Span::new(o, o + 8))), "{swizzle:?} ({x}, {y}) declared");
+                    pages.insert(o / WRITTEN_PAGE);
+                }
+            }
+            let declared: u64 = got.written.iter().map(|w| w.end.div_ceil(WRITTEN_PAGE) - w.start / WRITTEN_PAGE).sum();
+            assert_eq!(declared, pages.len() as u64, "{swizzle:?}: no page without a copied block");
+        }
+        let t = texture(Dimension::Tex2d, 2048, 2048, 1, 1, 28, Swizzle::SW_64KB_S_X);
+        let rows = Rows { offset: 0, row_pitch: 2048 * 4, depth_pitch: 2048 * 2048 * 4 };
+        let whole = landing(0, &t, 0, [0; 3], [2048, 2048, 1], rows).expect("a landing");
+        assert!(whole.elements > WRITTEN_EXACT_MAX);
+        assert_eq!(whole.written, vec![whole.span], "past the most, the whole span");
+        assert!(whole.whole);
+        let part = landing(0, &t, 0, [4, 0, 0], [2044, 2048, 1], rows).expect("a landing");
+        assert!(!part.whole, "off the origin");
     }
 
     /// A copy into part of a compressed mip starts at its block and covers no more than

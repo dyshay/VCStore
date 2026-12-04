@@ -214,6 +214,10 @@ fn land_mode() -> Land {
 /// Turns [`land_on`] on for this crate's tests, whatever the environment says.
 pub(crate) static LAND_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Landings of part of a subresource so far: the first [`LANDINGS_SAID`] are said, and
+/// then each power of two.
+static PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Landings said in the log so far (the first [`LANDINGS_SAID`]).
 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The first landings recorded are said in the log, each with its texture.
@@ -223,8 +227,9 @@ pub const TEXTURES_SAID: usize = 512;
 
 /// A landing recorded into a texture the card only reads: the first [`LANDINGS_SAID`] are
 /// said in the log (texture, subresource, mip and slice, the host's and the layout's mip
-/// counts, where the copy starts, elements, the span declared written, and the other
-/// textures the card only reads whose title memory that span reaches).
+/// counts, where the copy starts, elements, the span it may write and the pages and bytes
+/// declared written, and the other textures the card only reads whose title memory that
+/// span reaches). Landings of part of a subresource are counted, and said too.
 pub fn said(host: &D3d12Host, texture: u32, sub: u32, host_mips: u32, at: [u32; 3], land: &Landing) {
     // The first landings, and past them the first landing into each texture (at most
     // [`TEXTURES_SAID`] textures).
@@ -237,7 +242,13 @@ pub fn said(host: &D3d12Host, texture: u32, sub: u32, host_mips: u32, at: [u32; 
         }
         new
     };
-    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LANDINGS_SAID || new_texture {
+    // Landings of part of a subresource (#212) are counted: the first said, then each
+    // power of two.
+    let partial = !land.whole && {
+        let n = PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        n <= u64::from(LANDINGS_SAID) || n.is_power_of_two()
+    };
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LANDINGS_SAID || new_texture || partial {
         // Other textures the card only reads whose title memory the declared span reaches
         // (aliases; buffers are not known here).
         let others = host.read_only_overlapping(vcs_graph::ResourceId(texture), land.span);
@@ -252,9 +263,12 @@ pub fn said(host: &D3d12Host, texture: u32, sub: u32, host_mips: u32, at: [u32; 
             elements = land.elements,
             address = format_args!("{:#x}", land.address),
             span = format_args!("{:#x}..{:#x}", land.span.start, land.span.end),
+            written_runs = land.written.len(),
+            written_bytes = land.written.iter().map(|w| w.end - w.start).sum::<u64>(),
             mode = land.words[0],
             whole = land.whole,
             ?others,
+            partial = PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
             "texture-region copy landing in title memory"
         );
     }
