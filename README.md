@@ -30,7 +30,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps; a check asks `mem` once (+5.6 % fps) |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
 | Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats and a translator-versioned host-pipeline cache |
-| Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation |
+| Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation; depth companions for compute writes, stand-ins for formats the card does not draw to |
 | Program | `vcstore` | `vcstore run`: wires the parts, one window, offline |
 | Measurement | `bench` | Trace replay and probes on the card |
 
