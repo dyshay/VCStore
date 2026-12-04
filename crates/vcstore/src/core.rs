@@ -521,6 +521,21 @@ impl FrameThread {
                         // The longest hold of mem's lock in the last 5 s, and where.
                         let (held, longest, at) = vcs_mem::shared::holds::take();
                         tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
+                        // Who held it and who waited (the 8 places that held it longest),
+                        // the same for the back end's bridge over `mem`, and the parts of
+                        // the two large holds (submit, retire).
+                        {
+                            use vcs_mem::shared::holds::{BRIDGE, CORE, Site, Split};
+                            let top = |sites: Vec<Site>| {
+                                sites.iter().take(8).map(ToString::to_string).collect::<Vec<_>>().join("; ")
+                            };
+                            tracing::info!(
+                                core = %top(CORE.take()),
+                                bridge = %top(BRIDGE.take()),
+                                parts = %Split::take(),
+                                "mem's lock ledger in the last 5 s"
+                            );
+                        }
                         // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
                         // so its time shows in the next lock line.
                         if census_every.is_some_and(|every| census_said.elapsed() >= every) {
