@@ -233,6 +233,12 @@ frames are not compared. A copy into a texture the card only reads lands in its 
 copy, not in title memory: the copy stays until the title writes those bytes and a fill
 reads them again (#156).
 
+Follow-ups (#177): such a copy now also lands in title memory (written by a compute pass in
+the texture's console layout on the card, declared written, landed as card writes are),
+and copies between formats of one element size go through a buffer; the copies still
+refused are counted by format pair in the log (`texture-region copies refused for their
+format pair`). Not measured on a boot yet.
+
 ### Methods we don't answer, and those we answer quietly (2026-12-03, #173)
 
 The end-of-run report gives each method's first and last call, and lists the methods

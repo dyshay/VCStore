@@ -216,6 +216,8 @@ pub struct ListState {
     jobs: Cursor,
     /// Scratch chunks written in this recording (their state is indirect arguments).
     written: Vec<bool>,
+    /// Where texture-region copies took their rows and jobs ([`super::texcopy`]).
+    pub copies: super::texcopy::Cursors,
 }
 
 impl ListState {

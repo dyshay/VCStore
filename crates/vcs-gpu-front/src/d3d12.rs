@@ -476,6 +476,7 @@ pub struct D3d12Commands<O> {
     kernels: OnceLock<Option<Kernels>>,
     heaps: OnceLock<Option<OwnHeaps>>,
     normaliser: OnceLock<Option<normalise::Normaliser>>,
+    copier: OnceLock<Option<texcopy::Copier>>,
     /// Whether mesh dispatches run (`None`: `VCSTORE_MESH_INDIRECT` says).
     mesh: Option<bool>,
     composition: compose::Composition,
@@ -511,6 +512,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             kernels: OnceLock::new(),
             heaps: OnceLock::new(),
             normaliser: OnceLock::new(),
+            copier: OnceLock::new(),
             mesh: None,
             composition: compose::Composition::new(),
             cut_signatures: Mutex::new(Vec::new()),
@@ -1561,17 +1563,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 unsafe { list.CopyResource(&d, &s) };
             }
             Call::CopyTexture { dst, at, src, area } => {
-                let (d, d_side) = copy_place(host, o, dst, "texture copy destination")?;
-                let (s, s_side) = copy_place(host, o, src, "texture copy source")?;
-                let area = area.map(|b| D3D12_BOX { left: b.left, top: b.top, front: b.front, right: b.right, bottom: b.bottom, back: b.back });
-                // SAFETY: queries of resources the host keeps.
-                let (dd, sd) = unsafe { (d.GetDesc(), s.GetDesc()) };
-                vcs_gpu_back::d3d12::texture_copy_ok(d_side.side(&dd), at, s_side.side(&sd), area.as_ref()).map_err(Skip::Unsupported)?;
-                let (dl, sl) = (d_side.location(&d), s_side.location(&s));
-                // SAFETY: an open list; both locations borrow resources alive for the call
-                // and the list's run (the host keeps its textures and the card's copy of
-                // title memory).
-                unsafe { list.CopyTextureRegion(&raw const dl, at[0], at[1], at[2], &raw const sl, area.as_ref().map(std::ptr::from_ref)) };
+                self.copy_texture(host, rec, (dst, at), src, area, shaders)?;
             }
             Call::CopyMemory { dst, src, bytes } => {
                 if bytes == 0 {
@@ -1653,8 +1645,108 @@ impl<O: HostObjects> D3d12Commands<O> {
     }
 }
 
+impl<O: HostObjects> D3d12Commands<O> {
+    /// The copy kernels of texture-region copies ([`texcopy`]).
+    fn copier(&self, host: &D3d12Host) -> Result<&texcopy::Copier, Skip> {
+        self.copier
+            .get_or_init(|| {
+                texcopy::Copier::new(host.device())
+                    .inspect_err(|e| tracing::error!(error = %e, "the texture-region copy pass did not build"))
+                    .ok()
+            })
+            .as_ref()
+            .ok_or(Skip::Unsupported("the texture-region copy pass"))
+    }
+
+    /// A texture-region copy (`CopyTextureRegion`): as D3D12 takes it, else through a
+    /// buffer between formats of one element size; into a texture the card only reads, it
+    /// also lands in title memory ([`texcopy`]).
+    fn copy_texture(&self, host: &D3d12Host, rec: &mut D3d12Rec, (dst, at): (crate::stream::CopyPlace, [u32; 3]), src: crate::stream::CopyPlace, area: Option<crate::stream::CopyBox>, shaders: bool) -> Result<(), Skip> {
+        use crate::stream::CopyPlace;
+        use vcs_gpu_back::d3d12::texcopy as back;
+        let o = &self.objects;
+        let (d, d_side) = copy_place(host, o, dst, "texture copy destination")?;
+        let (s, s_side) = copy_place(host, o, src, "texture copy source")?;
+        let area = area.map(|b| D3D12_BOX { left: b.left, top: b.top, front: b.front, right: b.right, bottom: b.bottom, back: b.back });
+        // SAFETY: queries of resources the host keeps.
+        let (dd, sd) = unsafe { (d.GetDesc(), s.GetDesc()) };
+        let (dc, sc) = (d_side.side(&dd), s_side.side(&sd));
+        let direct = vcs_gpu_back::d3d12::texture_copy_ok(dc, at, sc, area.as_ref());
+        // Into a texture the card only reads: its landing in title memory, by elements and
+        // rows (`None`: another texture, or a footprint).
+        let none = back::Rows { offset: 0, row_pitch: 0, depth_pitch: 0 };
+        let read_only = match dst {
+            CopyPlace::Sub(sub) => host.landing(sub.resource, sub.index, at, [0; 3], none).map(|_| sub),
+            CopyPlace::Placed(_) => None,
+        };
+        if read_only.is_some() && !shaders {
+            texcopy::not_landed("a list that runs no shader");
+        }
+        let lands = read_only.filter(|_| shaders);
+        let landing = |elements: [u32; 3], rows: back::Rows| {
+            let sub = lands?;
+            match host.landing(sub.resource, sub.index, at, elements, rows)? {
+                Ok(l) => Some(l),
+                Err(why) => {
+                    texcopy::not_landed(why);
+                    None
+                }
+            }
+        };
+        let refused = |why: &'static str| {
+            if why == vcs_gpu_back::d3d12::COPY_FORMATS || why == "a texture-region copy between formats of other element sizes" {
+                back::refused_pair(dd.Format.0 as u32, sd.Format.0 as u32);
+            }
+            Skip::Unsupported(why)
+        };
+        // Between textures D3D12 does not copy between, or into a texture the card only
+        // reads (its rows then land): through a buffer.
+        let buffered = match direct {
+            Err(why) => why == vcs_gpu_back::d3d12::COPY_FORMATS,
+            Ok(()) => lands.is_some(),
+        };
+        if buffered && let (CopyPlace::Sub(ds), CopyPlace::Sub(ss)) = (dst, src) {
+            let plan = back::through(dc, at, sc, area.as_ref()).map_err(refused)?;
+            let pitch = plan.src_rows.RowPitch;
+            let land = landing(plan.elements, back::Rows { offset: 0, row_pitch: pitch, depth_pitch: pitch * plan.elements[1] });
+            let landed = self.copier(host)?.through(host, rec, o, (&d, ds.index, at), (&s, ss.index), &plan, land.as_ref())?;
+            if landed && let Some(l) = land {
+                crate::encode::note_landed(l.span);
+            }
+            return Ok(());
+        }
+        direct.map_err(refused)?;
+        let (dl, sl) = (d_side.location(&d), s_side.location(&s));
+        // SAFETY: an open list; both locations borrow resources alive for the call
+        // and the list's run (the host keeps its textures and the card's copy of
+        // title memory).
+        unsafe { rec.list.CopyTextureRegion(&raw const dl, at[0], at[1], at[2], &raw const sl, area.as_ref().map(std::ptr::from_ref)) };
+        // From a footprint in title memory: its rows land as they are there.
+        if let (Some(_), CopyPlace::Placed(p)) = (lands, src)
+            && let Some((n, b)) = back::element(p.format)
+        {
+            let (lo, hi) = match area {
+                Some(a) => ([a.left, a.top, a.front], [a.right, a.bottom, a.back]),
+                None => ([0; 3], [p.width, p.height, p.depth]),
+            };
+            let elements = [(hi[0] - lo[0]).div_ceil(b), (hi[1] - lo[1]).div_ceil(b), hi[2] - lo[2]];
+            let depth_pitch = p.row_pitch * p.height.div_ceil(b);
+            let offset = lo[2] * depth_pitch + lo[1] / b * p.row_pitch + lo[0] / b * n;
+            if let Some(l) = landing(elements, back::Rows { offset, row_pitch: p.row_pitch, depth_pitch })
+                && let Some(from) = o.gpu_address(p.address)
+                && let Ok(copier) = self.copier(host)
+                && copier.land(host, rec, o, &l, from).is_ok()
+            {
+                crate::encode::note_landed(l.span);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub mod compose;
 pub mod normalise;
+pub mod texcopy;
 
 /// One side of a texture-region copy on the host: a subresource of the resource, or a
 /// footprint placed in it.

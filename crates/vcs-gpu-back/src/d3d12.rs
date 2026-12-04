@@ -713,6 +713,15 @@ impl D3d12Host {
         self.read_only.written_on_card(id);
     }
 
+    /// For a copy into subresource `sub` of title texture `id` at texel `at`, of
+    /// `elements` elements read from `rows`: when `id` is a texture the card only reads,
+    /// the landing of those elements in its title memory ([`texcopy::landing`]), or why
+    /// there is none. `None` for any other texture.
+    #[must_use]
+    pub fn landing(&self, id: ResourceId, sub: u32, at: [u32; 3], elements: [u32; 3], rows: texcopy::Rows) -> Option<Result<texcopy::Landing, &'static str>> {
+        Some(self.read_only.layout_of(id)?.and_then(|(address, t)| texcopy::landing(address, &t, sub, at, elements, rows)))
+    }
+
     /// Title resource `id`'s host copy in one line, for draw markers: its description on
     /// the host (dimension, size, layers, mips, format) and, for a texture the card only
     /// reads, the state of its fills ([`fill::ReadOnly::describe`]). `none` when there is
@@ -2142,6 +2151,10 @@ impl CopySide<'_> {
     }
 }
 
+/// The reason [`texture_copy_ok`] gives a copy between formats D3D12 does not copy
+/// between (made through a buffer where their elements have one size: [`texcopy::through`]).
+pub const COPY_FORMATS: &str = "a texture-region copy between formats D3D12 does not copy between";
+
 /// Whether `CopyTextureRegion(dst, at, src, area)` is one D3D12 takes: a texture on at
 /// least one side, formats of one family (or one size, castable, between textures), the
 /// region inside both sides, on whole blocks of a block-compressed format.
@@ -2160,10 +2173,11 @@ pub fn texture_copy_ok(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area:
     let reinterpreted = both_textures && reinterprets(df, sf);
     if family(df) != family(sf) && !castable && !reinterpreted {
         return Err(if vcs_desc::formats::stands_in(df, sf) || vcs_desc::formats::stands_in(sf, df) {
-            // A conversion pass would do it; none is made until a run shows one matters.
+            // A conversion pass would do it; none is made until a run shows one matters
+            // (not through a buffer: the stand-in holds other bytes than its own format).
             "a texture-region copy between a stood-in target and its own format"
         } else {
-            "a texture-region copy between formats D3D12 does not copy between"
+            COPY_FORMATS
         });
     }
     let (lo, hi) = match area {
@@ -2647,6 +2661,7 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
 }
 
 pub mod fill;
+pub mod texcopy;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]
