@@ -48,7 +48,7 @@ pub const fn pointer(lo: u32, hi: u32) -> Option<u64> {
 /// dword), every aligned pair of dwords that looks like one ([`pointer`]).
 #[must_use]
 pub fn pointers(constants: &[&[u32]]) -> Vec<u64> {
-    constants.iter().flat_map(|c| c.chunks_exact(2).filter_map(|p| pointer(p[0], p[1]))).collect()
+    constants.iter().flat_map(|c| c.as_chunks::<2>().0.iter().filter_map(|&[lo, hi]| pointer(lo, hi))).collect()
 }
 
 /// Notes a recorded work of a program that reaches title memory by address: its root
