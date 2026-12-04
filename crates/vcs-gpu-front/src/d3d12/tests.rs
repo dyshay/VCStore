@@ -461,6 +461,120 @@ fn copies_into_a_texture_the_card_only_reads_land_in_its_title_memory() {
     drop(texture_ro);
 }
 
+/// A copy into a texture the card only reads, of a format with no element layout to land
+/// its rows by (32-bit typeless here, as depth textures are on the host), is made as D3D12
+/// takes it: its host copy holds the texels, though they are not landed in title memory.
+/// Before, the copy went through a buffer for its landing, which refused the format, and
+/// the whole copy was skipped.
+#[test]
+fn a_copy_into_a_read_only_texture_of_a_format_with_no_layout_is_still_made() {
+    use crate::stream::{CopyPlace, Placed};
+    use vcs_gpu_back::{TitleResourceDesc, TitleResources};
+    let Some((device, _one)) = device() else { return };
+    super::texcopy::LAND_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let commands = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });
+    let (ro, plain) = (ResourceId(31), ResourceId(32));
+    let desc = TitleResourceDesc { dimension: 3, width: 64, height: 16, depth_or_array_size: 1, mip_levels: 1, format: 39, sample_count: 1, flags: 0, layout: 0x105, address: BASE + 0x4000 };
+    rig.host.created(ro, &desc).expect("told");
+    let texture_ro = rig.host.read_only_copy(ro).expect("a host copy");
+    let src = plain_texture(&device, 64, 16, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS);
+    rig.host.register(plain, &src, ResKind::Texture);
+    let words: Vec<u32> = (0..64 * 16).map(|i| 0x5000_0000 + i).collect();
+    put_on_card(&rig, &memory, 0x8000, &words);
+    let placed = |address| CopyPlace::Placed(Placed { address, bytes: 256 * 16, format: 39, width: 64, height: 16, depth: 1, row_pitch: 256 });
+    let rec = |moves: &[(ResourceId, vcs_graph::State, vcs_graph::State)], op: Call| -> Result<(), Skip> {
+        let w = work(None, State::default(), op);
+        let barriers: Vec<_> = moves.iter().map(|&(id, before, after)| sub_to(&rig, Subresource { resource: id, index: 0 }, before, after)).collect();
+        let mut out = Ok(());
+        rig.run(|r| {
+            rig.host.barriers(r, &barriers);
+            out = commands.record(&rig.host, r, &w, &[], &mut Vec::new());
+        });
+        out
+    };
+    let (common, dest, source) = (vcs_graph::State::COMMON, vcs_graph::State::COPY_DEST, vcs_graph::State::COPY_SOURCE);
+    let (into_plain, into_ro) = (CopyPlace::Sub(Subresource { resource: plain, index: 0 }), CopyPlace::Sub(Subresource { resource: ro, index: 0 }));
+    rec(&[(plain, common, dest)], Call::CopyTexture { dst: into_plain, at: [0; 3], src: placed(BASE + 0x8000), area: None }).expect("into the plain texture");
+    rec(&[(plain, dest, source), (ro, common, dest)], Call::CopyTexture { dst: into_ro, at: [0; 3], src: into_plain, area: None }).expect("copied, not skipped");
+    rec(&[(ro, dest, source)], Call::CopyTexture { dst: placed(BASE + 0xc000), at: [0; 3], src: into_ro, area: None }).expect("read back");
+    let back = rig.read_buffer(&memory, 0xc000, 256 * 16);
+    let got: Vec<u32> = back.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, words, "the host copy holds the texels");
+    drop(texture_ro);
+}
+
+/// The depth plane of a depth-stencil texture (32-bit depth, 8-bit stencil) copied into
+/// a 32-bit typeless texture, as host depth textures are, goes through 32-bit rows: D3D12
+/// copies no texture of one into one of the other. Before, the buffer refused both
+/// formats and the copy was skipped.
+#[test]
+fn a_depth_plane_is_copied_into_a_32_bit_texture() {
+    use crate::stream::{CopyPlace, Placed};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let commands = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });
+    let (depth_id, plain_id) = (ResourceId(41), ResourceId(42));
+    let (w, h) = (64u32, 16u32);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(w),
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a depth-stencil texture in the common state.
+    unsafe { device.CreateCommittedResource(&raw const heap, D3D12_HEAP_FLAG_NONE, &raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &raw mut made) }.expect("a depth texture");
+    let depth = made.expect("made");
+    rig.host.register(depth_id, &depth, ResKind::Texture);
+    let plain = plain_texture(&device, w, h, DXGI_FORMAT_R32_TYPELESS);
+    rig.host.register(plain_id, &plain, ResKind::Texture);
+    // Depths in [0, 1), as 32-bit floats, into the depth plane from rows on the card.
+    let words: Vec<u32> = (0..w * h).map(|i| (i as f32 / 1024.0).to_bits()).collect();
+    put_on_card(&rig, &memory, 0x8000, &words);
+    let (common, dest, source) = (vcs_graph::State::COMMON, vcs_graph::State::COPY_DEST, vcs_graph::State::COPY_SOURCE);
+    let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_TYPELESS, Width: w, Height: h, Depth: 1, RowPitch: 256 };
+    let loc = |res: &ID3D12Resource, at: D3D12_TEXTURE_COPY_LOCATION_0, kind| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer in a `ManuallyDrop`, never released through it.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Type: kind,
+        Anonymous: at,
+    };
+    rig.run(|r| {
+        rig.host.barriers(r, &[sub_to(&rig, Subresource { resource: depth_id, index: 0 }, common, dest)]);
+        let into = loc(&depth, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 }, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX);
+        let from = loc(&memory, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0x8000, Footprint: footprint } }, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT);
+        // SAFETY: an open list of ours; both locations borrow live resources.
+        unsafe { r.list.CopyTextureRegion(&raw const into, 0, 0, 0, &raw const from, None) };
+    });
+    let rec = |moves: &[(ResourceId, vcs_graph::State, vcs_graph::State)], op: Call| -> Result<(), Skip> {
+        let w = work(None, State::default(), op);
+        let barriers: Vec<_> = moves.iter().map(|&(id, before, after)| sub_to(&rig, Subresource { resource: id, index: 0 }, before, after)).collect();
+        let mut out = Ok(());
+        rig.run(|r| {
+            rig.host.barriers(r, &barriers);
+            out = commands.record(&rig.host, r, &w, &[], &mut Vec::new());
+        });
+        out
+    };
+    let (into_plain, from_depth) = (CopyPlace::Sub(Subresource { resource: plain_id, index: 0 }), CopyPlace::Sub(Subresource { resource: depth_id, index: 0 }));
+    rec(&[(depth_id, dest, source), (plain_id, common, dest)], Call::CopyTexture { dst: into_plain, at: [0; 3], src: from_depth, area: None }).expect("copied, not skipped");
+    let out = CopyPlace::Placed(Placed { address: BASE + 0xc000, bytes: 256 * u64::from(h), format: 39, width: w, height: h, depth: 1, row_pitch: 256 });
+    rec(&[(plain_id, dest, source)], Call::CopyTexture { dst: out, at: [0; 3], src: into_plain, area: None }).expect("read back");
+    let back = rig.read_buffer(&memory, 0xc000, 256 * u64::from(h));
+    let got: Vec<u32> = back.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, words, "the depths reached the 32-bit texture");
+}
+
 /// The first pixel row of a 16 x 16 RGBA8 texture in the render-target state.
 fn read_texture(rig: &Rig, rt: &ID3D12Resource, w: u32, h: u32) -> Vec<u8> {
     let pitch = 256u32;

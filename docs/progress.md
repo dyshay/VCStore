@@ -312,6 +312,26 @@ world:
 
 No error line in the run after (6 and 10 before).
 
+### Depth planes copied into 32-bit textures (2026-12-04)
+
+Most works skipped in a boot to the world were one texture copy: the depth plane of a
+depth-stencil texture (32-bit depth, 8-bit stencil) into a 32-bit typeless one, as host
+depth textures are. D3D12 copies no texture of one format into one of the other, and the
+copy through a buffer refused both formats ("a format with no layout"). It now copies the
+depth plane through 32-bit rows, a whole subresource at a time as D3D12 requires of
+depth-stencil textures. The refusal is now counted by format pair too. Boots on the RTX
+3090 Ti / i9-12900KS, 420 s, `VCSTORE_MESH_INDIRECT=1`, A pressed every 20 s, both
+reaching the world:
+
+| Run | Works skipped | of them, a format with no layout | fps (avg / 1 % / 0.1 %) |
+|---|---|---|---|
+| `20261204-092956` (before; the pair counted: depth-stencil into 32-bit typeless, 142) | 161 | 142 | 3.6 / 0.2 / 0.1 |
+| `20261204-095413` (after, on `7d0fa0f`) | 3 (host pipelines being made) | 0 | 3.7 / 0.2 / 0.1 |
+
+A copy D3D12 takes as it is, into a texture the card only reads, that the buffer refuses
+(with `VCSTORE_TEXCOPY_LAND` on) is made as it is, its rows not landed, rather than
+skipped.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

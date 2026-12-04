@@ -1710,7 +1710,10 @@ impl<O: HostObjects> D3d12Commands<O> {
             }
         };
         let refused = |why: &'static str| {
-            if why == vcs_gpu_back::d3d12::COPY_FORMATS || why == "a texture-region copy between formats of other element sizes" {
+            if why == vcs_gpu_back::d3d12::COPY_FORMATS
+                || why == "a texture-region copy between formats of other element sizes"
+                || why == "a texture-region copy of a format with no layout"
+            {
                 back::refused_pair(dd.Format.0 as u32, sd.Format.0 as u32);
             }
             Skip::Unsupported(why)
@@ -1722,14 +1725,27 @@ impl<O: HostObjects> D3d12Commands<O> {
             Ok(()) => lands.is_some(),
         };
         if buffered && let (CopyPlace::Sub(ds), CopyPlace::Sub(ss)) = (dst, src) {
-            let plan = back::through(dc, at, sc, area.as_ref()).map_err(refused)?;
-            let pitch = plan.src_rows.RowPitch;
-            let land = landing(plan.elements, back::Rows { offset: 0, row_pitch: pitch, depth_pitch: pitch * plan.elements[1] });
-            let landed = self.copier(host)?.through(host, rec, o, (&d, ds.index, at), (&s, ss.index), &plan, land.as_ref())?;
-            if landed && let Some(l) = land {
-                crate::encode::note_landed(l.span);
+            let plan = match back::through(dc, at, sc, area.as_ref()) {
+                Ok(plan) => Some(plan),
+                // A copy D3D12 takes as it is, into a texture the card only reads, that the
+                // buffer refuses (a format with no element layout, as depth textures have
+                // on the host): made as it is, its rows not landed. Before, the whole copy
+                // was skipped.
+                Err(why) if direct.is_ok() => {
+                    texcopy::not_landed(why);
+                    None
+                }
+                Err(why) => return Err(refused(why)),
+            };
+            if let Some(plan) = plan {
+                let pitch = plan.src_rows.RowPitch;
+                let land = landing(plan.elements, back::Rows { offset: 0, row_pitch: pitch, depth_pitch: pitch * plan.elements[1] });
+                let landed = self.copier(host)?.through(host, rec, o, (&d, ds.index, at), (&s, ss.index), &plan, land.as_ref())?;
+                if landed && let Some(l) = land {
+                    crate::encode::note_landed(l.span);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         direct.map_err(refused)?;
         let (dl, sl) = (d_side.location(&d), s_side.location(&s));
