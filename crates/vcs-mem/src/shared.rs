@@ -204,67 +204,374 @@ pub fn held_here() -> bool {
     HOLDING.get() != 0
 }
 
-/// The core, held: counted on this thread while it lives.
-struct Held<'a>(MutexGuard<'a, Box<dyn Mem + Send>>, std::time::Instant, &'static std::panic::Location<'static>);
+/// The core, held: counted on this thread while it lives. Keeps when it was taken, how
+/// long the taker waited for it and where in our code it was taken, for [`holds`].
+struct Held<'a> {
+    guard: MutexGuard<'a, Box<dyn Mem + Send>>,
+    since: std::time::Instant,
+    waited: std::time::Duration,
+    at: &'static std::panic::Location<'static>,
+}
 
 impl<'a> Held<'a> {
+    /// `asked`: when the taker began to wait for the lock (`None`: it did not wait).
     #[track_caller]
-    fn new(guard: MutexGuard<'a, Box<dyn Mem + Send>>) -> Self {
+    fn new(guard: MutexGuard<'a, Box<dyn Mem + Send>>, asked: Option<std::time::Instant>) -> Self {
         HOLDING.set(HOLDING.get() + 1);
-        Self(guard, std::time::Instant::now(), std::panic::Location::caller())
+        let since = std::time::Instant::now();
+        Self {
+            guard,
+            since,
+            waited: asked.map_or(std::time::Duration::ZERO, |a| since - a),
+            at: std::panic::Location::caller(),
+        }
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         HOLDING.set(HOLDING.get() - 1);
-        holds::held(self.1.elapsed(), self.2);
+        holds::held(self.since.elapsed(), self.waited, self.at);
     }
 }
 
 /// How long the core is held, by the place in our code that took it: the longest hold
 /// since the last [`take`](holds::take), for the run's 5-second line. A few ns a hold.
+///
+/// Also a ledger per place ([`Ledger`](holds::Ledger)): the holds, the time held, the
+/// longest hold and the time waited for the lock, for `mem`'s core ([`CORE`](holds::CORE))
+/// and the back end's bridge ([`BRIDGE`](holds::BRIDGE)), and timers inside the two
+/// large holds ([`Split`](holds::Split)). A hold costs a table probe and a few relaxed
+/// atomic adds; nothing allocates but [`Ledger::take`](holds::Ledger::take).
 pub mod holds {
+    use std::fmt;
+    use std::ops::{Deref, DerefMut};
     use std::panic::Location;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
 
     static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
     static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
     static WHERE: Mutex<Option<&'static Location<'static>>> = Mutex::new(None);
 
-    pub(super) fn held(took: Duration, at: &'static Location<'static>) {
-        let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-        TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
-        if ns > LONGEST_NS.load(Ordering::Relaxed) && LONGEST_NS.fetch_max(ns, Ordering::Relaxed) < ns {
-            *WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+    /// The ledger of `mem`'s core ([`super::SharedMem`]).
+    pub static CORE: Ledger = Ledger::new();
+    /// The ledger of the back end's bridge's own lock over `mem`.
+    pub static BRIDGE: Ledger = Ledger::new();
+
+    fn ns(d: Duration) -> u64 {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn held(took: Duration, waited: Duration, at: &'static Location<'static>) {
+        let n = ns(took);
+        TOTAL_NS.fetch_add(n, Ordering::Relaxed);
+        if n > LONGEST_NS.load(Ordering::Relaxed) && LONGEST_NS.fetch_max(n, Ordering::Relaxed) < n {
+            *WHERE.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
         }
+        CORE.note(at, took, waited);
     }
 
     /// The time the core was held in all, the longest hold and where it was taken, since
     /// the last call.
     #[must_use]
     pub fn take() -> (Duration, Duration, Option<&'static Location<'static>>) {
-        let at = WHERE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let at = WHERE.lock().unwrap_or_else(PoisonError::into_inner).take();
         (
             Duration::from_nanos(TOTAL_NS.swap(0, Ordering::Relaxed)),
             Duration::from_nanos(LONGEST_NS.swap(0, Ordering::Relaxed)),
             at,
         )
     }
+
+    /// Places a ledger keeps apart; more are counted together as "elsewhere".
+    pub const SITES: usize = 64;
+    const _: () = assert!(SITES.is_power_of_two());
+
+    struct Slot {
+        /// The place's `Location` address; 0 is a free slot.
+        key: AtomicUsize,
+        holds: AtomicU64,
+        held_ns: AtomicU64,
+        longest_ns: AtomicU64,
+        waited_ns: AtomicU64,
+    }
+
+    impl Slot {
+        const fn new() -> Self {
+            Self {
+                key: AtomicUsize::new(0),
+                holds: AtomicU64::new(0),
+                held_ns: AtomicU64::new(0),
+                longest_ns: AtomicU64::new(0),
+                waited_ns: AtomicU64::new(0),
+            }
+        }
+
+        fn note(&self, held: u64, waited: u64) {
+            self.holds.fetch_add(1, Ordering::Relaxed);
+            self.held_ns.fetch_add(held, Ordering::Relaxed);
+            if held > self.longest_ns.load(Ordering::Relaxed) {
+                self.longest_ns.fetch_max(held, Ordering::Relaxed);
+            }
+            self.waited_ns.fetch_add(waited, Ordering::Relaxed);
+        }
+    }
+
+    /// One lock's holds, by the place in our code that took it (its `Location`): a fixed
+    /// table probed by the place's address, with no lock and no allocation on a hold.
+    pub struct Ledger {
+        slots: [Slot; SITES],
+        /// Holds from places once the table is full.
+        elsewhere: Slot,
+        /// The place of each slot, written once when the slot is first taken.
+        places: Mutex<[Option<&'static Location<'static>>; SITES]>,
+    }
+
+    impl Default for Ledger {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// What a place did with a lock since the last [`Ledger::take`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Site {
+        /// `None`: the places the table had no room for.
+        pub at: Option<&'static Location<'static>>,
+        pub holds: u64,
+        pub held: Duration,
+        pub longest: Duration,
+        pub waited: Duration,
+    }
+
+    impl fmt::Display for Site {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            match self.at {
+                Some(at) => write!(f, "{}:{}", at.file(), at.line())?,
+                None => f.write_str("elsewhere")?,
+            }
+            write!(
+                f,
+                " holds={} held={:.1}ms longest={:.1}ms waited={:.1}ms",
+                self.holds,
+                ms(self.held),
+                ms(self.longest),
+                ms(self.waited)
+            )
+        }
+    }
+
+    impl Ledger {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                slots: [const { Slot::new() }; SITES],
+                elsewhere: Slot::new(),
+                places: Mutex::new([None; SITES]),
+            }
+        }
+
+        fn slot(&self, at: &'static Location<'static>) -> &Slot {
+            let key = std::ptr::from_ref(at).addr();
+            // Fibonacci hashing: the product's top bits pick the first slot to look at.
+            let start = (key >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize)
+                >> (usize::BITS - SITES.trailing_zeros());
+            for i in 0..SITES {
+                let slot = &self.slots[(start + i) % SITES];
+                let k = slot.key.load(Ordering::Acquire);
+                if k == key {
+                    return slot;
+                }
+                if k == 0 {
+                    match slot.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => {
+                            self.places.lock().unwrap_or_else(PoisonError::into_inner)
+                                [(start + i) % SITES] = Some(at);
+                            return slot;
+                        }
+                        Err(k) if k == key => return slot,
+                        Err(_) => {}
+                    }
+                }
+            }
+            &self.elsewhere
+        }
+
+        /// Notes a hold taken at `at`, held for `held` after waiting `waited` for the lock.
+        pub fn note(&self, at: &'static Location<'static>, held: Duration, waited: Duration) {
+            self.slot(at).note(ns(held), ns(waited));
+        }
+
+        /// Takes `m` and notes the hold, by the caller's place, when the guard goes.
+        #[must_use]
+        #[track_caller]
+        pub fn lock<'a, T>(&'a self, m: &'a Mutex<T>) -> Timed<'a, T> {
+            let asked = Instant::now();
+            let guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+            let since = Instant::now();
+            Timed {
+                guard,
+                ledger: self,
+                since,
+                waited: since - asked,
+                at: Location::caller(),
+            }
+        }
+
+        /// Every place that held the lock since the last call, most time held first.
+        #[must_use]
+        pub fn take(&self) -> Vec<Site> {
+            let places = *self.places.lock().unwrap_or_else(PoisonError::into_inner);
+            let take = |slot: &Slot, at| {
+                let holds = slot.holds.swap(0, Ordering::Relaxed);
+                let d = |a: &AtomicU64| Duration::from_nanos(a.swap(0, Ordering::Relaxed));
+                let site = Site {
+                    at,
+                    holds,
+                    held: d(&slot.held_ns),
+                    longest: d(&slot.longest_ns),
+                    waited: d(&slot.waited_ns),
+                };
+                (holds > 0).then_some(site)
+            };
+            let mut sites: Vec<Site> = self
+                .slots
+                .iter()
+                .zip(places)
+                .filter_map(|(slot, at)| at.and_then(|at| take(slot, Some(at))))
+                .chain(take(&self.elsewhere, None))
+                .collect();
+            sites.sort_by_key(|s| std::cmp::Reverse(s.held));
+            sites
+        }
+    }
+
+    /// A lock held through a [`Ledger`]: noted when it goes.
+    pub struct Timed<'a, T> {
+        guard: MutexGuard<'a, T>,
+        ledger: &'a Ledger,
+        since: Instant,
+        waited: Duration,
+        at: &'static Location<'static>,
+    }
+
+    impl<T> Deref for Timed<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    impl<T> DerefMut for Timed<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.guard
+        }
+    }
+
+    impl<T> Drop for Timed<'_, T> {
+        fn drop(&mut self) {
+            self.ledger.note(self.at, self.since.elapsed(), self.waited);
+        }
+    }
+
+    /// Parts of the two large holds, timed and summed until the next [`Split::take`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Split {
+        /// A submission: its spans resolved to pages, labels sized, locks checked.
+        SubmitResolve,
+        /// A submission: the card told of the views it uses.
+        SubmitShown,
+        /// A submission: what is known of CPU writes, block by block.
+        SubmitBlocks,
+        /// A submission: bytes copied into its staging (and the periodic check).
+        SubmitCopyIn,
+        /// A submission: its staging handed to the card.
+        SubmitUpload,
+        /// A submission: everything after.
+        SubmitRest,
+        /// A retire: the card asked which bytes it changed.
+        RetireAsk,
+        /// A retire: landing, without the asking.
+        RetireLand,
+        /// A retire: the wait for the card and its stagings let go.
+        RetireRest,
+        /// The bridge: spans `mem` does not map left out of a submission.
+        BridgeMappedOnly,
+    }
+
+    const SPLITS: usize = 10;
+    const NAMES: [&str; SPLITS] = [
+        "submit.resolve",
+        "submit.shown",
+        "submit.blocks",
+        "submit.copy_in",
+        "submit.upload",
+        "submit.rest",
+        "retire.ask",
+        "retire.land",
+        "retire.rest",
+        "bridge.mapped_only",
+    ];
+    static SPLIT_NS: [AtomicU64; SPLITS] = [const { AtomicU64::new(0) }; SPLITS];
+
+    impl Split {
+        /// Adds `took` to this part.
+        pub fn add(self, took: Duration) {
+            SPLIT_NS[self as usize].fetch_add(ns(took), Ordering::Relaxed);
+        }
+
+        /// Adds the time since `*from` to this part, and moves `*from` to now.
+        pub fn lap(self, from: &mut Instant) {
+            let now = Instant::now();
+            self.add(now - *from);
+            *from = now;
+        }
+
+        /// The time summed in this part in all (for a part timed inside another).
+        #[must_use]
+        pub fn total(self) -> Duration {
+            Duration::from_nanos(SPLIT_NS[self as usize].load(Ordering::Relaxed))
+        }
+
+        /// Every part's time since the last call, as `name=ms` pairs.
+        #[must_use]
+        pub fn take() -> Splits {
+            Splits(std::array::from_fn(|i| {
+                Duration::from_nanos(SPLIT_NS[i].swap(0, Ordering::Relaxed))
+            }))
+        }
+    }
+
+    /// The parts' times since the last [`Split::take`], in [`Split`]'s order.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Splits(pub [Duration; SPLITS]);
+
+    impl fmt::Display for Splits {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for (i, (name, d)) in NAMES.iter().zip(self.0).enumerate() {
+                if i > 0 {
+                    f.write_str(" ")?;
+                }
+                write!(f, "{name}={:.1}ms", d.as_secs_f64() * 1000.0)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 impl std::ops::Deref for Held<'_> {
     type Target = Box<dyn Mem + Send>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.guard
     }
 }
 
 impl std::ops::DerefMut for Held<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.guard
     }
 }
 
@@ -326,7 +633,9 @@ impl SharedMem {
 
     #[track_caller]
     fn hold(&self) -> Held<'_> {
-        let mut core = Held::new(unpoison(self.core.lock()));
+        let asked = std::time::Instant::now();
+        let guard = unpoison(self.core.lock());
+        let mut core = Held::new(guard, Some(asked));
         self.catch_up(&mut core);
         core
     }
@@ -343,7 +652,7 @@ impl SharedMem {
     pub fn tell(&self, told: Told) {
         match self.core.try_lock() {
             Ok(core) => {
-                let mut core = Held::new(core);
+                let mut core = Held::new(core, None);
                 self.catch_up(&mut core);
                 self.direct.fetch_add(1, Ordering::Relaxed);
                 let kind = told.kind();
@@ -352,7 +661,7 @@ impl SharedMem {
                 }
             }
             Err(TryLockError::Poisoned(p)) => {
-                let mut core = Held::new(p.into_inner());
+                let mut core = Held::new(p.into_inner(), None);
                 self.catch_up(&mut core);
                 let kind = told.kind();
                 if let Err(e) = told.apply(&mut **core) {
@@ -366,7 +675,7 @@ impl SharedMem {
                 // The holder may have caught up just before the push: if the core is free
                 // now, catch up here so the call is not left waiting.
                 if let Ok(core) = self.core.try_lock() {
-                    self.catch_up(&mut Held::new(core));
+                    self.catch_up(&mut Held::new(core, None));
                 }
             }
         }
@@ -724,5 +1033,59 @@ mod tests {
         assert_eq!(b.retire_one(Fence(4)), Err(MemError::FenceNotSubmitted(Fence(4))));
         drop((a, b));
         assert!(SharedMem::into_inner(shared).is_some());
+    }
+
+    #[test]
+    fn two_places_holding_the_core_are_told_apart_with_their_waits() {
+        use std::time::Duration;
+        static LEDGER: holds::Ledger = holds::Ledger::new();
+        let from = line!();
+        let shared = SharedMem::new(Box::new(Log::default()));
+        let (held, release) = (mpsc::channel(), mpsc::channel::<()>());
+        let s = Arc::clone(&shared);
+        // Place A holds the core 60 ms; place B asks for it meanwhile, then holds it 20 ms.
+        let a = std::thread::spawn(move || {
+            s.with(|_| {
+                held.0.send(()).unwrap();
+                release.1.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            });
+        });
+        held.1.recv().unwrap();
+        release.0.send(()).unwrap();
+        shared.with(|_| std::thread::sleep(Duration::from_millis(20)));
+        a.join().unwrap();
+        let to = line!();
+
+        // The places in this test (other tests' places are elsewhere in the file).
+        let here = |s: &holds::Site| {
+            s.at.is_some_and(|l| l.file().ends_with("shared.rs") && (from..to).contains(&l.line()))
+        };
+        let sites: Vec<holds::Site> = holds::CORE.take().into_iter().filter(here).collect();
+        let [a, b] = sites[..] else {
+            panic!("two places: {sites:?}");
+        };
+        assert!(a.at != b.at && a.at.unwrap().line() < b.at.unwrap().line(), "most held first: A then B");
+        assert_eq!((a.holds, b.holds), (1, 1));
+        assert!(a.held >= Duration::from_millis(60) && a.longest == a.held, "{a}");
+        assert!(b.held >= Duration::from_millis(20) && b.held < a.held, "{b}");
+        assert!(a.waited < Duration::from_millis(30), "A found the core free: {a}");
+        assert!(b.waited >= Duration::from_millis(40), "B waited for A's hold: {b}");
+        assert!(!holds::CORE.take().iter().any(here), "taken once");
+
+        // The bridge's way: any mutex through a ledger of its own.
+        let m = Mutex::new(0u32);
+        for _ in 0..3 {
+            *LEDGER.lock(&m) += 1;
+        }
+        let sites = LEDGER.take();
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!((sites[0].holds, *m.lock().unwrap()), (3, 3));
+        assert!(sites[0].to_string().contains("shared.rs:"), "{}", sites[0]);
+
+        holds::Split::SubmitShown.add(Duration::from_millis(2));
+        let splits = holds::Split::take();
+        assert!(splits.0[holds::Split::SubmitShown as usize] >= Duration::from_millis(2));
+        assert!(splits.to_string().contains("submit.shown="), "{splits}");
     }
 }
