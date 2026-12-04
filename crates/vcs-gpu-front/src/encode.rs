@@ -65,6 +65,173 @@ pub fn landed_unnamed(unnamed: &[vcs_mem::Span], card_only: &[u64], limit: u64) 
     unnamed.iter().copied().filter(|s| !(card_only.contains(&s.start) && s.len() > limit)).collect()
 }
 
+/// A table entry's buffer view at least this long is counted as a large one
+/// ([`WriteCensus`]).
+pub const LARGE_VIEW: u64 = 16 << 20;
+
+/// A buffer view a program writes through a descriptor-table entry, as the title's heap
+/// holds it now, and what of it is declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableWrite {
+    /// The title memory declared written (an unnamed write, read too); `None`: none of
+    /// it.
+    pub span: Option<vcs_mem::Span>,
+    /// Bytes the view shows: to the end of the title resource holding it, or as its
+    /// descriptor says when no resource holds it.
+    pub view: u64,
+    /// No title resource holds the view's address: it is known by its address range only.
+    pub by_address: bool,
+}
+
+impl TableWrite {
+    /// A view declared whole, within a title resource.
+    #[must_use]
+    pub const fn whole(span: vcs_mem::Span) -> Self {
+        Self { span: Some(span), view: span.end - span.start, by_address: false }
+    }
+
+    /// Bytes of the view that are not declared: what the card writes there never lands.
+    #[must_use]
+    pub fn undeclared(&self) -> u64 {
+        self.view.saturating_sub(self.span.map_or(0, vcs_mem::Span::len))
+    }
+}
+
+/// What a program that reaches title memory by address keeps on the card
+/// ([`HostCommands::kept_on_card`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptOnCard {
+    /// The work's programs reach title memory by address (through the directory): what
+    /// they store there is declared only as far as their root read-write views name it.
+    pub by_address: bool,
+    /// The title addresses of the root read-write views whose writes stay on the card.
+    pub roots: Vec<u64>,
+    /// The largest buffer among them whose writes land all the same (0: none).
+    pub limit: u64,
+}
+
+/// Card writes by how they are declared, counted over recorded works (since the counts
+/// were last taken: [`EncodeStats::take_writes`]); a table view is counted once a segment,
+/// with the first work that writes through it. The three ways a card write can miss
+/// its declaration: a table view cut short, a table view in no title resource, and a
+/// program that stores by address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteCensus {
+    /// Works that write through a table view of [`LARGE_VIEW`] or more, those views, and
+    /// the bytes they show.
+    pub large_works: u64,
+    pub large_views: u64,
+    pub large_bytes: u64,
+    /// Works that write through a table view no title resource holds, those views, and
+    /// the bytes their descriptors give them.
+    pub address_works: u64,
+    pub address_views: u64,
+    pub address_bytes: u64,
+    /// Written table views not declared whole, and their bytes left out: the card's
+    /// writes there never land.
+    pub undeclared_views: u64,
+    pub undeclared_bytes: u64,
+    /// Works of programs that reach title memory by address; their root read-write views
+    /// kept on the card (not declared), and those views' bytes.
+    pub directory_works: u64,
+    pub kept_views: u64,
+    pub kept_bytes: u64,
+}
+
+impl WriteCensus {
+    const FIELDS: usize = 11;
+
+    const fn array(&self) -> [u64; Self::FIELDS] {
+        [
+            self.large_works,
+            self.large_views,
+            self.large_bytes,
+            self.address_works,
+            self.address_views,
+            self.address_bytes,
+            self.undeclared_views,
+            self.undeclared_bytes,
+            self.directory_works,
+            self.kept_views,
+            self.kept_bytes,
+        ]
+    }
+
+    const fn from_array(a: [u64; Self::FIELDS]) -> Self {
+        Self {
+            large_works: a[0],
+            large_views: a[1],
+            large_bytes: a[2],
+            address_works: a[3],
+            address_views: a[4],
+            address_bytes: a[5],
+            undeclared_views: a[6],
+            undeclared_bytes: a[7],
+            directory_works: a[8],
+            kept_views: a[9],
+            kept_bytes: a[10],
+        }
+    }
+
+    /// Whether nothing was counted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Counts a recorded work: the table views its programs write through (`written`),
+    /// its unnamed writes as its words name them (`unnamed`) and those of them that land
+    /// (`landed`), and what it keeps on the card (`kept`).
+    #[must_use]
+    pub fn of(written: &[TableWrite], unnamed: &[vcs_mem::Span], landed: &[vcs_mem::Span], kept: &KeptOnCard) -> Self {
+        let mut c = Self::default();
+        for w in written {
+            if w.view >= LARGE_VIEW {
+                c.large_views += 1;
+                c.large_bytes += w.view;
+            }
+            if w.by_address {
+                c.address_views += 1;
+                c.address_bytes += w.view;
+            }
+            if w.undeclared() > 0 {
+                c.undeclared_views += 1;
+                c.undeclared_bytes += w.undeclared();
+            }
+        }
+        c.large_works = u64::from(c.large_views > 0);
+        c.address_works = u64::from(c.address_views > 0);
+        if kept.by_address {
+            c.directory_works = 1;
+            c.kept_views = (unnamed.len() - landed.len().min(unnamed.len())) as u64;
+            let bytes = |l: &[vcs_mem::Span]| l.iter().map(|s| s.len()).sum::<u64>();
+            c.kept_bytes = bytes(unnamed).saturating_sub(bytes(landed));
+        }
+        c
+    }
+}
+
+impl std::fmt::Display for WriteCensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "large table views (16 MiB or more): {} works, {} views, {} MiB; table views in no title resource: {} works, {} views, {} KiB; \
+             table views not declared whole: {} views, {} KiB left out; programs storing by address: {} works, {} root views kept on the card, {} KiB",
+            self.large_works,
+            self.large_views,
+            self.large_bytes >> 20,
+            self.address_works,
+            self.address_views,
+            self.address_bytes >> 10,
+            self.undeclared_views,
+            self.undeclared_bytes >> 10,
+            self.directory_works,
+            self.kept_views,
+            self.kept_bytes >> 10,
+        )
+    }
+}
+
 /// Records works on a host.
 pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// Records `work`, whose sub-resources are already in the states `accesses` name.
@@ -99,12 +266,19 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// The title addresses of `work`'s root read-write views whose writes stay on the card,
-    /// and the largest buffer among them whose writes land all the same (0: none): those
-    /// of a program that reaches title memory by address ([`KEPT_ON_CARD`]). Default:
-    /// none.
-    fn kept_on_card(&self, _work: &Work) -> (Vec<u64>, u64) {
-        (Vec::new(), 0)
+    /// [`table_writes`](Self::table_writes) view by view, with what each view shows and
+    /// how it is known (for the census of declared writes). Default: each span of
+    /// `table_writes`, declared whole.
+    fn table_write_views(&self, work: &Work) -> Vec<TableWrite> {
+        self.table_writes(work).into_iter().map(TableWrite::whole).collect()
+    }
+
+    /// Whether `work`'s programs reach title memory by address, the title addresses of
+    /// its root read-write views whose writes then stay on the card, and the largest
+    /// buffer among them whose writes land all the same ([`KEPT_ON_CARD`]). Default: not
+    /// by address, none kept.
+    fn kept_on_card(&self, _work: &Work) -> KeptOnCard {
+        KeptOnCard::default()
     }
 
     /// Records the composition of `planes` into the presenter's output. Default:
@@ -189,6 +363,8 @@ pub struct EncodeStats {
     actions: AtomicU64,
     /// Skips by the kind of work and the reason.
     skips: Mutex<BTreeMap<(&'static str, Skip), u64>>,
+    /// [`WriteCensus`], field by field, since last taken.
+    writes: [AtomicU64; WriteCensus::FIELDS],
 }
 
 impl EncodeStats {
@@ -217,6 +393,23 @@ impl EncodeStats {
             .collect();
         v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)).then(a.1.cmp(&b.1)));
         v
+    }
+
+    /// How the card writes of the works recorded since the last call were declared.
+    #[must_use]
+    pub fn take_writes(&self) -> WriteCensus {
+        WriteCensus::from_array(std::array::from_fn(|i| self.writes[i].swap(0, Ordering::Relaxed)))
+    }
+
+    fn count_writes(&self, c: &WriteCensus) {
+        if c.is_empty() {
+            return;
+        }
+        for (n, v) in self.writes.iter().zip(c.array()) {
+            if v != 0 {
+                n.fetch_add(v, Ordering::Relaxed);
+            }
+        }
     }
 
     fn recorded(&self, op: &Call) {
@@ -354,9 +547,15 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                 memory.writes.extend(landed);
                 // The writes over root read-write views of a program that reaches memory by
                 // address stay on the card, but for its size outputs ([`KEPT_ON_CARD`]).
-                let (card_only, limit) = self.commands.kept_on_card(&w);
-                memory.unnamed.extend(landed_unnamed(&w.memory.unnamed, &card_only, limit));
-                let written = self.commands.table_writes(&w);
+                let kept = self.commands.kept_on_card(&w);
+                let landed = landed_unnamed(&w.memory.unnamed, &kept.roots, kept.limit);
+                let views = self.commands.table_write_views(&w);
+                // A view many works of the segment write through is counted once (the card
+                // brings it back once a submission, however many works name it).
+                let first: Vec<TableWrite> = views.iter().copied().filter(|v| v.span.is_none_or(|s| !memory.unnamed.contains(&s))).collect();
+                self.stats.count_writes(&WriteCensus::of(&first, &w.memory.unnamed, &landed, &kept));
+                memory.unnamed.extend(landed);
+                let written: Vec<vcs_mem::Span> = views.iter().filter_map(|v| v.span).collect();
                 if traced || vcs_mem::traced::hits_any(&written) {
                     tracing::info!(
                         segment = ?work.segment,
@@ -468,6 +667,69 @@ mod tests {
         }
         assert_eq!(memory.tables, [40, 40]);
         assert_eq!((e.counters().recorded, e.counters().skipped), (1, 1));
+    }
+
+    /// Writes through a table view cut short and one no resource holds, and keeps a root
+    /// read-write view on the card as a program that stores by address does.
+    struct Writing;
+
+    const CUT: vcs_mem::Span = vcs_mem::Span::new(0x1000_0000, 0x1000_0000 + LARGE_VIEW);
+    const ROOT: vcs_mem::Span = vcs_mem::Span::new(0x20_0000, 0x30_0000);
+
+    impl HostCommands<vcs_gpu_back::fake::FakeHost> for Writing {
+        fn record(&self, _: &vcs_gpu_back::fake::FakeHost, _: &mut vcs_gpu_back::fake::FakeRec, work: &Work, _: &[Access], _: &mut Vec<u64>) -> Result<(), Skip> {
+            match work.op {
+                Call::Dispatch { .. } => Ok(()),
+                _ => Err(Skip::Missing("test")),
+            }
+        }
+        fn table_write_views(&self, _: &Work) -> Vec<TableWrite> {
+            vec![
+                TableWrite { span: Some(CUT), view: 40 << 20, by_address: false },
+                TableWrite { span: None, view: 0x2000, by_address: true },
+                TableWrite::whole(vcs_mem::Span::new(0x5000, 0x6000)),
+            ]
+        }
+        fn kept_on_card(&self, _: &Work) -> KeptOnCard {
+            KeptOnCard { by_address: true, roots: vec![ROOT.start], limit: 0 }
+        }
+    }
+
+    /// Step 1 of declaring every card write: each recorded work's writes are counted by
+    /// how they were declared (a skipped work writes nothing: not counted), and the
+    /// counts start again once taken.
+    #[test]
+    fn card_writes_are_counted_by_how_they_are_declared() {
+        use vcs_gpu_back::Host;
+        let host = vcs_gpu_back::fake::FakeHost::new(vcs_gpu_back::BarrierModel::Enhanced);
+        let mut rec = host.open(vcs_gpu_back::HostKind::Direct).expect("open");
+        let e = FrontEncoder::new(Writing);
+        let mut memory = MemUse::default();
+        let footprint = crate::work::Footprint { unnamed: vec![ROOT], ..crate::work::Footprint::default() };
+        // Two dispatches through the same views in one segment (the views are counted
+        // once), and a draw the host skips.
+        for op in [
+            Call::Dispatch { x: 1, y: 1, z: 1 },
+            Call::Dispatch { x: 2, y: 1, z: 1 },
+            Call::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 },
+        ] {
+            let words = Work::words(&crate::work::State::default(), None, &op, &footprint);
+            let w = EncodeWork { segment: vcs_graph::SegmentId { submission: 1, position: 0, part: 0 }, queue: Queue::GRAPHICS, index: 0, words: &words, accesses: &[] };
+            e.encode(&host, &mut rec, &w, &mut memory);
+        }
+        let c = e.stats().take_writes();
+        assert_eq!((c.large_works, c.large_views, c.large_bytes), (1, 1, 40 << 20));
+        // A view none of which is declared cannot be told from one work to the next.
+        assert_eq!((c.address_works, c.address_views, c.address_bytes), (2, 2, 0x4000));
+        assert_eq!((c.undeclared_views, c.undeclared_bytes), (3, (40 << 20) - LARGE_VIEW + 0x4000));
+        assert_eq!((c.directory_works, c.kept_views, c.kept_bytes), (2, 2, 2 * ROOT.len()));
+        // What is declared: the views' spans, written unnamed and read; not the kept root view.
+        let small = vcs_mem::Span::new(0x5000, 0x6000);
+        assert_eq!(memory.unnamed, [CUT, small, CUT, small]);
+        assert!(memory.reads.contains(&CUT));
+        assert!(e.stats().take_writes().is_empty(), "taken once");
+        let line = c.to_string();
+        assert!(line.contains("large table views (16 MiB or more): 1 works, 1 views, 40 MiB"), "{line}");
     }
 
     #[test]

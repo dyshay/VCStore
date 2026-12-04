@@ -44,9 +44,40 @@ pub const META: u64 = 64;
 /// A dispatch's root view reaches its pieces from a region start, a multiple of this:
 /// offsets fit 32 bits.
 pub const REGION: u64 = 1 << 31;
-/// Pieces a submission may have at most (else it is copied out): keeps the results'
-/// offsets in 32 bits.
+/// Pieces of one pass at most: keeps the results' offsets in 32 bits. A submission with
+/// more is hashed in several batches ([`Layout::batches`]), each with its own results and
+/// baseline.
 pub const MAX: usize = 4096;
+/// Pieces a submission may have in all (1 GiB of declared writes), else it is copied out
+/// if that fits, or not brought back.
+pub const MOST: usize = 4 * MAX;
+/// A write of at least this many bytes is hashed by pieces whatever the switch says: all
+/// of it is declared (a whole buffer a program may write anywhere in), and copying it out
+/// twice a submission costs more than the pass ([`large`]).
+pub const LARGE: u64 = 16 << 20;
+
+/// Whether a submission that may write targets of `lens` bytes is hashed by pieces
+/// whatever the switch says: one of them is `from` bytes or more ([`LARGE`]), or together
+/// they are more than can be copied out (`copied_most`).
+#[must_use]
+pub fn large(lens: impl IntoIterator<Item = u64>, from: u64, copied_most: u64) -> bool {
+    let mut all = 0u64;
+    let mut one = false;
+    for n in lens {
+        one |= n >= from;
+        all = all.saturating_add(n);
+    }
+    one || all > copied_most
+}
+
+/// Bytes a buffer of at least `size` bytes is made with, so one buffer serves many
+/// submissions: the next power of two up to 64 MiB, the next multiple of 64 MiB above (a
+/// power of two would double the hundreds of MiB a large write's results take).
+#[must_use]
+pub const fn rounded(size: u64) -> u64 {
+    const STEP: u64 = 64 << 20;
+    if size <= STEP { if size < TILE { TILE } else { size.next_power_of_two() } } else { size.next_multiple_of(STEP) }
+}
 /// Threads of a group (one group a piece), each hashing 256 bytes.
 pub const GROUP: u64 = 256;
 
@@ -173,6 +204,11 @@ impl Layout {
         }
         tiles.sort_unstable();
         tiles.dedup();
+        Self::of(tiles)
+    }
+
+    /// The layout of pieces `tiles` (window offsets, sorted, each once).
+    fn of(tiles: Vec<u64>) -> Self {
         let mut regions: Vec<Region> = Vec::new();
         for (i, &t) in tiles.iter().enumerate() {
             let base = t / REGION * REGION;
@@ -182,6 +218,13 @@ impl Layout {
             }
         }
         Self { tiles, regions }
+    }
+
+    /// The pieces holding window bytes `runs` in layouts of at most `most` pieces, in the
+    /// window's order: batch `k`'s pieces all lie before batch `k + 1`'s.
+    #[must_use]
+    pub fn batches(runs: impl IntoIterator<Item = (u64, u64)>, most: usize) -> Vec<Self> {
+        Self::new(runs).tiles.chunks(most.max(1)).map(|c| Self::of(c.to_vec())).collect()
     }
 
     /// Pieces.
@@ -382,6 +425,62 @@ impl View<'_> {
     }
 }
 
+/// A submission's pieces in batches ([`Layout::batches`]), once their passes ran: a
+/// window byte is looked up in the batch whose pieces span it.
+pub struct Views<'a>(pub Vec<View<'a>>);
+
+impl Views<'_> {
+    /// Window bytes `[off, off + len)` cut where the next batch's pieces start: (offset
+    /// from `off`, batch, bytes).
+    fn cut(&self, off: u64, len: u64) -> Vec<(u64, usize, u64)> {
+        let first = |b: usize| self.0.get(b).and_then(|v| v.layout.tiles.first().copied());
+        let end = off + len;
+        let mut out = Vec::new();
+        let mut at = off;
+        let mut b = 0;
+        while at < end && b < self.0.len() {
+            while first(b + 1).is_some_and(|f| f <= at) {
+                b += 1;
+            }
+            let stop = first(b + 1).map_or(end, |f| f.min(end));
+            out.push((at - off, b, stop - at));
+            at = stop;
+        }
+        out
+    }
+
+    /// [`View::changed`] over the batches.
+    #[must_use]
+    pub fn changed(&self, off: u64, len: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for (rel, b, n) in self.cut(off, len) {
+            for (x, y) in self.0[b].changed(off + rel, n) {
+                push(&mut out, (rel + x, rel + y));
+            }
+        }
+        out
+    }
+
+    /// [`View::fill`] over the batches.
+    pub fn fill(&self, off: u64, out: &mut [u8]) {
+        for (rel, b, n) in self.cut(off, out.len() as u64) {
+            self.0[b].fill(off + rel, &mut out[rel as usize..(rel + n) as usize]);
+        }
+    }
+
+    /// [`View::same`] over the batches.
+    #[must_use]
+    pub fn same(&self, off: u64, title: &[u8]) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for (rel, b, n) in self.cut(off, title.len() as u64) {
+            for (x, y) in self.0[b].same(off + rel, &title[rel as usize..(rel + n) as usize]) {
+                push(&mut out, (rel + x, rel + y));
+            }
+        }
+        out
+    }
+}
+
 fn push(out: &mut Vec<(u64, u64)>, s: (u64, u64)) {
     match out.last_mut() {
         Some(last) if last.1 == s.0 => last.1 = s.1,
@@ -455,6 +554,9 @@ mod tests {
 
     const T: usize = TILE as usize;
 
+    /// A batch once its passes ran: its results, its findings, the bytes the CPU held.
+    type Held = (Vec<u8>, Vec<State>, Vec<Option<Arc<[u8]>>>);
+
     #[test]
     fn only_changed_pieces_come_back_and_the_compare_matches_the_cpu() {
         let before = bytes(1, 6 * T);
@@ -516,6 +618,84 @@ mod tests {
         title[T + 9] ^= 0x10;
         let same = view.same(0, &title);
         assert_eq!(same, vec![(0, T as u64 + 9), (T as u64 + 10, 2 * TILE)]);
+    }
+
+    /// A write of more pieces than one pass takes is hashed in batches: together they
+    /// find the bytes the CPU's compare finds, across the batches' edges, and bring back
+    /// the same bytes.
+    #[test]
+    fn batches_find_together_what_one_compare_finds() {
+        let before = bytes(5, 7 * T);
+        let mut after = before.clone();
+        // Changes inside pieces, and a run across the edge between two batches (pieces 2
+        // and 3 with batches of two).
+        for at in [T + 9, 3 * T - 2, 3 * T - 1, 3 * T, 3 * T + 1, 6 * T + 100] {
+            after[at] ^= 0x33;
+        }
+        let (off, n) = (T as u64 + 5, 6 * TILE - 10);
+        let layouts = Layout::batches([(off, n)], 2);
+        assert_eq!(layouts.iter().map(Layout::len).collect::<Vec<_>>(), [2, 2, 2]);
+        assert_eq!(layouts.iter().flat_map(|l| l.tiles.clone()).collect::<Vec<_>>(), Layout::new([(off, n)]).tiles);
+        let held: Vec<Held> = layouts
+            .iter()
+            .map(|layout| {
+                let mut results = vec![0u8; layout.room() as usize];
+                let mut base = vec![0u8; layout.base_bytes() as usize];
+                let known = vec![None; layout.len()];
+                write_meta(&mut results, layout, &[]);
+                emulate(0, layout, &before, &mut results, &mut base);
+                emulate(1, layout, &after, &mut results, &mut base);
+                let states = decode(&results, layout);
+                (results, states, known)
+            })
+            .collect();
+        let views = Views(
+            layouts
+                .iter()
+                .zip(&held)
+                .map(|(layout, (results, states, known))| View { layout, states, results, known })
+                .collect(),
+        );
+        let want = cpu(&before, &after, off, n);
+        assert_eq!(views.changed(off, n), want);
+        assert!(want.contains(&(3 * TILE - 2 - off, 3 * TILE + 2 - off)), "one run across two batches: {want:?}");
+        let mut got = vec![0u8; n as usize];
+        views.fill(off, &mut got);
+        for &(a, b) in &want {
+            assert_eq!(got[a as usize..b as usize], after[(off + a) as usize..(off + b) as usize]);
+        }
+        // A part of it, starting in the second batch.
+        let (o2, n2) = (3 * TILE - 1, TILE);
+        assert_eq!(views.changed(o2, n2), cpu(&before, &after, o2, n2));
+        // The title's bytes equal the card's but for one byte in the last batch.
+        let mut title = after[off as usize..(off + n) as usize].to_vec();
+        let odd = (6 * TILE + 100 - off) as usize;
+        title[odd] ^= 1;
+        let same = views.same(off, &title);
+        assert!(same.iter().all(|&(a, b)| !(a as usize..b as usize).contains(&odd)));
+        // Vouched for: the changed pieces (1, 2, 3 and 6), but for the odd byte.
+        let vouched: u64 = same.iter().map(|(a, b)| b - a).sum();
+        assert_eq!(vouched, 4 * TILE - 10 - 1);
+    }
+
+    /// Which submissions are hashed by pieces whatever the switch says, and how their
+    /// buffers are sized.
+    #[test]
+    fn large_writes_go_by_pieces() {
+        let most = 256 << 20;
+        assert!(!large([4 << 20, 8 << 20], LARGE, most));
+        assert!(large([4 << 20, LARGE], LARGE, most), "one large target");
+        assert!(large(std::iter::repeat_n(15 << 20, 18), LARGE, most), "more than is copied out");
+        assert!(!large([], LARGE, most));
+        assert_eq!(rounded(1), TILE);
+        assert_eq!(rounded(TILE + 1), 2 * TILE);
+        assert_eq!(rounded(64 << 20), 64 << 20);
+        assert_eq!(rounded((64 << 20) + 1), 128 << 20);
+        assert_eq!(rounded(348 << 20), 384 << 20, "not 512 MiB");
+        // A batch's results fit 32 bits of offsets.
+        let full = Layout::new([(0, MAX as u64 * TILE)]);
+        assert!(u32::try_from(full.room()).is_ok());
+        assert_eq!(Layout::batches([(0, (MAX as u64 + 1) * TILE)], MAX).len(), 2);
     }
 
     #[test]

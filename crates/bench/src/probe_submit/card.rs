@@ -111,6 +111,11 @@ impl<C: CardMemory> CardMemory for LeanCard<C> {
         Ok(())
     }
 
+    fn changes_known(&mut self, _: Fence, _: PhysSpan) -> bool {
+        // Writes are not brought back here: only the labels are named.
+        false
+    }
+
     fn changed(&mut self, fence: Fence, from: PhysSpan) -> Result<Vec<Span>, MemError> {
         Ok(self
             .labels

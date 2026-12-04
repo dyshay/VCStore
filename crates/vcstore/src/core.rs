@@ -476,9 +476,10 @@ impl FrameThread {
                                 "landings: bytes landed at their own retire under a later write, and bytes left out because an earlier landing had brought them (whole run)"
                             );
                         }
-                        let cut = crate::plug::views_cut();
-                        if cut > 0 {
-                            tracing::info!(cut, "table entries' buffer views written through, taken only in part (larger than is brought back; whole run)");
+                        // How the card writes the works' words do not name were declared
+                        // (written table views, programs storing by address).
+                        if let Some(writes) = encoded.as_ref().map(|e| e.take_writes()).filter(|w| !w.is_empty()) {
+                            tracing::info!("card writes in the last 5 s: {writes}");
                         }
                         let [gpu_barred, not_compared] = vcs_mem::classed::gpu_protection_clips();
                         if gpu_barred + not_compared > 0 {
@@ -548,6 +549,33 @@ impl FrameThread {
                                 window_runs = landed.window_runs,
                                 land_ms = landed.ns / 1_000_000,
                                 "landing in the last 5 s"
+                            );
+                        }
+                        // What mem staged for the card, what it kept from being staged again
+                        // (a card write makes stale only what the card changed), and what goes stale with no look at
+                        // what was written (#140).
+                        let [staged, kept_fresh, stale_whole, stale_copied, stale_unwatched, kept_checked, kept_differing] = vcs_mem::classed::take_stage_counts();
+                        tracing::info!(
+                            staged_mib = staged >> 20,
+                            kept_fresh_mib = kept_fresh >> 20,
+                            stale_whole_mib = stale_whole >> 20,
+                            stale_copied_mib = stale_copied >> 20,
+                            stale_unwatched_mib = stale_unwatched >> 20,
+                            kept_checked_mib = kept_checked >> 20,
+                            kept_differing_bytes = kept_differing,
+                            "staging in the last 5 s: bytes staged; bytes of retired card writes kept fresh (the card did not change them); card writes made stale whole (changes not known, or an earlier write still in flight); blocks made stale at a use unasked (copied at every use; neither watched nor guarded); with VCSTORE_MEM_CHECK_EVERY, kept bytes compared with the card at their retire and those that differed"
+                        );
+                        // How finely what is staged is cut: stale parts, the reads of title
+                        // memory they took, and the bytes those reads brought.
+                        let [parts, title_reads, read_bytes, pieces, gap_bytes] = vcs_mem::classed::take_copy_in_counts();
+                        if parts > 0 {
+                            tracing::info!(
+                                parts,
+                                title_reads,
+                                read_kib = read_bytes >> 10,
+                                pieces,
+                                gap_kib = gap_bytes >> 10,
+                                "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read; pieces staged (one copy on the card each) and fresh bytes staged between parts joined in one piece"
                             );
                         }
                         let g = vcs_mem::win::guard_stats::take();

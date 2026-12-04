@@ -8,11 +8,12 @@ use vcs_gpu_back::fake::{FakeHost, FakeOp, FakeRec};
 use vcs_graph::{Access, Plane, Queue, State};
 
 use crate::encode::{HostCommands, Skip};
+pub use crate::encode::KeptOnCard as Kept;
 use crate::stream::Call;
 use crate::work::Work;
 
 /// [`HostCommands::kept_on_card`] as a test gives it.
-pub type KeptOnCard = fn(&Work) -> (Vec<u64>, u64);
+pub type KeptOnCard = fn(&Work) -> Kept;
 
 /// Logs what it is given.
 #[derive(Default)]
@@ -73,8 +74,8 @@ impl HostCommands<FakeHost> for FakeCommands {
         self.whole_heap.is_some_and(|f| f(work)).then(|| std::sync::Arc::new(HEAP_SPANS.to_vec()))
     }
 
-    fn kept_on_card(&self, work: &Work) -> (Vec<u64>, u64) {
-        self.kept_on_card.map_or_else(|| (Vec::new(), 0), |f| f(work))
+    fn kept_on_card(&self, work: &Work) -> Kept {
+        self.kept_on_card.map_or_else(Kept::default, |f| f(work))
     }
 
     fn compose(&self, _: &FakeHost, rec: &mut FakeRec, _: Queue, planes: &[Plane]) {
