@@ -90,7 +90,14 @@ fn mem_config() -> vcs_mem::Config {
     if stage_changed {
         tracing::info!("mem: a card write makes stale only what the card changed (VCSTORE_STAGE_CHANGED)");
     }
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, ..vcs_mem::Config::default() }
+    // `VCSTORE_LAZY_UNNAMED=1` (off by default, being measured, #184): what a card write
+    // the graph cannot name changed in S bytes stays on the card until the CPU touches it,
+    // instead of landing at its retire (`vcs_mem::Config::lazy_unnamed`).
+    let lazy_unnamed = std::env::var("VCSTORE_LAZY_UNNAMED").is_ok_and(|v| v == "1");
+    if lazy_unnamed {
+        tracing::info!("mem: what an unnamed card write changed stays on the card until the CPU touches it (VCSTORE_LAZY_UNNAMED)");
+    }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, stage_changed, lazy_unnamed, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's

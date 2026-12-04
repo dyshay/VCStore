@@ -977,6 +977,87 @@ fn an_unnamed_card_write_makes_s_and_lands_in_full() {
     );
 }
 
+/// With [`Config::lazy_unnamed`], what an unnamed write changed stays on the card: nothing
+/// lands at the retire, the card and the title's reads are the oracle's, and the title's
+/// first read lands it by a fault.
+#[test]
+fn an_unnamed_card_write_left_on_the_card_lands_at_the_first_access() {
+    use vcs_mem::{Harness, Mem};
+    let mut m = FakeClassMem::fake(Config { lazy_unnamed: true, ..QUIET });
+    let mut o = FakeAlwaysCopy::fake();
+    let t = s(0x500 * P, 0x502 * P);
+    let alias = s(0x600 * P, 0x602 * P);
+    for x in [&mut m as &mut dyn Mem, &mut o as &mut dyn Mem] {
+        x.reserve(t).unwrap();
+        x.reserve(alias).unwrap();
+        x.map_pages(t.start, &[40, 41], Protection::READ_WRITE).unwrap();
+        x.map_pages(alias.start, &[40, 41], Protection::READ_WRITE).unwrap();
+    }
+    let unnamed = Submission { fence: Fence(1), reads: vec![t], ..Submission::default() };
+    m.submit_with_unnamed(&unnamed, &[t]).unwrap();
+    o.submit(&Submission { writes: vec![t], ..unnamed.clone() }).unwrap();
+    m.retire(Fence(1)).unwrap();
+    o.retire(Fence(1)).unwrap();
+    let st = m.stats();
+    assert_eq!(st.unnamed_bytes, 2 * P);
+    assert_eq!((st.left_on_card_s, st.bytes_out), (2 * P, 0), "left on the card, not landed: {st:?}");
+    assert_eq!(
+        m.ranges().class_at(PhysSpan::new(Backing::Pages, s(40 * P, 40 * P + 1))),
+        Some(Class::S),
+        "still made S"
+    );
+    assert_eq!(m.card_digests(), o.card_digests());
+    assert_eq!(m.peek_all(), o.peek_all());
+    // The title reads it through the other view: a fault lands it.
+    assert_eq!(m.cpu_digest(alias), o.cpu_digest(alias));
+    let st = m.stats();
+    assert!(st.faults > 0 && st.landed_on_fault == 2 * P, "{st:?}");
+    // The next submission reads what the title reads.
+    let next = Submission { fence: Fence(2), reads: vec![t], ..Submission::default() };
+    m.submit(&next).unwrap();
+    o.submit(&next).unwrap();
+    assert_eq!(m.card_digests(), o.card_digests());
+}
+
+/// Unnamed writes over pool pages, between the title's reads and writes of the same bytes,
+/// replayed against the oracle with [`Config::lazy_unnamed`]: every submission reads the
+/// oracle's bytes and so does the title, with and without write-watch, spans merged or not.
+#[test]
+fn unnamed_writes_left_on_the_card_replay_as_the_oracle() {
+    let mut sc = Script::default();
+    let v = s(0x700 * P, 0x704 * P);
+    sc.push(Event::Reserve(v));
+    sc.push(Event::MapPages { at: v.start, pages: vec![50, 51, 52, 53], prot: Protection::READ_WRITE });
+    let mut rng = Rng(0x184);
+    for i in 0..80u64 {
+        let a = v.start + rng.below(3 * P);
+        let part = s(a, a + 1 + rng.below(P));
+        match rng.below(4) {
+            0 => {
+                sc.push(Event::CpuWrite(part));
+            }
+            1 => {
+                sc.push(Event::CpuRead(part));
+            }
+            _ => {}
+        }
+        sc.fence += 1;
+        let sub = Submission { fence: Fence(sc.fence), reads: vec![part], writes: Vec::new(), labels: Vec::new() };
+        let first = v.start + (i % 3) * P;
+        sc.push(Event::SubmitUnnamed { sub, unnamed: vec![s(first, first + 2 * P)] });
+        sc.push(Event::Retire(Fence(sc.fence)));
+    }
+    sc.push(Event::CpuRead(v));
+    for watch in [false, true] {
+        for merged in [false, true] {
+            let (_, m, _) = replay_once(&sc, Config { lazy_unnamed: true, ..QUIET }, watch, merged);
+            assert!(m.stats().left_on_card_s > 0, "something stayed on the card: {:?}", m.stats());
+            let (_, m, _) = replay_once(&sc, QUIET, watch, merged);
+            assert_eq!(m.stats().left_on_card_s, 0, "nothing does without the switch");
+        }
+    }
+}
+
 // --- Follow-up of the replay: interpreted, lazy S, hot kept hot -------------------------
 
 fn descriptors() -> Attrs {

@@ -22,7 +22,9 @@
 //!
 //! **Safety rule**: a card write the graph cannot name
 //! ([`ClassMem::submit_with_unnamed`]) makes its range S, and lands after its fence in
-//! full, never left on the card.
+//! full, never left on the card. With [`Config::lazy_unnamed`] (off, being measured) what
+//! such a write changed is left on the card as a named write's is: the range is still made
+//! S, and the card says which bytes it changed either way.
 //!
 //! **S after a named card write** ([`Config::lazy_s`]): what the card wrote is left there
 //! as G's is (below), in blocks of the cold machine; the first CPU access lands it. The
@@ -118,6 +120,15 @@ pub struct Config {
     /// submissions retire out of the order they wrote in (an earlier one still in flight
     /// over the same bytes). Off by default until measured (`VCSTORE_STAGE_CHANGED`).
     pub stage_changed: bool,
+    /// What an **unnamed** card write changed in S bytes is left on the card like a named
+    /// one's ([`Config::lazy_s`], and only where that applies), instead of landing at its
+    /// retire (#184). A buffer bound whole for a computed address, written at every
+    /// submission and never read by the CPU, landed millions of small runs at each retire
+    /// under `mem`'s lock. Left on the card, its blocks are no-access and the first CPU
+    /// access lands them with a read of the card, which waits for the card: a buffer the
+    /// CPU does read is slower with this. Off by default until measured
+    /// (`VCSTORE_LAZY_UNNAMED`).
+    pub lazy_unnamed: bool,
 }
 
 impl Config {
@@ -131,6 +142,7 @@ impl Config {
         fresh_by_compare: true,
         compare_uncached: true,
         stage_changed: false,
+        lazy_unnamed: false,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -1986,7 +1998,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     Some(p) => {
                         let class = records[r].1.class;
                         let stays = class == Class::G
-                            || (named
+                            || ((named || self.cfg.lazy_unnamed)
                                 && class == Class::S
                                 && *lazy[r].get_or_insert_with(|| self.lazy_s_in(PhysSpan::new(outer.backing, p))));
                         if stays {
@@ -2024,7 +2036,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 }
                 let piece = Span::new(at, part.end.min(p.span.end));
                 let stays = rec.class == Class::G
-                    || (named && rec.class == Class::S && *lazy[k].get_or_insert_with(|| self.lazy_s_in(*p)));
+                    || ((named || self.cfg.lazy_unnamed) && rec.class == Class::S && *lazy[k].get_or_insert_with(|| self.lazy_s_in(*p)));
                 if stays {
                     if rec.class == Class::S {
                         self.stats.left_on_card_s += piece.len();
