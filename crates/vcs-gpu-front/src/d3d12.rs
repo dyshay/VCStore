@@ -1746,7 +1746,9 @@ impl<O: HostObjects> D3d12Commands<O> {
                 let land = landing(plan.elements, back::Rows { offset: 0, row_pitch: pitch, depth_pitch: pitch * plan.elements[1] });
                 let landed = self.copier(host)?.through(host, rec, o, (&d, ds.index, at), (&s, ss.index), &plan, land.as_ref())?;
                 if landed && let Some(l) = land {
-                    crate::encode::note_landed(l.span);
+                    for &w in &l.written {
+                        crate::encode::note_landed(w);
+                    }
                     host.landed(ds.resource, l.mip);
                 }
                 return Ok(());
@@ -1774,7 +1776,9 @@ impl<O: HostObjects> D3d12Commands<O> {
                 && let Ok(copier) = self.copier(host)
                 && copier.land(host, rec, o, &l, from).is_ok()
             {
-                crate::encode::note_landed(l.span);
+                for &w in &l.written {
+                    crate::encode::note_landed(w);
+                }
                 if let CopyPlace::Sub(sub) = dst {
                     host.landed(sub.resource, l.mip);
                 }

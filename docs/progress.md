@@ -251,6 +251,22 @@ subresource, pages of 66 x 66 blocks copied into 5808 x 5808 single-mip BC1 text
 (placed back to back, the console's default 4 KiB standard swizzle). So by default only
 whole subresources land; why the pages crash the title is still open.
 
+Each page copy declared its whole 16 MiB mip read and written. It now declares only the
+4 KiB pages its elements fall in (#212): 61,440 bytes in 5 runs per page copy, 279 times
+less. Boots on the RTX 3090 Ti / i9-12900KS, 420 s, `VCSTORE_MESH_INDIRECT=1` and
+`VCSTORE_TEXCOPY_LAND=1`, A pressed every 20 s, each with at least 256 page copies landed:
+
+| Run | Declared per page copy | Crash | Lists that failed to close | fps (avg / 1 % / 0.1 %) |
+|---|---|---|---|---|
+| `20261204-110930`, the whole mip | 17,145,856 bytes | no | 0 | 2.7 / 0.1 / 0.1 |
+| `20261204-114549`, its 4 KiB pages | 61,440 bytes | no | 0 | 3.0 / 0.1 / 0.0 |
+
+The crash does not happen on this card with either, so whether the smaller declaration
+removes it on the RTX 4090 is still to be seen. Declaring the exact runs the elements
+fill (34,848 bytes in 69 runs) instead made two lists fail to close
+(`E_INVALIDARG`) in each of two boots (`20261204-105959`, `20261204-111913`), so the
+declaration is made in whole pages.
+
 ### Methods we don't answer, and those we answer quietly (2026-12-03, #173)
 
 The end-of-run report gives each method's first and last call, and lists the methods
