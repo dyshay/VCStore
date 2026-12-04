@@ -464,6 +464,29 @@ impl TitleMemory for ProcessTitle {
         first
     }
 
+    /// Into a section with a window ([`super::window`]): the changed bytes stored through
+    /// it in one pass, with plain stores (no list of runs, no system call, no protection
+    /// changed). Elsewhere, by runs ([`crate::card::write_changed_by_runs`]).
+    fn write_changed(&mut self, at: Addr, phys: PhysSpan, before: Option<&[u8]>, after: &[u8]) -> Result<u64, MemError> {
+        if let Backing::Section(id) = phys.backing
+            && !after.is_empty()
+        {
+            let windows = super::window::hold();
+            if let Some(to) = windows.at(id, phys.span.start, after.len() as u64) {
+                // SAFETY: committed bytes of the section's own writable view, which stays
+                // mapped while `windows` is held ([`super::window::SectionWindow::at`]);
+                // ours to write as the card's write (the title's views alias them, as on
+                // the console), apart from both slices.
+                let stored = unsafe { crate::merge::store_changed(to as *mut u8, before, after) };
+                drop(windows);
+                WINDOW_RUNS.fetch_add(1, Ordering::Relaxed);
+                WINDOW_BYTES.fetch_add(stored, Ordering::Relaxed);
+                return Ok(stored);
+            }
+        }
+        crate::card::write_changed_by_runs(self, at, phys, before, after)
+    }
+
     /// One atomic read-modify-write in place: the title's own atomics on the label see it
     /// whole. A page a guard of ours closes is opened for it, as for a landing.
     fn update(

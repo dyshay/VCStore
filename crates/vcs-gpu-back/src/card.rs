@@ -1993,6 +1993,58 @@ impl CardMemory for D3d12Card {
         Ok(out)
     }
 
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+    ) -> Option<Result<(), MemError>> {
+        let card = &*self.0;
+        let mut st = lock(&card.state);
+        card.read_pieces(&mut st, fence.0);
+        let t0 = Instant::now();
+        let Some(plan) = st.plans.get_mut(&fence.0) else {
+            return Some(Err(MemError::Card("no readback for this fence")));
+        };
+        // Labels, and writes compared on the card by chunks, go by runs.
+        if plan.labels.iter().any(|(l, _)| l.backing == from.backing && l.span.overlaps(from.span)) {
+            return None;
+        }
+        let Some(ti) = plan.targets.iter().position(|t| t.phys.backing == from.backing && t.phys.span.contains(from.span)) else {
+            return Some(Err(MemError::Card("not written by this submission")));
+        };
+        let t = &plan.targets[ti];
+        match &plan.back {
+            Some(Back::Copy(back)) => {
+                for &(within, n, _) in &t.pieces {
+                    let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
+                    let Some(part) = piece.intersect(from.span) else { continue };
+                    let off = part.start - t.phys.span.start;
+                    let before = CardShared::bytes_of(plan.half, back, t, 0, off, part.len());
+                    let after = CardShared::bytes_of(plan.half, back, t, 1, off, part.len());
+                    each(part.start, Some(before), after);
+                }
+            }
+            Some(Back::Pieces(p)) => {
+                let Some(view) = views(p) else {
+                    return Some(Err(MemError::Card("the card's pieces were not read")));
+                };
+                for &(within, n, off) in &t.pieces {
+                    let piece = Span::new(t.phys.span.start + within, t.phys.span.start + within + n);
+                    let Some(part) = piece.intersect(from.span) else { continue };
+                    view.changed_parts(off + (part.start - piece.start), part.len(), &mut |rel, before, after| {
+                        each(part.start + rel, before, after);
+                    });
+                }
+                card.pieces_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            Some(Back::Diff(_)) => return None,
+            // Not brought back: nothing of it lands.
+            None => {}
+        }
+        Some(Ok(()))
+    }
+
     fn changes_known(&mut self, fence: Fence, _from: PhysSpan) -> bool {
         // Not brought back (too large, or no readback memory), or its copies before never
         // recorded: `changed` names nothing of it, whatever the submission wrote.

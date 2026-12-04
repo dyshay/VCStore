@@ -180,6 +180,15 @@ impl<C: CardMemory> CardMemory for Tap<C> {
     fn read_now(&mut self, from: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
         self.inner.read_now(from, out)
     }
+
+    fn changed_parts(
+        &mut self,
+        fence: Fence,
+        from: PhysSpan,
+        each: &mut dyn FnMut(u64, Option<&[u8]>, &[u8]),
+    ) -> Option<Result<(), MemError>> {
+        self.inner.changed_parts(fence, from, each)
+    }
 }
 
 /// [`MemBridge`] over a `vcs_mem::Mem` whose card is a [`Tap`].

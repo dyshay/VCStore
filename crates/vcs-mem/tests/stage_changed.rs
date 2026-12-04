@@ -542,3 +542,44 @@ fn the_cards_copy_equals_the_titles_where_it_is_held_fresh() {
         assert_eq!((a.kept_differing_title, a.kept_differing_card), (0, 0), "seed {seed} {world:?}");
     }
 }
+
+/// `Config::land_pieces`: random runs replayed with it on against the same runs with it
+/// off (the second `mem` as the reference): every submission reads the same bytes on the
+/// card, and the title the same bytes after every retire. Pieces are landed whole.
+#[test]
+fn landing_by_pieces_gives_what_landing_by_runs_gives() {
+    let (mut whole, mut staged_on, mut staged_off) = (0, 0, 0);
+    for seed in 1..=96 {
+        let run = random_run(seed, 120);
+        let world = World::of(seed);
+        let cfg = settings(seed);
+        let mut on = world.classed(Config { land_pieces: true, ..cfg });
+        let mut off = world.classed(cfg);
+        let report = replayed(&run, &mut on, &mut off, true);
+        assert!(report.agrees(), "seed {seed} {world:?} {cfg:?}: {:#?}", report.divergences);
+        assert!(report.submissions > 0);
+        whole += on.stats().pieces_whole;
+        staged_on += on.stats().bytes_in;
+        staged_off += off.stats().bytes_in;
+    }
+    assert!(whole > 0, "the runs land pieces whole");
+    // What freshness by piece costs in staging (`--nocapture` shows it).
+    println!("land_pieces: {whole} pieces whole; staged {staged_on} bytes with it, {staged_off} without");
+}
+
+/// `Config::land_pieces` with the card checked against the title where `mem` holds it
+/// fresh ([`Config::check_every`]) at every submission of random runs: nothing differs.
+#[test]
+fn landing_by_pieces_keeps_fresh_only_what_the_card_holds() {
+    for seed in 1..=24 {
+        let run = random_run(seed, 100);
+        let world = World { changed_only: false, ..World::of(seed) };
+        let cfg = Config { check_every: 1, land_pieces: true, ..settings(seed) };
+        let mut on = world.classed(cfg);
+        let report = replayed(&run, &mut on, &mut world.oracle(), false);
+        assert!(report.submissions > 0);
+        let a = on.stats();
+        assert_eq!(a.check_differing_bytes, 0, "seed {seed} {world:?}");
+        assert_eq!((a.kept_differing_title, a.kept_differing_card), (0, 0), "seed {seed} {world:?}");
+    }
+}
