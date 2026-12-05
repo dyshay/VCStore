@@ -28,8 +28,9 @@
 //! calls under `mem`'s lock (#152; measured on an RTX 4090 in a heavy scene, system calls
 //! per 5 s went from 6.6 M to 35 k and frames from 0.40 to 0.49 a second).
 //!
-//! With `VCSTORE_COPY_IN_PLAIN` (off, being measured), reads are made the same way, with
-//! plain loads that fail instead of faulting ([`plain_reads`]).
+//! Reads are made the same way, with plain loads that fail instead of faulting
+//! ([`plain_reads`]); the OS's copy reads only a page where a load faulted, and a page
+//! under a no-access guard of ours, opened for it.
 //!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
@@ -90,20 +91,22 @@ fn os_read(at: Addr, out: &mut [u8]) -> bool {
     read
 }
 
-/// `VCSTORE_COPY_IN_PLAIN=1` (off by default; a path being measured): reads of title
-/// memory ([`ProcessTitle`]'s, so `mem`'s copy-in, the fills and every other reader) are
-/// made with plain loads that fail instead of faulting ([`super::safecopy::read`]), with
-/// no system call. A read that holds a page under a no-access guard of ours goes page by
-/// page, and that page is opened for the OS's copy as without the switch (no plain load
-/// touches it); a page where a plain load faults is read with the OS's copy, which fails
-/// or succeeds as it always did. Tests set it per thread.
+/// Whether reads of title memory ([`ProcessTitle`]'s, so `mem`'s copy-in, the fills and
+/// every other reader) are made with plain loads that fail instead of faulting
+/// ([`super::safecopy::read`]), with no system call: wherever the copy exists. A read
+/// that holds a page under a no-access guard of ours goes page by page, and that page is
+/// opened for the OS's copy (no plain load touches it); a page where a plain load faults
+/// is read with the OS's copy, which fails or succeeds as it always did. Measured on an
+/// RTX 4090 in a heavy scene, two pairs of 300 s: the OS's copy took, per 5 s, 77 ms of
+/// copy-in, 247 ms of the rest of the submitting thread and 3.5 s of the fills' checker;
+/// with plain loads 1, 17 and 291 ms, and frames went from 0.88 to 0.95 and from 0.91 to
+/// 1.07 a second. Tests compare with the OS's copy alone on their own thread.
 fn plain_reads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if let Some(on) = PLAIN_READS_HERE.get() {
         return on;
     }
-    cfg!(target_arch = "x86_64") && *ON.get_or_init(|| std::env::var_os("VCSTORE_COPY_IN_PLAIN").is_some_and(|v| v == "1"))
+    cfg!(target_arch = "x86_64")
 }
 
 /// Reads with plain loads ([`plain_reads`]); whether all of it was read (a part may have
@@ -724,7 +727,7 @@ mod tests {
         free(base);
     }
 
-    /// `VCSTORE_COPY_IN_PLAIN`: reads with plain loads give the bytes the OS's copy gives,
+    /// Reads with plain loads give the bytes the OS's copy gives,
     /// across an open page and one under a no-access guard of ours (that page read by the
     /// OS's copy, opened and closed again, never touched by a plain load: its guard and
     /// its entry are as they were); a page the title closed itself, or decommitted, refuses

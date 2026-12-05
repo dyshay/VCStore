@@ -5,9 +5,9 @@
 //!   the title's pages for the card goes through the title's side
 //!   (`win::ProcessTitle`'s read): the OS's copy into the process, one system call per
 //!   read, and where a page of it is under a no-access guard of ours, that page opened
-//!   for its read; with `VCSTORE_COPY_IN_PLAIN`, plain loads that fail instead of
-//!   faulting, with no system call, counted apart with the loads that faulted (the OS's
-//!   copy then reads that page). Readers: `mem`'s copy-in ([`ClassMem`]'s, on whatever thread runs a
+//!   for its read; and plain loads that fail instead of faulting, with no system call
+//!   (how reads are made where the copy exists), counted apart with the loads that
+//!   faulted (the OS's copy then reads that page). Readers: `mem`'s copy-in ([`ClassMem`]'s, on whatever thread runs a
 //!   submission), the rest of the submitting thread (`vcstore-frames`: descriptor checks
 //!   and the like), the fills' checker (`vcs-fill-check`), the lander
 //!   (`vcs-gpu-back-lander`), the CPU waits (`vcstore-waits`), and any other thread. A
@@ -89,7 +89,7 @@ const UNASKED_NAMES: [&str; Unasked::COUNT] = [
 
 /// [`Reader`] × (calls, bytes, ns) of the OS's copy.
 static OS_READS: [[AtomicU64; 3]; Reader::COUNT] = [const { [const { AtomicU64::new(0) }; 3] }; Reader::COUNT];
-/// [`Reader`] × (calls, bytes, ns) of plain loads (`VCSTORE_COPY_IN_PLAIN`).
+/// [`Reader`] × (calls, bytes, ns) of plain loads.
 static PLAIN_READS: [[AtomicU64; 3]; Reader::COUNT] = [const { [const { AtomicU64::new(0) }; 3] }; Reader::COUNT];
 /// Plain reads a fault stopped.
 static PLAIN_FAULTED: AtomicU64 = AtomicU64::new(0);
@@ -258,7 +258,7 @@ impl CopyInCounts {
             let _ = write!(out, "{sep}{name} {calls} ({} MiB, {:.0} ms)", mib(bytes), ms(d));
         }
         let _ = write!(out, "; refused {}, pages of ours opened for a read {}", self.failed, self.opened);
-        // With `VCSTORE_COPY_IN_PLAIN` only (all zero without).
+        // Where plain loads exist (all zero elsewhere).
         if self.plain_reads.iter().any(|r| r.0 > 0) {
             out.push_str("; plain loads by reader:");
             for (i, (name, (calls, bytes, d))) in READER_NAMES.iter().zip(self.plain_reads).enumerate() {

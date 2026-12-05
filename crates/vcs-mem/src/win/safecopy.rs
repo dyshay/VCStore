@@ -103,7 +103,7 @@ pub(super) unsafe fn copy(dst: *mut u8, src: &[u8]) -> bool {
 /// (a part of `out` may have been written). The same routine as [`copy`]: a fault on its
 /// loads leaves through the failing exit as one on its stores does, before the fault
 /// handler looks at anything else, so a guard of `mem`'s over the bytes is never opened
-/// by it (`VCSTORE_COPY_IN_PLAIN`, [`super::title`]).
+/// by it ([`super::title`]'s reads).
 ///
 /// # Safety
 /// `src` is title memory (a fault reading it leaves through the failing exit) that no
