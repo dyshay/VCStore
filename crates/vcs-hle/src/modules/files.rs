@@ -1355,12 +1355,12 @@ fn overlapped_offset(overlapped: *mut c_void) -> u64 {
 /// `VCSTORE_READ_BOUNCE=1`: a read of 64 KiB or more goes through a buffer of ours, 8 MiB at a
 /// time, and is copied into the title's memory from user mode.
 ///
-/// The title reads its 271 MiB shader database (the start's `fxdb`, read by title+0x313fc0
+/// The title reads its 271 MiB shader database (read at the start by the title's code
 /// into pages it mapped with `XMemMapPhysicalPagesScatter`) in one `ReadFile`. On a Ryzen 7
 /// 5700X with Windows 10, whole runs of 512 KiB and 1 MiB of it held zeros right after a read
 /// that reported every byte, with the views committed and writable and the file holding
 /// bytes there; the loader then read a size of 0 and stopped at its own breakpoint
-/// (title+0x22106e0) about 2 s into the start, in streaks of hours. Read through this buffer,
+/// about 2 s into the start, in streaks of hours. Read through this buffer,
 /// no run of zeros was left in 8 starts out of 8.
 ///
 /// Synchronous as the title's own reads are: an asynchronous handle's read is waited for.
@@ -1437,7 +1437,7 @@ fn bounced_read(
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
-// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
+// synchronous reads read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first, and not guarded again before the call is done.
 
