@@ -432,6 +432,35 @@ bridge's lock; a question of 400 parts hands `mem`'s lock to a waiting caller lo
 before it ends, every part answered in order. The ledger now also gives
 `retire.desc_wait` and `question.handed_off`.
 
+### Memory that did not change costs nothing (2026-12-05)
+
+A census of the submitting thread's memory work, by why each part was needed (the
+5-second line `unchanged memory`), found that about 70 % of the time spent looking at
+64 KiB blocks went to looks that changed nothing (0.9 to 1.3 million blocks per 5 s,
+312 to 419 ms), and that nearly every span resolved, view shown and range cut to mapped
+memory was unchanged since it was last seen (54,000 to 62,000 views shown again per 5 s
+against fewer than 700 new or changed). The map generation behind the bridge's memo
+moved 2,500 to 35,000 times per 5 s, mostly for locks. Now a steady block is not looked
+at again, a view shown stays shown until its mapping changes or the card's tile shows
+other memory, and the bridge forgets only the ranges `mem`'s change log names. Two pairs
+of 300 s runs on the RTX 4090, same scene, back to back (a switch while measured; now
+the only path):
+
+| Pair | fps (off / on) |
+|---|---|
+| 1 | 0.723 / 0.984 (+36 %) |
+| 2 | 0.879 / 0.984 (+12 %) |
+
+In pair 1, block looks fell from 490 to 177 ms per 5 s, views shown again from 59,000 to
+42, the submitting thread's busy time from 3.9 to 3.2 s per 5 s, and a frame's release
+to its last submit from 1.39 to 0.96 s. No crash or device loss. A run with
+`VCSTORE_MEM_CHECK_EVERY=20` found fewer differences than the same check without the
+change (5 retires and 0.37 MB on the title's side, none on the card's, against 7 retires,
+0.76 MB and 649 bytes). Tests: the class mechanisms' oracle suite replays every script
+with both parts on and off and must copy and land the same bytes; a script covers a span
+ending inside a block with a CPU write past its end, a longer span reaching blocks never
+looked at, and a card write in flight under a span the next submission reads.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

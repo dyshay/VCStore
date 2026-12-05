@@ -119,6 +119,7 @@ pub mod span;
 pub mod sync_count;
 pub mod trace;
 pub mod traced;
+pub mod unchanged_count;
 pub mod versions;
 #[cfg(windows)]
 pub mod win;
@@ -132,8 +133,8 @@ pub use classed::{ClassMem, Config, FakeClassMem, MechStats, Phase};
 pub use copy::{AlwaysCopy, CopyStats, FakeAlwaysCopy};
 pub use guard::{FakeOs, Guard, Guards};
 pub use iface::{
-    Attrs, CpuCaching, Fence, GpuAccess, KernelWrite, Label, LockId, Mem, MemError, Protection,
-    SectionId, Submission, UseHint, Watcher,
+    Attrs, ChangedSince, CpuCaching, Fence, GpuAccess, KernelWrite, Label, LockId, Mem, MemError,
+    Protection, SectionId, Submission, UseHint, Watcher,
 };
 pub use range_map::{Piece, RangeMap};
 pub use ranges::{Ranges, Seen};

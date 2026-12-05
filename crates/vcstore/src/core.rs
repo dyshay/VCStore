@@ -85,7 +85,17 @@ fn mem_config() -> vcs_mem::Config {
     }
     // One memory synchronisation per epoch: the back end tells `mem` of each epoch
     // (`vcs_mem::Config::epoch_sync`, off in `mem` alone, where no caller tells them).
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync: true, ..vcs_mem::Config::default() }
+    // Memory that did not change costs nothing: steady blocks are not looked at again
+    // (`block_stamps`), views shown and ranges found mapped are kept until their mapping
+    // changes (`span_memo`, with the bridge's `MemOver::with_span_memo`).
+    vcs_mem::Config {
+        check_every,
+        compare_uncached: !skip_uncached,
+        epoch_sync: true,
+        block_stamps: true,
+        span_memo: true,
+        ..vcs_mem::Config::default()
+    }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -279,7 +289,7 @@ impl Gpu {
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
-            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true),
+            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true).with_span_memo(true),
             desc: desc.clone(),
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
@@ -541,6 +551,10 @@ impl FrameThread {
                         // Memory synchronisations by kind (with work, labels alone), their
                         // time, and the 64 KiB blocks they looked at.
                         tracing::info!("{}", vcs_mem::sync_count::take().line(true));
+                        // The same work by why it was needed: blocks looked at by reason,
+                        // spans resolved, shown and cut by whether they changed since,
+                        // and the changes of mapping that drop the memos.
+                        tracing::info!("{}", vcs_mem::unchanged_count::take().line());
                         // Per host queue: from a submission's fence seen passed to its
                         // labels and fence given to the title, and the passed submissions
                         // waiting when each retire began.

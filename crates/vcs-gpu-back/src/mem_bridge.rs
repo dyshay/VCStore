@@ -115,6 +115,10 @@ impl<C: CardMemory> CardMemory for Tap<C> {
         self.inner.shown(views);
     }
 
+    fn take_displaced(&mut self) -> Option<Vec<Span>> {
+        self.inner.take_displaced()
+    }
+
     fn forget(&mut self, phys: PhysSpan) {
         self.inner.forget(phys);
     }
@@ -216,6 +220,10 @@ pub struct MemOver<M> {
     epoch_sync: bool,
     /// With `epoch_sync`: what the current epoch found ([`KnownMapped`]).
     known: Mutex<KnownMapped>,
+    /// On in the run (`vcs_mem::Config::span_memo`, which the caller sets on `mem` too): what was found mapped and not held is kept across epochs and changes of
+    /// `mem`'s map generation, and only the ranges `mem` says changed
+    /// ([`Mem::changed_since`]) are asked about again.
+    span_memo: bool,
     /// `mem`'s shared front, if `mem` is a handle of one, taken once when the bridge is
     /// made (a handle's front never changes): a retire goes through it without this
     /// bridge's lock.
@@ -229,6 +237,8 @@ pub struct MemOver<M> {
 #[derive(Default)]
 struct KnownMapped {
     generation: Option<u64>,
+    /// With `span_memo`: the number of `mem`'s last change these answers are after.
+    seq: u64,
     spans: vcs_mem::RangeMap<()>,
 }
 
@@ -361,7 +371,17 @@ impl<M: Mem + Send + 'static> MemOver<M> {
             gaps_said: Mutex::new(std::collections::HashSet::new()),
             epoch_sync: false,
             known: Mutex::new(KnownMapped::default()),
+            span_memo: false,
         }
+    }
+
+    /// What was found mapped and not held is kept across epochs; only the ranges `mem`
+    /// says changed are asked again (on in the run; needs `epoch_sync`, and the
+    /// caller gives `mem` the same setting in `vcs_mem::Config::span_memo`).
+    #[must_use]
+    pub fn with_span_memo(mut self, on: bool) -> Self {
+        self.span_memo = on;
+        self
     }
 
     /// One memory synchronisation per epoch (on in the run; the caller gives `mem` the
@@ -481,8 +501,27 @@ impl<M: Mem + Send + 'static> MemOver<M> {
         // held are set apart and not asked about again; they go back after the cuts.
         let generation = if self.epoch_sync { mem.map_generation() } else { None };
         let mut known = lock(&self.known);
-        if generation.is_some() && known.generation != generation {
-            *known = KnownMapped { generation, spans: vcs_mem::RangeMap::new() };
+        let changed = if self.span_memo && generation.is_some() {
+            let asked = std::time::Instant::now();
+            let changed = mem.changed_since(known.seq);
+            Split::BridgeMappedOnly.add(asked.elapsed());
+            changed
+        } else {
+            None
+        };
+        if let Some(changed) = changed {
+            // Only what changed is asked about again.
+            if let Some(spans) = changed.spans {
+                for s in spans {
+                    known.spans.remove(s);
+                }
+            } else {
+                known.spans = vcs_mem::RangeMap::new();
+            }
+            known.seq = changed.now;
+            known.generation = generation;
+        } else if generation.is_some() && known.generation != generation {
+            *known = KnownMapped { generation, seq: 0, spans: vcs_mem::RangeMap::new() };
         }
         let mut apart: [Vec<Span>; 3] = std::array::from_fn(|_| Vec::new());
         let mut unsure = Vec::new();
@@ -498,6 +537,13 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 });
             }
             Split::BridgeMappedOnly.add(asked.elapsed());
+            vcs_mem::unchanged_count::set_apart(apart.iter().map(|a| a.len() as u64).sum());
+        }
+        // The census of unchanged spans (log only): of the spans asked about below, those
+        // `mem` resolved before with no change over them since.
+        let asking: Vec<Span> = [&sub.reads, &sub.writes, &unnamed].into_iter().flatten().copied().collect();
+        if let Some(by) = mem.spans_seen(&asking) {
+            vcs_mem::unchanged_count::spans(vcs_mem::unchanged_count::SpanUse::Cut, by);
         }
         // What `mem` does not map (a view the encoder could not size, at an address nothing
         // is placed at) is left out first, all of it at once.
@@ -662,7 +708,7 @@ impl<M: Mem + Send + 'static> MemBridge for MemOver<M> {
     fn epoch(&self) {
         // Told even with `epoch_sync` off: `mem` counts epochs for the run's line.
         self.mem().epoch();
-        if self.epoch_sync {
+        if self.epoch_sync && !self.span_memo {
             *lock(&self.known) = KnownMapped::default();
         }
     }
@@ -1574,5 +1620,39 @@ mod tests {
         assert!(lock(&bridge.known).spans.is_empty());
         assert!(bridge.submit(4, &use_, &[]).is_empty(), "nothing written since");
         assert_eq!(bridge.mem().stats().block_syncs, 4);
+    }
+
+    /// With the span memo on both sides: what the bridge found mapped and not held is
+    /// kept across epochs; a lock elsewhere forgets nothing, a lock over it is cut (asked
+    /// again), and once let go it is found again.
+    #[test]
+    fn with_the_span_memo_what_was_found_mapped_is_kept_until_it_changes() {
+        let (tap, taken) = Tap::new(FakeCard::default(), true);
+        let cfg = vcs_mem::Config { epoch_sync: true, span_memo: true, ..vcs_mem::Config::default() };
+        let mut mem = ClassMem::new(FakeTitle::default(), tap, FakeOs::default(), cfg);
+        let (span, other) = (Span::new(0x10_0000, 0x12_0000), Span::new(0x20_0000, 0x21_0000));
+        for s in [span, other] {
+            mem.allocate(s, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        }
+        let bridge = MemOver::new(mem, taken).with_epoch_sync(true).with_span_memo(true);
+        let use_ = MemUse { reads: vec![span], ..MemUse::default() };
+        let known = |b: &MemOver<_>| lock(&b.known).spans.covers(span);
+        bridge.epoch();
+        bridge.submit(1, &use_, &[]);
+        assert!(known(&bridge), "found mapped and not held");
+        bridge.epoch();
+        assert!(known(&bridge), "kept across epochs");
+        let held = bridge.mem().lock(other).unwrap();
+        bridge.submit(2, &use_, &[]);
+        assert!(known(&bridge), "a lock elsewhere forgets nothing");
+        bridge.mem().unlock(held).unwrap();
+        let held = bridge.mem().lock(span).unwrap();
+        bridge.submit(3, &use_, &[]);
+        assert!(!known(&bridge), "held: asked again and cut");
+        assert_eq!(bridge.cuts(), 1);
+        bridge.mem().unlock(held).unwrap();
+        bridge.submit(4, &use_, &[]);
+        assert!(known(&bridge), "let go: found again");
+        assert_eq!(bridge.errors(), 0);
     }
 }

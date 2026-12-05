@@ -201,6 +201,16 @@ pub struct Label {
     pub value: u64,
 }
 
+/// What [`Mem::changed_since`] answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedSince {
+    /// The number of the last change.
+    pub now: u64,
+    /// The title ranges changed after the number asked about; `None`: some were not kept,
+    /// take every range as changed.
+    pub spans: Option<Vec<Span>>,
+}
+
 /// The bytes of a label at `at`: 4 bytes 4-aligned or 8 bytes 8-aligned, as the console
 /// writes them.
 pub(crate) fn label_span(at: Addr, bytes: u8) -> Result<Span, MemError> {
@@ -478,6 +488,21 @@ pub trait Mem {
     /// lock let go can only make fewer ranges held). `None`: this `mem` keeps no such
     /// number, and callers ask every time.
     fn map_generation(&self) -> Option<u64> {
+        None
+    }
+    /// For the log only ([`crate::unchanged_count`]): of `spans`, how many this `mem`
+    /// resolved before with no change of mapping, protection, attributes or lock over them
+    /// since, how many it saw before a change (or in part), and how many never, by
+    /// [`crate::unchanged_count::SpanSeen`]. `None`: it keeps no such memo.
+    fn spans_seen(&self, _spans: &[Span]) -> Option<[u64; crate::unchanged_count::SpanSeen::COUNT]> {
+        None
+    }
+    /// The title ranges whose answers to [`maps`](Self::maps) and [`held`](Self::held)
+    /// may have changed after change number `seq` (`0`: from the start), and the number of
+    /// the last change: a caller that keeps those answers forgets only these ranges.
+    /// `None`: this `mem` keeps no such log (callers use
+    /// [`map_generation`](Self::map_generation)).
+    fn changed_since(&self, _seq: u64) -> Option<ChangedSince> {
         None
     }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over

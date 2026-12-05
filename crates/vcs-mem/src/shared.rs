@@ -972,6 +972,12 @@ impl Mem for SharedHandle {
     fn map_generation(&self) -> Option<u64> {
         self.0.with(|m| m.map_generation())
     }
+    fn spans_seen(&self, spans: &[Span]) -> Option<[u64; crate::unchanged_count::SpanSeen::COUNT]> {
+        self.0.with(|m| m.spans_seen(spans))
+    }
+    fn changed_since(&self, seq: u64) -> Option<crate::iface::ChangedSince> {
+        self.0.with(|m| m.changed_since(seq))
+    }
     fn settle(&mut self, span: Span) -> Result<(), MemError> {
         self.0.with(|m| m.settle(span))
     }
