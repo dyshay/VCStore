@@ -260,7 +260,7 @@ extern "system" fn estimate_download(
 
 // shortcut: accepted but nothing is removed (the package folder is the
 // user's), so the chunks stay ready; the title's one call site
-// (title+0x293b4b0, its chunk manager) would then see them still installed.
+// (its chunk manager) would then see them still installed.
 extern "system" fn uninstall_chunks(
     _: This,
     id: *const c_char,
@@ -325,7 +325,7 @@ pub struct Details {
 type EnumerationCallback = extern "system" fn(*mut c_void, *const Details) -> bool;
 
 /// The game kind (0) lists this installation, at any scope; content
-/// (kind 1, what the title enumerates at title+0x2937bf0) lists nothing,
+/// (kind 1, what the title enumerates) lists nothing,
 /// as none is installed.
 // shortcut: the version, display name, description and publisher are not
 // read from the manifest (its parser skips attributes): 0 and empty.
