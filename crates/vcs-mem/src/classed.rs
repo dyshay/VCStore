@@ -149,7 +149,8 @@ pub struct Config {
     /// again at their next use. Measured on an RTX 4090 in one scene (two pairs): 0.79 to
     /// 0.87 and 0.68 to 0.96 frames a second.
     pub land_by_runs: bool,
-    /// `VCSTORE_SPAN_MEMO` (blocks; off by default, read in `vcstore`'s core): a block that
+    /// On in the run (`vcstore`'s core), off in `mem` alone and its tests unless asked (the
+    /// oracle suite replays both ways): a block that
     /// is steady (cold, guarded read-only, last seen with a cold class, no write, fault,
     /// landing or class change since its last look) is not looked at again: that look
     /// would change nothing. A CPU write to it faults ([`ClassMem::fault`]), a kernel
@@ -157,7 +158,8 @@ pub struct Config {
     /// at as now. Blocks the OS watches by write-watch and open blocks are looked at as
     /// now.
     pub block_stamps: bool,
-    /// `VCSTORE_SPAN_MEMO` (spans; off by default, read in `vcstore`'s core): what the
+    /// On in the run (`vcstore`'s core, with the bridge's memo), off in `mem` alone and
+    /// its tests unless asked (the oracle suite replays both ways): what the
     /// card was told of a view is remembered across epochs, not only within one: a title
     /// range shown is not shown again until a change of mapping over it
     /// ([`Mem::map_pages`], [`Mem::map_view`], [`Mem::unmap`], [`Mem::allocate`],

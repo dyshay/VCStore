@@ -83,49 +83,18 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
-    let memo = span_memo();
-    if memo.blocks {
-        tracing::info!("mem: steady blocks are not looked at again (VCSTORE_SPAN_MEMO)");
-    }
-    if memo.spans {
-        tracing::info!("mem: views shown and ranges found mapped are kept until their mapping changes (VCSTORE_SPAN_MEMO)");
-    }
     // One memory synchronisation per epoch: the back end tells `mem` of each epoch
     // (`vcs_mem::Config::epoch_sync`, off in `mem` alone, where no caller tells them).
+    // Memory that did not change costs nothing: steady blocks are not looked at again
+    // (`block_stamps`), views shown and ranges found mapped are kept until their mapping
+    // changes (`span_memo`, with the bridge's `MemOver::with_span_memo`).
     vcs_mem::Config {
         check_every,
         compare_uncached: !skip_uncached,
         epoch_sync: true,
-        block_stamps: memo.blocks,
-        span_memo: memo.spans,
+        block_stamps: true,
+        span_memo: true,
         ..vcs_mem::Config::default()
-    }
-}
-
-/// The parts of `VCSTORE_SPAN_MEMO` turned on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SpanMemo {
-    blocks: bool,
-    spans: bool,
-}
-
-/// `VCSTORE_SPAN_MEMO` (off by default; measuring): memory that did not change costs
-/// nothing at a submission. `1` or `all` turns every part on. `blocks`: a steady block
-/// (cold, guarded, no write, fault, landing or class change since its last look) is not
-/// looked at again (`vcs_mem::Config::block_stamps`). `spans`: a view the card was told
-/// of is not told again, and a range the bridge found mapped and not held is not asked
-/// about again, until a change of mapping (or a lock, for held) over it
-/// (`vcs_mem::Config::span_memo`, `MemOver::with_span_memo`).
-fn span_memo() -> SpanMemo {
-    span_memo_of(std::env::var("VCSTORE_SPAN_MEMO").ok().as_deref())
-}
-
-fn span_memo_of(v: Option<&str>) -> SpanMemo {
-    match v.map(str::trim) {
-        Some("1" | "all") => SpanMemo { blocks: true, spans: true },
-        Some("blocks") => SpanMemo { blocks: true, spans: false },
-        Some("spans") => SpanMemo { blocks: false, spans: true },
-        _ => SpanMemo::default(),
     }
 }
 
@@ -320,7 +289,7 @@ impl Gpu {
             vcs_device::heap::set_view_heaps(Some(Arc::clone(d) as Arc<dyn vcs_device::heap::ViewHeaps>));
         }
         let bridge = Arc::new(DescBridge {
-            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true).with_span_memo(span_memo().spans),
+            inner: MemOver::new(mem.handle(), taken).with_epoch_sync(true).with_span_memo(true),
             desc: desc.clone(),
         });
         let mut backend = Backend::new(Arc::clone(&host), bridge, BackendConfig::default());
@@ -1049,23 +1018,6 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
 mod tests {
     use super::*;
     use vcs_gpu_back::d3d12::Readback;
-
-    /// `VCSTORE_SPAN_MEMO`: off unless asked; `1` and `all` turn both parts on, `blocks`
-    /// and `spans` one each.
-    #[test]
-    fn the_span_memo_switch_is_off_unless_asked() {
-        let (both, blocks, spans) = (
-            SpanMemo { blocks: true, spans: true },
-            SpanMemo { blocks: true, spans: false },
-            SpanMemo { blocks: false, spans: true },
-        );
-        assert_eq!(span_memo_of(None), SpanMemo::default());
-        assert_eq!(span_memo_of(Some("0")), SpanMemo::default());
-        assert_eq!(span_memo_of(Some("1")), both);
-        assert_eq!(span_memo_of(Some("all")), both);
-        assert_eq!(span_memo_of(Some(" blocks ")), blocks);
-        assert_eq!(span_memo_of(Some("spans")), spans);
-    }
     use vcs_gpu_back::{Host, HostKind, HostPriority};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 

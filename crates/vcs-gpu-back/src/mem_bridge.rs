@@ -220,8 +220,7 @@ pub struct MemOver<M> {
     epoch_sync: bool,
     /// With `epoch_sync`: what the current epoch found ([`KnownMapped`]).
     known: Mutex<KnownMapped>,
-    /// `VCSTORE_SPAN_MEMO` (spans; `vcs_mem::Config::span_memo`, which the caller sets on
-    /// `mem` too): what was found mapped and not held is kept across epochs and changes of
+    /// On in the run (`vcs_mem::Config::span_memo`, which the caller sets on `mem` too): what was found mapped and not held is kept across epochs and changes of
     /// `mem`'s map generation, and only the ranges `mem` says changed
     /// ([`Mem::changed_since`]) are asked about again.
     span_memo: bool,
@@ -377,7 +376,7 @@ impl<M: Mem + Send + 'static> MemOver<M> {
     }
 
     /// What was found mapped and not held is kept across epochs; only the ranges `mem`
-    /// says changed are asked again (`VCSTORE_SPAN_MEMO`; needs `epoch_sync`, and the
+    /// says changed are asked again (on in the run; needs `epoch_sync`, and the
     /// caller gives `mem` the same setting in `vcs_mem::Config::span_memo`).
     #[must_use]
     pub fn with_span_memo(mut self, on: bool) -> Self {
