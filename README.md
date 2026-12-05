@@ -20,7 +20,8 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
   1,000 dispatches) takes 22.9 ms, down from 59.5 ms.
 - On the heaviest scene so far, about 1 frame a second (0.5 before the
   landing, synchronisation and lock work of 2026-12-04; skipping memory that
-  did not change since, 0.72 to 0.88 before, 0.98 after).
+  did not change since, 0.72 to 0.88 before, 0.98 after; reading title memory
+  with no system call, 0.88 to 0.91 before, 0.95 to 1.07 after).
 
 | Part | Crate | What it does |
 |---|---|---|
@@ -29,7 +30,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Device layer | `vcs-device` | The title's device, queues, lists, fences, heaps and resources |
 | Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes and depth bounds; root views in no resource reach the memory `mem` maps; texture copies between formats of one element size, landing in title memory (whole subresources); Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
-| Memory model | `vcs-mem` | Six classes per address range; moves only what each needs; retires hand the lock off, land by 64 KiB piece and wait for no brief lock, one synchronisation per epoch, memory that did not change skipped (+10 to 42 % fps each on the heavy scene) |
+| Memory model | `vcs-mem` | Six classes per address range; moves only what each needs; retires hand the lock off, land by 64 KiB piece and wait for no brief lock, one synchronisation per epoch, memory that did not change skipped, reads with no system call (+8 to 42 % fps each on the heavy scene) |
 | Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps; a check asks `mem` once (+5.6 % fps) |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
 | Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats and a translator-versioned host-pipeline cache |

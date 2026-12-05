@@ -428,9 +428,11 @@ fn read_title(read: &dyn Fn(u64, &mut [u8]) -> bool, address: u64, n: usize, poo
     }
 }
 
-/// Title memory as the fills read it: the process's own pages, read with the OS's copy.
-/// This path goes around `mem`: a page `mem` left no-access (bytes left on the card) fails
-/// the read too, and the copy is tried again later.
+/// Title memory as the fills read it: the process's own pages, through the title's side
+/// (`vcs_mem::win::ProcessTitle`: plain loads that fail instead of faulting, the OS's copy
+/// where one faults). This path goes around `mem`'s lock; a page `mem` left no-access
+/// (bytes left on the card) is opened for the read and closed again, as for `mem`'s own
+/// reads.
 fn title_read(at: u64, out: &mut [u8]) -> bool {
     let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
     vcs_mem::win::ProcessTitle.read(at, none, out).is_ok()

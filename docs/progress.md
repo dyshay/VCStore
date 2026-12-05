@@ -461,6 +461,31 @@ with both parts on and off and must copy and land the same bytes; a script cover
 ending inside a block with a CPU write past its end, a longer span reaching blocks never
 looked at, and a card write in flight under a span the next submission reads.
 
+### Reads of title memory with no system call (2026-12-05)
+
+A census of who reads title memory and how (the 5-second line `reads of title memory`)
+found every read made with the OS's copy, one system call each. Per 5 s, in three
+windows of one run: `mem`'s copy-in 9,000 to 15,000 reads (418 to 904 MiB, 57 to 122 ms),
+the rest of the submitting thread 45,000 to 80,000 (1.1 to 2.1 GiB, 162 to 284 ms), and
+the fills' checker 454,000 to 692,000 (32 to 40 GiB, 3.4 to 3.7 s). Reads are now made
+with the plain copy landings already use, which fails instead of faulting; a page under
+a no-access guard of `mem`'s is still opened for the OS's copy and never touched by a
+plain load, and a page where a load faults is read by the OS's copy as before. Two pairs
+of 300 s runs on the RTX 4090, same scene (a switch while measured; now the only path):
+
+| Pair | fps (before / after) |
+|---|---|
+| 1 | 0.882 / 0.951 (+8 %) |
+| 2 | 0.911 / 1.070 (+17 %) |
+
+The OS's copy's time per 5 s went from 77 to 1 ms in copy-in, from 247 to 17 ms in the
+rest of the submitting thread, and from 3,498 to 291 ms in the fills' checker. No crash
+or device loss. A run with `VCSTORE_MEM_CHECK_EVERY=20` found fewer differences than the
+same check before (3 retires, 39 KB on the title's side and 53 bytes on the card's,
+against 7 retires, 0.76 MB and 649 bytes). The same census found 123 to 168 MiB per 5 s
+of 64 KiB blocks copied whole at a use with no look at what was written, of which 5 to
+91 MiB held the same bytes as their last copy: under half, so guarding them is not done.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

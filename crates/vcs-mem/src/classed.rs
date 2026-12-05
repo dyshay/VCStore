@@ -64,6 +64,7 @@ use crate::replay::Harness;
 use crate::shared::holds::Split;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
+use crate::copy_in_count::{InCopyIn, Unasked, hash_part};
 use crate::sync_count::{BlockLook, SubmitKind};
 use crate::unchanged_count::{Change, LookReason, SpanSeen, SpanUse};
 
@@ -840,6 +841,10 @@ pub struct MechStats {
     pub spans_seen: [[u64; SpanSeen::COUNT]; SpanUse::COUNT],
     /// Steady blocks not looked at again ([`Config::block_stamps`]).
     pub blocks_skipped_steady: u64,
+    /// Blocks made stale at a use unasked, by [`Unasked`]: made stale, compared with what
+    /// was staged from them at their last such use, and of those the same
+    /// ([`crate::copy_in_count`]).
+    pub unasked: [[u64; 3]; Unasked::COUNT],
 }
 
 impl MechStats {
@@ -934,6 +939,11 @@ pub struct ClassMem<T, C, O> {
     steps: LandSteps,
     /// A landing that stopped with parts left ([`Landing`]).
     landing: Option<Landing>,
+    /// For the census of copies ([`crate::copy_in_count`], log only): the blocks the
+    /// submission under way made stale unasked, and why; and per block, a hash of what
+    /// was staged from it at its last such use.
+    unasked_now: Vec<(Key, Unasked)>,
+    unasked_last: HashMap<Key, u64>,
     /// Tests only: arm without asking once more (to show the replay catches it).
     #[cfg(test)]
     skip_once_more: bool,
@@ -1065,6 +1075,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
+            unasked_now: Vec::new(),
+            unasked_last: HashMap::new(),
             #[cfg(test)]
             skip_once_more: false,
             #[cfg(test)]
@@ -1895,6 +1907,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         match kind {
             Kind::Copied => {
                 count_stage(3, PAGE_64K);
+                let why = if self.ranges.book().records(block_phys(key)).is_empty() {
+                    Unasked::CopiedNoClass
+                } else {
+                    Unasked::CopiedByClass
+                };
+                self.unasked_now.push((key, why));
                 self.stale(block_phys(key));
                 self.block(key).phase = Phase::Open;
                 look = BlockLook::StaleUnread;
@@ -1907,6 +1925,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 }
                 if !b.watch {
                     count_stage(4, PAGE_64K);
+                    let why = match key.0 {
+                        Backing::Private(_) => Unasked::HotUnwatchedPrivate,
+                        Backing::Pages | Backing::Section(_) => Unasked::HotUnwatchedShared,
+                    };
+                    self.unasked_now.push((key, why));
                     self.stale(block_phys(key));
                     look = BlockLook::StaleUnread;
                 } else if now.0 - b.last_write.0 >= quiet {
@@ -1929,6 +1952,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     // No write-watch: guard it from now on; what was written while it was
                     // open is not known, so all of it is stale.
                     count_stage(4, PAGE_64K);
+                    self.unasked_now.push((key, Unasked::ColdFirstGuard));
                     self.stale(block_phys(key));
                     self.block(key).phase = Phase::Guarded;
                     look = BlockLook::StaleUnread;
@@ -2129,6 +2153,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let keys: Vec<Key> = keys_of(phys).collect();
         for key in keys {
             self.blocks.remove(&key);
+            self.unasked_last.remove(&key);
         }
         self.stale(phys);
     }
@@ -2145,6 +2170,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.kept_by.remove(&backing);
         self.on_card.remove(&backing);
         self.blocks.retain(|k, _| k.0 != backing);
+        self.unasked_last.retain(|k, _| k.0 != backing);
         self.watched.remove(&backing);
         self.mapped_at.remove(&backing);
     }
@@ -2154,6 +2180,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Copies the parts of `phys` (reached at `va`) that are neither fresh nor covered by
     /// a GPU write in flight.
     fn copy_in(&mut self, va: Addr, phys: PhysSpan, staging: &mut Staging) -> Result<(), MemError> {
+        let _reads = InCopyIn::enter();
         // What not to copy: in flight, kept on the card, fresh. Its gaps by one sorted
         // sweep (`uncovered`), not a map built piece by piece: the pieces are thousands
         // for a range a whole heap's works read.
@@ -2274,6 +2301,55 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         Ok(())
+    }
+
+    /// For the census of copies ([`crate::copy_in_count`], log only): each block this
+    /// submission made stale unasked is compared with what was staged from it at its last
+    /// such use, by a hash of the bytes staged from it (summed over its parts). A block
+    /// with nothing staged (all of it in flight or left on the card) is not compared, and
+    /// keeps its last hash.
+    fn compare_unasked(&mut self, staging: &Staging) {
+        if self.unasked_now.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let mut sums: HashMap<Key, (Unasked, u64, bool)> =
+            self.unasked_now.drain(..).map(|(key, why)| (key, (why, 0, false))).collect();
+        for (to, bytes) in staging.slices() {
+            // A staging with no bytes (the sides keep versions) has nothing to compare.
+            if bytes.len() as u64 != to.span.len() {
+                continue;
+            }
+            for key in keys_of(to) {
+                let Some((_, sum, any)) = sums.get_mut(&key) else {
+                    continue;
+                };
+                let Some(part) = block_phys(key).span.intersect(to.span) else {
+                    continue;
+                };
+                let from = (part.start - to.span.start) as usize;
+                *sum = sum.wrapping_add(hash_part(part.start, &bytes[from..from + part.len() as usize]));
+                *any = true;
+            }
+        }
+        let mut by = [[0u64; 3]; Unasked::COUNT];
+        for (key, (why, sum, any)) in sums {
+            let row = &mut by[why as usize];
+            row[0] += 1;
+            if !any {
+                continue;
+            }
+            if let Some(last) = self.unasked_last.insert(key, sum) {
+                row[1] += 1;
+                row[2] += u64::from(last == sum);
+            }
+        }
+        for (total, counts) in self.stats.unasked.iter_mut().zip(by) {
+            for (t, n) in total.iter_mut().zip(counts) {
+                *t += n;
+            }
+        }
+        crate::copy_in_count::unasked(&by, started.elapsed());
     }
 
     /// Lands `phys` as submission `fence` left it.
@@ -3970,6 +4046,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.mark_class_changes();
         }
         let mut skipped = 0;
+        self.unasked_now.clear();
         for key in keys {
             if stamps && self.blocks.get(&key).is_some_and(Self::steady) {
                 skipped += 1;
@@ -4005,6 +4082,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.check_against_card(sub.fence, &wanted, &staging);
         }
         Split::SubmitCopyIn.lap(&mut lap);
+        // Log only, and left out of the parts' times.
+        self.compare_unasked(&staging);
+        lap = Instant::now();
         if staging.is_empty() {
             self.buffers.give(staging.into_bytes());
         } else {
@@ -5913,6 +5993,80 @@ mod tests {
         let d = minus(looks(&m), before);
         assert_eq!(d[LookReason::LandedIn as usize] + d[LookReason::PhaseDue as usize], 2, "{d:?}");
         assert!(m.blocks.values().all(|b| b.since == 0), "a look clears it");
+    }
+
+    /// The census of copies ([`crate::copy_in_count`]): a block made stale unasked and
+    /// staged again with the same bytes is found the same, whatever order its parts were
+    /// staged in; with a byte changed, or cut otherwise, it is not (the count of "same" is
+    /// a floor); a block with nothing staged is counted but not compared.
+    #[test]
+    fn blocks_made_stale_unasked_are_compared_with_their_last_copy() {
+        let mut m = FakeClassMem::fake(Config::default());
+        let key: Key = (Backing::Section(1), 0x10);
+        let other: Key = (Backing::Private(2), 3);
+        let block = block_phys(key).span;
+        let half = P / 2;
+        let first_half = PhysSpan::new(key.0, s(block.start, block.start + half));
+        let second_half = PhysSpan::new(key.0, s(block.start + half, block.end));
+        let mut bytes: Vec<u8> = (0..P).map(|at| (at * 7 + at / 251) as u8).collect();
+        // 0: the halves in order; 1: the second half first; 2: whole.
+        let stage = |bytes: &[u8], cut: u8| {
+            let mut staging = Staging::new(Fence(1));
+            match cut {
+                0 => {
+                    staging.push(first_half, &bytes[..half as usize]);
+                    staging.push(second_half, &bytes[half as usize..]);
+                }
+                1 => {
+                    staging.push(second_half, &bytes[half as usize..]);
+                    staging.push(first_half, &bytes[..half as usize]);
+                }
+                _ => staging.push(PhysSpan::new(key.0, block), bytes),
+            }
+            staging
+        };
+        let use_once = |m: &mut FakeClassMem, bytes: &[u8], cut: u8| {
+            m.unasked_now = vec![(key, Unasked::HotUnwatchedShared), (other, Unasked::CopiedNoClass)];
+            m.compare_unasked(&stage(bytes, cut));
+            assert!(m.unasked_now.is_empty());
+            let counts = m.stats().unasked;
+            (counts[Unasked::HotUnwatchedShared as usize], counts[Unasked::CopiedNoClass as usize])
+        };
+        assert_eq!(use_once(&mut m, &bytes, 0), ([1, 0, 0], [1, 0, 0]), "nothing to compare with yet");
+        assert_eq!(use_once(&mut m, &bytes, 1), ([2, 1, 1], [2, 0, 0]), "the same, its parts staged in another order");
+        bytes[0x1234] ^= 1;
+        assert_eq!(use_once(&mut m, &bytes, 1), ([3, 2, 1], [3, 0, 0]), "a byte changed");
+        assert_eq!(use_once(&mut m, &bytes, 1), ([4, 3, 2], [4, 0, 0]));
+        assert_eq!(use_once(&mut m, &bytes, 2), ([5, 4, 2], [5, 0, 0]), "cut otherwise: counted changed");
+        // Forgotten memory forgets its hashes.
+        m.forget_blocks(PhysSpan::new(key.0, block));
+        assert_eq!(use_once(&mut m, &bytes, 2), ([6, 4, 2], [6, 0, 0]), "nothing to compare with after a forget");
+    }
+
+    /// Every look that makes a block stale unasked is counted once, with its reason (here a
+    /// section with no write-watch, used in three epochs).
+    #[test]
+    fn each_block_made_stale_unasked_is_counted_once_by_why() {
+        let mut m = FakeClassMem::fake(Config::quiet(1));
+        m.os_mut().can_watch = false;
+        let block = s(0x10 * P, 0x11 * P);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.cpu_write(block, 100).unwrap();
+        for fence in 1..=3 {
+            m.epoch();
+            m.submit(&Submission { fence: Fence(fence), reads: vec![block], ..Submission::default() }).unwrap();
+            m.retire(Fence(fence)).unwrap();
+        }
+        let st = m.stats();
+        let counted: u64 = st.unasked.iter().map(|u| u[0]).sum();
+        // A block's first look is counted "first look" whatever it found.
+        let unwatched = st.looks_by_reason[LookReason::Unwatched as usize];
+        let first = st.looks_by_reason[LookReason::First as usize];
+        assert!(unwatched <= counted && counted <= unwatched + first, "{st:?}");
+        assert!(counted > 0, "{st:?}");
+        assert_eq!(st.unasked[Unasked::HotUnwatchedPrivate as usize], [0; 3], "no private memory here");
     }
 
     /// Spans resolved and views shown are counted first time, unchanged, then changed

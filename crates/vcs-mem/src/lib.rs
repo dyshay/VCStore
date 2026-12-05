@@ -105,6 +105,7 @@ pub mod census;
 pub mod class;
 pub mod classed;
 pub mod copy;
+pub mod copy_in_count;
 pub mod guard;
 pub mod iface;
 pub mod landing;
