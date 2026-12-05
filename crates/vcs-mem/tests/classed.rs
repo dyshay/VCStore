@@ -140,9 +140,10 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
     let (a, b) = (test.stats(), test_m.stats());
     assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out), "copied and landed");
     assert_eq!(classes(&test), classes(&test_m), "classes");
-    // With steady blocks skipped (`Config::block_stamps`): the oracle agrees, and the same
-    // bytes are copied and landed, the same classes made.
-    let (_, test_s, _) = replay_once(script, Config { block_stamps: true, ..cfg }, watch, false);
+    // With `VCSTORE_SPAN_MEMO`'s parts on (`Config::block_stamps`, `Config::span_memo`):
+    // the oracle agrees, and the same bytes are copied and landed, the same classes made.
+    let memo = Config { block_stamps: true, span_memo: true, ..cfg };
+    let (_, test_s, _) = replay_once(script, memo, watch, false);
     let c = test_s.stats();
     assert_eq!((a.bytes_in, a.bytes_out), (c.bytes_in, c.bytes_out), "copied and landed, steady blocks skipped");
     assert_eq!(classes(&test), classes(&test_s), "classes, steady blocks skipped");

@@ -223,6 +223,14 @@ pub trait CardMemory {
     fn shown(&mut self, views: &[(Span, PhysSpan)]) {
         let _ = views;
     }
+    /// The title address ranges whose mapping on the card changed, or that could not be
+    /// shown, since the last call (a card that mirrors the title's addresses: one tile
+    /// showing other memory now, or none); `None`: too many to name, take them all as
+    /// changed. A `mem` that remembers what it showed ([`crate::Config::span_memo`]) shows
+    /// them again. By default none.
+    fn take_displaced(&mut self) -> Option<Vec<Span>> {
+        Some(Vec::new())
+    }
     /// These physical bytes are gone (a section closed, private memory freed, physical
     /// pages given back): the card may drop its copy of them. A span reaching
     /// `u64::MAX` names the whole backing.
@@ -321,6 +329,9 @@ pub trait CardMemory {
 impl<C: CardMemory + ?Sized> CardMemory for Box<C> {
     fn shown(&mut self, views: &[(Span, PhysSpan)]) {
         (**self).shown(views);
+    }
+    fn take_displaced(&mut self) -> Option<Vec<Span>> {
+        (**self).take_displaced()
     }
     fn forget(&mut self, phys: PhysSpan) {
         (**self).forget(phys);
@@ -730,6 +741,11 @@ pub struct FakeCard {
     passed: Fence,
     /// Bytes uploaded since the start.
     pub uploaded: u64,
+    /// For tests: what [`CardMemory::take_displaced`] gives next (`displaced_lost`: `None`).
+    pub displaced: Vec<Span>,
+    pub displaced_lost: bool,
+    /// Views [`CardMemory::shown`] was given since the start.
+    pub views_shown: u64,
 }
 
 impl FakeCard {
@@ -753,6 +769,15 @@ impl FakeCard {
 }
 
 impl CardMemory for FakeCard {
+    fn shown(&mut self, views: &[(Span, PhysSpan)]) {
+        self.views_shown += views.len() as u64;
+    }
+
+    fn take_displaced(&mut self) -> Option<Vec<Span>> {
+        let spans = std::mem::take(&mut self.displaced);
+        (!std::mem::take(&mut self.displaced_lost)).then_some(spans)
+    }
+
     fn upload(&mut self, to: PhysSpan, bytes: &[u8]) -> Result<(), MemError> {
         self.pages.write(to, bytes);
         self.uploaded += bytes.len() as u64;

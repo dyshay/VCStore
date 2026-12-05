@@ -1124,6 +1124,9 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn spans_seen(&self, spans: &[Span]) -> Option<[u64; crate::unchanged_count::SpanSeen::COUNT]> {
         self.inner.spans_seen(spans)
     }
+    fn changed_since(&self, seq: u64) -> Option<crate::iface::ChangedSince> {
+        self.inner.changed_since(seq)
+    }
 }
 
 #[cfg(test)]

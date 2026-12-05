@@ -308,6 +308,25 @@ struct State {
     said_misaligned: bool,
     said_full: bool,
     said_unlanded: bool,
+    /// Address tiles that stopped showing what they showed, or could not be shown, since
+    /// the last [`CardMemory::take_displaced`]; `displaced_lost`: more than
+    /// [`DISPLACED_MOST`] were, and which is no longer known.
+    displaced: Vec<u64>,
+    displaced_lost: bool,
+}
+
+/// Address tiles [`State::displaced`] keeps before it gives up naming them.
+const DISPLACED_MOST: usize = 1 << 16;
+
+impl State {
+    /// Address tile `va` no longer shows what it showed (or could not be shown).
+    fn displace(&mut self, va: u64) {
+        if self.displaced.len() >= DISPLACED_MOST {
+            self.displaced.clear();
+            self.displaced_lost = true;
+        }
+        self.displaced.push(va);
+    }
 }
 
 /// What the card side counted.
@@ -671,8 +690,12 @@ impl CardShared {
         if st.va.get(&va) == Some(&key) {
             return;
         }
-        let Some(id) = self.tile_of(st, key) else { return };
+        let Some(id) = self.tile_of(st, key) else {
+            st.displace(va);
+            return;
+        };
         if let Some(old) = st.va.insert(va, key) {
+            st.displace(va);
             self.remapped.fetch_add(1, Ordering::Relaxed);
             if let Some(t) = st.tiles.get_mut(&old) {
                 t.vas.remove(&va);
@@ -693,6 +716,7 @@ impl CardShared {
             if st.va.get(&va) == Some(&key) {
                 st.va.remove(&va);
                 st.pending.insert(va, None);
+                st.displace(va);
             }
         }
         st.quarantine.push(t.id);
@@ -1784,6 +1808,15 @@ impl CardMemory for D3d12Card {
                 }
             }
         }
+    }
+
+    fn take_displaced(&mut self) -> Option<Vec<Span>> {
+        let mut st = lock(&self.0.state);
+        let tiles = std::mem::take(&mut st.displaced);
+        if std::mem::take(&mut st.displaced_lost) {
+            return None;
+        }
+        Some(tiles.into_iter().map(|t| Span::new(t * TILE, (t + 1) * TILE)).collect())
     }
 
     fn forget(&mut self, phys: PhysSpan) {

@@ -55,7 +55,8 @@ use crate::card::{
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
 use crate::iface::{
-    Attrs, CpuCaching, Fence, GpuAccess, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission, Watcher,
+    Attrs, ChangedSince, CpuCaching, Fence, GpuAccess, KernelWrite, LockId, Mem, MemError, Protection, SectionId,
+    Submission, Watcher,
 };
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
@@ -156,6 +157,17 @@ pub struct Config {
     /// at as now. Blocks the OS watches by write-watch and open blocks are looked at as
     /// now.
     pub block_stamps: bool,
+    /// `VCSTORE_SPAN_MEMO` (spans; off by default, read in `vcstore`'s core): what the
+    /// card was told of a view is remembered across epochs, not only within one: a title
+    /// range shown is not shown again until a change of mapping over it
+    /// ([`Mem::map_pages`], [`Mem::map_view`], [`Mem::unmap`], [`Mem::allocate`],
+    /// [`Mem::free`], [`Mem::release`]) or the card says its tile shows other memory now
+    /// ([`CardMemory::take_displaced`]). And `mem` keeps a log of the title ranges whose
+    /// answers to [`Mem::maps`] and [`Mem::held`] may have changed (a change of mapping,
+    /// or a lock: every view of the memory it locks), for the bridge to forget only those
+    /// ([`Mem::changed_since`]); a lock let go and a change of protection or attributes
+    /// change neither answer, so they are not in it.
+    pub span_memo: bool,
 }
 
 impl Config {
@@ -171,6 +183,7 @@ impl Config {
         epoch_sync: false,
         land_by_runs: false,
         block_stamps: false,
+        span_memo: false,
     };
 
     /// [`Config::DEFAULT`] landing by runs ([`Config::land_by_runs`]), for tests.
@@ -246,6 +259,13 @@ const SINCE_FAULTED: u8 = 1;
 const SINCE_LANDED: u8 = 2;
 /// [`Block::since`]: the class of some of its bytes changed ([`Config::block_stamps`]).
 const SINCE_CLASS: u8 = 4;
+/// [`Config::span_memo`]: the changes the log keeps for [`Mem::changed_since`]; a caller
+/// further behind forgets all it knew.
+#[cfg(not(test))]
+const CHANGES_KEPT: usize = 1 << 16;
+/// Few in tests, to reach the end of the log.
+#[cfg(test)]
+const CHANGES_KEPT: usize = 4;
 
 /// How a block's writes are learnt, from the classes in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -898,6 +918,13 @@ pub struct ClassMem<T, C, O> {
     span_memo: SpanMemo,
     /// [`Config::block_stamps`]: the class transitions already marked on their blocks.
     class_seen: usize,
+    /// [`Config::span_memo`]: title ranges the card was told of, unchanged since.
+    shown_memo: RangeMap<()>,
+    /// [`Config::span_memo`]: the last [`CHANGES_KEPT`] title ranges whose mapped or held
+    /// answers may have changed, numbered, and the number of the last
+    /// ([`Mem::changed_since`]).
+    changes: VecDeque<(u64, Span)>,
+    change_seq: u64,
     /// Changes of mapping, protection, attributes or locks, and memory forgotten
     /// ([`Mem::map_generation`]).
     generation: u64,
@@ -1030,6 +1057,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             epoch_found: EpochFound::default(),
             span_memo: SpanMemo::default(),
             class_seen: 0,
+            shown_memo: RangeMap::new(),
+            changes: VecDeque::new(),
+            change_seq: 0,
             generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
@@ -1345,8 +1375,22 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for s in &mut self.seen {
             s.remove(span);
         }
+        if self.cfg.span_memo {
+            self.shown_memo.remove(span);
+            self.log_change(span);
+        }
         self.span_memo.changed(span);
         self.epoch_undone(cause);
+    }
+
+    /// [`Config::span_memo`]: what [`Mem::maps`] or [`Mem::held`] answers over `span` may
+    /// have changed.
+    fn log_change(&mut self, span: Span) {
+        self.change_seq += 1;
+        if self.changes.len() >= CHANGES_KEPT {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((self.change_seq, span));
     }
 
     /// A mapping, a protection, attributes or a lock changed, or memory was forgotten:
@@ -3592,6 +3636,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         for &p in &phys {
             self.finish_landing_over(p)?;
         }
+        if self.cfg.span_memo {
+            // Held through every view of what it locks, not only `span`.
+            let views: Vec<Span> = phys.iter().flat_map(|&p| self.space.views_of(p)).map(|(va, _)| va).collect();
+            for va in views {
+                self.log_change(va);
+            }
+        }
         self.next_lock += 1;
         self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
         self.span_memo.changed(span);
@@ -3698,6 +3749,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn map_generation(&self) -> Option<u64> {
         Some(self.generation)
+    }
+
+    fn changed_since(&self, seq: u64) -> Option<ChangedSince> {
+        if !self.cfg.span_memo {
+            return None;
+        }
+        // Whole when no change after `seq` was dropped from the log.
+        let oldest = self.changes.front().map_or(self.change_seq + 1, |c| c.0);
+        let whole = seq >= self.change_seq || seq + 1 >= oldest;
+        Some(ChangedSince {
+            now: self.change_seq,
+            spans: whole.then(|| self.changes.iter().filter(|c| c.0 > seq).map(|c| c.1).collect()),
+        })
     }
 
     fn spans_seen(&self, spans: &[Span]) -> Option<[u64; SpanSeen::COUNT]> {
@@ -3809,6 +3873,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
         Split::SubmitResolve.lap(&mut lap);
+        let memo = self.cfg.span_memo;
         // The census of unchanged spans (log only), outside the parts timed.
         let mut by = [0; SpanSeen::COUNT];
         let label_spans = sub.labels.iter().map(|l| Span::new(l.at, l.at + u64::from(l.bytes)));
@@ -3817,7 +3882,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         self.count_spans(SpanUse::Resolved, by);
         lap = Instant::now();
-        if self.cfg.epoch_sync {
+        if memo {
+            // The card is told of a view once, until its mapping changes or the card's tile
+            // shows other memory.
+            views.retain(|&(va, _)| !va.is_empty() && !self.shown_memo.covers(va));
+            if !views.is_empty() {
+                self.card.shown(&views);
+                for &(va, _) in &views {
+                    self.shown_memo.insert(va, ());
+                }
+            }
+            self.forget_displaced();
+        } else if self.cfg.epoch_sync {
             // The card is told of a view once per epoch.
             views.retain(|&(va, _)| !va.is_empty() && !self.epoch_found.shown.covers(va));
             if !views.is_empty() {
@@ -4046,6 +4122,19 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         Split::SubmitRest.lap(&mut lap);
         Ok(())
+    }
+
+    /// [`Config::span_memo`]: what the card says no longer shows what it was told
+    /// (displaced by another view, unmapped, or not shown for want of card memory) is
+    /// told again at its next use.
+    fn forget_displaced(&mut self) {
+        if let Some(spans) = self.card.take_displaced() {
+            for s in spans {
+                self.shown_memo.remove(s);
+            }
+        } else {
+            self.shown_memo = RangeMap::new();
+        }
     }
 
     /// Spans counted for `work` ([`crate::unchanged_count`]).
@@ -5850,5 +5939,80 @@ mod tests {
         staged_by(&mut m, 4, all);
         assert_eq!(resolved(&m), [1, 2, 1]);
         assert_eq!(shown(&m), [1, 2, 1], "shown apart from resolved");
+    }
+
+    /// [`Config::span_memo`] in `mem`: a view the card was told of is not told again in
+    /// later epochs, until its mapping changes or the card says its tile shows other
+    /// memory; off, each epoch tells it again.
+    #[test]
+    fn with_the_span_memo_a_view_is_shown_until_it_changes() {
+        let va = s(0x40 * P, 0x41 * P);
+        let setup = |span_memo: bool| {
+            let mut m = FakeClassMem::fake(Config { epoch_sync: true, span_memo, ..Config::default() });
+            m.reserve(va).unwrap();
+            m.section_created(1, P).unwrap();
+            m.map_view(va, 1, 0, Protection::READ_WRITE).unwrap();
+            m
+        };
+        let mut fence = 0;
+        let mut epoch_use = |m: &mut FakeClassMem| {
+            fence += 1;
+            m.epoch();
+            staged_by(m, fence, va);
+            m.card().views_shown
+        };
+        let mut on = setup(true);
+        assert_eq!(epoch_use(&mut on), 1);
+        assert_eq!(epoch_use(&mut on), 1, "not told again in the next epoch");
+        on.unmap(va).unwrap();
+        on.map_view(va, 1, 0, Protection::READ_WRITE).unwrap();
+        assert_eq!(epoch_use(&mut on), 2, "mapped again: told again");
+        on.protect(va, Protection::READ).unwrap();
+        let lock = on.lock(va).unwrap();
+        on.unlock(lock).unwrap();
+        assert_eq!(epoch_use(&mut on), 2, "a protection or a lock does not change what is shown");
+        on.card_mut().displaced.push(va);
+        assert_eq!(epoch_use(&mut on), 2, "the card says so after this use");
+        assert_eq!(epoch_use(&mut on), 3, "displaced on the card: told again");
+        on.card_mut().displaced_lost = true;
+        assert_eq!(epoch_use(&mut on), 3);
+        assert_eq!(epoch_use(&mut on), 4, "too many displaced: all told again");
+
+        let mut off = setup(false);
+        assert_eq!(epoch_use(&mut off), 1);
+        assert_eq!(epoch_use(&mut off), 2, "off: each epoch tells it again");
+    }
+
+    /// [`Mem::changed_since`]: the ranges whose mapped or held answers may have changed,
+    /// every view of what a lock holds among them; a lock let go and a protection are not;
+    /// a caller further behind than the log is told to forget all; off, no log.
+    #[test]
+    fn the_change_log_names_what_maps_and_held_may_answer_differently() {
+        let (a, b) = (s(0x40 * P, 0x41 * P), s(0x80 * P, 0x81 * P));
+        let mut m = FakeClassMem::fake(Config { span_memo: true, ..Config::default() });
+        for v in [a, b] {
+            m.reserve(v).unwrap();
+        }
+        m.map_pages(a.start, &[7], Protection::READ_WRITE).unwrap();
+        m.map_pages(b.start, &[7], Protection::READ).unwrap();
+        let start = m.changed_since(0).unwrap();
+        assert_eq!(start.spans, Some(vec![a, b]), "both mappings");
+        let lock = m.lock(s(a.start, a.start + 0x100)).unwrap();
+        let after_lock = m.changed_since(start.now).unwrap();
+        let spans = after_lock.spans.unwrap();
+        assert!(spans.iter().any(|x| x.overlaps(a)) && spans.iter().any(|x| x.overlaps(b)), "every view of the locked page: {spans:?}");
+        m.unlock(lock).unwrap();
+        m.protect(a, Protection::READ).unwrap();
+        assert_eq!(m.changed_since(after_lock.now).unwrap(), ChangedSince { now: after_lock.now, spans: Some(Vec::new()) });
+        for _ in 0..CHANGES_KEPT {
+            m.unmap(b).unwrap();
+            m.map_pages(b.start, &[7], Protection::READ).unwrap();
+        }
+        assert_eq!(m.changed_since(after_lock.now).unwrap().spans, None, "further behind than the log");
+        let now = m.changed_since(0).unwrap().now;
+        assert_eq!(m.changed_since(now).unwrap().spans, Some(Vec::new()));
+
+        let off = FakeClassMem::fake(Config::default());
+        assert_eq!(off.changed_since(0), None);
     }
 }
