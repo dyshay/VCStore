@@ -498,6 +498,13 @@ impl<M: Mem + Send + 'static> MemOver<M> {
                 });
             }
             Split::BridgeMappedOnly.add(asked.elapsed());
+            vcs_mem::unchanged_count::set_apart(apart.iter().map(|a| a.len() as u64).sum());
+        }
+        // The census of unchanged spans (log only): of the spans asked about below, those
+        // `mem` resolved before with no change over them since.
+        let asking: Vec<Span> = [&sub.reads, &sub.writes, &unnamed].into_iter().flatten().copied().collect();
+        if let Some(by) = mem.spans_seen(&asking) {
+            vcs_mem::unchanged_count::spans(vcs_mem::unchanged_count::SpanUse::Cut, by);
         }
         // What `mem` does not map (a view the encoder could not size, at an address nothing
         // is placed at) is left out first, all of it at once.

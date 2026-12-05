@@ -480,6 +480,13 @@ pub trait Mem {
     fn map_generation(&self) -> Option<u64> {
         None
     }
+    /// For the log only ([`crate::unchanged_count`]): of `spans`, how many this `mem`
+    /// resolved before with no change of mapping, protection, attributes or lock over them
+    /// since, how many it saw before a change (or in part), and how many never, by
+    /// [`crate::unchanged_count::SpanSeen`]. `None`: it keeps no such memo.
+    fn spans_seen(&self, _spans: &[Span]) -> Option<[u64; crate::unchanged_count::SpanSeen::COUNT]> {
+        None
+    }
     /// The CPU is about to read `span`: wait for and land every GPU write in flight over
     /// it (each writer on its own, not every submission before it).
     fn settle(&mut self, span: Span) -> Result<(), MemError>;

@@ -541,6 +541,10 @@ impl FrameThread {
                         // Memory synchronisations by kind (with work, labels alone), their
                         // time, and the 64 KiB blocks they looked at.
                         tracing::info!("{}", vcs_mem::sync_count::take().line(true));
+                        // The same work by why it was needed: blocks looked at by reason,
+                        // spans resolved, shown and cut by whether they changed since,
+                        // and the changes of mapping that drop the memos.
+                        tracing::info!("{}", vcs_mem::unchanged_count::take().line());
                         // Per host queue: from a submission's fence seen passed to its
                         // labels and fence given to the title, and the passed submissions
                         // waiting when each retire began.

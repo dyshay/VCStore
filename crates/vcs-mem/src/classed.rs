@@ -64,6 +64,7 @@ use crate::shared::holds::Split;
 use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 use crate::sync_count::{BlockLook, SubmitKind};
+use crate::unchanged_count::{Change, LookReason, SpanSeen, SpanUse};
 
 /// Bytes of a page of the host's protections (a guard covers whole pages).
 const OS_PAGE_BYTES: u64 = 0x1000;
@@ -223,7 +224,15 @@ pub struct Block {
     pub streak: u32,
     /// A write was seen since the last use.
     written: bool,
+    /// What else happened to it since its last look ([`SINCE_FAULTED`], [`SINCE_LANDED`]),
+    /// for the census of looks ([`crate::unchanged_count`]).
+    since: u8,
 }
+
+/// [`Block::since`]: one of our guards on it faulted.
+const SINCE_FAULTED: u8 = 1;
+/// [`Block::since`]: something landed in it.
+const SINCE_LANDED: u8 = 2;
 
 /// How a block's writes are learnt, from the classes in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -789,6 +798,11 @@ pub struct MechStats {
     pub label_only: u64,
     /// Epochs begun ([`Mem::epoch`]).
     pub epochs: u64,
+    /// Blocks looked at, by [`LookReason`] ([`crate::unchanged_count`]).
+    pub looks_by_reason: [u64; LookReason::COUNT],
+    /// Spans by [`SpanUse`] (resolved, shown; the bridge's cut is counted by the bridge),
+    /// then [`SpanSeen`].
+    pub spans_seen: [[u64; SpanSeen::COUNT]; SpanUse::COUNT],
 }
 
 impl MechStats {
@@ -864,6 +878,9 @@ pub struct ClassMem<T, C, O> {
     check_cursor: u64,
     /// What the current epoch found ([`Config::epoch_sync`]).
     epoch_found: EpochFound,
+    /// Title ranges resolved and shown, for the census of unchanged spans
+    /// ([`crate::unchanged_count`]).
+    span_memo: SpanMemo,
     /// Changes of mapping, protection, attributes or locks, and memory forgotten
     /// ([`Mem::map_generation`]).
     generation: u64,
@@ -898,6 +915,50 @@ impl Piece for Via {
 struct EpochFound {
     shown: RangeMap<()>,
     synced: HashMap<Backing, RangeMap<()>>,
+}
+
+/// For the census of unchanged spans ([`crate::unchanged_count`], log only): title ranges
+/// resolved and shown with no change of mapping, protection, attributes or lock over them
+/// since, and every range ever resolved.
+#[derive(Debug, Default)]
+struct SpanMemo {
+    resolved: RangeMap<()>,
+    shown: RangeMap<()>,
+    ever: RangeMap<()>,
+}
+
+impl SpanMemo {
+    /// Whether `span` was in `memo` whole (unchanged), seen in part or before a change, or
+    /// never.
+    fn seen(memo: &RangeMap<()>, ever: &RangeMap<()>, span: Span) -> SpanSeen {
+        if memo.covers(span) {
+            SpanSeen::Unchanged
+        } else if ever.overlaps(span) {
+            SpanSeen::Changed
+        } else {
+            SpanSeen::First
+        }
+    }
+
+    /// Counts `span` for `work` in `by`, and remembers it.
+    fn note(&mut self, work: SpanUse, span: Span, by: &mut [u64; SpanSeen::COUNT]) {
+        if span.is_empty() {
+            return;
+        }
+        let memo = match work {
+            SpanUse::Shown => &mut self.shown,
+            SpanUse::Resolved | SpanUse::Cut => &mut self.resolved,
+        };
+        by[Self::seen(memo, &self.ever, span) as usize] += 1;
+        memo.insert(span, ());
+        self.ever.insert(span, ());
+    }
+
+    /// A change over `span`: nothing in it stays unchanged.
+    fn changed(&mut self, span: Span) {
+        self.resolved.remove(span);
+        self.shown.remove(span);
+    }
 }
 
 impl EpochFound {
@@ -948,6 +1009,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             check_due: false,
             check_cursor: 0,
             epoch_found: EpochFound::default(),
+            span_memo: SpanMemo::default(),
             generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
@@ -1259,17 +1321,20 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
-    fn remapped(&mut self, span: Span) {
+    fn remapped(&mut self, span: Span, cause: Change) {
         for s in &mut self.seen {
             s.remove(span);
         }
-        self.epoch_undone();
+        self.span_memo.changed(span);
+        self.epoch_undone(cause);
     }
 
     /// A mapping, a protection, attributes or a lock changed, or memory was forgotten:
     /// what the epoch found may be wrong now ([`Config::epoch_sync`]), and the bridge's
     /// answers about mapped and held ranges too ([`Mem::map_generation`]).
-    fn epoch_undone(&mut self) {
+    fn epoch_undone(&mut self, cause: Change) {
+        let found = !self.epoch_found.shown.is_empty() || !self.epoch_found.synced.is_empty();
+        crate::unchanged_count::change(cause, found);
         self.epoch_found.clear();
         self.generation += 1;
     }
@@ -1309,6 +1374,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             last_write: now,
             streak: 0,
             written: false,
+            since: 0,
         })
     }
 
@@ -1751,6 +1817,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// Brings what `mem` knows of a block's writes up to date before the card uses it.
     fn sync_block(&mut self, key: Key) {
+        let started = Instant::now();
+        let existed = self.blocks.get(&key).copied();
         let now = self.now();
         let kind = self.kind(key);
         let quiet = self.cfg.quiet_epochs;
@@ -1817,6 +1885,57 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let b = self.block(key);
         b.streak = if b.written { b.streak + 1 } else { 0 };
         b.written = false;
+        let after = *b;
+        b.since = 0;
+        let reason = Self::look_reason(existed, &after, look);
+        self.stats.looks_by_reason[reason as usize] += 1;
+        crate::unchanged_count::look(reason, started.elapsed());
+    }
+
+    /// Why a block sync was needed: the first reason that holds, from the block `before`
+    /// it (`None`: its first look), `after` it, and what it found
+    /// ([`crate::unchanged_count`]).
+    fn look_reason(before: Option<Block>, after: &Block, look: BlockLook) -> LookReason {
+        let Some(before) = before else {
+            return LookReason::First;
+        };
+        if look == BlockLook::StaleUnread {
+            LookReason::Unwatched
+        } else if look == BlockLook::Written || before.written {
+            LookReason::Written
+        } else if before.since & SINCE_FAULTED != 0 {
+            LookReason::Faulted
+        } else if before.since & SINCE_LANDED != 0 {
+            LookReason::LandedIn
+        } else if before.phase != after.phase || before.guard != after.guard || before.streak != after.streak {
+            LookReason::PhaseDue
+        } else {
+            LookReason::Nothing
+        }
+    }
+
+    /// Something landed in `phys` (our own write into title memory): noted on its blocks
+    /// for the census of looks.
+    fn note_landed(&mut self, phys: PhysSpan) {
+        for key in keys_of(phys) {
+            if let Some(b) = self.blocks.get_mut(&key) {
+                b.since |= SINCE_LANDED;
+            }
+        }
+    }
+
+    /// [`note_landed`](Self::note_landed) for sorted runs of one backing, once per block.
+    fn note_landed_runs(&mut self, backing: Backing, runs: &[Span]) {
+        let mut last = None;
+        for r in runs.iter().filter(|r| !r.is_empty()) {
+            let (first, end) = (r.start / PAGE_64K, (r.end - 1) / PAGE_64K);
+            for i in first.max(last.map_or(0, |l: u64| l + 1))..=end {
+                if let Some(b) = self.blocks.get_mut(&(backing, i)) {
+                    b.since |= SINCE_LANDED;
+                }
+            }
+            last = Some(last.map_or(end, |l: u64| l.max(end)));
+        }
     }
 
     /// The fault handler's entry: the title's CPU faulted at `at` (`write`: on a write).
@@ -1846,6 +1965,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             return Ok(false);
         }
         self.stats.faults += 1;
+        self.block(key).since |= SINCE_FAULTED;
         self.ranges.book_mut().note_fault(block_phys(key));
         // Bytes left on the card land in full: every run of them this block touches.
         let runs: Vec<Span> = self.on_card.get(&key.0).map_or_else(Vec::new, |m| {
@@ -1909,7 +2029,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_blocks(&mut self, phys: PhysSpan) {
-        self.epoch_undone();
+        self.epoch_undone(Change::Forget);
         let keys: Vec<Key> = keys_of(phys).collect();
         for key in keys {
             self.blocks.remove(&key);
@@ -1918,7 +2038,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     }
 
     fn forget_backing(&mut self, backing: Backing) {
-        self.epoch_undone();
+        self.epoch_undone(Change::Forget);
         self.ranges
             .forget(PhysSpan::new(backing, Span::new(0, u64::MAX)));
         self.card
@@ -2099,6 +2219,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let landed: u64 = done.pieces().map(|(s, ())| s.len()).sum();
         for (s, ()) in done.pieces() {
             self.make_fresh(PhysSpan::new(phys.backing, s));
+            self.note_landed(PhysSpan::new(phys.backing, s));
         }
         self.stats.bytes_out += landed;
         self.stats.unlandable += phys.span.len() - landed;
@@ -2485,6 +2606,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         count_since(&LAND_WRITE_NS, writing);
+        if !parts.is_empty() {
+            self.note_landed(piece);
+        }
         if first.is_err()
             && let Some(m) = self.fresh.get_mut(&piece.backing)
         {
@@ -2967,6 +3091,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 _ => merged.push(s),
             }
         }
+        self.note_landed_runs(over.backing, &merged);
         let same = if merged.len() > 1 && self.cfg.fresh_by_compare {
             self.same_as_card(fence, over, buf, landed, merged.len())
         } else {
@@ -3154,7 +3279,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// The title's protection changed over `span`.
     fn protection_changed(&mut self, span: Span) {
-        self.epoch_undone();
+        self.span_memo.changed(span);
+        self.epoch_undone(Change::Protect);
         for (va, phys) in self.space.mapped(span) {
             let writable = self.space.views_of(phys).iter().any(|(v, _)| {
                 self.space
@@ -3199,7 +3325,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
-        self.remapped(span);
+        self.remapped(span, Change::Unmap);
         for (va, phys) in self.space.release(span) {
             if matches!(phys.backing, Backing::Private(_)) {
                 self.os.stop_watch(va);
@@ -3233,7 +3359,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             }
             return Err(e);
         }
-        self.remapped(span);
+        self.remapped(span, Change::Map);
         self.mapped(span);
         Ok(())
     }
@@ -3276,7 +3402,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
             }
             return Err(e);
         }
-        self.remapped(span);
+        self.remapped(span, Change::Map);
         self.mapped(span);
         self.mapped_at.insert(Backing::Section(section), self.stats.submissions);
         Ok(())
@@ -3286,7 +3412,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
-        self.remapped(span);
+        self.remapped(span, Change::Unmap);
         for (_, phys) in self.space.unmap(span) {
             if let Backing::Section(id) = phys.backing
                 && self.space.section_bytes(id).is_none()
@@ -3307,7 +3433,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn allocate(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
         let backing = self.space.commit_private(span, Protection::READ_WRITE)?;
-        self.remapped(span);
+        self.remapped(span, Change::Allocate);
         self.attrs.insert(span, attrs);
         // Private memory has one view: the OS can watch it, if it was allocated so.
         if self.os.start_watch(span) {
@@ -3322,7 +3448,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn set_attrs(&mut self, span: Span, attrs: Attrs) -> Result<(), MemError> {
         let pieces = self.space.resolve(span)?;
-        self.epoch_undone();
+        self.span_memo.changed(span);
+        self.epoch_undone(Change::Attributes);
         self.attrs.insert(span, attrs);
         for (_, phys) in pieces {
             self.ranges.observe(phys, Seen::Described(attrs));
@@ -3334,7 +3461,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         let pieces = self.space.mapped(span);
         self.land_unshown(span, &pieces)?;
         self.unguard(&pieces);
-        self.remapped(span);
+        self.remapped(span, Change::Unmap);
         for (va, phys) in self.space.unmap(span) {
             if matches!(phys.backing, Backing::Private(_)) {
                 self.os.stop_watch(va);
@@ -3417,7 +3544,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         }
         self.next_lock += 1;
         self.locks.insert(self.next_lock, (std::time::Instant::now(), phys));
-        self.epoch_undone();
+        self.span_memo.changed(span);
+        self.epoch_undone(Change::Lock);
         Ok(LockId(self.next_lock))
     }
 
@@ -3522,6 +3650,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         Some(self.generation)
     }
 
+    fn spans_seen(&self, spans: &[Span]) -> Option<[u64; SpanSeen::COUNT]> {
+        let mut by = [0; SpanSeen::COUNT];
+        for &span in spans.iter().filter(|s| !s.is_empty()) {
+            by[SpanMemo::seen(&self.span_memo.resolved, &self.span_memo.ever, span) as usize] += 1;
+        }
+        Some(by)
+    }
+
     fn held(&self, span: Span) -> Option<Vec<(Span, std::time::Duration)>> {
         let mut parts = Vec::new();
         if self.locks.is_empty() {
@@ -3623,6 +3759,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             views.push((Span::new(label.at, label.at + phys.span.len()), phys));
         }
         Split::SubmitResolve.lap(&mut lap);
+        // The census of unchanged spans (log only), outside the parts timed.
+        let mut by = [0; SpanSeen::COUNT];
+        let label_spans = sub.labels.iter().map(|l| Span::new(l.at, l.at + u64::from(l.bytes)));
+        for span in sub.reads.iter().chain(&sub.writes).chain(unnamed).copied().chain(label_spans) {
+            self.span_memo.note(SpanUse::Resolved, span, &mut by);
+        }
+        self.count_spans(SpanUse::Resolved, by);
+        lap = Instant::now();
         if self.cfg.epoch_sync {
             // The card is told of a view once per epoch.
             views.retain(|&(va, _)| !va.is_empty() && !self.epoch_found.shown.covers(va));
@@ -3636,6 +3780,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.card.shown(&views);
         }
         Split::SubmitShown.lap(&mut lap);
+        let mut by = [0; SpanSeen::COUNT];
+        for &(va, _) in &views {
+            self.span_memo.note(SpanUse::Shown, va, &mut by);
+        }
+        self.count_spans(SpanUse::Shown, by);
+        lap = Instant::now();
 
         let mut wanted: HashMap<Backing, RangeMap<Via>> = HashMap::new();
         for &(va, phys) in reads.iter().chain(&writes) {
@@ -3833,6 +3983,14 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         Split::SubmitRest.lap(&mut lap);
         Ok(())
+    }
+
+    /// Spans counted for `work` ([`crate::unchanged_count`]).
+    fn count_spans(&mut self, work: SpanUse, by: [u64; SpanSeen::COUNT]) {
+        for (a, n) in self.stats.spans_seen[work as usize].iter_mut().zip(by) {
+            *a += n;
+        }
+        crate::unchanged_count::spans(work, by);
     }
 
     /// [`gpu_writable`], counted.
@@ -5510,5 +5668,122 @@ mod tests {
         let clock = off.ranges().epoch();
         off.submit(&alone).unwrap();
         assert_ne!(off.ranges().epoch(), clock);
+    }
+
+    /// The census of looks ([`crate::unchanged_count`]): looks by reason, each look once.
+    fn looks(m: &FakeClassMem) -> [u64; LookReason::COUNT] {
+        m.stats().looks_by_reason
+    }
+
+    fn minus(a: [u64; LookReason::COUNT], b: [u64; LookReason::COUNT]) -> [u64; LookReason::COUNT] {
+        std::array::from_fn(|i| a[i] - b[i])
+    }
+
+    /// A block looked at again with nothing new is counted as a look a stamp could skip;
+    /// a CPU write between two looks is counted written, in its own block only.
+    #[test]
+    fn looks_are_counted_by_why_they_were_needed() {
+        let (mut m, all) = epoch_mem(true);
+        let one = |r: LookReason| {
+            let mut a = [0; LookReason::COUNT];
+            a[r as usize] = 1;
+            a
+        };
+        let two = |r: LookReason| one(r).map(|n| 2 * n);
+        m.epoch();
+        staged_by(&mut m, 1, all);
+        assert_eq!(looks(&m), two(LookReason::First));
+        // The second look ends the streak of the first's write: a change of state.
+        let before = looks(&m);
+        m.epoch();
+        staged_by(&mut m, 2, all);
+        assert_eq!(minus(looks(&m), before), two(LookReason::PhaseDue));
+        let before = looks(&m);
+        m.epoch();
+        staged_by(&mut m, 3, all);
+        assert_eq!(minus(looks(&m), before), two(LookReason::Nothing), "nothing new: skippable");
+        // A write after the last look is seen at the next one, in its block.
+        m.cpu_write(s(all.start + 0x800, all.start + 0x840), 9).unwrap();
+        let before = looks(&m);
+        m.epoch();
+        assert!(staged_by(&mut m, 4, all) > 0, "the write is staged");
+        let mut want = one(LookReason::Written);
+        want[LookReason::Nothing as usize] = 1;
+        assert_eq!(minus(looks(&m), before), want);
+        assert_eq!(looks(&m).iter().sum::<u64>(), m.stats().block_syncs, "each look once");
+    }
+
+    /// The order of reasons: the first that holds names the look.
+    #[test]
+    fn a_look_takes_the_first_reason_that_holds() {
+        let b = Block {
+            watch: true,
+            phase: Phase::Open,
+            guard: Guard::Open,
+            last_write: Epoch(0),
+            streak: 0,
+            written: false,
+            since: 0,
+        };
+        let why = |before: Option<Block>, after: Block, look| FakeClassMem::look_reason(before, &after, look);
+        assert_eq!(why(None, b, BlockLook::Written), LookReason::First);
+        assert_eq!(why(Some(b), b, BlockLook::StaleUnread), LookReason::Unwatched);
+        assert_eq!(why(Some(b), b, BlockLook::Written), LookReason::Written);
+        assert_eq!(why(Some(Block { written: true, ..b }), b, BlockLook::Clean), LookReason::Written, "a fault or the kernel told");
+        let both = Block { since: SINCE_FAULTED | SINCE_LANDED, ..b };
+        assert_eq!(why(Some(both), b, BlockLook::Clean), LookReason::Faulted);
+        assert_eq!(why(Some(Block { since: SINCE_LANDED, ..b }), b, BlockLook::Clean), LookReason::LandedIn);
+        assert_eq!(why(Some(b), Block { phase: Phase::Cold, ..b }, BlockLook::Clean), LookReason::PhaseDue);
+        assert_eq!(why(Some(b), Block { guard: Guard::ReadOnly, ..b }, BlockLook::Clean), LookReason::PhaseDue);
+        assert_eq!(why(Some(Block { streak: 2, ..b }), b, BlockLook::Clean), LookReason::PhaseDue);
+        assert_eq!(why(Some(b), b, BlockLook::Clean), LookReason::Nothing);
+    }
+
+    /// Landed runs mark each block they touch once, and only blocks `mem` keeps.
+    #[test]
+    fn landed_runs_mark_their_blocks() {
+        let (mut m, all) = epoch_mem(false);
+        staged_by(&mut m, 1, all);
+        let backing = m.space.resolve(all).unwrap()[0].1.backing;
+        let keys: Vec<Key> = m.blocks.keys().copied().filter(|k| k.0 == backing).collect();
+        assert_eq!(keys.len(), 2);
+        let first = keys[0].1 * P;
+        m.note_landed_runs(backing, &[s(first + 8, first + 16), s(first + 32, first + 40), s(first + 100 * P, first + 101 * P)]);
+        assert_eq!(m.blocks[&keys[0]].since, SINCE_LANDED);
+        assert_eq!(m.blocks[&keys[1]].since, 0, "no run in it");
+        m.note_landed_runs(backing, &[s(first + P - 8, first + P + 8)]);
+        assert_eq!(m.blocks[&keys[1]].since, SINCE_LANDED, "a run across two blocks");
+        let before = looks(&m);
+        staged_by(&mut m, 2, all);
+        let d = minus(looks(&m), before);
+        assert_eq!(d[LookReason::LandedIn as usize] + d[LookReason::PhaseDue as usize], 2, "{d:?}");
+        assert!(m.blocks.values().all(|b| b.since == 0), "a look clears it");
+    }
+
+    /// Spans resolved and views shown are counted first time, unchanged, then changed
+    /// after a change over them; the bridge's question remembers nothing.
+    #[test]
+    fn spans_are_counted_by_whether_they_changed() {
+        let (mut m, all) = epoch_mem(false);
+        let resolved = |m: &FakeClassMem| m.stats().spans_seen[SpanUse::Resolved as usize];
+        let shown = |m: &FakeClassMem| m.stats().spans_seen[SpanUse::Shown as usize];
+        assert_eq!(m.spans_seen(&[all]), Some([1, 0, 0]), "never resolved");
+        staged_by(&mut m, 1, all);
+        assert_eq!(resolved(&m), [1, 0, 0]);
+        assert_eq!(shown(&m), [1, 0, 0]);
+        assert_eq!(m.spans_seen(&[all]), Some([0, 0, 1]));
+        assert_eq!(m.spans_seen(&[all]), Some([0, 0, 1]), "asking remembers nothing");
+        staged_by(&mut m, 2, all);
+        assert_eq!(resolved(&m), [1, 0, 1]);
+        assert_eq!(shown(&m), [1, 0, 1]);
+        m.set_attrs(all, Attrs { gpu: GpuAccess::Read, ..Attrs::default() }).unwrap();
+        assert_eq!(m.spans_seen(&[all]), Some([0, 1, 0]), "changed since");
+        staged_by(&mut m, 3, all);
+        assert_eq!(resolved(&m), [1, 1, 1]);
+        assert_eq!(shown(&m), [1, 1, 1]);
+        // A protection change over part of it: changed again.
+        m.protect(s(all.start, all.start + P), Protection::READ_WRITE).unwrap();
+        staged_by(&mut m, 4, all);
+        assert_eq!(resolved(&m), [1, 2, 1]);
     }
 }

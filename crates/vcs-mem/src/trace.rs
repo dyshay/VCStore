@@ -1121,6 +1121,9 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
     fn map_generation(&self) -> Option<u64> {
         self.inner.map_generation()
     }
+    fn spans_seen(&self, spans: &[Span]) -> Option<[u64; crate::unchanged_count::SpanSeen::COUNT]> {
+        self.inner.spans_seen(spans)
+    }
 }
 
 #[cfg(test)]

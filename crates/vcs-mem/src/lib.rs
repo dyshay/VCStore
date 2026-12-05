@@ -119,6 +119,7 @@ pub mod span;
 pub mod sync_count;
 pub mod trace;
 pub mod traced;
+pub mod unchanged_count;
 pub mod versions;
 #[cfg(windows)]
 pub mod win;
