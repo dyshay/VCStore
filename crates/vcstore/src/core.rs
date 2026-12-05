@@ -620,6 +620,10 @@ impl FrameThread {
                                 "copies to the card in the last 5 s: stale parts staged, reads of title memory, bytes read; pieces staged (one copy on the card each) and fresh bytes staged between parts joined in one piece"
                             );
                         }
+                        // Reads of title memory by who made them and how (one system call
+                        // each), and the blocks copied at a use unasked, by why, with how
+                        // many held the same bytes as at their last copy.
+                        tracing::info!("{}", vcs_mem::copy_in_count::take().line());
                         let g = vcs_mem::win::guard_stats::take();
                         // And mem's write-watch questions, with the 64 KiB blocks they
                         // covered (one question per run of blocks where it can).

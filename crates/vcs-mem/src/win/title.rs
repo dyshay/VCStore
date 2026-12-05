@@ -68,8 +68,9 @@ unsafe extern "system" {
 }
 
 /// Reads through the OS's copy; whether all of it was read. A page that is not readable
-/// fails it instead of faulting.
+/// fails it instead of faulting. Counted by reader ([`crate::copy_in_count`]).
 fn os_read(at: Addr, out: &mut [u8]) -> bool {
+    let started = std::time::Instant::now();
     let mut done = 0usize;
     // SAFETY: our own process; the OS checks the range and fails instead of faulting.
     let ok = unsafe {
@@ -81,7 +82,9 @@ fn os_read(at: Addr, out: &mut [u8]) -> bool {
             &raw mut done,
         )
     };
-    ok != 0 && done == out.len()
+    let read = ok != 0 && done == out.len();
+    crate::copy_in_count::os_read(out.len(), started.elapsed(), read);
+    read
 }
 
 /// Writes through the OS's copy; whether all of it was written. A page that is not
@@ -369,7 +372,12 @@ impl TitleMemory for ProcessTitle {
             let to = (page + OS_PAGE).min(end);
             let part = &mut out[(from - at) as usize..(to - at) as usize];
             let len = part.len();
-            let read = if ours(page) { writable(page, Access::Read, || os_read(from, part)) } else { Some(os_read(from, part)) };
+            let read = if ours(page) {
+                crate::copy_in_count::opened_for_read();
+                writable(page, Access::Read, || os_read(from, part))
+            } else {
+                Some(os_read(from, part))
+            };
             if read != Some(true) {
                 return Err(unmapped(from, len));
             }
