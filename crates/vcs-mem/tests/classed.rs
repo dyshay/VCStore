@@ -1468,3 +1468,39 @@ fn steady_blocks_are_skipped_and_a_write_after_the_last_look_is_seen() {
         assert!(m.stats().block_syncs < off.stats().block_syncs, "watch {watch}");
     }
 }
+
+/// `Config::block_stamps`, the edge cases of "nothing new", each against the oracle: (a) a
+/// span ending inside a block, and a CPU write in that block past the span's end; (b) and
+/// (d) a longer span reaching blocks never looked at, written meanwhile (never steady:
+/// a block is skipped only after a look); (c) a card write still in flight under a span
+/// the next submission reads (what is in flight is the copy-in's, which runs as before).
+#[test]
+fn steady_blocks_edge_cases_match_the_oracle() {
+    let tex = s(0x40 * P, 0x44 * P);
+    let attrs = Attrs { gpu: GpuAccess::ReadWrite, ..texture() };
+    let mut sc = Script::default();
+    sc.push(Event::Allocate(tex, attrs)).push(Event::CpuWrite(tex));
+    let part = s(tex.start, tex.start + P + 0x800);
+    let reads = |sc: &mut Script, span: Span| {
+        for _ in 0..10 {
+            sc.use_(&[span], &[]);
+        }
+    };
+    reads(&mut sc, part);
+    // (a)
+    sc.push(Event::CpuWrite(s(part.end + 0x100, part.end + 0x200)));
+    sc.use_(&[part], &[]);
+    sc.use_(&[s(tex.start, tex.start + 2 * P)], &[]);
+    // (b), (d)
+    sc.push(Event::CpuWrite(s(tex.start + 3 * P, tex.start + 3 * P + 0x40)));
+    reads(&mut sc, tex);
+    // (c)
+    sc.submit(&[], &[s(tex.start + 0x1000, tex.start + 0x1100)]);
+    let read = sc.submit(&[tex], &[]);
+    sc.push(Event::Retire(Fence(read)));
+    reads(&mut sc, tex);
+    for watch in [true, false] {
+        let (_, m, _) = run(&sc, Config { block_stamps: true, ..QUIET }, watch);
+        assert!(m.stats().blocks_skipped_steady > 0, "watch {watch}: {:?}", m.stats());
+    }
+}

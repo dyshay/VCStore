@@ -267,6 +267,7 @@ struct Plan {
 }
 
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "three said-once flags and one overflow mark, each independent")]
 struct State {
     heaps: Vec<ID3D12Heap>,
     free: Vec<u32>,
