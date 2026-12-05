@@ -83,9 +83,40 @@ fn mem_config() -> vcs_mem::Config {
     if skip_uncached {
         tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
     }
+    let memo = span_memo();
+    if memo.blocks {
+        tracing::info!("mem: steady blocks are not looked at again (VCSTORE_SPAN_MEMO)");
+    }
     // One memory synchronisation per epoch: the back end tells `mem` of each epoch
     // (`vcs_mem::Config::epoch_sync`, off in `mem` alone, where no caller tells them).
-    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, epoch_sync: true, ..vcs_mem::Config::default() }
+    vcs_mem::Config {
+        check_every,
+        compare_uncached: !skip_uncached,
+        epoch_sync: true,
+        block_stamps: memo.blocks,
+        ..vcs_mem::Config::default()
+    }
+}
+
+/// The parts of `VCSTORE_SPAN_MEMO` turned on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpanMemo {
+    blocks: bool,
+}
+
+/// `VCSTORE_SPAN_MEMO` (off by default; measuring): memory that did not change costs
+/// nothing at a submission. `1` or `all` turns every part on; `blocks` only this one:
+/// a steady block (cold, guarded, no write, fault, landing or class change since its last
+/// look) is not looked at again (`vcs_mem::Config::block_stamps`).
+fn span_memo() -> SpanMemo {
+    span_memo_of(std::env::var("VCSTORE_SPAN_MEMO").ok().as_deref())
+}
+
+fn span_memo_of(v: Option<&str>) -> SpanMemo {
+    match v.map(str::trim) {
+        Some("1" | "all" | "blocks") => SpanMemo { blocks: true },
+        _ => SpanMemo::default(),
+    }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -1008,6 +1039,16 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
 mod tests {
     use super::*;
     use vcs_gpu_back::d3d12::Readback;
+
+    /// `VCSTORE_SPAN_MEMO`: off unless asked; `1`, `all` and `blocks` turn the blocks on.
+    #[test]
+    fn the_span_memo_switch_is_off_unless_asked() {
+        assert_eq!(span_memo_of(None), SpanMemo::default());
+        assert_eq!(span_memo_of(Some("0")), SpanMemo::default());
+        assert_eq!(span_memo_of(Some("1")), SpanMemo { blocks: true });
+        assert_eq!(span_memo_of(Some("all")), SpanMemo { blocks: true });
+        assert_eq!(span_memo_of(Some(" blocks ")), SpanMemo { blocks: true });
+    }
     use vcs_gpu_back::{Host, HostKind, HostPriority};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 

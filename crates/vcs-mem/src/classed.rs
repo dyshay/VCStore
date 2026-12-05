@@ -148,6 +148,14 @@ pub struct Config {
     /// again at their next use. Measured on an RTX 4090 in one scene (two pairs): 0.79 to
     /// 0.87 and 0.68 to 0.96 frames a second.
     pub land_by_runs: bool,
+    /// `VCSTORE_SPAN_MEMO` (blocks; off by default, read in `vcstore`'s core): a block that
+    /// is steady (cold, guarded read-only, last seen with a cold class, no write, fault,
+    /// landing or class change since its last look) is not looked at again: that look
+    /// would change nothing. A CPU write to it faults ([`ClassMem::fault`]), a kernel
+    /// write opens it, a landing or a change of its class marks it; each makes it looked
+    /// at as now. Blocks the OS watches by write-watch and open blocks are looked at as
+    /// now.
+    pub block_stamps: bool,
 }
 
 impl Config {
@@ -162,6 +170,7 @@ impl Config {
         compare_uncached: true,
         epoch_sync: false,
         land_by_runs: false,
+        block_stamps: false,
     };
 
     /// [`Config::DEFAULT`] landing by runs ([`Config::land_by_runs`]), for tests.
@@ -227,12 +236,16 @@ pub struct Block {
     /// What else happened to it since its last look ([`SINCE_FAULTED`], [`SINCE_LANDED`]),
     /// for the census of looks ([`crate::unchanged_count`]).
     since: u8,
+    /// Its class was cold (C→G cold, S, G, interpreted) at its last look.
+    cold_kind: bool,
 }
 
 /// [`Block::since`]: one of our guards on it faulted.
 const SINCE_FAULTED: u8 = 1;
 /// [`Block::since`]: something landed in it.
 const SINCE_LANDED: u8 = 2;
+/// [`Block::since`]: the class of some of its bytes changed ([`Config::block_stamps`]).
+const SINCE_CLASS: u8 = 4;
 
 /// How a block's writes are learnt, from the classes in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -803,6 +816,8 @@ pub struct MechStats {
     /// Spans by [`SpanUse`] (resolved, shown; the bridge's cut is counted by the bridge),
     /// then [`SpanSeen`].
     pub spans_seen: [[u64; SpanSeen::COUNT]; SpanUse::COUNT],
+    /// Steady blocks not looked at again ([`Config::block_stamps`]).
+    pub blocks_skipped_steady: u64,
 }
 
 impl MechStats {
@@ -881,6 +896,8 @@ pub struct ClassMem<T, C, O> {
     /// Title ranges resolved and shown, for the census of unchanged spans
     /// ([`crate::unchanged_count`]).
     span_memo: SpanMemo,
+    /// [`Config::block_stamps`]: the class transitions already marked on their blocks.
+    class_seen: usize,
     /// Changes of mapping, protection, attributes or locks, and memory forgotten
     /// ([`Mem::map_generation`]).
     generation: u64,
@@ -1012,6 +1029,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             check_cursor: 0,
             epoch_found: EpochFound::default(),
             span_memo: SpanMemo::default(),
+            class_seen: 0,
             generation: 0,
             steps: LandSteps::DEFAULT,
             landing: None,
@@ -1377,6 +1395,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             streak: 0,
             written: false,
             since: 0,
+            cold_kind: false,
         })
     }
 
@@ -1887,6 +1906,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let b = self.block(key);
         b.streak = if b.written { b.streak + 1 } else { 0 };
         b.written = false;
+        b.cold_kind = kind == Kind::Cold;
         let after = *b;
         b.since = 0;
         let reason = Self::look_reason(existed, &after, look);
@@ -1914,6 +1934,34 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         } else {
             LookReason::Nothing
         }
+    }
+
+    /// Whether a look at `b` would change nothing ([`Config::block_stamps`]): cold and
+    /// guarded read-only, its class cold at its last look and unchanged since, no write,
+    /// fault or landing since. Such a look finds the class cold, the phase cold (nothing
+    /// to do), the guard it has, and no write to count.
+    const fn steady(b: &Block) -> bool {
+        matches!(b.phase, Phase::Cold)
+            && matches!(b.guard, Guard::ReadOnly)
+            && b.cold_kind
+            && !b.written
+            && b.streak == 0
+            && b.since == 0
+    }
+
+    /// Marks the blocks whose class changed since the last call ([`SINCE_CLASS`]): every
+    /// change of class is a transition in the book.
+    fn mark_class_changes(&mut self) {
+        let all = self.ranges.transitions();
+        let seen = all.len();
+        for t in all.get(self.class_seen..).unwrap_or_default() {
+            let first = t.phys.span.start / PAGE_64K;
+            let end = t.phys.span.end.div_ceil(PAGE_64K);
+            for (_, b) in self.blocks.range_mut((t.phys.backing, first)..(t.phys.backing, end)) {
+                b.since |= SINCE_CLASS;
+            }
+        }
+        self.class_seen = seen;
     }
 
     /// Something landed in `phys` (our own write into title memory): noted on its blocks
@@ -3839,8 +3887,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 self.epoch_found.synced.entry(r.backing).or_default().insert(r.span, ());
             }
         }
+        let stamps = self.cfg.block_stamps;
+        if stamps {
+            self.mark_class_changes();
+        }
+        let mut skipped = 0;
         for key in keys {
+            if stamps && self.blocks.get(&key).is_some_and(Self::steady) {
+                skipped += 1;
+                continue;
+            }
             self.sync_block(key);
+        }
+        if skipped > 0 {
+            self.stats.blocks_skipped_steady += skipped;
+            crate::unchanged_count::skipped_steady(skipped);
         }
         Split::SubmitBlocks.lap(&mut lap);
         // ...then copy what is not fresh, into a staging this submission owns.
@@ -5726,6 +5787,7 @@ mod tests {
             streak: 0,
             written: false,
             since: 0,
+            cold_kind: false,
         };
         let why = |before: Option<Block>, after: Block, look| FakeClassMem::look_reason(before, &after, look);
         assert_eq!(why(None, b, BlockLook::Written), LookReason::First);

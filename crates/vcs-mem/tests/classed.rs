@@ -140,6 +140,12 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
     let (a, b) = (test.stats(), test_m.stats());
     assert_eq!((a.bytes_in, a.bytes_out), (b.bytes_in, b.bytes_out), "copied and landed");
     assert_eq!(classes(&test), classes(&test_m), "classes");
+    // With steady blocks skipped (`Config::block_stamps`): the oracle agrees, and the same
+    // bytes are copied and landed, the same classes made.
+    let (_, test_s, _) = replay_once(script, Config { block_stamps: true, ..cfg }, watch, false);
+    let c = test_s.stats();
+    assert_eq!((a.bytes_in, a.bytes_out), (c.bytes_in, c.bytes_out), "copied and landed, steady blocks skipped");
+    assert_eq!(classes(&test), classes(&test_s), "classes, steady blocks skipped");
     (report, test, oracle)
 }
 
@@ -1430,4 +1436,34 @@ fn a_fault_in_a_gap_beside_bytes_left_on_the_card_is_answered() {
     assert!(m.space().mapping_at(gap).is_none(), "no view maps the gap");
     assert_eq!(m.fault(gap, true), Ok(true), "the fault in the gap is answered");
     assert!(m.stats().landed_on_fault > 0, "the block's bytes landed");
+}
+
+/// `Config::block_stamps`: a cold texture read again and again is not looked at again; a
+/// CPU write after its last look (a guard fault), a card write into it, and a CPU write
+/// after that are each seen by the next reader, as the oracle sees them.
+#[test]
+fn steady_blocks_are_skipped_and_a_write_after_the_last_look_is_seen() {
+    let tex = s(0x40 * P, 0x42 * P);
+    let attrs = Attrs { gpu: GpuAccess::ReadWrite, ..texture() };
+    let mut sc = Script::default();
+    sc.push(Event::Allocate(tex, attrs)).push(Event::CpuWrite(tex));
+    let reads = |sc: &mut Script| {
+        for _ in 0..10 {
+            sc.use_(&[tex], &[]);
+        }
+    };
+    reads(&mut sc);
+    sc.push(Event::CpuWrite(s(tex.start + 0x100, tex.start + 0x180)));
+    reads(&mut sc);
+    sc.use_(&[], &[s(tex.start + P, tex.start + P + 0x200)]);
+    reads(&mut sc);
+    sc.push(Event::CpuWrite(s(tex.start + P + 0x40, tex.start + P + 0x80)));
+    sc.use_(&[tex], &[]);
+    for watch in [true, false] {
+        let (_, m, _) = run(&sc, Config { block_stamps: true, ..QUIET }, watch);
+        assert!(m.stats().blocks_skipped_steady > 0, "watch {watch}: {:?}", m.stats());
+        let (_, off, _) = run(&sc, QUIET, watch);
+        assert_eq!(off.stats().blocks_skipped_steady, 0);
+        assert!(m.stats().block_syncs < off.stats().block_syncs, "watch {watch}");
+    }
 }

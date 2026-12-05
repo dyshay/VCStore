@@ -16,6 +16,8 @@
 //!   attributes or lock over them since (**unchanged**), were seen before but such a
 //!   change touched them or the span grew (**changed**), or never (**first time**).
 //!   The bridge's cut also counts the spans its epoch memo set apart without asking.
+//! - **Blocks skipped as steady** ([`crate::Config::block_stamps`]): not looked at, as a
+//!   look would have changed nothing.
 //! - **Changes of mapping** (each raises `mem`'s map generation, which drops what the
 //!   epoch found and the bridge's memo of mapped ranges), by cause, and how many of them
 //!   dropped findings of the epoch.
@@ -114,6 +116,8 @@ static LOOKS: [[AtomicU64; 2]; LookReason::COUNT] = [const { [const { AtomicU64:
 /// [`SpanUse`] × [`SpanSeen`].
 static SPANS: [[AtomicU64; SpanSeen::COUNT]; SpanUse::COUNT] =
     [const { [const { AtomicU64::new(0) }; SpanSeen::COUNT] }; SpanUse::COUNT];
+/// Steady blocks not looked at.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Spans the bridge's epoch memo set apart, not asked.
 static SET_APART: AtomicU64 = AtomicU64::new(0);
 /// [`Change`] counts, and the changes that dropped findings of the epoch.
@@ -129,6 +133,11 @@ pub fn look(reason: LookReason, took: Duration) {
     let l = &LOOKS[reason as usize];
     l[0].fetch_add(1, Ordering::Relaxed);
     l[1].fetch_add(ns(took), Ordering::Relaxed);
+}
+
+/// `n` steady blocks were not looked at.
+pub fn skipped_steady(n: u64) {
+    SKIPPED.fetch_add(n, Ordering::Relaxed);
 }
 
 /// Spans counted for `work`, by [`SpanSeen`].
@@ -160,6 +169,8 @@ pub fn change(cause: Change, dropped: bool) {
 pub struct UnchangedCounts {
     /// Blocks looked at and their time, by [`LookReason`].
     pub looks: [(u64, Duration); LookReason::COUNT],
+    /// Steady blocks not looked at.
+    pub skipped: u64,
     /// By [`SpanUse`], then [`SpanSeen`].
     pub spans: [[u64; SpanSeen::COUNT]; SpanUse::COUNT],
     pub set_apart: u64,
@@ -174,6 +185,7 @@ pub fn take() -> UnchangedCounts {
     let n = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
     UnchangedCounts {
         looks: std::array::from_fn(|i| (n(&LOOKS[i][0]), Duration::from_nanos(n(&LOOKS[i][1])))),
+        skipped: n(&SKIPPED),
         spans: std::array::from_fn(|u| std::array::from_fn(|s| n(&SPANS[u][s]))),
         set_apart: n(&SET_APART),
         changes: std::array::from_fn(|i| n(&CHANGES[i])),
@@ -194,6 +206,7 @@ impl UnchangedCounts {
             let sep = if i == 0 { " " } else { ", " };
             let _ = write!(out, "{sep}{name} {n} ({:.0} ms)", ms(d));
         }
+        let _ = write!(out, "; skipped as steady {}", self.skipped);
         for (name, [first, changed, unchanged]) in USE_NAMES.iter().zip(self.spans) {
             let _ = write!(out, "; {name}: first time {first}, changed {changed}, unchanged {unchanged}");
         }
@@ -222,6 +235,7 @@ mod tests {
         c.spans[SpanUse::Shown as usize] = [4, 5, 6];
         c.spans[SpanUse::Cut as usize] = [7, 8, 9];
         c.set_apart = 10;
+        c.skipped = 11;
         c.changes[Change::Protect as usize] = 4;
         c.changes[Change::Lock as usize] = 1;
         c.dropped = 2;
@@ -230,7 +244,7 @@ mod tests {
             concat!(
                 "unchanged memory in the last 5 s: 64 KiB blocks looked at 102 (43 ms): ",
                 "first look 0 (0 ms), no write-watch 0 (0 ms), written since 2 (3 ms), faulted 0 (0 ms), ",
-                "landed in 0 (0 ms), phase due 0 (0 ms), none of these 100 (40 ms); ",
+                "landed in 0 (0 ms), phase due 0 (0 ms), none of these 100 (40 ms); skipped as steady 11; ",
                 "spans resolved: first time 1, changed 2, unchanged 3; ",
                 "views shown: first time 4, changed 5, unchanged 6; ",
                 "spans cut to mapped memory: first time 7, changed 8, unchanged 9, set apart by the epoch's memo 10; ",
