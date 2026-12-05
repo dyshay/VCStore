@@ -5,7 +5,9 @@
 //!   the title's pages for the card goes through the title's side
 //!   (`win::ProcessTitle`'s read): the OS's copy into the process, one system call per
 //!   read, and where a page of it is under a no-access guard of ours, that page opened
-//!   for its read. Readers: `mem`'s copy-in ([`ClassMem`]'s, on whatever thread runs a
+//!   for its read; with `VCSTORE_COPY_IN_PLAIN`, plain loads that fail instead of
+//!   faulting, with no system call, counted apart with the loads that faulted (the OS's
+//!   copy then reads that page). Readers: `mem`'s copy-in ([`ClassMem`]'s, on whatever thread runs a
 //!   submission), the rest of the submitting thread (`vcstore-frames`: descriptor checks
 //!   and the like), the fills' checker (`vcs-fill-check`), the lander
 //!   (`vcs-gpu-back-lander`), the CPU waits (`vcstore-waits`), and any other thread. A
@@ -87,6 +89,10 @@ const UNASKED_NAMES: [&str; Unasked::COUNT] = [
 
 /// [`Reader`] × (calls, bytes, ns) of the OS's copy.
 static OS_READS: [[AtomicU64; 3]; Reader::COUNT] = [const { [const { AtomicU64::new(0) }; 3] }; Reader::COUNT];
+/// [`Reader`] × (calls, bytes, ns) of plain loads (`VCSTORE_COPY_IN_PLAIN`).
+static PLAIN_READS: [[AtomicU64; 3]; Reader::COUNT] = [const { [const { AtomicU64::new(0) }; 3] }; Reader::COUNT];
+/// Plain reads a fault stopped.
+static PLAIN_FAULTED: AtomicU64 = AtomicU64::new(0);
 /// Reads the OS's copy refused, and pages of ours opened for a read.
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -149,6 +155,17 @@ pub fn os_read(bytes: usize, took: Duration, ok: bool) {
     }
 }
 
+/// A read of `bytes` with plain loads took `took`; `ok`: no fault stopped it.
+pub fn plain_read(bytes: usize, took: Duration, ok: bool) {
+    let r = &PLAIN_READS[reader() as usize];
+    r[0].fetch_add(1, Ordering::Relaxed);
+    r[1].fetch_add(bytes as u64, Ordering::Relaxed);
+    r[2].fetch_add(ns(took), Ordering::Relaxed);
+    if !ok {
+        PLAIN_FAULTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A page of ours under a no-access guard was opened for a read.
 pub fn opened_for_read() {
     OPENED.fetch_add(1, Ordering::Relaxed);
@@ -197,6 +214,9 @@ const fn mix(mut z: u64) -> u64 {
 pub struct CopyInCounts {
     /// By [`Reader`]: calls of the OS's copy, bytes, time.
     pub os_reads: [(u64, u64, Duration); Reader::COUNT],
+    /// By [`Reader`]: plain reads, bytes, time; and those a fault stopped.
+    pub plain_reads: [(u64, u64, Duration); Reader::COUNT],
+    pub plain_faulted: u64,
     pub failed: u64,
     pub opened: u64,
     /// By [`Unasked`]: blocks, compared, the same.
@@ -213,6 +233,11 @@ pub fn take() -> CopyInCounts {
             let row = &OS_READS[who];
             (n(&row[0]), n(&row[1]), Duration::from_nanos(n(&row[2])))
         }),
+        plain_reads: std::array::from_fn(|who| {
+            let row = &PLAIN_READS[who];
+            (n(&row[0]), n(&row[1]), Duration::from_nanos(n(&row[2])))
+        }),
+        plain_faulted: n(&PLAIN_FAULTED),
         failed: n(&FAILED),
         opened: n(&OPENED),
         unasked: std::array::from_fn(|why| std::array::from_fn(|what| n(&UNASKED[why][what]))),
@@ -233,6 +258,15 @@ impl CopyInCounts {
             let _ = write!(out, "{sep}{name} {calls} ({} MiB, {:.0} ms)", mib(bytes), ms(d));
         }
         let _ = write!(out, "; refused {}, pages of ours opened for a read {}", self.failed, self.opened);
+        // With `VCSTORE_COPY_IN_PLAIN` only (all zero without).
+        if self.plain_reads.iter().any(|r| r.0 > 0) {
+            out.push_str("; plain loads by reader:");
+            for (i, (name, (calls, bytes, d))) in READER_NAMES.iter().zip(self.plain_reads).enumerate() {
+                let sep = if i == 0 { " " } else { ", " };
+                let _ = write!(out, "{sep}{name} {calls} ({} MiB, {:.0} ms)", mib(bytes), ms(d));
+            }
+            let _ = write!(out, "; stopped by a fault {}", self.plain_faulted);
+        }
         let blocks: u64 = self.unasked.iter().map(|u| u[0]).sum();
         let same: u64 = self.unasked.iter().map(|u| u[2]).sum();
         let _ = write!(
@@ -276,6 +310,17 @@ mod tests {
                 "hot, a view the system cannot watch 32 (compared 16, same 16), ",
                 "cold, not guarded yet 0 (compared 0, same 0); comparing took 2 ms"
             )
+        );
+        c.plain_reads[Reader::Frames as usize] = (5, 2 << 20, Duration::from_millis(1));
+        c.plain_faulted = 3;
+        let line = c.line();
+        assert!(
+            line.contains(concat!(
+                "pages of ours opened for a read 4; plain loads by reader: copy-in 0 (0 MiB, 0 ms), ",
+                "submitting thread 5 (2 MiB, 1 ms), fills 0 (0 MiB, 0 ms), lander 0 (0 MiB, 0 ms), ",
+                "waits 0 (0 MiB, 0 ms), other 0 (0 MiB, 0 ms); stopped by a fault 3; 64 KiB blocks"
+            )),
+            "{line}"
         );
     }
 

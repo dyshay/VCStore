@@ -28,6 +28,9 @@
 //! calls under `mem`'s lock (#152; measured on an RTX 4090 in a heavy scene, system calls
 //! per 5 s went from 6.6 M to 35 k and frames from 0.40 to 0.49 a second).
 //!
+//! With `VCSTORE_COPY_IN_PLAIN` (off, being measured), reads are made the same way, with
+//! plain loads that fail instead of faulting ([`plain_reads`]).
+//!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
 //! more copy to the card, never a missed one).
@@ -85,6 +88,41 @@ fn os_read(at: Addr, out: &mut [u8]) -> bool {
     let read = ok != 0 && done == out.len();
     crate::copy_in_count::os_read(out.len(), started.elapsed(), read);
     read
+}
+
+/// `VCSTORE_COPY_IN_PLAIN=1` (off by default; a path being measured): reads of title
+/// memory ([`ProcessTitle`]'s, so `mem`'s copy-in, the fills and every other reader) are
+/// made with plain loads that fail instead of faulting ([`super::safecopy::read`]), with
+/// no system call. A read that holds a page under a no-access guard of ours goes page by
+/// page, and that page is opened for the OS's copy as without the switch (no plain load
+/// touches it); a page where a plain load faults is read with the OS's copy, which fails
+/// or succeeds as it always did. Tests set it per thread.
+fn plain_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLAIN_READS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_arch = "x86_64") && *ON.get_or_init(|| std::env::var_os("VCSTORE_COPY_IN_PLAIN").is_some_and(|v| v == "1"))
+}
+
+/// Reads with plain loads ([`plain_reads`]); whether all of it was read (a part may have
+/// been). Counted by reader ([`crate::copy_in_count`]).
+fn plain_read(at: Addr, out: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let started = std::time::Instant::now();
+        // SAFETY: title memory, which no reference of ours covers mutably; a fault leaves
+        // through the copy's failing exit.
+        let read = unsafe { super::safecopy::read(out, at as *const u8) };
+        crate::copy_in_count::plain_read(out.len(), started.elapsed(), read);
+        read
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (at, out);
+        false
+    }
 }
 
 /// Writes through the OS's copy; whether all of it was written. A page that is not
@@ -183,6 +221,8 @@ thread_local! {
     static PLAIN_RUNS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Plain stores for this thread's landings or the OS's copy alone (`None`: plain).
     static BULK_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Plain loads for this thread's reads or the OS's copy alone (`None`: the switch).
+    static PLAIN_READS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 /// The first three as [`take_write_counts`] last took them.
 static TAKEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -352,7 +392,7 @@ fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() ->
 
 impl TitleMemory for ProcessTitle {
     fn read(&mut self, at: Addr, _phys: PhysSpan, out: &mut [u8]) -> Result<(), MemError> {
-        if out.is_empty() || os_read(at, out) {
+        if out.is_empty() {
             return Ok(());
         }
         // A no-access guard of ours over a page of it: `mem` left bytes on the card in that
@@ -363,7 +403,16 @@ impl TitleMemory for ProcessTitle {
         let end = at + out.len() as u64;
         let first = at & !(OS_PAGE - 1);
         let ours = |page: u64| matches!(table::get(page), Entry::NoAccess(_));
-        if !(first..end).step_by(OS_PAGE as usize).any(ours) {
+        let plain = plain_reads();
+        if plain {
+            // Plain loads never touch a no-access guard of ours (it would fault and send
+            // the read to the OS's copy anyway): such a read goes page by page.
+            if !(first..end).step_by(OS_PAGE as usize).any(ours) && plain_read(at, out) {
+                return Ok(());
+            }
+        } else if os_read(at, out) {
+            return Ok(());
+        } else if !(first..end).step_by(OS_PAGE as usize).any(ours) {
             return Err(unmapped(at, out.len()));
         }
         let mut page = first;
@@ -375,7 +424,12 @@ impl TitleMemory for ProcessTitle {
             let read = if ours(page) {
                 crate::copy_in_count::opened_for_read();
                 writable(page, Access::Read, || os_read(from, part))
+            } else if plain && plain_read(from, part) {
+                Some(true)
             } else {
+                // Where a plain load faulted (a page gone or not readable meanwhile, a guard
+                // page, a guard of ours set since the look): the OS's copy, as without
+                // the switch.
                 Some(os_read(from, part))
             };
             if read != Some(true) {
@@ -665,6 +719,51 @@ mod tests {
         assert_eq!(read_back(guarded + 4, 2), &bytes[20..22], "inside the guarded one");
         assert_eq!(protection_now(guarded), Some(PAGE_NOACCESS), "closed again");
         assert_eq!(table::get(guarded), Entry::NoAccess(PAGE_READWRITE));
+        assert!(protect(guarded, OS_PAGE, PAGE_READWRITE));
+        table::set(guarded, Entry::Free);
+        free(base);
+    }
+
+    /// `VCSTORE_COPY_IN_PLAIN`: reads with plain loads give the bytes the OS's copy gives,
+    /// across an open page and one under a no-access guard of ours (that page read by the
+    /// OS's copy, opened and closed again, never touched by a plain load: its guard and
+    /// its entry are as they were); a page the title closed itself, or decommitted, refuses
+    /// the read with no fault, as without the switch.
+    #[test]
+    fn plain_reads_read_the_same_bytes_and_leave_our_guards_alone() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let base = pages(4);
+        let bytes: Vec<u8> = (0..0x2000u32).map(|i| (i * 7 + i / 97) as u8).collect();
+        ProcessTitle.write(base + 0x800, PhysSpan::new(Backing::Section(1), Span::new(0, 0x2000)), &bytes).unwrap();
+        let guarded = base + OS_PAGE;
+        table::set(guarded, Entry::NoAccess(PAGE_READWRITE));
+        assert!(protect(guarded, OS_PAGE, PAGE_NOACCESS));
+        let read_both = |at: u64, n: usize| {
+            let mut got = Vec::new();
+            for plain in [false, true] {
+                PLAIN_READS_HERE.set(Some(plain));
+                let mut out = vec![0u8; n];
+                let phys = PhysSpan::new(Backing::Section(1), Span::new(0, n as u64));
+                got.push(ProcessTitle.read(at, phys, &mut out).map(|()| out));
+            }
+            PLAIN_READS_HERE.set(None);
+            // The same bytes, or both refused (a refusal names the part refused, which
+            // differs: the plain path goes page by page).
+            assert_eq!(got[0].as_ref().ok(), got[1].as_ref().ok(), "the same with plain loads, at {:#x}", at - base);
+            got.pop().unwrap()
+        };
+        assert_eq!(read_both(base + 0x800, 0x2000).unwrap(), bytes, "across the open page and the guarded one");
+        assert_eq!(read_both(guarded + 4, 2).unwrap(), &bytes[0x804..0x806], "inside the guarded one");
+        assert_eq!(read_both(base + 0x900, 0x10).unwrap(), &bytes[0x100..0x110], "in the open page alone");
+        assert_eq!(protection_now(guarded), Some(PAGE_NOACCESS), "closed again");
+        assert_eq!(table::get(guarded), Entry::NoAccess(PAGE_READWRITE), "its entry as it was");
+        // A page the title closed itself (no entry of ours), and one decommitted.
+        assert!(protect(base + 2 * OS_PAGE, OS_PAGE, PAGE_NOACCESS));
+        // SAFETY: the last page of ours, from `pages`.
+        assert_ne!(unsafe { VirtualFree((base + 3 * OS_PAGE) as *mut c_void, OS_PAGE as usize, MEM_DECOMMIT) }, 0);
+        assert!(read_both(base + 2 * OS_PAGE - 8, 16).is_err(), "a page the title closed");
+        assert!(read_both(base + 3 * OS_PAGE - 8, 16).is_err(), "a page decommitted");
+        assert!(read_both(base + 3 * OS_PAGE + 8, 16).is_err());
         assert!(protect(guarded, OS_PAGE, PAGE_READWRITE));
         table::set(guarded, Entry::Free);
         free(base);

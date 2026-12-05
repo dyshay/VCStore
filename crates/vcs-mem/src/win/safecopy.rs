@@ -1,5 +1,6 @@
 // Taken from VIctory (GPL-3.0), crates/victory-gpu/src/safecopy.rs at 3126bff1, adapted for VCStore.
-//! A copy into title memory that fails instead of faulting, with plain stores.
+//! A copy into title memory that fails instead of faulting, with plain stores; and the
+//! same copy out of title memory ([`read`], with plain loads).
 //!
 //! [`copy`] is one routine in assembly: SSE2 and 8-byte moves under 1 KiB, `rep movsb`
 //! from there. A fault inside it (the page was decommitted, made read-only or given a
@@ -98,8 +99,24 @@ pub(super) unsafe fn copy(dst: *mut u8, src: &[u8]) -> bool {
     unsafe { vcs_safe_copy(dst, src.as_ptr(), src.len()) != 0 }
 }
 
+/// Copies title memory at `src` into `out` with plain loads; false if a fault stopped it
+/// (a part of `out` may have been written). The same routine as [`copy`]: a fault on its
+/// loads leaves through the failing exit as one on its stores does, before the fault
+/// handler looks at anything else, so a guard of `mem`'s over the bytes is never opened
+/// by it (`VCSTORE_COPY_IN_PLAIN`, [`super::title`]).
+///
+/// # Safety
+/// `src` is title memory (a fault reading it leaves through the failing exit) that no
+/// Rust reference covers mutably.
+pub(super) unsafe fn read(out: &mut [u8], src: *const u8) -> bool {
+    super::handler::install();
+    // SAFETY: `out` is ours to write; a fault on the title's side leaves through the
+    // failing exit ([`failing_exit`]).
+    unsafe { vcs_safe_copy(out.as_mut_ptr(), src, out.len()) != 0 }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if it is
-/// [`copy`]'s.
+/// [`copy`]'s (or [`read`]'s).
 pub(super) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (vcs_safe_copy_at as *const () as usize, vcs_safe_copy_after as *const () as usize);
     (from..to).contains(&at).then_some(vcs_safe_copy_failed as *const () as usize)
@@ -110,8 +127,8 @@ mod tests {
     use std::ffi::c_void;
 
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree,
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
     };
 
     use super::*;
@@ -175,6 +192,45 @@ mod tests {
         // SAFETY: the first page is ours and committed.
         assert_eq!(unsafe { std::slice::from_raw_parts((base + 0x1000 - 8) as *const u8, 8) }, &[9u8; 8]);
         assert_eq!(protection_now(base + 0x3000), Some(PAGE_READWRITE | PAGE_GUARD), "the guard given back");
+        assert!(protect(base + 0x3000, 0x1000, PAGE_READWRITE));
+    }
+
+    /// Reads: every length and alignment from a readable page; from a page decommitted,
+    /// no-access or with a guard, false and never a fault, the guard given back; across a
+    /// page boundary, the first part read, then false.
+    #[test]
+    fn a_read_copies_readable_bytes_and_fails_on_the_others() {
+        let p = Pages::new(5 << 12);
+        let base = p.0 as u64;
+        let first: Vec<u8> = (0..4096usize).map(|at| (at * 13 + 1) as u8).collect();
+        // SAFETY: the first page of our allocation, nothing else refers to it.
+        unsafe { std::ptr::copy_nonoverlapping(first.as_ptr(), p.0, first.len()) };
+        let mut out = vec![0u8; 4096];
+        for len in [0usize, 1, 7, 8, 9, 33, 1023, 1024, 1025, 4000] {
+            for from in [0usize, 3, 64] {
+                let len = len.min(4096 - from);
+                out.fill(0xEE);
+                // SAFETY: readable memory of ours.
+                assert!(unsafe { read(&mut out[..len], p.0.add(from)) });
+                assert_eq!(out[..len], first[from..from + len]);
+            }
+        }
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(p.0.add(0x1000).cast(), 4096, MEM_DECOMMIT) }, 0);
+        assert!(protect(base + 0x2000, 0x1000, PAGE_NOACCESS));
+        assert!(protect(base + 0x3000, 0x1000, PAGE_READWRITE | PAGE_GUARD));
+        for page in 1..=3u64 {
+            for len in [8usize, 3000] {
+                // SAFETY: title-like memory of ours, read only through the copy.
+                assert!(!unsafe { read(&mut out[..len], (base + page * 0x1000 + 16) as *const u8) }, "page {page}");
+            }
+        }
+        assert_eq!(protection_now(base + 0x3000), Some(PAGE_READWRITE | PAGE_GUARD), "the guard given back");
+        out.fill(0);
+        // SAFETY: as above.
+        assert!(!unsafe { read(&mut out[..16], (base + 0x1000 - 8) as *const u8) });
+        assert_eq!(out[..8], first[4088..]);
+        assert!(protect(base + 0x2000, 0x1000, PAGE_READWRITE));
         assert!(protect(base + 0x3000, 0x1000, PAGE_READWRITE));
     }
 }
