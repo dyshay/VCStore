@@ -1916,7 +1916,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
 
     /// Something landed in `phys` (our own write into title memory): noted on its blocks
     /// for the census of looks.
-    fn note_landed(&mut self, phys: PhysSpan) {
+    fn count_landed_blocks(&mut self, phys: PhysSpan) {
         for key in keys_of(phys) {
             if let Some(b) = self.blocks.get_mut(&key) {
                 b.since |= SINCE_LANDED;
@@ -1924,8 +1924,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
     }
 
-    /// [`note_landed`](Self::note_landed) for sorted runs of one backing, once per block.
-    fn note_landed_runs(&mut self, backing: Backing, runs: &[Span]) {
+    /// [`count_landed_blocks`](Self::count_landed_blocks) for sorted runs of one backing, once per block.
+    fn count_landed_runs(&mut self, backing: Backing, runs: &[Span]) {
         let mut last = None;
         for r in runs.iter().filter(|r| !r.is_empty()) {
             let (first, end) = (r.start / PAGE_64K, (r.end - 1) / PAGE_64K);
@@ -2219,7 +2219,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let landed: u64 = done.pieces().map(|(s, ())| s.len()).sum();
         for (s, ()) in done.pieces() {
             self.make_fresh(PhysSpan::new(phys.backing, s));
-            self.note_landed(PhysSpan::new(phys.backing, s));
+            self.count_landed_blocks(PhysSpan::new(phys.backing, s));
         }
         self.stats.bytes_out += landed;
         self.stats.unlandable += phys.span.len() - landed;
@@ -2607,7 +2607,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         count_since(&LAND_WRITE_NS, writing);
         if !parts.is_empty() {
-            self.note_landed(piece);
+            self.count_landed_blocks(piece);
         }
         if first.is_err()
             && let Some(m) = self.fresh.get_mut(&piece.backing)
@@ -3091,7 +3091,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 _ => merged.push(s),
             }
         }
-        self.note_landed_runs(over.backing, &merged);
+        self.count_landed_runs(over.backing, &merged);
         let same = if merged.len() > 1 && self.cfg.fresh_by_compare {
             self.same_as_card(fence, over, buf, landed, merged.len())
         } else {
@@ -5748,10 +5748,10 @@ mod tests {
         let keys: Vec<Key> = m.blocks.keys().copied().filter(|k| k.0 == backing).collect();
         assert_eq!(keys.len(), 2);
         let first = keys[0].1 * P;
-        m.note_landed_runs(backing, &[s(first + 8, first + 16), s(first + 32, first + 40), s(first + 100 * P, first + 101 * P)]);
+        m.count_landed_runs(backing, &[s(first + 8, first + 16), s(first + 32, first + 40), s(first + 100 * P, first + 101 * P)]);
         assert_eq!(m.blocks[&keys[0]].since, SINCE_LANDED);
         assert_eq!(m.blocks[&keys[1]].since, 0, "no run in it");
-        m.note_landed_runs(backing, &[s(first + P - 8, first + P + 8)]);
+        m.count_landed_runs(backing, &[s(first + P - 8, first + P + 8)]);
         assert_eq!(m.blocks[&keys[1]].since, SINCE_LANDED, "a run across two blocks");
         let before = looks(&m);
         staged_by(&mut m, 2, all);
