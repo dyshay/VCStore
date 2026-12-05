@@ -919,12 +919,14 @@ struct EpochFound {
 
 /// For the census of unchanged spans ([`crate::unchanged_count`], log only): title ranges
 /// resolved and shown with no change of mapping, protection, attributes or lock over them
-/// since, and every range ever resolved.
+/// since, and every range ever resolved and ever shown (apart: a span resolved by a
+/// submission is shown by the same one, and must still count as shown the first time).
 #[derive(Debug, Default)]
 struct SpanMemo {
     resolved: RangeMap<()>,
     shown: RangeMap<()>,
-    ever: RangeMap<()>,
+    ever_resolved: RangeMap<()>,
+    ever_shown: RangeMap<()>,
 }
 
 impl SpanMemo {
@@ -945,13 +947,13 @@ impl SpanMemo {
         if span.is_empty() {
             return;
         }
-        let memo = match work {
-            SpanUse::Shown => &mut self.shown,
-            SpanUse::Resolved | SpanUse::Cut => &mut self.resolved,
+        let (memo, ever) = match work {
+            SpanUse::Shown => (&mut self.shown, &mut self.ever_shown),
+            SpanUse::Resolved | SpanUse::Cut => (&mut self.resolved, &mut self.ever_resolved),
         };
-        by[Self::seen(memo, &self.ever, span) as usize] += 1;
+        by[Self::seen(memo, ever, span) as usize] += 1;
         memo.insert(span, ());
-        self.ever.insert(span, ());
+        ever.insert(span, ());
     }
 
     /// A change over `span`: nothing in it stays unchanged.
@@ -3653,7 +3655,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
     fn spans_seen(&self, spans: &[Span]) -> Option<[u64; SpanSeen::COUNT]> {
         let mut by = [0; SpanSeen::COUNT];
         for &span in spans.iter().filter(|s| !s.is_empty()) {
-            by[SpanMemo::seen(&self.span_memo.resolved, &self.span_memo.ever, span) as usize] += 1;
+            by[SpanMemo::seen(&self.span_memo.resolved, &self.span_memo.ever_resolved, span) as usize] += 1;
         }
         Some(by)
     }
@@ -5785,5 +5787,6 @@ mod tests {
         m.protect(s(all.start, all.start + P), Protection::READ_WRITE).unwrap();
         staged_by(&mut m, 4, all);
         assert_eq!(resolved(&m), [1, 2, 1]);
+        assert_eq!(shown(&m), [1, 2, 1], "shown apart from resolved");
     }
 }
