@@ -98,11 +98,11 @@ fn os_read(at: Addr, out: &mut [u8]) -> bool {
 /// touches it); a page where a plain load faults is read with the OS's copy, which fails
 /// or succeeds as it always did. Tests set it per thread.
 fn plain_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if let Some(on) = PLAIN_READS_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(target_arch = "x86_64") && *ON.get_or_init(|| std::env::var_os("VCSTORE_COPY_IN_PLAIN").is_some_and(|v| v == "1"))
 }
 
